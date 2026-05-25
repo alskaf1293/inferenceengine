@@ -8,33 +8,33 @@ Reproduce Millidge (2019) CartPole active inference behavior while ultimately re
 
 ### Reference and Comparison Runners
 
-- `python_rtl/run_cartpole_millidge.py bp`
+- `01_python_rtl/run_cartpole_millidge.py bp`
   - Direct Python backprop reference for the Julia `DeepActiveInference/active_inference.jl` baseline.
   - Important fixes:
     - policy/history loss uses detached value outputs, matching Julia `V.data`
     - MLP init uses Xavier/Glorot uniform with zero bias to better match Flux `Dense`
-- `python_rtl/run_cartpole_millidge.py hybrid`
+- `01_python_rtl/run_cartpole_millidge.py hybrid`
   - Millidge-style outer loop with independently swappable `value_backend` and `policy_backend`
   - supports `bp` or `pc` per network
   - used to replace backprop networks one by one
-- Legacy literal-PC branch removed after being superseded by `python_rtl/run_cartpole_millidge.py hybrid`
+- Legacy literal-PC branch removed after being superseded by `01_python_rtl/run_cartpole_millidge.py hybrid`
 
 ### PC / Diagnosis Tools
 
-- `python_rtl/active_inference_agent.py`
+- `01_python_rtl/active_inference_agent.py`
   - hybrid active-inference PC agent used before the stricter Millidge reference path
-- `python_rtl/diagnose_cartpole_equivalence.py`
+- `01_python_rtl/diagnose_cartpole_equivalence.py`
   - convergence-gap and frozen-target diagnostic script
-- `python_rtl/millidge_pc_agent.py`
+- `01_python_rtl/millidge_pc_agent.py`
   - literal-PC baseline branch used before the hybrid runner
-- `python_rtl/sweep_cartpole.py`
+- `01_python_rtl/sweep_cartpole.py`
   - sweep runner for the older hybrid PC agent
 
 ## Most Important Experimental Findings
 
 ### 1. Backprop Reference Works
 
-`python_rtl/run_cartpole_millidge.py bp` now reaches the right qualitative regime.
+`01_python_rtl/run_cartpole_millidge.py bp` now reaches the right qualitative regime.
 
 At 2000 episodes:
 
@@ -57,7 +57,7 @@ The first actual replacement path is:
 - `value_backend = pc`
 - `policy_backend = bp`
 
-That path runs end-to-end in `python_rtl/run_cartpole_millidge.py hybrid`.
+That path runs end-to-end in `01_python_rtl/run_cartpole_millidge.py hybrid`.
 
 Observed early results:
 
@@ -72,13 +72,13 @@ In the hybrid PC path, the PC learners were zeroing their own learning rate befo
 
 This was fixed in:
 
-- `python_rtl/run_cartpole_millidge.py hybrid`
+- `01_python_rtl/run_cartpole_millidge.py hybrid`
 
 The bug was real, but fixing it alone was not enough to close the backprop gap.
 
 ### 4. Policy Settling Was a Major Problem in the Older Hybrid PC Agent
 
-Earlier instrumentation on `python_rtl/active_inference_agent.py` showed:
+Earlier instrumentation on `01_python_rtl/active_inference_agent.py` showed:
 
 - EFE settle/query paths were mostly reasonable
 - the amortized policy network often needed far more settling than budgeted
@@ -95,7 +95,7 @@ New diagnostic result from May 7, 2026:
 - The original full-clamp local PC value update does **not** match the BP gradient:
   - frozen random-batch critic gradient cosine was about `0.35`
   - increasing inference ticks did not fix it
-- A diagnostic `bp_equiv` gradient mode was added to `python_rtl/run_cartpole_millidge.py hybrid`.
+- A diagnostic `bp_equiv` gradient mode was added to `01_python_rtl/run_cartpole_millidge.py hybrid`.
   - It keeps the PC value network representation/target/query path, but uses the exact two-layer BP-equivalent gradient for the value update.
   - Frozen-batch gradient cosine vs PyTorch BP is effectively `1.0`.
   - In CartPole, `pc/bp --pc-gradient-mode bp_equiv` tracks the `bp/bp` baseline exactly through 200 episodes for seed `42`.
@@ -128,7 +128,7 @@ New diagnostic result from May 7, 2026:
     - mean `avg50 = 301.16`
   - This is the first complete CartPole `pc/pc` active-inference bridge result.
 - A reproducible CartPole bridge report script was added:
-  - `scripts/cartpole_bridge.py report`
+  - `02_scripts/cartpole_bridge.py report`
   - runs missing sweeps with `--run-missing`
   - writes `python_runs/cartpole_bridge_summary.csv`
   - writes `python_runs/cartpole_bridge_aggregate.csv`
@@ -138,7 +138,7 @@ New diagnostic result from May 7, 2026:
     - `pc/bp fast`: mean `avg50 = 301.16`, mean `avg100 = 301.48`, mean `best = 500`
     - `pc/pc fast`: mean `avg50 = 301.16`, mean `avg100 = 301.48`, mean `best = 500`
 - A bridge-vs-RTL-faithful alignment diagnostic was added:
-  - `scripts/cartpole_bridge.py diagnose`
+  - `02_scripts/cartpole_bridge.py diagnose`
   - writes `python_runs/pc_bridge_equivalence.csv`
   - writes `figures/pc_bridge_gradient_alignment.png`
   - optional short CartPole probes write `python_runs/pc_bridge_short_cartpole.csv`
@@ -163,7 +163,7 @@ New diagnostic result from May 7, 2026:
     - `avg50 = 23.40`, `best = 102`
   - interpretation: Torch tick is behaviorally in the same short-run regime as NumPy tick and much faster, so it is a viable alignment lane. Need more seeds / longer runs before treating it as equivalent.
 - A five-seed short `pc/pc` alignment report was then added and run:
-  - script: `scripts/cartpole_bridge.py alignment`
+  - script: `02_scripts/cartpole_bridge.py alignment`
   - summary: `python_runs/pc_pc_alignment_summary_50.csv`
   - aggregate: `python_runs/pc_pc_alignment_aggregate_50.csv`
   - seeds: `1, 7, 21, 42, 84`
@@ -176,7 +176,7 @@ New diagnostic result from May 7, 2026:
 - A 200-episode `pc/pc` alignment was started next.
   - full five-seed fast bridge and Torch tick-faithful lanes completed
   - full five-seed NumPy tick-faithful lane was stopped because it is too slow for interactive 200-episode sweeps
-  - `scripts/cartpole_bridge.py alignment` now supports `--modes` so CUDA sweeps and targeted NumPy spot checks can be separated
+  - `02_scripts/cartpole_bridge.py alignment` now supports `--modes` so CUDA sweeps and targeted NumPy spot checks can be separated
   - summary: `python_runs/pc_pc_alignment_summary_200.csv`
   - aggregate: `python_runs/pc_pc_alignment_aggregate_200.csv`
   - fast bridge over seeds `1, 7, 21, 42, 84`:
@@ -189,7 +189,7 @@ New diagnostic result from May 7, 2026:
     - mean `best = 86.8`, max `best = 124`
   - interpretation: Torch tick is not collapsing relative to the fast bridge at 200 episodes; if anything, it is stronger in this early/transient window. The remaining missing piece is targeted NumPy tick spot checks at 200 episodes, not full NumPy sweeps.
 - A targeted 200-episode NumPy tick spot check was completed for seed `42`.
-  - `scripts/cartpole_bridge.py alignment` now supports `--tag` so spot checks do not overwrite broad reports.
+  - `02_scripts/cartpole_bridge.py alignment` now supports `--tag` so spot checks do not overwrite broad reports.
   - spot-check summary: `python_runs/pc_pc_alignment_summary_200_seed42_spotcheck.csv`
   - spot-check aggregate: `python_runs/pc_pc_alignment_aggregate_200_seed42_spotcheck.csv`
   - seed `42`, 200 episodes:
@@ -237,7 +237,7 @@ New diagnostic result from May 7, 2026:
     - result: final `avg50 = 208.98`, `best = 500`
     - interpretation: the PC policy path can support Millidge-style learning when the value model is good.
 - A frozen-batch critic sweep was added:
-  - script: `scripts/cartpole_bridge.py sweep-tick`
+  - script: `02_scripts/cartpole_bridge.py sweep-tick`
   - output: `python_runs/pc_tick_equivalence_sweep.csv`
   - finding: the residual-error tick critic needs around `200+` inference ticks for good initial gradient direction; default RL runs had been using `--pc-infer 50`.
   - however, transferring the best frozen-batch residual setting to RL did **not** solve the critic.
@@ -258,7 +258,7 @@ New diagnostic result from May 7, 2026:
       - `gamma_pc = 0.2`: final `avg50 = 34.84`, `best = 177`
       - `gamma_pc = 0.05` and `0.4` were poor
     - interpretation: even an exact local back-vector critic update is not enough unless the trained tick-query/TD loop remains stable. The remaining gap is now the trained critic query/bootstrapping dynamics, not policy replacement and not GPU execution.
-- Critic query-drift diagnostics were added to `python_rtl/run_cartpole_millidge.py hybrid`.
+- Critic query-drift diagnostics were added to `01_python_rtl/run_cartpole_millidge.py hybrid`.
   - new args:
     - `--critic-drift-every`
     - `--critic-drift-batch`
@@ -357,11 +357,11 @@ Likely contributors:
 Current answer to "how far along are we?": CartPole is reproduced in the CUDA fast PC bridge, and the first Torch tick-faithful alignment lane exists. The remaining scientific bottleneck is proving that the fast bridge is not hiding a semantic mismatch with local PC tick dynamics.
 
 1. Frozen-Batch Equivalence Report: **done / strong**
-   - `scripts/cartpole_bridge.py diagnose` compares original `pc`, NumPy `pc_nudge_gated`, Torch `pc_nudge_gated_torch_tick`, `pc_nudge_gated_fast`, and `bp_equiv_fast`.
+   - `02_scripts/cartpole_bridge.py diagnose` compares original `pc`, NumPy `pc_nudge_gated`, Torch `pc_nudge_gated_torch_tick`, `pc_nudge_gated_fast`, and `bp_equiv_fast`.
    - Result: original full-clamp PC is not BP-aligned; nudged derivative-gated PC has the right direction but different magnitude; fast bridge is BP-equivalent.
 
 2. Torch Tick-Faithful PC: **full GPU PC/PC CartPole reproduction achieved**
-   - Value mode `pc_nudge_gated_torch_tick` and policy mode `torch_tick` are implemented in `python_rtl/run_cartpole_millidge.py hybrid`.
+   - Value mode `pc_nudge_gated_torch_tick` and policy mode `torch_tick` are implemented in `01_python_rtl/run_cartpole_millidge.py hybrid`.
    - Frozen-batch Torch tick matches NumPy tick closely.
    - 200-episode seed-42 Torch tick is closer to NumPy tick than to the fast bridge.
    - 500-episode five-seed Torch tick is stable but underpowered.
@@ -373,7 +373,7 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
 
 3. Short CartPole Alignment: **done for 50 episodes / needs longer horizon**
    - Seeds `1, 7, 21, 42, 84`, 50 episodes have been run across fast bridge, Torch tick, and NumPy tick.
-   - `scripts/cartpole_bridge.py alignment` runs/summarizes the three-way `pc/pc` alignment.
+   - `02_scripts/cartpole_bridge.py alignment` runs/summarizes the three-way `pc/pc` alignment.
    - Result: fast, Torch tick, and NumPy tick all land around mean `avg50 ~= 21-22`.
    - Longer 200-episode CUDA alignment has been run for fast bridge and Torch tick.
    - Targeted 200-episode NumPy reference for seed `42` is complete.
@@ -389,7 +389,7 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
      - separate error-gating state in the FSM
 
 5. Pendulum: **PC critic and continuous PC policy seed-42 reproduction complete**
-   - New file: `python_rtl/run_mujoco.py pendulum-ddpg`
+   - New file: `01_python_rtl/run_mujoco.py pendulum-ddpg`
    - This is a standalone CUDA DDPG-style continuous-control runner for `Pendulum-v1`.
    - First seed-42 BP baseline, 150 episodes:
      - CSV: `python_runs/pendulum_ddpg_seed42_150.csv`
@@ -456,7 +456,7 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
      - `InvertedPendulum-v5`: obs `(4,)`, action `(1,)`, action bound `[-3, 3]`
      - `Reacher-v5`: obs `(10,)`, action `(2,)`
      - `HalfCheetah-v5`: obs `(17,)`, action `(6,)`
-   - New file: `python_rtl/run_mujoco.py ddpg`
+   - New file: `01_python_rtl/run_mujoco.py ddpg`
      - generalized DDPG runner with dynamic obs/action sizes
      - supports `--actor-backend bp|pc`
      - supports `--critic-backend bp|pc`
@@ -474,7 +474,7 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
      - final eval collapsed to `6.0`
      - interpretation: minimal DDPG can solve but is not tail-stable yet.
    - BP baseline tuning/stability checks:
-     - `python_rtl/run_mujoco.py ddpg` now supports `--exploration-noise-final`, `--exploration-noise-decay-episodes`, `--freeze-actor-after-eval`, and CSV best-eval tracking.
+     - `01_python_rtl/run_mujoco.py ddpg` now supports `--exploration-noise-final`, `--exploration-noise-decay-episodes`, `--freeze-actor-after-eval`, and CSV best-eval tracking.
      - It also now supports in-memory best-actor checkpointing and end-of-run final/best-checkpoint evaluation with `--final-eval-episodes`.
      - summary CSV: `python_runs/mujoco_invertedpendulum_bp_tuning_pcpc_retention_seed42.csv`
      - noise decay alone did not solve:
@@ -537,7 +537,7 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
      - comparison CSV: `python_runs/mujoco_reacher_seed42_comparison_100.csv`
    - Interpretation: the PC actor/critic machinery generalizes to MuJoCo and vector actions, but the current minimal DDPG setup is not yet a robust MuJoCo benchmark story. InvertedPendulum needs solved-policy retention across seeds, and Reacher needs tuning/longer runs to match BP.
    - Conventional TD3 baseline work has started.
-     - New homebrew TD3 runner: `python_rtl/run_mujoco.py td3`
+     - New homebrew TD3 runner: `01_python_rtl/run_mujoco.py td3`
        - twin BP critics
        - clipped min target Q
        - delayed policy updates
@@ -553,7 +553,7 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
        - CSV: `python_runs/mujoco_td3_invertedpendulum_seed1_600_start1000_lr3e-4.csv`
        - final eval `45.3`
      - Homebrew TD3 was then corrected to match the SB3 timing/noise convention more closely:
-       - `python_rtl/run_mujoco.py td3` now supports `--total-timesteps` and `--eval-every-steps`.
+       - `01_python_rtl/run_mujoco.py td3` now supports `--total-timesteps` and `--eval-every-steps`.
        - Exploration noise and target-policy smoothing noise now default to SB3-style absolute action units.
        - The old range-relative noise behavior is still available with `--scale-action-noise`.
        - Root cause of the earlier seed-1 failure: 600 short episodes only gave about `13k` environment steps, far below the SB3 100k-step reference budget, and the old action-range-scaled noise was too aggressive for `InvertedPendulum-v5`.
@@ -566,7 +566,7 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
        - seed `42`: CSV `python_runs/mujoco_td3_bp_noisefix_seed42_100k.csv`, final avg10 `961.3`, final eval `104.0`, best checkpoint eval `1000.0`
        - seed `84`: CSV `python_runs/mujoco_td3_bp_noisefix_seed84_100k.csv`, final avg10 `937.7`, final eval `1000.0`, best eval `1000.0`
        - interpretation: the editable homebrew BP TD3 scaffold now reaches solved checkpoints on all five reference seeds at the same 100k-step budget as SB3. Final-policy retention is still imperfect on seed `42`, so best-checkpoint selection or slightly gentler late actor updates remain useful before porting the same sweep to BP-AIF and PC/PC.
-     - Stable-Baselines3 TD3 runner added: `python_rtl/run_mujoco.py sb3-td3`
+     - Stable-Baselines3 TD3 runner added: `01_python_rtl/run_mujoco.py sb3-td3`
        - This is the conventional RL reference path for MuJoCo.
        - Seed `42`, `InvertedPendulum-v5`, 100k timesteps:
          - CSV: `python_runs/mujoco_sb3_td3_invertedpendulum_seed42_100k.csv`
@@ -591,7 +591,7 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
        - TD3 critic learning becomes learning a stabilized expected-free-energy critic under the sign flip.
        - TD3 actor update `maximize Q(s, pi(s))` becomes AIF actor update `minimize G(s, pi(s))`.
        - Therefore the first BP-AIF target is to reproduce the SB3 TD3 curve/functionality under this EFE-sign convention before replacing BP with exact-local PC updates.
-     - BP-AIF TD3 conversion is implemented in `python_rtl/run_mujoco.py td3`.
+     - BP-AIF TD3 conversion is implemented in `01_python_rtl/run_mujoco.py td3`.
        - New arg: `--critic-semantics q|aif`
        - `--critic-semantics aif` uses `AmortizedEFECritic`, whose forward output is `G(s,a) = -raw_network(s,a)`.
        - TD3 target in AIF mode is `target_G = -reward + gamma * max(G1_target, G2_target)`.
@@ -612,7 +612,7 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
        - seed `42`: CSV `python_runs/mujoco_td3_aif_bp_seed42_100k.csv`, final avg10 `961.3`, final eval `104.0`, best checkpoint eval `1000.0`
        - seed `84`: CSV `python_runs/mujoco_td3_aif_bp_seed84_100k.csv`, final avg10 `937.7`, final eval `1000.0`, best eval `1000.0`
        - interpretation: the corrected Millidge BP-AIF implementation now transfers the fixed homebrew TD3 result exactly at the functional level. It reaches solved checkpoints on all five seeds under `G = -Q`; four seeds retain solved final policies, while seed `42` has the same late-drift pattern as Q-mode TD3 and is recovered by best-checkpoint evaluation.
-     - PC/PC replacement inside the signed TD3-AIF scaffold is implemented in `python_rtl/run_mujoco.py td3`.
+     - PC/PC replacement inside the signed TD3-AIF scaffold is implemented in `01_python_rtl/run_mujoco.py td3`.
        - New args: `--actor-backend bp|pc`, `--critic-backend bp|pc`, `--pc-query`, `--pc-critic-value-scale`.
        - PC actor: exact-local deterministic actor update from the critic-supplied action teaching signal.
        - PC critic: exact-local tick-settled critic update with signed AIF semantics; in AIF mode the public critic output is `G = -raw_Q`, and the PC local target is internally sign-flipped.
@@ -670,8 +670,8 @@ Current answer to "how far along are we?": CartPole is reproduced in the CUDA fa
 
 If continuing this project, start from:
 
-- `python_rtl/run_cartpole_millidge.py bp`
-- `python_rtl/run_cartpole_millidge.py hybrid`
+- `01_python_rtl/run_cartpole_millidge.py bp`
+- `01_python_rtl/run_cartpole_millidge.py hybrid`
 
 Use these modes in the hybrid runner:
 
@@ -681,12 +681,12 @@ Use these modes in the hybrid runner:
 - current best PC-style critic update: `--value-backend pc --policy-backend bp --pc-gradient-mode pc_nudge_gated --pc-nudge-beta 0.001 --pc-infer 300 --max-infer-ticks 300 --no-adaptive-inference`
 - current long-sweep CUDA bridge: `--value-backend pc --policy-backend bp --pc-gradient-mode pc_nudge_gated_fast --device cuda`
 - current full `pc/pc` CUDA bridge: `--value-backend pc --policy-backend pc --pc-gradient-mode pc_nudge_gated_fast --pc-policy-gradient-mode fast --device cuda`
-- clean CartPole comparison report: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/cartpole_bridge.py report --run-missing --device cuda`
-- bridge equivalence diagnostic: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/cartpole_bridge.py diagnose --run-cartpole --cartpole-episodes 50 --cartpole-seeds 42`
-- Torch tick `pc/pc` alignment command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python python_rtl/run_cartpole_millidge.py hybrid --episodes 50 --seed 42 --value-backend pc --policy-backend pc --pc-gradient-mode pc_nudge_gated_torch_tick --pc-policy-gradient-mode torch_tick --device cuda`
-- short `pc/pc` alignment report: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/cartpole_bridge.py alignment --run-missing --episodes 50 --seeds 1 7 21 42 84`
-- selected-mode alignment report: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/cartpole_bridge.py alignment --run-missing --episodes 200 --seeds 1 7 21 42 84 --modes pc_pc_fast pc_pc_torch_tick`
-- tagged seed-42 NumPy spot check: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/cartpole_bridge.py alignment --run-missing --episodes 200 --seeds 42 --modes pc_pc_numpy_tick --tag seed42_spotcheck`
+- clean CartPole comparison report: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/cartpole_bridge.py report --run-missing --device cuda`
+- bridge equivalence diagnostic: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/cartpole_bridge.py diagnose --run-cartpole --cartpole-episodes 50 --cartpole-seeds 42`
+- Torch tick `pc/pc` alignment command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 01_python_rtl/run_cartpole_millidge.py hybrid --episodes 50 --seed 42 --value-backend pc --policy-backend pc --pc-gradient-mode pc_nudge_gated_torch_tick --pc-policy-gradient-mode torch_tick --device cuda`
+- short `pc/pc` alignment report: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/cartpole_bridge.py alignment --run-missing --episodes 50 --seeds 1 7 21 42 84`
+- selected-mode alignment report: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/cartpole_bridge.py alignment --run-missing --episodes 200 --seeds 1 7 21 42 84 --modes pc_pc_fast pc_pc_torch_tick`
+- tagged seed-42 NumPy spot check: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/cartpole_bridge.py alignment --run-missing --episodes 200 --seeds 42 --modes pc_pc_numpy_tick --tag seed42_spotcheck`
 
 ## Suggested Next Steps
 
@@ -697,14 +697,14 @@ Use these modes in the hybrid runner:
    - actor applies derivative-gated local updates through tanh and ReLU layers
    - query ticks must settle enough to avoid late critic/policy drift
 4. Stabilize MuJoCo InvertedPendulum across seeds. Likely next knobs:
-   - Use `python_rtl/run_mujoco.py sb3-td3` as the conventional reference.
+   - Use `01_python_rtl/run_mujoco.py sb3-td3` as the conventional reference.
    - Homebrew BP TD3 now reaches solved checkpoints on all five reference seeds at 100k timesteps.
    - BP-AIF TD3 equivalence is implemented and five-seed verified at 100k timesteps under the `G = -Q` convention.
    - Full PC/PC BP-equivalent AIF TD3 is five-seed verified at 100k timesteps.
    - Corrected timing/noise budget has been ported to PC/PC. Current best stable seed-42 PC/PC probe uses `--lr-actor 0.0001 --lr-critic 0.0001 --pc-query 200 --pc-critic-value-scale 1000`.
    - Next step: close the gap between BP-equivalent PC and exact-local/tick PC by extending the stable exact-local config to 100k steps, then tune learning speed/retention: checkpoint early-stop criteria, actor LR, critic value-scale/query sweep, and then multi-seed confirmation.
 5. Reacher-v5 TD3/AIF/PC-PC transfer has started in a separate script.
-   - New script: `scripts/mujoco_td3_sweep.py --env Reacher-v5`
+   - New script: `02_scripts/mujoco_td3_sweep.py --env Reacher-v5`
    - It runs the same ladder as InvertedPendulum:
      - `bp_q`: conventional homebrew TD3
      - `bp_aif`: Millidge-style BP-AIF TD3 with `G = -Q`
@@ -736,7 +736,7 @@ Use these modes in the hybrid runner:
        - mean best eval `-6.838`
    - Interpretation: BP-AIF reproduces the TD3 Q lane exactly on Reacher, and the PC/PC BP-equivalent substrate lands in the same performance band across five seeds. This confirms the InvertedPendulum transfer path generalizes to a vector-action MuJoCo task. The baseline itself is modest/noisy on Reacher, so a stronger Reacher story would tune the TD3 baseline further, but the PC/PC replacement claim is supported.
 6. HalfCheetah-v5 TD3/AIF/PC-PC transfer has started in a separate script.
-   - New script: `scripts/mujoco_td3_sweep.py --env HalfCheetah-v5`
+   - New script: `02_scripts/mujoco_td3_sweep.py --env HalfCheetah-v5`
    - It runs the same ladder:
      - `bp_q`: conventional homebrew TD3
      - `bp_aif`: Millidge-style BP-AIF TD3 with `G = -Q`
@@ -793,7 +793,7 @@ Post-reboot GPU status:
 
 Important environment note: the Codex sandbox still hides `/dev/nvidia*`, so GPU commands need to run outside the sandbox / with escalation. Use the conda Python explicitly:
 
-`/home/gregoryv/miniconda3/envs/dsl2/bin/python python_rtl/run_cartpole_millidge.py hybrid --device cuda --print-device ...`
+`/home/gregoryv/miniconda3/envs/dsl2/bin/python 01_python_rtl/run_cartpole_millidge.py hybrid --device cuda --print-device ...`
 
 CartPole, Pendulum, and MuJoCo now all have CUDA-capable PC experiment paths. Some legacy NumPy tick-faithful comparison modes are still CPU-bound, but the current Torch/exact-local runs use the GPU when launched with `--device cuda`.
 
@@ -803,23 +803,23 @@ Current scientific bottleneck: move from functional PC/PC BP-equivalent AIF repl
 
 First checks completed:
 
-- Read `mypaper.pdf` and compared its local PC equations against `rtl/nc_neuralcomputer.sv`.
+- Read `mypaper.pdf` and compared its local PC equations against `03_rtl/nc_neuralcomputer.sv`.
 - The RTL neuron FSM implements the paper dynamics:
   - `PRED`: `mu_i = sum_j theta_ij * phi(x_j_up) + bias`
   - `ERR`: `eps_i = x_eff - mu_i`
   - `BACKSUM/BACKVEC`: `back_eff = phi'(x_eff) * sum(back_in)`, `back_vec[j] = theta_j * eps_i`
   - `WUP`: `theta_j += alpha * eps_i * phi(x_j_up)`
   - `STATE`: `x_i += gamma * (back_eff - eps_i)` unless hard-clamped
-- Added primitive RTL trace testbench: `tb/tb_neuron_tick_trace.sv`
-- Added Python oracle checker: `scripts/check_rtl_trace.py --kind neuron-tick`
-- Added primitive sweep runner: `scripts/rtl_sweep.py --suite primitive`
+- Added primitive RTL trace testbench: `03_rtl/tb/tb_neuron_tick_trace.sv`
+- Added Python oracle checker: `02_scripts/check_rtl_trace.py --kind neuron-tick`
+- Added primitive sweep runner: `02_scripts/rtl_sweep.py --suite primitive`
 - Verification result:
-  - command: `./scripts/run_test.sh tb/tb_neuron_tick_trace.sv tb_neuron_tick_trace -- +CSV=runs/neuron_tick_trace.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/check_rtl_trace.py --kind neuron-tick --csv runs/neuron_tick_trace.csv`
+  - command: `./02_scripts/run_test.sh 03_rtl/tb/tb_neuron_tick_trace.sv tb_neuron_tick_trace -- +CSV=runs/neuron_tick_trace.csv`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/check_rtl_trace.py --kind neuron-tick --csv runs/neuron_tick_trace.csv`
   - result: `PASS neuron tick RTL matches Python oracle`
   - max absolute error: `4.91172797e-10`
 - Primitive sweep result:
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite primitive`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite primitive`
   - summary: `runs/rtl_primitive_sweep_summary.csv`
   - cases passed:
     - `linear_free`: max abs `4.91172797e-10`
@@ -828,31 +828,31 @@ First checks completed:
     - `relu_free`: max abs `4.9011612e-10`
     - `relu_soft_xset`: max abs `4.70348357e-10`
     - `relu_hard_xset`: max abs `4.70348357e-10`
-- Added `PCNet3Layer.tick_parallel()` in `python_rtl/pc_network.py` to snapshot inter-layer state/backflow before layer commits. This matches RTL `pc_network_nlayer` simultaneous `start_tick` semantics better than the old sequential/Gauss-Seidel Python helper.
-- Added new general Python reference class `PCNetNLayer` in `python_rtl/pc_network.py`.
+- Added `PCNet3Layer.tick_parallel()` in `01_python_rtl/pc_network.py` to snapshot inter-layer state/backflow before layer commits. This matches RTL `pc_network_nlayer` simultaneous `start_tick` semantics better than the old sequential/Gauss-Seidel Python helper.
+- Added new general Python reference class `PCNetNLayer` in `01_python_rtl/pc_network.py`.
   - It is separate from `PCNet3Layer`; existing 3-layer dynamics are preserved.
   - It supports arbitrary bottom-to-top `k_lut` / `act_lut` stacks.
   - `tick_parallel()` uses simultaneous RTL-boundary timing for all layers.
   - It defaults to RTL-like top-layer presynaptic width (`top_rtl_width=True`) for network trace work; `top_rtl_width=False` can be used to match legacy `PCNet3Layer` behavior exactly.
   - Important trace detail: clamped layers expose their observed/effective state at the RTL boundary, so `PCNetNLayer.tick_parallel()` uses `x_eff = obs` for clamped upstream layers when building the next layer's `x_up`.
-- Added `scripts/check_rtl_trace.py --kind pcnet-nlayer`.
+- Added `02_scripts/check_rtl_trace.py --kind pcnet-nlayer`.
   - It verifies `PCNetNLayer(..., top_rtl_width=False)` matches `PCNet3Layer.tick_parallel()` exactly on a 3-layer smoke.
   - It also runs a 4-layer smoke to confirm the generalized class functions beyond three layers.
   - Result: `PASS PCNetNLayer checks`
 - Added deterministic RTL network trace:
-  - testbench: `tb/tb_network_tick_trace.sv`
-  - checker: `scripts/check_rtl_trace.py --kind network-tick`
+  - testbench: `03_rtl/tb/tb_network_tick_trace.sv`
+  - checker: `02_scripts/check_rtl_trace.py --kind network-tick`
   - output: `runs/network_tick_trace.csv`
-  - command: `./scripts/run_test.sh tb/tb_network_tick_trace.sv tb_network_tick_trace -- +CSV=runs/network_tick_trace.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/check_rtl_trace.py --kind network-tick --csv runs/network_tick_trace.csv`
+  - command: `./02_scripts/run_test.sh 03_rtl/tb/tb_network_tick_trace.sv tb_network_tick_trace -- +CSV=runs/network_tick_trace.csv`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/check_rtl_trace.py --kind network-tick --csv runs/network_tick_trace.csv`
   - result: `PASS network tick RTL matches PCNetNLayer`
   - max absolute error: `2.4e-08`
   - trace compares layer states plus representative weights/biases/back-vector fields across 4 deterministic ticks.
-- Parameterized `tb/tb_network_tick_trace.sv` over activation IDs and runtime `+ALPHA` / `+GAMMA`.
+- Parameterized `03_rtl/tb/tb_network_tick_trace.sv` over activation IDs and runtime `+ALPHA` / `+GAMMA`.
 - Added network trace sweep:
-  - script: `scripts/rtl_sweep.py --suite network`
+  - script: `02_scripts/rtl_sweep.py --suite network`
   - summary: `runs/rtl_network_trace_sweep_summary.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite network`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite network`
   - cases passed:
     - `linear/relu/linear`, alpha `0.05`, gamma `0.10`
     - `linear/relu/linear`, alpha `0.02`, gamma `0.05`
@@ -861,71 +861,71 @@ First checks completed:
     - `relu/relu/linear`, alpha `0.05`, gamma `0.10`
   - all cases max absolute error: `2.4e-08`
   - Note: tanh/sigmoid RTL blocks are approximate hardware activation paths, so they should get an approximation-aware oracle before being included in exact trace sweeps.
-- Added `--schedule {sequential,parallel}` and `--learn-gamma-mode {frozen,rtl}` to `python_rtl/tb_scale_function.py`.
+- Added `--schedule {sequential,parallel}` and `--learn-gamma-mode {frozen,rtl}` to `01_python_rtl/neuralcomputer/tb_scale_function.py`.
   - Important mismatch found: the RTL scale testbench keeps `gamma` active during learning ticks, while the historical Python scale path froze state updates with `gamma=0` during learn ticks.
-- Patched `tb/tb_scale_function.sv` to seed via Verilator-supported `$urandom(RAND_SEED)` instead of unsupported `$srandom`.
+- Patched `03_rtl/tb/tb_scale_function.sv` to seed via Verilator-supported `$urandom(RAND_SEED)` instead of unsupported `$srandom`.
 - RTL supervised smoke now runs:
-  - command: `./scripts/run_test.sh tb/tb_scale_function.sv tb_scale_function -- +CSV=runs/scale_2_4_3_rtl_smoke.csv +N_SAMPLES=8 +SEED=0 +EPOCHS=2 +INFER_TICKS=20 +LEARN_TICKS=3 +EVAL_TICKS=40 +ALPHA=0.05 +GAMMA=0.10`
+  - command: `./02_scripts/run_test.sh 03_rtl/tb/tb_scale_function.sv tb_scale_function -- +CSV=runs/scale_2_4_3_rtl_smoke.csv +N_SAMPLES=8 +SEED=0 +EPOCHS=2 +INFER_TICKS=20 +LEARN_TICKS=3 +EVAL_TICKS=40 +ALPHA=0.05 +GAMMA=0.10`
   - MSE: `0.139199 -> 0.109118 -> 0.103912`
 - Python supervised smoke with RTL-aligned schedule also runs:
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python python_rtl/tb_scale_function.py --configs 2_4_3 --teacher tiled --act-hidden relu --alpha 0.05 --gamma 0.10 --infer-ticks 20 --learn-ticks 3 --eval-settle 40 --epochs 2 --n-samples 8 --seed 0 --schedule parallel --learn-gamma-mode rtl`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 01_python_rtl/neuralcomputer/tb_scale_function.py --configs 2_4_3 --teacher tiled --act-hidden relu --alpha 0.05 --gamma 0.10 --infer-ticks 20 --learn-ticks 3 --eval-settle 40 --epochs 2 --n-samples 8 --seed 0 --schedule parallel --learn-gamma-mode rtl`
   - MSE: `0.828441 -> 0.078810 -> 0.075311`
 - Added deterministic supervised RTL-vs-Python learning trace:
-  - testbench: `tb/tb_supervised_fixed_trace.sv`
-  - checker: `scripts/check_rtl_trace.py --kind supervised-fixed`
+  - testbench: `03_rtl/tb/tb_supervised_fixed_trace.sv`
+  - checker: `02_scripts/check_rtl_trace.py --kind supervised-fixed`
   - output: `runs/supervised_fixed_trace.csv`
-  - command: `./scripts/run_test.sh tb/tb_supervised_fixed_trace.sv tb_supervised_fixed_trace -- +CSV=runs/supervised_fixed_trace.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/check_rtl_trace.py --kind supervised-fixed --csv runs/supervised_fixed_trace.csv`
+  - command: `./02_scripts/run_test.sh 03_rtl/tb/tb_supervised_fixed_trace.sv tb_supervised_fixed_trace -- +CSV=runs/supervised_fixed_trace.csv`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/check_rtl_trace.py --kind supervised-fixed --csv runs/supervised_fixed_trace.csv`
   - result: `PASS supervised fixed RTL learning curve matches PCNetNLayer`
   - max absolute MSE error: `4.75322975e-10`
   - RTL MSE curve: `0.038752304 -> 0.040932202 -> 0.040604896 -> 0.040416668`
   - This uses a fixed 4-sample dataset, no RNG, 2->4->3 linear/ReLU/linear network, RTL-style parallel tick schedule, gamma active during learning.
-- Parameterized `tb/tb_supervised_fixed_trace.sv` and `scripts/check_rtl_trace.py --kind supervised-fixed` over epochs, infer ticks, learn ticks, eval ticks, alpha, and gamma.
+- Parameterized `03_rtl/tb/tb_supervised_fixed_trace.sv` and `02_scripts/check_rtl_trace.py --kind supervised-fixed` over epochs, infer ticks, learn ticks, eval ticks, alpha, and gamma.
 - Added supervised fixed-dataset sweep:
-  - script: `scripts/rtl_sweep.py --suite supervised-fixed`
+  - script: `02_scripts/rtl_sweep.py --suite supervised-fixed`
   - summary: `runs/rtl_supervised_fixed_sweep_summary.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite supervised-fixed`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite supervised-fixed`
   - cases passed:
     - base: epochs `3`, infer `10`, learn `2`, eval `20`, alpha `0.05`, gamma `0.10`, max abs `4.75322975e-10`, final MSE `0.040416668`
     - short: epochs `3`, infer `5`, learn `1`, eval `10`, alpha `0.02`, gamma `0.05`, max abs `1.16381301e-09`, final MSE `0.058083781`
     - strong: epochs `3`, infer `10`, learn `2`, eval `20`, alpha `0.10`, gamma `0.20`, max abs `4.33792217e-10`, final MSE `0.037921148`
     - longer: epochs `5`, infer `15`, learn `3`, eval `25`, alpha `0.05`, gamma `0.10`, max abs `6.53811304e-10`, final MSE `0.039032147`
 - Added larger deterministic supervised grid trace:
-  - testbench: `tb/tb_supervised_grid_trace.sv`
-  - checker: `scripts/check_rtl_trace.py --kind supervised-grid`
+  - testbench: `03_rtl/tb/tb_supervised_grid_trace.sv`
+  - checker: `02_scripts/check_rtl_trace.py --kind supervised-grid`
   - smoke output: `runs/supervised_grid_2_4_3.csv`
-  - command: `./scripts/run_test.sh tb/tb_supervised_grid_trace.sv tb_supervised_grid_trace -GK0=3 -GK1=4 -GK2=2 -GNUM_SAMPLES=8 -- +CSV=runs/supervised_grid_2_4_3.csv +EPOCHS=2 +INFER_TICKS=8 +LEARN_TICKS=2 +EVAL_TICKS=12 +ALPHA=0.05 +GAMMA=0.10`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/check_rtl_trace.py --kind supervised-grid --csv runs/supervised_grid_2_4_3.csv --k0 3 --k1 4 --k2 2 --samples 8 --epochs 2 --infer-ticks 8 --learn-ticks 2 --eval-ticks 12 --alpha 0.05 --gamma 0.10`
+  - command: `./02_scripts/run_test.sh 03_rtl/tb/tb_supervised_grid_trace.sv tb_supervised_grid_trace -GK0=3 -GK1=4 -GK2=2 -GNUM_SAMPLES=8 -- +CSV=runs/supervised_grid_2_4_3.csv +EPOCHS=2 +INFER_TICKS=8 +LEARN_TICKS=2 +EVAL_TICKS=12 +ALPHA=0.05 +GAMMA=0.10`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/check_rtl_trace.py --kind supervised-grid --csv runs/supervised_grid_2_4_3.csv --k0 3 --k1 4 --k2 2 --samples 8 --epochs 2 --infer-ticks 8 --learn-ticks 2 --eval-ticks 12 --alpha 0.05 --gamma 0.10`
   - result: `PASS supervised grid RTL learning curve matches PCNetNLayer`
   - max absolute MSE error: `2.65814719e-09`
 - Added larger supervised grid/config sweep:
-  - script: `scripts/rtl_sweep.py --suite supervised-grid`
+  - script: `02_scripts/rtl_sweep.py --suite supervised-grid`
   - summary: `runs/rtl_supervised_grid_sweep_summary.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite supervised-grid`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite supervised-grid`
   - cases passed:
     - `3->4->2`, samples `8`, epochs `2`, max abs `2.65814719e-09`, final MSE `0.082509124`
     - `4->8->4`, samples `12`, epochs `2`, max abs `3.09789143e-09`, final MSE `0.093101249`
     - `6->12->6`, samples `16`, epochs `2`, max abs `2.07259142e-09`, final MSE `0.090901162`
     - `8->16->8`, samples `16`, epochs `1`, max abs `1.3349893e-09`, final MSE `0.124669507`
 - Added first CartPole/Pendulum-shaped RTL trace sweep:
-  - script: `scripts/rtl_sweep.py --suite task-shape`
+  - script: `02_scripts/rtl_sweep.py --suite task-shape`
   - summary: `runs/rtl_task_shape_trace_sweep_summary.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite task-shape`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite task-shape`
   - cases passed:
     - CartPole value/policy shape `4->16->2`: max abs `7.38049913e-10`, final MSE `0.071451252`
     - Pendulum actor shape `3->16->1`: max abs `1.20858831e-09`, final MSE `0.139430820`
     - Pendulum critic shape `4->16->1`: max abs `1.28952729e-09`, final MSE `0.094898385`
   - This is still a deterministic supervised trace, not a full environment-loop RL trace. Its purpose is to verify that the RTL/Python tick agreement holds on CartPole/Pendulum network geometry before using frozen RL batches.
 - Added frozen CartPole/Pendulum environment-loop trace:
-  - file-driven RTL testbench: `tb/tb_supervised_file_trace.sv`
-  - checker: `scripts/check_rtl_trace.py --kind supervised-file`
-  - exporter/runner: `scripts/rtl_sweep.py --suite frozen-env`
+  - file-driven RTL testbench: `03_rtl/tb/tb_supervised_file_trace.sv`
+  - checker: `02_scripts/check_rtl_trace.py --kind supervised-file`
+  - exporter/runner: `02_scripts/rtl_sweep.py --suite frozen-env`
   - summary: `runs/rtl_frozen_env_trace_summary.csv`
   - frozen data:
     - `runs/rtl_frozen_env_trace/data/cartpole_value_frozen_seed42.dat`
     - `runs/rtl_frozen_env_trace/data/pendulum_actor_frozen_seed42.dat`
     - `runs/rtl_frozen_env_trace/data/pendulum_critic_frozen_seed42.dat`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite frozen-env`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite frozen-env`
   - cases passed:
     - CartPole value frozen env samples, shape `4->16->2`: max abs `4.06842654e-09`, final MSE `0.249856610`
     - Pendulum actor frozen env samples, shape `3->16->1`: max abs `2.14315032e-09`, final MSE `0.298410560`
@@ -935,13 +935,13 @@ First checks completed:
     - Pendulum actor rows: observation plus normalized sampled continuous action.
     - Pendulum critic rows: observation/action plus scaled one-step reward target.
 - Added true frozen runner update-batch trace:
-  - exporter/runner: `scripts/rtl_sweep.py --suite runner-batch`
+  - exporter/runner: `02_scripts/rtl_sweep.py --suite runner-batch`
   - summary: `runs/rtl_runner_batch_trace_summary.csv`
   - frozen data:
     - `runs/rtl_runner_batch_trace/data/cartpole_value_td_batch_seed42.dat`
     - `runs/rtl_runner_batch_trace/data/cartpole_policy_aif_batch_seed42.dat`
     - `runs/rtl_runner_batch_trace/data/pendulum_pc_critic_td_batch_seed42.dat`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite runner-batch`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite runner-batch`
   - cases passed:
     - CartPole value TD batch, shape `4->16->2`: max abs `8.20470414e-09`, final MSE `0.242037104`
     - CartPole policy AIF target-logit batch, shape `4->16->2`: max abs `5.7368033e-08`, final MSE `0.004131879`
@@ -951,10 +951,10 @@ First checks completed:
     - CartPole policy: AIF-style target logits from value preferences using the runner's greedy-smoothed target convention.
     - Pendulum PC critic: DDPG target `reward + discount * (1-done) * critic_target(next_state, actor_target(next_state))`, normalized by `q_scale` to match `PCCritic.exactlocal_update`.
 - Added first online/multi-update runner trace:
-  - exporter/runner: `scripts/rtl_sweep.py --suite runner-update`
+  - exporter/runner: `02_scripts/rtl_sweep.py --suite runner-update`
   - summary: `runs/rtl_runner_update_sequence_summary.csv`
   - manifest: `runs/rtl_runner_update_sequence/data/cartpole_value_td_sequence_seed42_manifest.txt`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite runner-update`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite runner-update`
   - sequence: four deterministic CartPole value TD update batches, each with 12 samples, using the runner's target equation.
   - cases passed:
     - update `0`: max abs `2.86839303e-08`, final MSE `0.258909244`
@@ -963,15 +963,15 @@ First checks completed:
     - update `3`: max abs `2.79369883e-09`, final MSE `0.314877582`
   - Current implementation runs each update as a separate RTL sim invocation for isolation. A future persistent tracebench should carry one RTL network state across the full update sequence.
 - Added persistent multi-update runner trace:
-  - persistent RTL testbench: `tb/tb_supervised_sequence_file_trace.sv`
-  - persistent checker: `scripts/check_rtl_trace.py --kind supervised-sequence`
-  - exporter/runner: `scripts/rtl_sweep.py --suite runner-persistent`
+  - persistent RTL testbench: `03_rtl/tb/tb_supervised_sequence_file_trace.sv`
+  - persistent checker: `02_scripts/check_rtl_trace.py --kind supervised-sequence`
+  - exporter/runner: `02_scripts/rtl_sweep.py --suite runner-persistent`
   - summary: `runs/rtl_runner_persistent_sequence_summary.csv`
   - output curves:
     - `runs/rtl_runner_persistent_sequence/cartpole_value_td_persistent_sequence_seed42.csv`
     - `runs/rtl_runner_persistent_sequence/cartpole_policy_aif_persistent_sequence_seed42.csv`
     - `runs/rtl_runner_persistent_sequence/pendulum_pc_critic_td_persistent_sequence_seed42.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite runner-persistent`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite runner-persistent`
   - sequence: one RTL `pc_network_nlayer` instance carries state/weights across four deterministic update batches, each with 12 samples.
   - cases passed:
     - CartPole value TD persistent sequence, shape `4->16->2`: max abs `3.73348187e-08`, final MSE `0.243638748`
@@ -983,10 +983,10 @@ First checks completed:
     - Pendulum PC critic: `0.006267264 -> 0.001874826 -> 0.001810860 -> 0.000870987 -> 0.001557986`
   - Depth/width finding: `pc_network_nlayer` is structurally N-layer, but the current RTL `theta_init_pkg.sv` only provides nonzero random presets for `THETA_L0` and `THETA_L1`; layers `ul >= 2` instantiate with zero theta presets. Faithful 4-layer/two-hidden MuJoCo traces therefore need an initializer/preset upgrade before they can match the current two-hidden TD3/PC critics.
 - Added deeper initializer/preset path:
-  - generator: `scripts/gen_theta_init_pkg.py`
-  - regenerated package: `rtl/includes/theta_init_pkg.sv`
+  - generator: `03_rtl/gen_theta_init_pkg.py`
+  - regenerated package: `03_rtl/includes/theta_init_pkg.sv`
   - new generation K_LUT: `[8, 16, 16, 32]`
-  - RTL change: `rtl/nc_neuralcomputer.sv` now routes `THETA_L2` into `pc_network_nlayer` when `ul == 2 && NUM_LAYERS > 3`, while preserving zero theta presets for the top clamped layer / unsupported deeper layers.
+  - RTL change: `03_rtl/nc_neuralcomputer.sv` now routes `THETA_L2` into `pc_network_nlayer` when `ul == 2 && NUM_LAYERS > 3`, while preserving zero theta presets for the top clamped layer / unsupported deeper layers.
   - Python checkers were updated to use matching expanded generation prefixes:
     - 3-layer traces use `gen_k_lut=[8,16,16]`
     - 4-layer traces use `gen_k_lut=[8,16,16,32]`
@@ -995,12 +995,12 @@ First checks completed:
     - CartPole policy AIF persistent sequence: max abs `9.37988452e-08`, final MSE `0.002029657`
     - Pendulum PC critic TD persistent sequence: max abs `2.45820474e-09`, final MSE `0.001058727`
 - Added first 4-layer/two-hidden persistent trace:
-  - RTL testbench: `tb/tb_supervised_sequence_file_trace4.sv`
-  - checker: `scripts/check_rtl_trace.py --kind supervised-sequence4`
-  - runner: `scripts/rtl_sweep.py --suite four-layer`
+  - RTL testbench: `03_rtl/tb/tb_supervised_sequence_file_trace4.sv`
+  - checker: `02_scripts/check_rtl_trace.py --kind supervised-sequence4`
+  - runner: `02_scripts/rtl_sweep.py --suite four-layer`
   - summary: `runs/rtl_four_layer_sequence_summary.csv`
-  - current full-trace command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite four-layer --hidden-widths 16,32,64`
-  - current 128 smoke command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite four-layer --hidden-widths 128 --data-kinds synthetic,halfcheetah_q,halfcheetah_aif --updates 1 --samples-per-update 1 --infer-ticks 1 --learn-ticks 1 --eval-ticks 1 --reuse-existing`
+  - current full-trace command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite four-layer --hidden-widths 16,32,64`
+  - current 128 smoke command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite four-layer --hidden-widths 128 --data-kinds synthetic,halfcheetah_q,halfcheetah_aif --updates 1 --samples-per-update 1 --infer-ticks 1 --learn-ticks 1 --eval-ticks 1 --reuse-existing`
   - shapes: `1 -> H -> H -> 23`, matching HalfCheetah critic output width and state+action input width at reduced hidden sizes.
   - runner now accepts selectable widths/data kinds and can reuse existing CSV traces:
     - `--hidden-widths 16,32,64`
@@ -1016,7 +1016,7 @@ First checks completed:
     - `--verilator-output-split N`
     - `--verilator-output-split-cfuncs N`
     - `--no-cache-binaries`
-  - `scripts/run_test.sh` now also honors these environment variables for large generated models:
+  - `02_scripts/run_test.sh` now also honors these environment variables for large generated models:
     - `VERILATOR_MDIR`
     - `VERILATOR_REUSE_BINARY`
     - `VERILATOR_BUILD_JOBS`
@@ -1058,11 +1058,11 @@ First checks completed:
     - The next clean probe is either `2 updates x 3 samples` at hidden `128`, or a slimmer/dedicated hidden `256` testbench that reduces TB-wide packed bus/codegen burden before trying the full `256` smoke again.
     - The next clean step is not just "try 256"; it is to make the RTL simulation harness more scalable or move to actual hardware/synthesis-style validation, then run full hidden `256`.
 - After the full hidden-256 Verilator path proved too heavy, a compositional contract verification lane was added:
-  - primitive RTL testbench: `tb/tb_neuron_contract_trace.sv`
-  - checker: `scripts/check_rtl_trace.py --kind neuron-contract`
-  - runner: `scripts/rtl_sweep.py --suite contract`
+  - primitive RTL testbench: `03_rtl/tb/tb_neuron_contract_trace.sv`
+  - checker: `02_scripts/check_rtl_trace.py --kind neuron-contract`
+  - runner: `02_scripts/rtl_sweep.py --suite contract`
   - summary: `runs/rtl_contract_sweep_summary.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite contract`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite contract`
   - purpose: verify scaling-sensitive neuron contracts directly instead of requiring full-network Verilator elaboration for every large/deep shape.
   - cases passed:
     - `fanin_64`: `N=64`, `M=1`, linear, max abs `7.31845474e-09`
@@ -1084,11 +1084,11 @@ First checks completed:
     - use reduced-width full network traces for end-to-end learning curves
     - reserve full 256 all-at-once RTL for synthesis/hardware validation or a much more simulator-friendly implementation.
 - Added the next compositional tier: `pc_layer` tile contracts.
-  - layer-tile RTL testbench: `tb/tb_layer_contract_trace.sv`
-  - checker: `scripts/check_rtl_trace.py --kind layer-contract`
-  - runner: `scripts/rtl_sweep.py --suite layer-contract`
+  - layer-tile RTL testbench: `03_rtl/tb/tb_layer_contract_trace.sv`
+  - checker: `02_scripts/check_rtl_trace.py --kind layer-contract`
+  - runner: `02_scripts/rtl_sweep.py --suite layer-contract`
   - summary: `runs/rtl_layer_contract_sweep_summary.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite layer-contract`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite layer-contract`
   - purpose: verify several neurons running in parallel with shared 256-wide presynaptic input or 256-wide backflow, without elaborating the full 256/256 network.
   - cases passed:
     - `tile_k2_fanin_256`: `K=2`, `N=256`, `M=1`, linear, max abs `6.13927841e-11`
@@ -1104,11 +1104,11 @@ First checks completed:
     - `obj_dir/layer_contract_tile_k4_backflow_256`: about `184 MB`
   - interpretation: this bridges the gap between single-neuron contracts and whole-network composition. Multiple RTL neurons running in parallel over 256-wide inputs/backflow match the Python oracle. Full 256/256 Verilator remains unnecessary as the primary proof vehicle unless the simulation model is redesigned for whole-fabric compilation.
 - Added narrow/deep scheduler contract traces:
-  - RTL testbench: `tb/tb_deep_scheduler_trace.sv`
-  - checker: `scripts/check_rtl_trace.py --kind deep-scheduler`
-  - runner: `scripts/rtl_sweep.py --suite deep-scheduler`
+  - RTL testbench: `03_rtl/tb/tb_deep_scheduler_trace.sv`
+  - checker: `02_scripts/check_rtl_trace.py --kind deep-scheduler`
+  - runner: `02_scripts/rtl_sweep.py --suite deep-scheduler`
   - summary: `runs/rtl_deep_scheduler_sweep_summary.csv`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/rtl_sweep.py --suite deep-scheduler --tol 1e-4`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/rtl_sweep.py --suite deep-scheduler --tol 1e-4`
   - shapes passed:
     - `1->8->8->8->23`, five layers, max abs `4.96509573e-05`
     - `1->16->16->16->23`, five layers, max abs `5.59074529e-05`
@@ -1117,18 +1117,18 @@ First checks completed:
     - `obj_dir/deep_scheduler_h16`: about `364 MB`
   - interpretation: multi-layer simultaneous tick scheduling and boundary timing compose across deeper networks without requiring full 256 width.
 - Added initializer/index mapping check:
-  - script: `scripts/check_rtl_trace.py --kind theta-init`
-  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python scripts/check_rtl_trace.py --kind theta-init`
+  - script: `02_scripts/check_rtl_trace.py --kind theta-init`
+  - command: `/home/gregoryv/miniconda3/envs/dsl2/bin/python 02_scripts/check_rtl_trace.py --kind theta-init`
   - result: `PASS theta_init_pkg selected indices match Python RNG mapping`
   - probes: `15`, failures: `0`
   - checked selected boundary and mid indices for `THETA_L0`, `THETA_L1`, and `THETA_L2`, including index `0`, `127`, `255` where applicable.
   - interpretation: the generated theta package matches the Python RNG recipe bit-for-bit at selected full-256 boundary indices, reducing risk of hidden init/index mapping errors in the compositional argument.
 - Added full-fabric 256/256 structural elaboration proof:
-  - synthesis/elaboration top: `rtl/synth_pcnet_256_top.sv`
+  - synthesis/elaboration top: `03_rtl/synth_pcnet_256_top.sv`
   - Yosys script/checker was attempted:
-    - `scripts/synth_pcnet_256_yosys.ys`
-    - `scripts/check_rtl_trace.py --kind synth-pcnet-256`
-    - installed Yosys is old (`0.9`) and cannot parse the repo's SystemVerilog style (`input logic` in `rtl/hf_mac32.sv`), so Yosys is not the usable proof vehicle in this environment without translation/tool upgrade.
+    - `02_scripts/synth_pcnet_256_yosys.ys`
+    - `02_scripts/check_rtl_trace.py --kind synth-pcnet-256`
+    - installed Yosys is old (`0.9`) and cannot parse the repo's SystemVerilog style (`input logic` in `03_rtl/hf_mac32.sv`), so Yosys is not the usable proof vehicle in this environment without translation/tool upgrade.
   - Verilator structural elaboration, no C++ build, succeeded:
     - command class: `verilator --xml-only --stats ... --top-module synth_pcnet_256_top`
     - summary: `runs/synth/pcnet_256_elaboration_summary.md`
