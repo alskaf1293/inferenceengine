@@ -1,0 +1,4 @@
+case,rtl_csv,rtl_inputs,rtl_max_abs_error,rtl_mean_abs_error,artifact
+cartpole_value_pc,runs/pc_kernel_bridge/cartpole_value_pc_rtl.csv,runs/pc_kernel_bridge/cartpole_value_pc_rtl_inputs.txt,7.04647208e-07,2.21230236e-07,runs/pc_kernel_bridge/cartpole_value_pc_kernel.npz
+mujoco_pctick_q,runs/pc_kernel_bridge/mujoco_pctick_q_rtl.csv,runs/pc_kernel_bridge/mujoco_pctick_q_rtl_inputs.txt,9.5920769e-06,5.16035873e-06,runs/pc_kernel_bridge/mujoco_pctick_q_kernel.npz
+mujoco_pctick_aif,runs/pc_kernel_bridge/mujoco_pctick_aif_rtl.csv,runs/pc_kernel_bridge/mujoco_pctick_aif_rtl_inputs.txt,4.38789178e-06,2.45621829e-06,runs/pc_kernel_bridge/mujoco_pctick_aif_kernel.npz

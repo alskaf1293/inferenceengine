@@ -26,7 +26,7 @@ except ImportError:
     import gym
 import sys
 sys.path.insert(0, os.path.dirname(__file__))
-from pc_network import PCNet3Layer
+from pc_network import PCNet3Layer, PCNetNLayer
 MEM_SIZE = 100000
 BATCH_SIZE = 200
 STATE_SIZE = 4
@@ -261,6 +261,58 @@ class PCValueModel:
         if final_delta != float('inf'):
             self.settle_final_delta += final_delta
 
+    def _value_pcnet_nlayer(self, target: bool=False) -> PCNetNLayer:
+        """Build a same-weight PCNetNLayer view of the value PC kernel.
+
+        This is the RTL-facing representation of the CartPole value network:
+        bottom action values, one ReLU hidden layer, top CartPole state. The
+        older PCNet3Layer object is kept for legacy update modes, but query
+        verification should go through this N-layer view because it matches the
+        pc_network_nlayer RTL boundary schedule.
+        """
+        net = PCNetNLayer(
+            k_lut=[ACTION_SIZE, self.net.layer1.k, STATE_SIZE],
+            act_lut=['relu', 'linear', 'linear'],
+            wclip=self.net.layer0.wclip,
+            xclip_lut=[self.net.layer0.xclip, self.net.layer1.xclip, self.net.layer2.xclip],
+            eps_clip_lut=[self.net.layer0.eps_clip, self.net.layer1.eps_clip, self.net.layer2.eps_clip],
+            gamma=self.gamma_pc,
+            alpha=0.0,
+            bias_lr_scale=self.net.layer0.bls,
+            seed=0,
+            rtl_init=True,
+            gen_k_lut=[8, 64, 64],
+            bias_init_scale=0.0,
+            top_rtl_width=True,
+        )
+        if target:
+            net.layers[0].W = self._target_W0.copy()
+            net.layers[0].bias = self._target_b0.copy()
+            net.layers[1].W = self._target_W1.copy()
+            net.layers[1].bias = self._target_b1.copy()
+        else:
+            net.layers[0].W = self.net.layer0.W.copy()
+            net.layers[0].bias = self.net.layer0.bias.copy()
+            net.layers[1].W = self.net.layer1.W.copy()
+            net.layers[1].bias = self.net.layer1.bias.copy()
+        return net
+
+    def _query_state_rtl(self, state: np.ndarray, target: bool=False) -> np.ndarray:
+        """Query value predictions through the PCNetNLayer/RTL boundary path."""
+        net = self._value_pcnet_nlayer(target=target)
+        net.set_rates(alpha=0.0, gamma=self.gamma_pc)
+        total_ticks = self.n_query if not self.adaptive_inference else max(self.n_query, self.max_query_ticks)
+        for _ in range(total_ticks):
+            net.tick_parallel(np.asarray(state, dtype=np.float64), None, clamp_top=True, clamp_bottom=False)
+        return np.asarray(net.x0 * self.value_scale, dtype=np.float64)
+
+    def pcnet_nlayer_query_np(self, states: np.ndarray, target: bool=False) -> np.ndarray:
+        """Public bridge query used by RTL/kernel equivalence checks."""
+        arr = np.asarray(states, dtype=np.float64)
+        if arr.ndim == 1:
+            return self._query_state_rtl(arr, target=target)[None, :]
+        return np.stack([self._query_state_rtl(s, target=target) for s in arr], axis=0)
+
     def diagnostics(self) -> dict[str, float]:
         calls = max(1, self.settle_calls)
         return {'pc_value_settle_avg_ticks': self.settle_ticks / calls, 'pc_value_settle_cap_rate': self.settle_cap_hits / calls, 'pc_value_settle_avg_delta': self.settle_final_delta / calls}
@@ -319,9 +371,7 @@ class PCValueModel:
                     pred = self._torch_forward(x, target=target, raw_units=True)
                 return pred.detach().cpu().numpy()
         arr = np.asarray(states, dtype=np.float64)
-        if arr.ndim == 1:
-            return self._query_state(arr, target=target)[None, :]
-        return np.stack([self._query_state(s, target=target) for s in arr], axis=0)
+        return self.pcnet_nlayer_query_np(arr, target=target)
 
     def sync_target(self) -> None:
         if self.torch_fast or self.torch_tick:

@@ -1,0 +1,4 @@
+case,active_kernel,pcnet_oracle,legacy_kernel,shape,samples,ticks,gamma,scale,max_abs_active_vs_pcnet,mean_abs_active_vs_pcnet,max_abs_legacy_vs_pcnet,mean_abs_legacy_vs_pcnet,artifact
+cartpole_value_pc,PCValueModel.predict_np,PCValueModel.pcnet_nlayer_query_np,,2->16->4,8,10,0.06,100.0,0.0,0.0,,,runs/pc_kernel_bridge/cartpole_value_pc_kernel.npz
+mujoco_pctick_q,PCTickCritic.pcnet_query_raw_norm_np,PCTickCritic.pcnet_query_raw_norm_np,PCTickCritic.tick_query_raw_norm,1->16->16->23,8,20,0.2,1.0,0.0,0.0,0.001270009170966817,0.0006803458304455747,runs/pc_kernel_bridge/mujoco_pctick_q_kernel.npz
+mujoco_pctick_aif,PCTickCritic.pcnet_query_raw_norm_np,PCTickCritic.pcnet_query_raw_norm_np,PCTickCritic.tick_query_raw_norm,1->16->16->23,8,20,0.2,1.0,0.0,0.0,0.0012056070919931334,0.0006831571187998877,runs/pc_kernel_bridge/mujoco_pctick_aif_kernel.npz

@@ -11,6 +11,7 @@ import argparse
 import csv
 import os
 import random
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -24,16 +25,17 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "01_python_rtl"))
-from run_cartpole_millidge import BPPolicyModel, BPValueModel
+from run_cartpole_millidge import (
+    ACTION_SIZE as CARTPOLE_ACTION_SIZE,
+    STATE_SIZE as CARTPOLE_STATE_SIZE,
+    BPPolicyModel,
+    BPValueModel,
+    PCValueModel,
+)
 from run_mujoco import (
     Actor,
     PCTickCritic,
-    PENDULUM_ACTION_LIMIT as ACTION_LIMIT,
-    PendulumActor,
-    PendulumPCCritic,
-    PendulumTransition,
     Transition,
-    set_pendulum_seed,
     set_seed,
     td3_target,
 )
@@ -378,7 +380,7 @@ def supervised_grid_main() -> None:
 
 # Task Shape
 # Source: 02_scripts/exp_rtl_task_shape_trace_sweep.py
-# Run CartPole/Pendulum-shaped RTL supervised traces against PCNetNLayer.
+# Run CartPole-shaped RTL supervised traces against PCNetNLayer.
 task_shape_ROOT = Path(__file__).resolve().parents[1]
 task_shape_PY = '/home/gregoryv/miniconda3/envs/dsl2/bin/python'
 
@@ -396,7 +398,7 @@ class task_shape_Case:
     alpha: float
     gamma: float
     tol: float = 5e-05
-task_shape_CASES = [task_shape_Case('cartpole_value_policy_4_16_2', 2, 16, 4, 16, 2, 10, 2, 16, 0.03, 0.06), task_shape_Case('pendulum_actor_3_16_1', 1, 16, 3, 16, 2, 10, 2, 16, 0.03, 0.06), task_shape_Case('pendulum_critic_4_16_1', 1, 16, 4, 16, 2, 10, 2, 16, 0.03, 0.06)]
+task_shape_CASES = [task_shape_Case('cartpole_value_policy_4_16_2', 2, 16, 4, 16, 2, 10, 2, 16, 0.03, 0.06)]
 
 def task_shape_run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=task_shape_ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
@@ -485,7 +487,7 @@ def deep_scheduler_main() -> None:
 
 # Frozen Env
 # Source: 02_scripts/exp_rtl_frozen_env_trace.py
-# Frozen CartPole/Pendulum environment-loop traces for RTL vs PCNetNLayer.
+# Frozen CartPole environment-loop traces for RTL vs PCNetNLayer.
 try:
     import gymnasium as gym
 except ImportError:
@@ -509,7 +511,7 @@ class frozen_env_Case:
     alpha: float
     gamma: float
     tol: float = 5e-05
-frozen_env_CASES = [frozen_env_Case('cartpole_value_frozen_seed42', 'cartpole_value', 2, 16, 4, 24, 42, 2, 10, 2, 16, 0.03, 0.06), frozen_env_Case('pendulum_actor_frozen_seed42', 'pendulum_actor', 1, 16, 3, 24, 42, 2, 10, 2, 16, 0.03, 0.06), frozen_env_Case('pendulum_critic_frozen_seed42', 'pendulum_critic', 1, 16, 4, 24, 42, 2, 10, 2, 16, 0.03, 0.06)]
+frozen_env_CASES = [frozen_env_Case('cartpole_value_frozen_seed42', 'cartpole_value', 2, 16, 4, 24, 42, 2, 10, 2, 16, 0.03, 0.06)]
 
 def frozen_env_reset_env(env, seed: int):
     out = env.reset(seed=seed)
@@ -538,27 +540,11 @@ def frozen_env_collect_cartpole_value(samples: int, seed: int) -> np.ndarray:
     env.close()
     return np.asarray(rows, dtype=np.float64)
 
-def frozen_env_collect_pendulum(samples: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
-    env = gym.make('Pendulum-v1')
-    rng = np.random.default_rng(seed)
-    obs = np.asarray(frozen_env_reset_env(env, seed), dtype=np.float64)
-    actor_rows = []
-    critic_rows = []
-    while len(actor_rows) < samples:
-        action = rng.uniform(-2.0, 2.0, size=(1,)).astype(np.float64)
-        next_obs, reward, done, _ = frozen_env_step_env(env, action.astype(np.float32))
-        actor_rows.append(np.concatenate([obs.astype(np.float64), action / 2.0]))
-        critic_rows.append(np.concatenate([obs.astype(np.float64), action, [float(reward) / 16.0]]))
-        obs = np.asarray(frozen_env_reset_env(env, seed + len(actor_rows)) if done else next_obs, dtype=np.float64)
-    env.close()
-    return (np.asarray(actor_rows, dtype=np.float64), np.asarray(critic_rows, dtype=np.float64))
-
 def frozen_env_write_datasets(out_dir: Path) -> dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, Path] = {}
     cartpole = frozen_env_collect_cartpole_value(samples=24, seed=42)
-    actor, critic = frozen_env_collect_pendulum(samples=24, seed=42)
-    datasets = {'cartpole_value_frozen_seed42': cartpole, 'pendulum_actor_frozen_seed42': actor, 'pendulum_critic_frozen_seed42': critic}
+    datasets = {'cartpole_value_frozen_seed42': cartpole}
     for name, data in datasets.items():
         path = out_dir / f'{name}.dat'
         np.savetxt(path, data, fmt='%.9g')
@@ -625,7 +611,7 @@ class runner_batch_Case:
     alpha: float = 0.03
     gamma: float = 0.06
     tol: float = 5e-05
-runner_batch_CASES = [runner_batch_Case('cartpole_value_td_batch_seed42', 'cartpole_value_td', 2, 16, 4, 24), runner_batch_Case('cartpole_policy_aif_batch_seed42', 'cartpole_policy_aif', 2, 16, 4, 24), runner_batch_Case('pendulum_pc_critic_td_batch_seed42', 'pendulum_pc_critic_td', 1, 16, 4, 24)]
+runner_batch_CASES = [runner_batch_Case('cartpole_value_td_batch_seed42', 'cartpole_value_td', 2, 16, 4, 24), runner_batch_Case('cartpole_policy_aif_batch_seed42', 'cartpole_policy_aif', 2, 16, 4, 24)]
 
 def runner_batch_reset_env(env, seed: int | None=None):
     out = env.reset(seed=seed) if seed is not None else env.reset()
@@ -690,58 +676,10 @@ def runner_batch_collect_cartpole(seed: int, samples: int) -> tuple[np.ndarray, 
     policy_rows = np.concatenate([policy_states.astype(np.float64), logits], axis=1)
     return (value_rows, policy_rows)
 
-def runner_batch_collect_pendulum_pc_critic(seed: int, samples: int) -> np.ndarray:
-    set_pendulum_seed(seed)
-    device = torch.device('cpu')
-    hidden = 16
-    discount = 0.99
-    q_scale = 10.0
-    reward_scale = 0.1
-    actor = Actor(hidden).to(device)
-    actor_target = Actor(hidden).to(device)
-    actor_target.load_state_dict(actor.state_dict())
-    critic_target = PCCritic(hidden, gamma_pc=0.1, query_ticks=20, q_scale=q_scale).to(device)
-    critic_target.load_state_dict(PCCritic(hidden, gamma_pc=0.1, query_ticks=20, q_scale=q_scale).state_dict())
-    env = gym.make('Pendulum-v1')
-    try:
-        env.action_space.seed(seed)
-    except AttributeError:
-        pass
-    rng = np.random.default_rng(seed)
-    obs = np.asarray(runner_batch_reset_env(env, seed), dtype=np.float64)
-    replay = []
-    while len(replay) < max(80, samples):
-        if len(replay) < 20:
-            action = rng.uniform(-ACTION_LIMIT, ACTION_LIMIT, size=(1,)).astype(np.float32)
-        else:
-            state_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-            with torch.no_grad():
-                action = actor(state_t).squeeze(0).cpu().numpy()
-            action = np.clip(action, -ACTION_LIMIT, ACTION_LIMIT).astype(np.float32)
-        next_obs, reward, done, _ = runner_batch_step_env(env, action)
-        replay.append(Transition(state=np.asarray(obs, dtype=np.float32), action=np.asarray(action, dtype=np.float32), reward=reward_scale * float(reward), next_state=np.asarray(next_obs, dtype=np.float32), done=done))
-        obs = np.asarray(runner_batch_reset_env(env, seed + len(replay)) if done else next_obs, dtype=np.float64)
-    env.close()
-    random.seed(seed + 20)
-    batch = random.sample(replay, samples)
-    states = torch.as_tensor(np.stack([t.state for t in batch]), dtype=torch.float32, device=device)
-    actions = torch.as_tensor(np.stack([t.action for t in batch]), dtype=torch.float32, device=device)
-    rewards = torch.as_tensor([[t.reward] for t in batch], dtype=torch.float32, device=device)
-    next_states = torch.as_tensor(np.stack([t.next_state for t in batch]), dtype=torch.float32, device=device)
-    dones = torch.as_tensor([[t.done] for t in batch], dtype=torch.float32, device=device)
-    with torch.no_grad():
-        next_actions = actor_target(next_states)
-        target_q = critic_target(next_states, next_actions)
-        y = rewards + discount * (1.0 - dones) * target_q
-    inputs = torch.cat([states, actions], dim=1).cpu().numpy().astype(np.float64)
-    targets_norm = (y / q_scale).cpu().numpy().astype(np.float64)
-    return np.concatenate([inputs, targets_norm], axis=1)
-
 def runner_batch_write_batches(out_dir: Path) -> dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     cartpole_value, cartpole_policy = runner_batch_collect_cartpole(seed=42, samples=24)
-    pendulum_critic = runner_batch_collect_pendulum_pc_critic(seed=42, samples=24)
-    datasets = {'cartpole_value_td_batch_seed42': cartpole_value, 'cartpole_policy_aif_batch_seed42': cartpole_policy, 'pendulum_pc_critic_td_batch_seed42': pendulum_critic}
+    datasets = {'cartpole_value_td_batch_seed42': cartpole_value, 'cartpole_policy_aif_batch_seed42': cartpole_policy}
     paths = {}
     for name, data in datasets.items():
         path = out_dir / f'{name}.dat'
@@ -927,7 +865,7 @@ class runner_persistent_Case:
     alpha: float = 0.03
     gamma: float = 0.06
     tol: float = 5e-05
-runner_persistent_CASES = [runner_persistent_Case('cartpole_value_td_persistent_sequence_seed42', 'cartpole_value_td', 2, 16, 4, 12, 4), runner_persistent_Case('cartpole_policy_aif_persistent_sequence_seed42', 'cartpole_policy_aif', 2, 16, 4, 12, 4), runner_persistent_Case('pendulum_pc_critic_td_persistent_sequence_seed42', 'pendulum_pc_critic_td', 1, 16, 4, 12, 4)]
+runner_persistent_CASES = [runner_persistent_Case('cartpole_value_td_persistent_sequence_seed42', 'cartpole_value_td', 2, 16, 4, 12, 4), runner_persistent_Case('cartpole_policy_aif_persistent_sequence_seed42', 'cartpole_policy_aif', 2, 16, 4, 12, 4)]
 
 def runner_persistent_reset_env(env, seed: int | None=None):
     out = env.reset(seed=seed) if seed is not None else env.reset()
@@ -1004,64 +942,12 @@ def runner_persistent_cartpole_policy_sequence(case: runner_persistent_Case, see
         updates.append(np.concatenate([states.astype(np.float64), logits], axis=1))
     return np.vstack(updates)
 
-def runner_persistent_pendulum_pc_critic_sequence(case: runner_persistent_Case, seed: int) -> np.ndarray:
-    set_pendulum_seed(seed)
-    device = torch.device('cpu')
-    hidden = 16
-    discount = 0.99
-    q_scale = 10.0
-    reward_scale = 0.1
-    actor = Actor(hidden).to(device)
-    actor_target = Actor(hidden).to(device)
-    actor_target.load_state_dict(actor.state_dict())
-    critic_target = PCCritic(hidden, gamma_pc=0.1, query_ticks=20, q_scale=q_scale).to(device)
-    critic_target.load_state_dict(PCCritic(hidden, gamma_pc=0.1, query_ticks=20, q_scale=q_scale).state_dict())
-    env = gym.make('Pendulum-v1')
-    try:
-        env.action_space.seed(seed)
-    except AttributeError:
-        pass
-    rng_np = np.random.default_rng(seed)
-    obs = np.asarray(runner_persistent_reset_env(env, seed), dtype=np.float64)
-    replay = []
-    while len(replay) < 128:
-        if len(replay) < 20:
-            action = rng_np.uniform(-ACTION_LIMIT, ACTION_LIMIT, size=(1,)).astype(np.float32)
-        else:
-            state_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-            with torch.no_grad():
-                action = actor(state_t).squeeze(0).cpu().numpy()
-            action = np.clip(action, -ACTION_LIMIT, ACTION_LIMIT).astype(np.float32)
-        next_obs, reward, done, _ = runner_persistent_step_env(env, action)
-        replay.append(Transition(state=np.asarray(obs, dtype=np.float32), action=np.asarray(action, dtype=np.float32), reward=reward_scale * float(reward), next_state=np.asarray(next_obs, dtype=np.float32), done=done))
-        obs = np.asarray(runner_persistent_reset_env(env, seed + len(replay)) if done else next_obs, dtype=np.float64)
-    env.close()
-    rng = random.Random(seed + 200)
-    updates = []
-    for _ in range(case.updates):
-        batch = rng.sample(replay, case.samples_per_update)
-        states = torch.as_tensor(np.stack([t.state for t in batch]), dtype=torch.float32, device=device)
-        actions = torch.as_tensor(np.stack([t.action for t in batch]), dtype=torch.float32, device=device)
-        rewards = torch.as_tensor([[t.reward] for t in batch], dtype=torch.float32, device=device)
-        next_states = torch.as_tensor(np.stack([t.next_state for t in batch]), dtype=torch.float32, device=device)
-        dones = torch.as_tensor([[t.done] for t in batch], dtype=torch.float32, device=device)
-        with torch.no_grad():
-            next_actions = actor_target(next_states)
-            target_q = critic_target(next_states, next_actions)
-            y = rewards + discount * (1.0 - dones) * target_q
-        inputs = torch.cat([states, actions], dim=1).cpu().numpy().astype(np.float64)
-        targets_norm = (y / q_scale).cpu().numpy().astype(np.float64)
-        updates.append(np.concatenate([inputs, targets_norm], axis=1))
-    return np.vstack(updates)
-
 def runner_persistent_build_flat_data(case: runner_persistent_Case, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     if case.kind == 'cartpole_value_td':
         data = runner_persistent_cartpole_value_sequence(case, seed=42)
     elif case.kind == 'cartpole_policy_aif':
         data = runner_persistent_cartpole_policy_sequence(case, seed=42)
-    elif case.kind == 'pendulum_pc_critic_td':
-        data = runner_persistent_pendulum_pc_critic_sequence(case, seed=42)
     else:
         raise ValueError(f'unknown case kind {case.kind}')
     path = out_dir / f'{case.name}.dat'
@@ -1341,12 +1227,348 @@ def smoke_256_main() -> None:
     print(result.stdout, end='')
     print(f'Saved smoke trace: {csv_path.relative_to(smoke_256_ROOT)}')
 
+# Kernel Bridge
+# Export frozen runner PC kernels and compare active PCNetNLayer paths to the
+# runner-owned PCNetNLayer views that can be driven by RTL-oriented traces.
+kernel_bridge_ROOT = Path(__file__).resolve().parents[1]
+
+def kernel_bridge_abs_stats(lhs: np.ndarray, rhs: np.ndarray) -> tuple[float, float]:
+    delta = np.abs(np.asarray(lhs, dtype=np.float64) - np.asarray(rhs, dtype=np.float64))
+    return (float(np.max(delta)), float(np.mean(delta)))
+
+def kernel_bridge_f32_hex(value: float) -> str:
+    bits = struct.unpack(">I", struct.pack(">f", np.float32(value)))[0]
+    return f"32'h{bits:08X}"
+
+def kernel_bridge_emit_theta_table(name: str, weights: np.ndarray) -> str:
+    weights = np.asarray(weights, dtype=np.float32)
+    rows = []
+    for i, row in enumerate(weights):
+        vals = ", ".join(kernel_bridge_f32_hex(v) for v in row)
+        rows.append(f"    {i}: '{{ {vals} }}")
+    body = ",\n".join(rows)
+    return (
+        f"  localparam logic [31:0] {name} [0:{weights.shape[0] - 1}][0:{weights.shape[1] - 1}] = '{{\n"
+        f"{body}\n"
+        f"  }};\n"
+    )
+
+def kernel_bridge_write_theta_pkg(weights: list[np.ndarray], case: str) -> None:
+    k_lut = [int(weights[0].shape[0]), *[int(w.shape[1]) for w in weights]]
+    out = [
+        "// =====================================================================",
+        "// theta_init_pkg.sv (auto-generated by rtl_sweep.py --suite kernel-bridge --rtl)",
+        f"// case={case}",
+        "// Contains frozen runner-kernel weights as IEEE-754 float32 bit patterns.",
+        f"// K_LUT (bottom->top) = {k_lut}",
+        "// =====================================================================\n",
+        "package theta_init_pkg;\n",
+    ]
+    for idx, weight in enumerate(weights):
+        out.append(kernel_bridge_emit_theta_table(f"THETA_L{idx}", weight))
+        out.append("")
+    # pc_network_nlayer contains a syntactic THETA_L2 reference in its
+    # four-layer generate branch. Verilator resolves that name during
+    # elaboration even for 3-layer instances, so 3-layer packages carry this
+    # unused one-value table.
+    for idx in range(len(weights), 3):
+        out.append(kernel_bridge_emit_theta_table(f"THETA_L{idx}", np.zeros((1, 1), dtype=np.float32)))
+        out.append("")
+    out.append("endpackage : theta_init_pkg\n")
+    (kernel_bridge_ROOT / "03_rtl" / "includes" / "theta_init_pkg.sv").write_text("\n".join(out), encoding="utf-8")
+
+def kernel_bridge_artifact_spec(row: dict[str, object]) -> dict[str, object]:
+    artifact = kernel_bridge_ROOT / str(row["artifact"])
+    data = np.load(artifact)
+    case = str(row["case"])
+    if case == "cartpole_value_pc":
+        weights = [data["layer0_W"], data["layer1_W"]]
+        inputs = data["states"]
+        num_layers = 3
+        act_ids = [1, 0, 0]
+    elif case in {"mujoco_pctick_q", "mujoco_pctick_aif"}:
+        weights = [data["out_W"], data["fc2_W"], data["fc1_W"]]
+        inputs = data["inputs"]
+        num_layers = 4
+        act_ids = [0, 1, 1, 0]
+    else:
+        raise ValueError(f"unknown kernel bridge case: {case}")
+    k_lut = [int(weights[0].shape[0]), *[int(w.shape[1]) for w in weights]]
+    return {
+        "artifact": artifact,
+        "weights": [np.asarray(w, dtype=np.float32) for w in weights],
+        "inputs": np.asarray(inputs, dtype=np.float32),
+        "num_layers": num_layers,
+        "act_ids": act_ids,
+        "k_lut": k_lut,
+        "samples": int(row["samples"]),
+        "ticks": int(row["ticks"]),
+        "gamma": float(row["gamma"]),
+        "scale": float(row["scale"]),
+    }
+
+def kernel_bridge_run(cmd: list[str], env: dict[str, str] | None=None) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(cmd, cwd=kernel_bridge_ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode != 0:
+        if result.stdout:
+            print(result.stdout, end="")
+        raise subprocess.CalledProcessError(result.returncode, cmd, output=result.stdout)
+    return result
+
+def kernel_bridge_run_rtl(rows: list[dict[str, object]], out_dir: Path) -> list[dict[str, object]]:
+    theta_path = kernel_bridge_ROOT / "03_rtl" / "includes" / "theta_init_pkg.sv"
+    original_theta = theta_path.read_text(encoding="utf-8")
+    rtl_rows = []
+    try:
+        for row in rows:
+            spec = kernel_bridge_artifact_spec(row)
+            case = str(row["case"])
+            data_path = out_dir / f"{case}_rtl_inputs.txt"
+            csv_path = out_dir / f"{case}_rtl.csv"
+            np.savetxt(data_path, spec["inputs"], fmt="%.9g")
+            kernel_bridge_write_theta_pkg(spec["weights"], case)
+
+            k_lut = spec["k_lut"]
+            env = os.environ.copy()
+            env["VERILATOR_MDIR"] = f"obj_dir/kernel_bridge_{case}"
+            env["VERILATOR_BUILD_JOBS"] = env.get("VERILATOR_BUILD_JOBS", "1")
+            env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
+            if spec["num_layers"] == 3:
+                tb = "03_rtl/tb/tb_kernel_query_trace3.sv"
+                top = "tb_kernel_query_trace3"
+                generics = [
+                    f"-GK0={k_lut[0]}",
+                    f"-GK1={k_lut[1]}",
+                    f"-GK2={k_lut[2]}",
+                    "-GMAX_K=32",
+                    f"-GACT0_ID={spec['act_ids'][0]}",
+                    f"-GACT1_ID={spec['act_ids'][1]}",
+                    f"-GACT2_ID={spec['act_ids'][2]}",
+                ]
+            else:
+                tb = "03_rtl/tb/tb_kernel_query_trace4.sv"
+                top = "tb_kernel_query_trace4"
+                generics = [
+                    f"-GK0={k_lut[0]}",
+                    f"-GK1={k_lut[1]}",
+                    f"-GK2={k_lut[2]}",
+                    f"-GK3={k_lut[3]}",
+                    "-GMAX_K=32",
+                    f"-GACT0_ID={spec['act_ids'][0]}",
+                    f"-GACT1_ID={spec['act_ids'][1]}",
+                    f"-GACT2_ID={spec['act_ids'][2]}",
+                    f"-GACT3_ID={spec['act_ids'][3]}",
+                ]
+
+            kernel_bridge_run(
+                [
+                    "./02_scripts/run_test.sh",
+                    tb,
+                    top,
+                    *generics,
+                    f"-GSAMPLES={spec['samples']}",
+                    f"-GGTICKS={spec['ticks']}",
+                    "--",
+                    f"+DATA={data_path}",
+                    f"+CSV={csv_path}",
+                    f"+GAMMA={spec['gamma']}",
+                ],
+                env=env,
+            )
+            check = kernel_bridge_run(
+                [
+                    sys.executable,
+                    "02_scripts/check_rtl_trace.py",
+                    "--kind",
+                    "kernel-query",
+                    "--csv",
+                    str(csv_path),
+                    "--artifact",
+                    str(spec["artifact"]),
+                    "--k0",
+                    str(k_lut[0]),
+                    "--scale",
+                    str(spec["scale"]),
+                    "--tol",
+                    "5e-4",
+                ]
+            )
+            max_abs = ""
+            mean_abs = ""
+            for line in check.stdout.splitlines():
+                if line.startswith("rows="):
+                    max_abs = line.split("max_abs_error=", 1)[1].split()[0]
+                    mean_abs = line.split("mean_abs_error=", 1)[1].split()[0]
+                    break
+            print(f"{case}: rtl_max_abs={max_abs} rtl_mean_abs={mean_abs} csv={csv_path.relative_to(kernel_bridge_ROOT)}")
+            rtl_rows.append({
+                "case": case,
+                "rtl_csv": str(csv_path.relative_to(kernel_bridge_ROOT)),
+                "rtl_inputs": str(data_path.relative_to(kernel_bridge_ROOT)),
+                "rtl_max_abs_error": max_abs,
+                "rtl_mean_abs_error": mean_abs,
+                "artifact": row["artifact"],
+            })
+    finally:
+        theta_path.write_text(original_theta, encoding="utf-8")
+    return rtl_rows
+
+def kernel_bridge_cartpole_value(out_dir: Path) -> dict[str, object]:
+    seed = 42
+    hidden = 16
+    gamma_pc = 0.06
+    query_ticks = 10
+    value_scale = 100.0
+    model = PCValueModel(
+        hidden=hidden,
+        lr=0.001,
+        discount=0.99,
+        seed=seed,
+        gamma_pc=gamma_pc,
+        n_infer=query_ticks,
+        n_learn=2,
+        n_query=query_ticks,
+        adaptive_inference=False,
+        settle_tol=1e-6,
+        max_infer_ticks=query_ticks,
+        max_query_ticks=query_ticks,
+        value_scale=value_scale,
+        init="from_bp",
+        device=torch.device("cpu"),
+        optimizer="adam",
+        gradient_mode="pc",
+    )
+    rng = np.random.default_rng(seed)
+    states = rng.normal(0.0, 0.5, size=(8, CARTPOLE_STATE_SIZE)).astype(np.float64)
+    runner = model.predict_np(states, target=False)
+    pcnet = model.pcnet_nlayer_query_np(states, target=False)
+    artifact = out_dir / "cartpole_value_pc_kernel.npz"
+    np.savez(
+        artifact,
+        states=states,
+        active_outputs=runner,
+        pcnet_outputs=pcnet,
+        layer0_W=model.net.layer0.W,
+        layer0_b=model.net.layer0.bias,
+        layer1_W=model.net.layer1.W,
+        layer1_b=model.net.layer1.bias,
+    )
+    return {
+        "case": "cartpole_value_pc",
+        "active_kernel": "PCValueModel.predict_np",
+        "pcnet_oracle": "PCValueModel.pcnet_nlayer_query_np",
+        "legacy_kernel": "",
+        "shape": f"{CARTPOLE_ACTION_SIZE}->{hidden}->{CARTPOLE_STATE_SIZE}",
+        "samples": len(states),
+        "ticks": query_ticks,
+        "gamma": gamma_pc,
+        "scale": value_scale,
+        "max_abs_active_vs_pcnet": kernel_bridge_abs_stats(runner, pcnet)[0],
+        "mean_abs_active_vs_pcnet": kernel_bridge_abs_stats(runner, pcnet)[1],
+        "max_abs_legacy_vs_pcnet": "",
+        "mean_abs_legacy_vs_pcnet": "",
+        "artifact": str(artifact.relative_to(kernel_bridge_ROOT)),
+    }
+
+def kernel_bridge_mujoco_pctick(out_dir: Path, signed_efe: bool) -> dict[str, object]:
+    seed = 42 + int(signed_efe)
+    set_seed(seed)
+    obs_dim, act_dim, hidden = 17, 6, 16
+    gamma_pc = 0.2
+    query_ticks = 20
+    value_scale = 1.0
+    critic = PCTickCritic(obs_dim, act_dim, hidden, gamma_pc, query_ticks, value_scale, signed_efe)
+    rng = np.random.default_rng(seed)
+    states_np = rng.normal(0.0, 0.5, size=(8, obs_dim)).astype(np.float32)
+    actions_np = rng.normal(0.0, 0.3, size=(8, act_dim)).astype(np.float32)
+    states = torch.as_tensor(states_np, dtype=torch.float32)
+    actions = torch.as_tensor(actions_np, dtype=torch.float32)
+    with torch.no_grad():
+        legacy_norm, _, _ = critic.tick_query_raw_norm(states, actions)
+    inputs = np.concatenate([states_np, actions_np], axis=1).astype(np.float64)
+    active = critic.pcnet_query_raw_norm_np(states_np, actions_np) * value_scale
+    pcnet = active.copy()
+    legacy = legacy_norm.detach().numpy().astype(np.float64) * value_scale
+    name = "mujoco_pctick_aif" if signed_efe else "mujoco_pctick_q"
+    artifact = out_dir / f"{name}_kernel.npz"
+    np.savez(
+        artifact,
+        states=states_np,
+        actions=actions_np,
+        inputs=inputs,
+        active_outputs=active,
+        legacy_tick_outputs=legacy,
+        pcnet_outputs=pcnet,
+        fc1_W=critic.fc1.weight.detach().numpy(),
+        fc1_b=critic.fc1.bias.detach().numpy(),
+        fc2_W=critic.fc2.weight.detach().numpy(),
+        fc2_b=critic.fc2.bias.detach().numpy(),
+        out_W=critic.out.weight.detach().numpy(),
+        out_b=critic.out.bias.detach().numpy(),
+    )
+    return {
+        "case": name,
+        "active_kernel": "PCTickCritic.pcnet_query_raw_norm_np",
+        "pcnet_oracle": "PCTickCritic.pcnet_query_raw_norm_np",
+        "legacy_kernel": "PCTickCritic.tick_query_raw_norm",
+        "shape": f"1->{hidden}->{hidden}->{obs_dim + act_dim}",
+        "samples": len(inputs),
+        "ticks": query_ticks,
+        "gamma": gamma_pc,
+        "scale": value_scale,
+        "max_abs_active_vs_pcnet": kernel_bridge_abs_stats(active, pcnet)[0],
+        "mean_abs_active_vs_pcnet": kernel_bridge_abs_stats(active, pcnet)[1],
+        "max_abs_legacy_vs_pcnet": kernel_bridge_abs_stats(legacy, pcnet)[0],
+        "mean_abs_legacy_vs_pcnet": kernel_bridge_abs_stats(legacy, pcnet)[1],
+        "artifact": str(artifact.relative_to(kernel_bridge_ROOT)),
+    }
+
+def kernel_bridge_main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out-dir", type=Path, default=kernel_bridge_ROOT / "runs" / "pc_kernel_bridge")
+    parser.add_argument("--rtl", action="store_true", help="run query-only RTL traces against the frozen kernel artifacts")
+    args = parser.parse_args()
+    out_dir = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        kernel_bridge_cartpole_value(out_dir),
+        kernel_bridge_mujoco_pctick(out_dir, signed_efe=False),
+        kernel_bridge_mujoco_pctick(out_dir, signed_efe=True),
+    ]
+    summary_path = out_dir / "summary.csv"
+    with summary_path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    for row in rows:
+        legacy = ""
+        if row["max_abs_legacy_vs_pcnet"] != "":
+            legacy = (
+                f" legacy_max_abs={row['max_abs_legacy_vs_pcnet']:.9g}"
+                f" legacy_mean_abs={row['mean_abs_legacy_vs_pcnet']:.9g}"
+            )
+        print(
+            f"{row['case']}: active_max_abs={row['max_abs_active_vs_pcnet']:.9g} "
+            f"active_mean_abs={row['mean_abs_active_vs_pcnet']:.9g}{legacy} "
+            f"artifact={row['artifact']}"
+        )
+    print(f"Saved kernel bridge summary: {summary_path.relative_to(kernel_bridge_ROOT)}")
+    if args.rtl:
+        rtl_rows = kernel_bridge_run_rtl(rows, out_dir)
+        rtl_summary_path = out_dir / "rtl_summary.csv"
+        with rtl_summary_path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rtl_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rtl_rows)
+        print(f"Saved kernel RTL summary: {rtl_summary_path.relative_to(kernel_bridge_ROOT)}")
+
 SWEEPS = {
     '256-smoke': smoke_256_main,
     'contract': contract_main,
     'deep-scheduler': deep_scheduler_main,
     'four-layer': four_layer_main,
     'frozen-env': frozen_env_main,
+    'kernel-bridge': kernel_bridge_main,
     'layer-contract': layer_contract_main,
     'network': network_main,
     'primitive': primitive_main,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Continuous-control runners: TD3/AIF, MuJoCo DDPG, SB3 TD3, and Pendulum DDPG."""
+"""Continuous-control runners for the MuJoCo TD3/AIF story."""
 from __future__ import annotations
 
 # === TD3 / BP-AIF / PC-PC runner ===
@@ -27,6 +27,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+
+from pc_network import PCNetNLayer
 
 def set_seed(seed: int) -> None:
     random.seed(seed)
@@ -192,11 +194,74 @@ class PCTickCritic(nn.Module):
             back_h1 = eps_h2 @ self.fc2.weight
         return (x0, h2, h1)
 
+    def to_pcnet_nlayer(self) -> PCNetNLayer:
+        """Return the RTL-facing PCNetNLayer view of this critic.
+
+        The runner stores weights in PyTorch modules named from input upward
+        (fc1, fc2, out). PCNetNLayer stores layers bottom-to-top
+        (out, hidden2, hidden1, input). This method is the single readable
+        mapping between those representations.
+        """
+        input_dim = self.fc1.in_features
+        net = PCNetNLayer(
+            k_lut=[1, self.hidden, self.hidden, input_dim],
+            act_lut=["linear", "relu", "relu", "linear"],
+            gamma=self.gamma_pc,
+            alpha=0.0,
+            seed=0,
+            rtl_init=True,
+            gen_k_lut=[8, 256, 256, 32],
+            bias_init_scale=0.0,
+            top_rtl_width=True,
+        )
+        net.layers[0].W = self.out.weight.detach().cpu().numpy().astype(np.float64).copy()
+        net.layers[0].bias = self.out.bias.detach().cpu().numpy().astype(np.float64).copy()
+        net.layers[1].W = self.fc2.weight.detach().cpu().numpy().astype(np.float64).copy()
+        net.layers[1].bias = self.fc2.bias.detach().cpu().numpy().astype(np.float64).copy()
+        net.layers[2].W = self.fc1.weight.detach().cpu().numpy().astype(np.float64).copy()
+        net.layers[2].bias = self.fc1.bias.detach().cpu().numpy().astype(np.float64).copy()
+        return net
+
+    def pcnet_query_raw_norm_np(self, states: np.ndarray, actions: np.ndarray) -> np.ndarray:
+        """Query this critic through the same PCNetNLayer oracle used by RTL checks."""
+        pred, _, _ = self.pcnet_query_raw_norm_with_states_np(states, actions)
+        return pred
+
+    def pcnet_query_raw_norm_with_states_np(
+        self,
+        states: np.ndarray,
+        actions: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """RTL-boundary query returning (pred_norm, h2_state, h1_state)."""
+        inputs = np.concatenate(
+            [np.asarray(states, dtype=np.float64), np.asarray(actions, dtype=np.float64)],
+            axis=1,
+        )
+        net = self.to_pcnet_nlayer()
+        net.set_rates(alpha=0.0, gamma=self.gamma_pc)
+        preds = []
+        h2_states = []
+        h1_states = []
+        for row in inputs:
+            net.reset_state()
+            for _ in range(self.query_ticks):
+                net.tick_parallel(row, None, clamp_top=True, clamp_bottom=False)
+            preds.append(net.x0.copy())
+            h2_states.append(net.layers[1].x_state.copy())
+            h1_states.append(net.layers[2].x_state.copy())
+        return (np.vstack(preds), np.vstack(h2_states), np.vstack(h1_states))
+
     def exactlocal_update(self, optimizer: torch.optim.Optimizer, states: torch.Tensor, actions: torch.Tensor, targets: torch.Tensor) -> float:
         optimizer.zero_grad()
         with torch.no_grad():
             inputs = self._input(states, actions)
-            pred_norm, h2, h1 = self.tick_query_raw_norm(states, actions)
+            pred_np, h2_np, h1_np = self.pcnet_query_raw_norm_with_states_np(
+                states.detach().cpu().numpy(),
+                actions.detach().cpu().numpy(),
+            )
+            pred_norm = torch.as_tensor(pred_np, dtype=states.dtype, device=states.device)
+            h2 = torch.as_tensor(h2_np, dtype=states.dtype, device=states.device)
+            h1 = torch.as_tensor(h1_np, dtype=states.dtype, device=states.device)
             target_raw = -targets if self.signed_efe else targets
             target_norm = target_raw / self.value_scale
             out_delta = pred_norm - target_norm
@@ -560,420 +625,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--print-device', action='store_true')
     return parser.parse_args()
 
-# === MuJoCo DDPG runner ===
-
-import argparse
-import copy
-import csv
-import os
-import random
-from collections import deque
-from dataclasses import dataclass
-from typing import Deque
-import gymnasium as gym
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-def ddpg_set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-def ddpg_select_device(name: str) -> torch.device:
-    if name == 'auto':
-        return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    if name == 'cuda' and (not torch.cuda.is_available()):
-        raise RuntimeError('Requested --device cuda but torch.cuda.is_available() is false')
-    return torch.device(name)
-
-class ddpg_Actor(nn.Module):
-
-    def __init__(self, obs_dim: int, act_dim: int, hidden: int, action_scale: np.ndarray):
-        super().__init__()
-        self.fc1 = nn.Linear(obs_dim, hidden)
-        self.fc2 = nn.Linear(hidden, hidden)
-        self.out = nn.Linear(hidden, act_dim)
-        self.register_buffer('action_scale', torch.as_tensor(action_scale, dtype=torch.float32))
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        nn.init.xavier_uniform_(self.fc1.weight)
-        nn.init.zeros_(self.fc1.bias)
-        nn.init.xavier_uniform_(self.fc2.weight)
-        nn.init.zeros_(self.fc2.bias)
-        nn.init.uniform_(self.out.weight, -0.003, 0.003)
-        nn.init.zeros_(self.out.bias)
-
-    def forward(self, states: torch.Tensor) -> torch.Tensor:
-        x = F.relu(self.fc1(states))
-        x = F.relu(self.fc2(x))
-        return self.action_scale * torch.tanh(self.out(x))
-
-class ddpg_PCActor(ddpg_Actor):
-    """Exact-local deterministic policy for vector continuous actions."""
-
-    def exactlocal_update(self, critic: nn.Module, optimizer: torch.optim.Optimizer, states: torch.Tensor, grad_clip: float) -> float:
-        z1 = self.fc1(states)
-        h1 = F.relu(z1)
-        z2 = self.fc2(h1)
-        h2 = F.relu(z2)
-        z3 = self.out(h2)
-        actions = self.action_scale * torch.tanh(z3)
-        action_probe = actions.detach().requires_grad_(True)
-        actor_loss = -critic(states, action_probe).mean()
-        grad_actions, = torch.autograd.grad(actor_loss, action_probe)
-        with torch.no_grad():
-            batch = states.shape[0]
-            dz3 = grad_actions * self.action_scale * (1.0 - torch.tanh(z3).square())
-            dz2 = dz3 @ self.out.weight * (z2 > 0.0).float()
-            dz1 = dz2 @ self.fc2.weight * (z1 > 0.0).float()
-            self.out.weight.grad = (dz3.T @ h2 / batch).detach().clone()
-            self.out.bias.grad = dz3.mean(dim=0).detach().clone()
-            self.fc2.weight.grad = (dz2.T @ h1 / batch).detach().clone()
-            self.fc2.bias.grad = dz2.mean(dim=0).detach().clone()
-            self.fc1.weight.grad = (dz1.T @ states / batch).detach().clone()
-            self.fc1.bias.grad = dz1.mean(dim=0).detach().clone()
-        if grad_clip > 0:
-            nn.utils.clip_grad_norm_(self.parameters(), grad_clip)
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
-        return float(actor_loss.detach().cpu().item())
-
-class ddpg_Critic(nn.Module):
-
-    def __init__(self, obs_dim: int, act_dim: int, hidden: int):
-        super().__init__()
-        self.fc1 = nn.Linear(obs_dim + act_dim, hidden)
-        self.fc2 = nn.Linear(hidden, hidden)
-        self.out = nn.Linear(hidden, 1)
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        nn.init.xavier_uniform_(self.fc1.weight)
-        nn.init.zeros_(self.fc1.bias)
-        nn.init.xavier_uniform_(self.fc2.weight)
-        nn.init.zeros_(self.fc2.bias)
-        nn.init.uniform_(self.out.weight, -0.003, 0.003)
-        nn.init.zeros_(self.out.bias)
-
-    def forward(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        x = torch.cat([states, actions], dim=1)
-        x = F.relu(self.fc1(x))
-        x = F.relu(self.fc2(x))
-        return self.out(x)
-
-class ddpg_PCCritic(nn.Module):
-
-    def __init__(self, obs_dim: int, act_dim: int, hidden: int, gamma_pc: float, query_ticks: int, q_scale: float):
-        super().__init__()
-        self.hidden = hidden
-        self.gamma_pc = gamma_pc
-        self.query_ticks = query_ticks
-        self.q_scale = q_scale
-        self.fc1 = nn.Linear(obs_dim + act_dim, hidden)
-        self.out = nn.Linear(hidden, 1)
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        nn.init.xavier_uniform_(self.fc1.weight)
-        nn.init.zeros_(self.fc1.bias)
-        nn.init.uniform_(self.out.weight, -0.003, 0.003)
-        nn.init.zeros_(self.out.bias)
-
-    def _input(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        return torch.cat([states, actions], dim=1)
-
-    def forward_norm(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        return self.out(F.relu(self.fc1(self._input(states, actions))))
-
-    def forward(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        return self.forward_norm(states, actions) * self.q_scale
-
-    def tick_query_norm(self, states: torch.Tensor, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        inputs = self._input(states, actions)
-        batch = inputs.shape[0]
-        x1 = torch.full((batch, self.hidden), 0.001, dtype=inputs.dtype, device=inputs.device)
-        x0 = torch.full((batch, 1), 0.001, dtype=inputs.dtype, device=inputs.device)
-        back0 = torch.zeros((batch, self.hidden), dtype=inputs.dtype, device=inputs.device)
-        for _ in range(self.query_ticks):
-            mu1 = F.linear(inputs, self.fc1.weight, self.fc1.bias)
-            eps1 = x1 - mu1
-            x1 = x1 + self.gamma_pc * (back0 - eps1)
-            hidden_phi = F.relu(x1)
-            mu0 = F.linear(hidden_phi, self.out.weight, self.out.bias)
-            eps0 = x0 - mu0
-            back0 = eps0 @ self.out.weight
-            x0 = x0 - self.gamma_pc * eps0
-        return (x0, x1)
-
-    def exactlocal_update(self, optimizer: torch.optim.Optimizer, states: torch.Tensor, actions: torch.Tensor, targets: torch.Tensor) -> float:
-        with torch.no_grad():
-            inputs = self._input(states, actions)
-            pred_norm, hidden_state = self.tick_query_norm(states, actions)
-            target_norm = targets / self.q_scale
-            out_delta = pred_norm - target_norm
-            hidden_phi = F.relu(hidden_state)
-            hidden_delta = out_delta @ self.out.weight * (hidden_state > 0.0).float()
-            batch = states.shape[0]
-            loss = F.mse_loss(pred_norm * self.q_scale, targets)
-            self.out.weight.grad = (out_delta.T @ hidden_phi / batch).detach().clone()
-            self.out.bias.grad = out_delta.mean(dim=0).detach().clone()
-            self.fc1.weight.grad = (hidden_delta.T @ inputs / batch).detach().clone()
-            self.fc1.bias.grad = hidden_delta.mean(dim=0).detach().clone()
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
-        return float(loss.detach().cpu().item())
-
-@dataclass
-class ddpg_Transition:
-    state: np.ndarray
-    action: np.ndarray
-    reward: float
-    next_state: np.ndarray
-    done: bool
-
-class ddpg_ReplayBuffer:
-
-    def __init__(self, capacity: int):
-        self.data: Deque[ddpg_Transition] = deque(maxlen=capacity)
-
-    def append(self, item: ddpg_Transition) -> None:
-        self.data.append(item)
-
-    def __len__(self) -> int:
-        return len(self.data)
-
-    def sample(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, ...]:
-        batch = random.sample(self.data, batch_size)
-        states = torch.as_tensor(np.stack([t.state for t in batch]), dtype=torch.float32, device=device)
-        actions = torch.as_tensor(np.stack([t.action for t in batch]), dtype=torch.float32, device=device)
-        rewards = torch.as_tensor([[t.reward] for t in batch], dtype=torch.float32, device=device)
-        next_states = torch.as_tensor(np.stack([t.next_state for t in batch]), dtype=torch.float32, device=device)
-        dones = torch.as_tensor([[t.done] for t in batch], dtype=torch.float32, device=device)
-        return (states, actions, rewards, next_states, dones)
-
-def ddpg_soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
-    with torch.no_grad():
-        for target_param, source_param in zip(target.parameters(), source.parameters()):
-            target_param.mul_(1.0 - tau).add_(source_param, alpha=tau)
-
-def ddpg_hard_update(target: nn.Module, source: nn.Module) -> None:
-    target.load_state_dict(source.state_dict())
-
-def ddpg_make_env(env_name: str, seed: int | None=None) -> gym.Env:
-    env = gym.make(env_name)
-    if seed is not None:
-        env.reset(seed=seed)
-        try:
-            env.action_space.seed(seed)
-        except AttributeError:
-            pass
-    return env
-
-def ddpg_evaluate(actor: nn.Module, env_name: str, seed: int, device: torch.device, episodes: int) -> float:
-    env = ddpg_make_env(env_name)
-    rewards = []
-    for idx in range(episodes):
-        obs, _ = env.reset(seed=seed + 10000 + idx)
-        done = False
-        total = 0.0
-        while not done:
-            state_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-            with torch.no_grad():
-                action = actor(state_t).squeeze(0).cpu().numpy()
-            obs, reward, terminated, truncated, _ = env.step(action.astype(np.float32))
-            total += float(reward)
-            done = bool(terminated or truncated)
-        rewards.append(total)
-    env.close()
-    return float(np.mean(rewards))
-
-def ddpg_current_exploration_noise(args: argparse.Namespace, episode: int) -> float:
-    if args.exploration_noise_decay_episodes <= 0:
-        return args.exploration_noise
-    frac = min(1.0, episode / args.exploration_noise_decay_episodes)
-    return args.exploration_noise + frac * (args.exploration_noise_final - args.exploration_noise)
-
-def ddpg_run(args: argparse.Namespace) -> tuple[list[float], list[float], list[float]]:
-    ddpg_set_seed(args.seed)
-    device = ddpg_select_device(args.device)
-    env = ddpg_make_env(args.env, args.seed)
-    obs_dim = int(np.prod(env.observation_space.shape))
-    act_dim = int(np.prod(env.action_space.shape))
-    action_low = np.asarray(env.action_space.low, dtype=np.float32)
-    action_high = np.asarray(env.action_space.high, dtype=np.float32)
-    if not np.allclose(action_low, -action_high):
-        raise ValueError('This runner currently expects symmetric continuous action bounds')
-    action_scale = action_high
-    if args.print_device:
-        print({'device': str(device), 'env': args.env, 'obs_dim': obs_dim, 'act_dim': act_dim, 'action_scale': action_scale.tolist()}, flush=True)
-    actor_cls = ddpg_PCActor if args.actor_backend == 'pc' else ddpg_Actor
-    actor = actor_cls(obs_dim, act_dim, args.hidden, action_scale).to(device)
-    actor_target = actor_cls(obs_dim, act_dim, args.hidden, action_scale).to(device)
-    if args.critic_backend == 'bp':
-        critic = ddpg_Critic(obs_dim, act_dim, args.hidden).to(device)
-        critic_target = ddpg_Critic(obs_dim, act_dim, args.hidden).to(device)
-    else:
-        critic = ddpg_PCCritic(obs_dim, act_dim, args.hidden, args.gamma_pc, args.pc_query, args.pc_critic_q_scale).to(device)
-        critic_target = ddpg_PCCritic(obs_dim, act_dim, args.hidden, args.gamma_pc, args.pc_query, args.pc_critic_q_scale).to(device)
-    ddpg_hard_update(actor_target, actor)
-    ddpg_hard_update(critic_target, critic)
-    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr_actor)
-    critic_opt = torch.optim.Adam(critic.parameters(), lr=args.lr_critic)
-    replay = ddpg_ReplayBuffer(args.replay_size)
-    os.makedirs(os.path.dirname(args.out_csv) or '.', exist_ok=True)
-    rewards: list[float] = []
-    critic_losses: list[float] = []
-    actor_losses: list[float] = []
-    total_steps = 0
-    best_eval = -float('inf')
-    best_eval_episode = 0
-    best_actor_state: dict[str, torch.Tensor] | None = None
-    actor_updates_frozen = False
-    with open(args.out_csv, 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(['episode', 'reward', 'avg10', 'eval_reward', 'best_eval', 'critic_loss', 'actor_loss', 'steps', 'replay_size', 'exploration_noise', 'actor_updates_frozen'])
-        for episode in range(1, args.episodes + 1):
-            obs, _ = env.reset()
-            noise_std = ddpg_current_exploration_noise(args, episode)
-            episode_reward = 0.0
-            ep_critic_losses = []
-            ep_actor_losses = []
-            done = False
-            while not done:
-                if total_steps < args.start_steps:
-                    action = env.action_space.sample()
-                else:
-                    state_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-                    with torch.no_grad():
-                        action = actor(state_t).squeeze(0).cpu().numpy()
-                    action = action + np.random.normal(0.0, noise_std, size=act_dim) * action_scale
-                    action = np.clip(action, action_low, action_high)
-                next_obs, reward, terminated, truncated, _ = env.step(action.astype(np.float32))
-                done = bool(terminated or truncated)
-                replay.append(ddpg_Transition(state=np.asarray(obs, dtype=np.float32), action=np.asarray(action, dtype=np.float32), reward=args.reward_scale * float(reward), next_state=np.asarray(next_obs, dtype=np.float32), done=done))
-                obs = next_obs
-                episode_reward += float(reward)
-                total_steps += 1
-                if len(replay) >= args.batch_size and total_steps >= args.update_after:
-                    for _ in range(args.updates_per_step):
-                        states, actions, batch_rewards, next_states, dones = replay.sample(args.batch_size, device)
-                        with torch.no_grad():
-                            next_actions = actor_target(next_states)
-                            target_q = critic_target(next_states, next_actions)
-                            y = batch_rewards + args.discount * (1.0 - dones) * target_q
-                        if args.critic_backend == 'pc' and args.pc_critic_mode == 'exactlocal':
-                            critic_loss_value = critic.exactlocal_update(critic_opt, states, actions, y)
-                        else:
-                            q = critic(states, actions)
-                            if args.critic_backend == 'pc':
-                                critic_loss = F.mse_loss(q / args.pc_critic_q_scale, y / args.pc_critic_q_scale)
-                            else:
-                                critic_loss = F.mse_loss(q, y)
-                            critic_opt.zero_grad()
-                            critic_loss.backward()
-                            if args.grad_clip > 0:
-                                nn.utils.clip_grad_norm_(critic.parameters(), args.grad_clip)
-                            critic_opt.step()
-                            critic_loss_value = float(critic_loss.detach().cpu().item())
-                        ep_critic_losses.append(critic_loss_value)
-                        if total_steps % args.policy_delay == 0 and (not actor_updates_frozen):
-                            if args.actor_backend == 'pc' and args.pc_actor_mode == 'exactlocal':
-                                actor_loss_value = actor.exactlocal_update(critic, actor_opt, states, args.grad_clip)
-                            else:
-                                actor_loss = -critic(states, actor(states)).mean()
-                                actor_opt.zero_grad()
-                                actor_loss.backward()
-                                if args.grad_clip > 0:
-                                    nn.utils.clip_grad_norm_(actor.parameters(), args.grad_clip)
-                                actor_opt.step()
-                                actor_loss_value = float(actor_loss.detach().cpu().item())
-                            ddpg_soft_update(actor_target, actor, args.tau)
-                            ddpg_soft_update(critic_target, critic, args.tau)
-                            ep_actor_losses.append(actor_loss_value)
-            rewards.append(episode_reward)
-            avg10 = float(np.mean(rewards[-10:]))
-            eval_reward = ''
-            if args.eval_every > 0 and episode % args.eval_every == 0:
-                eval_reward = ddpg_evaluate(actor, args.env, args.seed + episode, device, args.eval_episodes)
-                if float(eval_reward) > best_eval:
-                    best_eval = float(eval_reward)
-                    best_eval_episode = episode
-                    best_actor_state = copy.deepcopy(actor.state_dict())
-                if args.freeze_actor_after_eval > 0 and float(eval_reward) >= args.freeze_actor_after_eval:
-                    actor_updates_frozen = True
-            critic_loss = float(np.mean(ep_critic_losses)) if ep_critic_losses else 0.0
-            actor_loss = float(np.mean(ep_actor_losses)) if ep_actor_losses else 0.0
-            critic_losses.append(critic_loss)
-            actor_losses.append(actor_loss)
-            if episode % args.infotime == 0:
-                print({'episode': episode, 'reward': episode_reward, 'avg10': avg10, 'eval_reward': eval_reward, 'best_eval': best_eval if best_eval > -float('inf') else '', 'noise': noise_std, 'actor_frozen': actor_updates_frozen, 'steps': total_steps}, flush=True)
-            writer.writerow([episode, episode_reward, avg10, eval_reward, best_eval if best_eval > -float('inf') else '', critic_loss, actor_loss, total_steps, len(replay), noise_std, actor_updates_frozen])
-    env.close()
-    final_eval = ''
-    best_checkpoint_eval = ''
-    if args.final_eval_episodes > 0:
-        final_eval = ddpg_evaluate(actor, args.env, args.seed + 50000, device, args.final_eval_episodes)
-        if best_actor_state is not None:
-            actor.load_state_dict(best_actor_state)
-            best_checkpoint_eval = ddpg_evaluate(actor, args.env, args.seed + 60000, device, args.final_eval_episodes)
-    if best_eval_episode:
-        print({'best_eval': best_eval, 'best_eval_episode': best_eval_episode}, flush=True)
-    if args.final_eval_episodes > 0:
-        print({'final_policy_eval': final_eval, 'best_checkpoint_eval': best_checkpoint_eval, 'final_eval_episodes': args.final_eval_episodes}, flush=True)
-    return (rewards, critic_losses, actor_losses)
-
-def ddpg_parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--env', default='InvertedPendulum-v5')
-    parser.add_argument('--episodes', type=int, default=100)
-    parser.add_argument('--hidden', type=int, default=256)
-    parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--discount', type=float, default=0.99)
-    parser.add_argument('--tau', type=float, default=0.005)
-    parser.add_argument('--lr-actor', type=float, default=0.0001)
-    parser.add_argument('--lr-critic', type=float, default=0.001)
-    parser.add_argument('--actor-backend', choices=['bp', 'pc'], default='bp')
-    parser.add_argument('--pc-actor-mode', choices=['fast', 'exactlocal'], default='fast')
-    parser.add_argument('--critic-backend', choices=['bp', 'pc'], default='bp')
-    parser.add_argument('--pc-critic-mode', choices=['fast', 'exactlocal'], default='fast')
-    parser.add_argument('--pc-critic-q-scale', type=float, default=100.0)
-    parser.add_argument('--pc-query', type=int, default=100)
-    parser.add_argument('--gamma-pc', type=float, default=0.2)
-    parser.add_argument('--batch-size', type=int, default=256)
-    parser.add_argument('--replay-size', type=int, default=500000)
-    parser.add_argument('--start-steps', type=int, default=1000)
-    parser.add_argument('--update-after', type=int, default=1000)
-    parser.add_argument('--updates-per-step', type=int, default=1)
-    parser.add_argument('--policy-delay', type=int, default=2)
-    parser.add_argument('--exploration-noise', type=float, default=0.1)
-    parser.add_argument('--exploration-noise-final', type=float, default=0.1)
-    parser.add_argument('--exploration-noise-decay-episodes', type=int, default=0)
-    parser.add_argument('--freeze-actor-after-eval', type=float, default=0.0)
-    parser.add_argument('--reward-scale', type=float, default=1.0)
-    parser.add_argument('--grad-clip', type=float, default=0.0)
-    parser.add_argument('--eval-every', type=int, default=10)
-    parser.add_argument('--eval-episodes', type=int, default=3)
-    parser.add_argument('--final-eval-episodes', type=int, default=5)
-    parser.add_argument('--infotime', type=int, default=10)
-    parser.add_argument('--out-csv', default='python_runs/mujoco_ddpg.csv')
-    parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
-    parser.add_argument('--print-device', action='store_true')
-    return parser.parse_args()
-
 # === Stable-Baselines3 TD3 runner ===
 
-import argparse
-import csv
-import os
-import random
-import gymnasium as gym
-import numpy as np
-import torch
 from stable_baselines3 import TD3
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.noise import NormalActionNoise
@@ -1070,402 +723,9 @@ def sb3_parse_args() -> argparse.Namespace:
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     return parser.parse_args()
 
-# === Pendulum DDPG runner ===
-
-import argparse
-import csv
-import os
-import random
-from collections import deque
-from dataclasses import dataclass
-from typing import Deque
-import gymnasium as gym
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-pendulum_STATE_SIZE = 3
-pendulum_ACTION_SIZE = 1
-PENDULUM_ACTION_LIMIT = 2.0
-
-def set_pendulum_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-def pendulum_select_device(name: str) -> torch.device:
-    if name == 'auto':
-        return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    if name == 'cuda' and (not torch.cuda.is_available()):
-        raise RuntimeError('Requested --device cuda but torch.cuda.is_available() is false')
-    return torch.device(name)
-
-class PendulumActor(nn.Module):
-
-    def __init__(self, hidden: int):
-        super().__init__()
-        self.fc1 = nn.Linear(pendulum_STATE_SIZE, hidden)
-        self.fc2 = nn.Linear(hidden, hidden)
-        self.out = nn.Linear(hidden, pendulum_ACTION_SIZE)
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        nn.init.xavier_uniform_(self.fc1.weight)
-        nn.init.zeros_(self.fc1.bias)
-        nn.init.xavier_uniform_(self.fc2.weight)
-        nn.init.zeros_(self.fc2.bias)
-        nn.init.uniform_(self.out.weight, -0.003, 0.003)
-        nn.init.zeros_(self.out.bias)
-
-    def forward(self, states: torch.Tensor) -> torch.Tensor:
-        x = F.relu(self.fc1(states))
-        x = F.relu(self.fc2(x))
-        return PENDULUM_ACTION_LIMIT * torch.tanh(self.out(x))
-
-class PendulumPCActor(PendulumActor):
-    """PC-shaped deterministic policy for continuous actions.
-
-    Fast mode uses the normal autograd bridge. Exact-local mode asks the critic
-    for the action-gradient, then applies derivative-gated local layer updates.
-    """
-
-    def exactlocal_update(self, critic: nn.Module, optimizer: torch.optim.Optimizer, states: torch.Tensor, grad_clip: float) -> float:
-        z1 = self.fc1(states)
-        h1 = F.relu(z1)
-        z2 = self.fc2(h1)
-        h2 = F.relu(z2)
-        z3 = self.out(h2)
-        actions = PENDULUM_ACTION_LIMIT * torch.tanh(z3)
-        action_probe = actions.detach().requires_grad_(True)
-        actor_loss = -critic(states, action_probe).mean()
-        grad_actions, = torch.autograd.grad(actor_loss, action_probe)
-        with torch.no_grad():
-            batch = states.shape[0]
-            dz3 = grad_actions * PENDULUM_ACTION_LIMIT * (1.0 - torch.tanh(z3).square())
-            dz2 = dz3 @ self.out.weight * (z2 > 0.0).float()
-            dz1 = dz2 @ self.fc2.weight * (z1 > 0.0).float()
-            grad_out_w = dz3.T @ h2 / batch
-            grad_out_b = dz3.mean(dim=0)
-            grad_fc2_w = dz2.T @ h1 / batch
-            grad_fc2_b = dz2.mean(dim=0)
-            grad_fc1_w = dz1.T @ states / batch
-            grad_fc1_b = dz1.mean(dim=0)
-        optimizer.zero_grad()
-        self.out.weight.grad = grad_out_w.detach().clone()
-        self.out.bias.grad = grad_out_b.detach().clone()
-        self.fc2.weight.grad = grad_fc2_w.detach().clone()
-        self.fc2.bias.grad = grad_fc2_b.detach().clone()
-        self.fc1.weight.grad = grad_fc1_w.detach().clone()
-        self.fc1.bias.grad = grad_fc1_b.detach().clone()
-        if grad_clip > 0:
-            nn.utils.clip_grad_norm_(self.parameters(), grad_clip)
-        optimizer.step()
-        return float(actor_loss.detach().cpu().item())
-
-class PendulumCritic(nn.Module):
-
-    def __init__(self, hidden: int):
-        super().__init__()
-        self.fc1 = nn.Linear(pendulum_STATE_SIZE + pendulum_ACTION_SIZE, hidden)
-        self.fc2 = nn.Linear(hidden, hidden)
-        self.out = nn.Linear(hidden, 1)
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        nn.init.xavier_uniform_(self.fc1.weight)
-        nn.init.zeros_(self.fc1.bias)
-        nn.init.xavier_uniform_(self.fc2.weight)
-        nn.init.zeros_(self.fc2.bias)
-        nn.init.uniform_(self.out.weight, -0.003, 0.003)
-        nn.init.zeros_(self.out.bias)
-
-    def forward(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        x = torch.cat([states, actions], dim=1)
-        x = F.relu(self.fc1(x))
-        x = F.relu(self.fc2(x))
-        return self.out(x)
-
-class PendulumPCCritic(nn.Module):
-    """PC-shaped one-hidden-layer Q critic.
-
-    The fast mode trains the same parameters with a normalized MSE loss. The
-    exact-local mode uses tick-settled hidden activity plus an explicit output
-    error/back-vector update, matching the CartPole exact-local critic story.
-    """
-
-    def __init__(self, hidden: int, gamma_pc: float, query_ticks: int, q_scale: float):
-        super().__init__()
-        self.hidden = hidden
-        self.gamma_pc = gamma_pc
-        self.query_ticks = query_ticks
-        self.q_scale = q_scale
-        self.fc1 = nn.Linear(pendulum_STATE_SIZE + pendulum_ACTION_SIZE, hidden)
-        self.out = nn.Linear(hidden, 1)
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        nn.init.xavier_uniform_(self.fc1.weight)
-        nn.init.zeros_(self.fc1.bias)
-        nn.init.uniform_(self.out.weight, -0.003, 0.003)
-        nn.init.zeros_(self.out.bias)
-
-    def _input(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        return torch.cat([states, actions], dim=1)
-
-    def forward_norm(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        x = F.relu(self.fc1(self._input(states, actions)))
-        return self.out(x)
-
-    def forward(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        return self.forward_norm(states, actions) * self.q_scale
-
-    def tick_query_norm(self, states: torch.Tensor, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        inputs = self._input(states, actions)
-        batch = inputs.shape[0]
-        x1 = torch.full((batch, self.hidden), 0.001, dtype=inputs.dtype, device=inputs.device)
-        x0 = torch.full((batch, 1), 0.001, dtype=inputs.dtype, device=inputs.device)
-        back0 = torch.zeros((batch, self.hidden), dtype=inputs.dtype, device=inputs.device)
-        for _ in range(self.query_ticks):
-            mu1 = F.linear(inputs, self.fc1.weight, self.fc1.bias)
-            eps1 = x1 - mu1
-            x1 = x1 + self.gamma_pc * (back0 - eps1)
-            hidden_phi = F.relu(x1)
-            mu0 = F.linear(hidden_phi, self.out.weight, self.out.bias)
-            eps0 = x0 - mu0
-            back0 = eps0 @ self.out.weight
-            x0 = x0 - self.gamma_pc * eps0
-        return (x0, x1)
-
-    def tick_query(self, states: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
-        q_norm, _ = self.tick_query_norm(states, actions)
-        return q_norm * self.q_scale
-
-    def exactlocal_update(self, optimizer: torch.optim.Optimizer, states: torch.Tensor, actions: torch.Tensor, targets: torch.Tensor) -> float:
-        with torch.no_grad():
-            inputs = self._input(states, actions)
-            pred_norm, hidden_state = self.tick_query_norm(states, actions)
-            target_norm = targets / self.q_scale
-            out_delta = pred_norm - target_norm
-            hidden_phi = F.relu(hidden_state)
-            hidden_delta = out_delta @ self.out.weight * (hidden_state > 0.0).float()
-            batch = states.shape[0]
-            grad_out_w = out_delta.T @ hidden_phi / batch
-            grad_out_b = out_delta.mean(dim=0)
-            grad_fc1_w = hidden_delta.T @ inputs / batch
-            grad_fc1_b = hidden_delta.mean(dim=0)
-            loss = F.mse_loss(pred_norm * self.q_scale, targets)
-        optimizer.zero_grad()
-        self.out.weight.grad = grad_out_w.detach().clone()
-        self.out.bias.grad = grad_out_b.detach().clone()
-        self.fc1.weight.grad = grad_fc1_w.detach().clone()
-        self.fc1.bias.grad = grad_fc1_b.detach().clone()
-        optimizer.step()
-        return float(loss.detach().cpu().item())
-
-@dataclass
-class PendulumTransition:
-    state: np.ndarray
-    action: np.ndarray
-    reward: float
-    next_state: np.ndarray
-    done: bool
-
-class pendulum_ReplayBuffer:
-
-    def __init__(self, capacity: int):
-        self.data: Deque[PendulumTransition] = deque(maxlen=capacity)
-
-    def append(self, item: PendulumTransition) -> None:
-        self.data.append(item)
-
-    def __len__(self) -> int:
-        return len(self.data)
-
-    def sample(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, ...]:
-        batch = random.sample(self.data, batch_size)
-        states = torch.as_tensor(np.stack([t.state for t in batch]), dtype=torch.float32, device=device)
-        actions = torch.as_tensor(np.stack([t.action for t in batch]), dtype=torch.float32, device=device)
-        rewards = torch.as_tensor([[t.reward] for t in batch], dtype=torch.float32, device=device)
-        next_states = torch.as_tensor(np.stack([t.next_state for t in batch]), dtype=torch.float32, device=device)
-        dones = torch.as_tensor([[t.done] for t in batch], dtype=torch.float32, device=device)
-        return (states, actions, rewards, next_states, dones)
-
-def pendulum_soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
-    with torch.no_grad():
-        for target_param, source_param in zip(target.parameters(), source.parameters()):
-            target_param.mul_(1.0 - tau).add_(source_param, alpha=tau)
-
-def pendulum_hard_update(target: nn.Module, source: nn.Module) -> None:
-    target.load_state_dict(source.state_dict())
-
-def pendulum_evaluate(actor: nn.Module, env_name: str, seed: int, device: torch.device, episodes: int) -> float:
-    env = gym.make(env_name)
-    rewards = []
-    for idx in range(episodes):
-        obs, _ = env.reset(seed=seed + 10000 + idx)
-        total = 0.0
-        done = False
-        while not done:
-            state_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-            with torch.no_grad():
-                action = actor(state_t).squeeze(0).cpu().numpy()
-            obs, reward, terminated, truncated, _ = env.step(action)
-            total += float(reward)
-            done = bool(terminated or truncated)
-        rewards.append(total)
-    env.close()
-    return float(np.mean(rewards))
-
-def pendulum_run(args: argparse.Namespace) -> tuple[list[float], list[float], list[float]]:
-    set_pendulum_seed(args.seed)
-    device = pendulum_select_device(args.device)
-    if args.print_device:
-        print(f'using device: {device}')
-    env = gym.make(args.env)
-    env.reset(seed=args.seed)
-    try:
-        env.action_space.seed(args.seed)
-    except AttributeError:
-        pass
-    actor_cls = PendulumPCActor if args.actor_backend == 'pc' else PendulumActor
-    actor = actor_cls(args.hidden).to(device)
-    if args.critic_backend == 'bp':
-        critic = PendulumCritic(args.hidden).to(device)
-        critic_target = PendulumCritic(args.hidden).to(device)
-    else:
-        critic = PendulumPCCritic(args.hidden, args.gamma_pc, args.pc_query, args.pc_critic_q_scale).to(device)
-        critic_target = PendulumPCCritic(args.hidden, args.gamma_pc, args.pc_query, args.pc_critic_q_scale).to(device)
-    actor_target = actor_cls(args.hidden).to(device)
-    pendulum_hard_update(actor_target, actor)
-    pendulum_hard_update(critic_target, critic)
-    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr_actor)
-    critic_opt = torch.optim.Adam(critic.parameters(), lr=args.lr_critic)
-    replay = pendulum_ReplayBuffer(args.replay_size)
-    os.makedirs(os.path.dirname(args.out_csv) or '.', exist_ok=True)
-    rewards: list[float] = []
-    eval_rewards: list[float] = []
-    critic_losses: list[float] = []
-    actor_losses: list[float] = []
-    total_steps = 0
-    with open(args.out_csv, 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(['episode', 'reward', 'avg10', 'eval_reward', 'critic_loss', 'actor_loss', 'steps', 'replay_size'])
-        for episode in range(1, args.episodes + 1):
-            obs, _ = env.reset()
-            episode_reward = 0.0
-            ep_critic_losses = []
-            ep_actor_losses = []
-            done = False
-            while not done:
-                if total_steps < args.start_steps:
-                    action = env.action_space.sample()
-                else:
-                    state_t = torch.as_tensor(obs, dtype=torch.float32, device=device).unsqueeze(0)
-                    with torch.no_grad():
-                        action = actor(state_t).squeeze(0).cpu().numpy()
-                    action = action + np.random.normal(0.0, args.exploration_noise, size=pendulum_ACTION_SIZE)
-                    action = np.clip(action, -PENDULUM_ACTION_LIMIT, PENDULUM_ACTION_LIMIT)
-                next_obs, reward, terminated, truncated, _ = env.step(action.astype(np.float32))
-                done = bool(terminated or truncated)
-                replay.append(PendulumTransition(state=np.asarray(obs, dtype=np.float32), action=np.asarray(action, dtype=np.float32), reward=args.reward_scale * float(reward), next_state=np.asarray(next_obs, dtype=np.float32), done=done))
-                obs = next_obs
-                episode_reward += float(reward)
-                total_steps += 1
-                if len(replay) >= args.batch_size and total_steps >= args.update_after:
-                    for _ in range(args.updates_per_step):
-                        states, actions, batch_rewards, next_states, dones = replay.sample(args.batch_size, device)
-                        with torch.no_grad():
-                            next_actions = actor_target(next_states)
-                            target_q = critic_target(next_states, next_actions)
-                            y = batch_rewards + args.discount * (1.0 - dones) * target_q
-                        if args.critic_backend == 'pc' and args.pc_critic_mode == 'exactlocal':
-                            critic_loss_value = critic.exactlocal_update(critic_opt, states, actions, y)
-                        else:
-                            q = critic(states, actions)
-                            if args.critic_backend == 'pc':
-                                critic_loss = F.mse_loss(q / args.pc_critic_q_scale, y / args.pc_critic_q_scale)
-                            else:
-                                critic_loss = F.mse_loss(q, y)
-                            critic_opt.zero_grad()
-                            critic_loss.backward()
-                            if args.grad_clip > 0:
-                                nn.utils.clip_grad_norm_(critic.parameters(), args.grad_clip)
-                            critic_opt.step()
-                            critic_loss_value = float(critic_loss.detach().cpu().item())
-                        ep_critic_losses.append(critic_loss_value)
-                        if total_steps % args.policy_delay == 0:
-                            if args.actor_backend == 'pc' and args.pc_actor_mode == 'exactlocal':
-                                actor_loss_value = actor.exactlocal_update(critic, actor_opt, states, args.grad_clip)
-                            else:
-                                actor_loss = -critic(states, actor(states)).mean()
-                                actor_opt.zero_grad()
-                                actor_loss.backward()
-                                if args.grad_clip > 0:
-                                    nn.utils.clip_grad_norm_(actor.parameters(), args.grad_clip)
-                                actor_opt.step()
-                                actor_loss_value = float(actor_loss.detach().cpu().item())
-                            pendulum_soft_update(actor_target, actor, args.tau)
-                            pendulum_soft_update(critic_target, critic, args.tau)
-                            ep_actor_losses.append(actor_loss_value)
-            rewards.append(episode_reward)
-            avg10 = float(np.mean(rewards[-10:]))
-            eval_reward = ''
-            if args.eval_every > 0 and episode % args.eval_every == 0:
-                eval_reward = pendulum_evaluate(actor, args.env, args.seed + episode, device, args.eval_episodes)
-                eval_rewards.append(float(eval_reward))
-            critic_loss = float(np.mean(ep_critic_losses)) if ep_critic_losses else 0.0
-            actor_loss = float(np.mean(ep_actor_losses)) if ep_actor_losses else 0.0
-            critic_losses.append(critic_loss)
-            actor_losses.append(actor_loss)
-            if episode % args.infotime == 0:
-                print({'episode': episode, 'reward': episode_reward, 'avg10': avg10, 'eval_reward': eval_reward, 'steps': total_steps}, flush=True)
-            writer.writerow([episode, episode_reward, avg10, eval_reward, critic_loss, actor_loss, total_steps, len(replay)])
-    env.close()
-    return (rewards, critic_losses, actor_losses)
-
-def pendulum_parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--env', default='Pendulum-v1')
-    parser.add_argument('--episodes', type=int, default=300)
-    parser.add_argument('--hidden', type=int, default=256)
-    parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--discount', type=float, default=0.99)
-    parser.add_argument('--tau', type=float, default=0.005)
-    parser.add_argument('--lr-actor', type=float, default=0.0001)
-    parser.add_argument('--lr-critic', type=float, default=0.001)
-    parser.add_argument('--actor-backend', choices=['bp', 'pc'], default='bp')
-    parser.add_argument('--pc-actor-mode', choices=['fast', 'exactlocal'], default='fast')
-    parser.add_argument('--critic-backend', choices=['bp', 'pc'], default='bp')
-    parser.add_argument('--pc-critic-mode', choices=['fast', 'exactlocal'], default='fast')
-    parser.add_argument('--pc-critic-q-scale', type=float, default=10.0)
-    parser.add_argument('--pc-query', type=int, default=100)
-    parser.add_argument('--gamma-pc', type=float, default=0.2)
-    parser.add_argument('--batch-size', type=int, default=256)
-    parser.add_argument('--replay-size', type=int, default=200000)
-    parser.add_argument('--start-steps', type=int, default=1000)
-    parser.add_argument('--update-after', type=int, default=1000)
-    parser.add_argument('--updates-per-step', type=int, default=1)
-    parser.add_argument('--policy-delay', type=int, default=2)
-    parser.add_argument('--exploration-noise', type=float, default=0.1)
-    parser.add_argument('--reward-scale', type=float, default=0.1)
-    parser.add_argument('--grad-clip', type=float, default=0.0)
-    parser.add_argument('--eval-every', type=int, default=10)
-    parser.add_argument('--eval-episodes', type=int, default=3)
-    parser.add_argument('--infotime', type=int, default=10)
-    parser.add_argument('--out-csv', default='python_runs/pendulum_ddpg.csv')
-    parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
-    parser.add_argument('--print-device', action='store_true')
-    return parser.parse_args()
-
-
 MUJOCO_COMMANDS = {
     "td3": (parse_args, run, "td3"),
-    "ddpg": (ddpg_parse_args, ddpg_run, "ddpg"),
-    "mujoco-ddpg": (ddpg_parse_args, ddpg_run, "ddpg"),
     "sb3-td3": (sb3_parse_args, sb3_run, "sb3"),
-    "pendulum-ddpg": (pendulum_parse_args, pendulum_run, "pendulum"),
 }
 
 
@@ -1494,14 +754,6 @@ def main() -> None:
                 "best": float(np.max(rewards)) if rewards else 0.0,
                 "csv": parsed.out_csv,
             })
-        elif label in ("ddpg", "pendulum"):
-            rewards, _, _ = result
-            print({
-                "episodes": parsed.episodes,
-                "final_avg10": float(np.mean(rewards[-10:])) if rewards else 0.0,
-                "best": float(np.max(rewards)) if rewards else 0.0,
-                "csv": parsed.out_csv,
-            })
         return
     command_parser = argparse.ArgumentParser(description="Run continuous-control Python RTL experiments.")
     command_parser.add_argument("command", choices=sorted(MUJOCO_COMMANDS))
@@ -1514,14 +766,6 @@ def main() -> None:
             "episodes": len(rewards),
             "target_episodes": parsed.episodes,
             "target_timesteps": parsed.total_timesteps,
-            "final_avg10": float(np.mean(rewards[-10:])) if rewards else 0.0,
-            "best": float(np.max(rewards)) if rewards else 0.0,
-            "csv": parsed.out_csv,
-        })
-    elif label in ("ddpg", "pendulum"):
-        rewards, _, _ = result
-        print({
-            "episodes": parsed.episodes,
             "final_avg10": float(np.mean(rewards[-10:])) if rewards else 0.0,
             "best": float(np.max(rewards)) if rewards else 0.0,
             "csv": parsed.out_csv,

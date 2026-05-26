@@ -991,9 +991,49 @@ def theta_init_main() -> None:
         raise SystemExit(1)
     print('PASS theta_init_pkg selected indices match Python RNG mapping')
 
+# Kernel Query
+# Compare frozen runner-kernel RTL query traces against PCNetNLayer artifacts.
+def kernel_query_main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--csv', required=True)
+    parser.add_argument('--artifact', required=True)
+    parser.add_argument('--k0', type=int, required=True)
+    parser.add_argument('--scale', type=float, default=1.0)
+    parser.add_argument('--tol', type=float, default=5e-04)
+    args = parser.parse_args()
+
+    artifact = np.load(args.artifact)
+    want = np.asarray(artifact['pcnet_outputs'], dtype=np.float64)
+    if want.ndim == 1:
+        want = want.reshape(-1, 1)
+    if want.shape[1] != args.k0:
+        raise ValueError(f"{args.artifact} has k0={want.shape[1]}, expected {args.k0}")
+
+    got_rows = []
+    with Path(args.csv).open(newline='') as f:
+        for row in csv.DictReader(f):
+            got_rows.append([float(row[f'x0_{i}']) * args.scale for i in range(args.k0)])
+    got = np.asarray(got_rows, dtype=np.float64)
+    if got.shape != want.shape:
+        raise ValueError(f"{args.csv} has shape {got.shape}, expected {want.shape}")
+
+    delta = np.abs(got - want)
+    max_abs = float(np.max(delta)) if delta.size else 0.0
+    mean_abs = float(np.mean(delta)) if delta.size else 0.0
+    print(f'rows={got.shape[0]} max_abs_error={max_abs:.9g} mean_abs_error={mean_abs:.9g} tol={args.tol:g}')
+    if max_abs > args.tol:
+        sample, col = np.unravel_index(int(np.argmax(delta)), delta.shape)
+        print(
+            f'FAIL sample={sample} col={col} got={got[sample, col]:.9g} '
+            f'expected={want[sample, col]:.9g} abs={delta[sample, col]:.9g}'
+        )
+        raise SystemExit(1)
+    print('PASS frozen kernel RTL query trace matches PCNetNLayer artifact')
+
 CHECKS = {
     'deep-scheduler': deep_scheduler_main,
     'four-layer': four_layer_main,
+    'kernel-query': kernel_query_main,
     'layer': layer_contract_main,
     'layer-contract': layer_contract_main,
     'network': network_tick_main,
