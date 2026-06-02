@@ -24,26 +24,103 @@ try:
 except ImportError:
     PCNet3Layer = PCNetNLayer = None
 
+ACT_CHOICES = ['linear', 'relu', 'tanh', 'sigmoid']
+
+
+def f32(x: float) -> np.float32:
+    return np.float32(x)
+
+
+def phi_pair(x, act: str):
+    x = np.asarray(x, dtype=np.float32)
+    if act == 'linear':
+        return (x.astype(np.float32), np.ones_like(x, dtype=np.float32))
+    if act == 'relu':
+        return (np.maximum(x, f32(0.0)).astype(np.float32), (x > f32(0.0)).astype(np.float32))
+    if act == 'tanh':
+        t = np.tanh(x).astype(np.float32)
+        return (t, (f32(1.0) - t * t).astype(np.float32))
+    if act == 'sigmoid':
+        s = (f32(1.0) / (f32(1.0) + np.exp(-x))).astype(np.float32)
+        return (s, (s * (f32(1.0) - s)).astype(np.float32))
+    raise ValueError(f'unknown activation: {act}')
+
+
+def read_csv_rows(path: str | Path) -> list[dict[str, str]]:
+    with Path(path).open(newline='') as f:
+        return list(csv.DictReader(f))
+
+
+def compare_fields(got_rows, want_rows, fields, tol: float, row_label: str = 'tick') -> None:
+    failures = []
+    max_abs = 0.0
+    for idx, (got, want) in enumerate(zip(got_rows, want_rows), start=1):
+        label = int(got[row_label]) if row_label in got else idx
+        for field in fields:
+            g = float(got[field])
+            w = float(want[field])
+            err = abs(g - w)
+            max_abs = max(max_abs, err)
+            if err > tol:
+                failures.append((label, field, g, w, err))
+    print(f'rows={len(got_rows)} max_abs_error={max_abs:.9g} tol={tol:g}')
+    if len(got_rows) != len(want_rows):
+        print(f'FAIL row count got={len(got_rows)} expected={len(want_rows)}')
+        raise SystemExit(1)
+    if failures:
+        for label, field, got, want, err in failures[:40]:
+            print(f'FAIL {row_label}={label} field={field} got={got:.9g} expected={want:.9g} abs={err:.9g}')
+        if len(failures) > 40:
+            print(f'... {len(failures) - 40} more failures')
+        raise SystemExit(1)
+
+
+def read_curve(path: str | Path, index_field: str = 'epoch') -> list[tuple[int, float]]:
+    return [(int(r[index_field]), float(r['mse'])) for r in read_csv_rows(path)]
+
+
+def compare_curve(got, want, tol: float, index_name: str = 'epoch') -> None:
+    max_abs = 0.0
+    failures = []
+    for (gi, gm), (wi, wm) in zip(got, want):
+        err = abs(gm - wm)
+        max_abs = max(max_abs, err)
+        if gi != wi or err > tol:
+            failures.append((gi, gm, wi, wm, err))
+    print(f'rows={len(got)} max_abs_error={max_abs:.9g} tol={tol:g}')
+    if len(got) != len(want):
+        print(f'FAIL row count got={len(got)} expected={len(want)}')
+        raise SystemExit(1)
+    if failures:
+        for gi, gm, wi, wm, err in failures:
+            print(f'FAIL got_{index_name}={gi} got_mse={gm:.9g} expected_{index_name}={wi} expected_mse={wm:.9g} abs={err:.9g}')
+        raise SystemExit(1)
+
+
+def add_learning_args(parser: argparse.ArgumentParser, *, epochs: int | None, infer_ticks: int, learn_ticks: int, eval_ticks: int, alpha: float, gamma: float, tol: float) -> None:
+    parser.add_argument('--tol', type=float, default=tol)
+    if epochs is not None:
+        parser.add_argument('--epochs', type=int, default=epochs)
+    parser.add_argument('--infer-ticks', type=int, default=infer_ticks)
+    parser.add_argument('--learn-ticks', type=int, default=learn_ticks)
+    parser.add_argument('--eval-ticks', type=int, default=eval_ticks)
+    parser.add_argument('--alpha', type=float, default=alpha)
+    parser.add_argument('--gamma', type=float, default=gamma)
+
+
+def add_shape_args(parser: argparse.ArgumentParser, *, required: bool, defaults: tuple[int, int, int] = (3, 4, 2)) -> None:
+    for name, default in zip(('k0', 'k1', 'k2'), defaults):
+        parser.add_argument(f'--{name}', type=int, required=required, default=None if required else default)
+
 
 # Neuron Tick
 # Source: 02_scripts/check_neuron_tick_trace.py
 # Compare tb_neuron_tick_trace RTL output against a small Python oracle.
 def neuron_tick_f32(x: float) -> np.float32:
-    return np.float32(x)
+    return f32(x)
 
 def neuron_tick_phi_pair(x, act: str):
-    x = np.asarray(x, dtype=np.float32)
-    if act == 'linear':
-        return (x.astype(np.float32), np.ones_like(x, dtype=np.float32))
-    if act == 'relu':
-        return (np.maximum(x, neuron_tick_f32(0.0)).astype(np.float32), (x > neuron_tick_f32(0.0)).astype(np.float32))
-    if act == 'tanh':
-        t = np.tanh(x).astype(np.float32)
-        return (t, (neuron_tick_f32(1.0) - t * t).astype(np.float32))
-    if act == 'sigmoid':
-        s = (neuron_tick_f32(1.0) / (neuron_tick_f32(1.0) + np.exp(-x))).astype(np.float32)
-        return (s, (s * (neuron_tick_f32(1.0) - s)).astype(np.float32))
-    raise ValueError(f'unknown activation: {act}')
+    return phi_pair(x, act)
 
 def neuron_tick_step(state, x_vec, back_in, alpha=neuron_tick_f32(0.05), gamma=neuron_tick_f32(0.1), act: str='linear', x_set: bool=False, clamp_hard: bool=False, x_obs=neuron_tick_f32(0.6)):
     theta = state['theta'].copy()
@@ -77,38 +154,21 @@ def neuron_tick_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--csv', default='runs/neuron_tick_trace.csv')
     parser.add_argument('--tol', type=float, default=5e-06)
-    parser.add_argument('--act', choices=['linear', 'relu', 'tanh', 'sigmoid'], default='linear')
+    parser.add_argument('--act', choices=ACT_CHOICES, default='linear')
     parser.add_argument('--x-set', action='store_true')
     parser.add_argument('--clamp-hard', action='store_true')
     args = parser.parse_args()
-    rows = []
-    with Path(args.csv).open(newline='') as f:
-        for row in csv.DictReader(f):
-            rows.append(row)
+    rows = read_csv_rows(args.csv)
     exp = neuron_tick_expected_rows(args.act, args.x_set, args.clamp_hard)
     fields = ['mu', 'eps', 'backsum', 'back0', 'back1', 'theta0', 'theta1', 'bias', 'x_state']
-    max_abs = 0.0
-    failures = []
-    for idx, (got, want) in enumerate(zip(rows, exp), start=1):
-        for field in fields:
-            g = float(got[field])
-            w = float(want[field])
-            err = abs(g - w)
-            max_abs = max(max_abs, err)
-            if err > args.tol:
-                failures.append((idx, field, g, w, err))
-    print(f'rows={len(rows)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if failures:
-        for tick, field, got, want, err in failures:
-            print(f'FAIL tick={tick} field={field} got={got:.9g} expected={want:.9g} abs={err:.9g}')
-        raise SystemExit(1)
+    compare_fields(rows, exp, fields, args.tol)
     print('PASS neuron tick RTL matches Python oracle')
 
 # Neuron Contract
 # Source: 02_scripts/check_neuron_contract_trace.py
 # Check parameterized neuron contract traces against a Python oracle.
 def neuron_contract_f32(x: float) -> np.float32:
-    return np.float32(x)
+    return f32(x)
 
 def neuron_contract_theta_value(j: int) -> np.float32:
     return neuron_contract_f32(0.001 * float(j % 17 - 8))
@@ -120,18 +180,7 @@ def neuron_contract_back_value(j: int) -> np.float32:
     return neuron_contract_f32(0.002 * float(j % 19 - 9))
 
 def neuron_contract_phi_pair(x: np.ndarray, act: str) -> tuple[np.ndarray, np.ndarray]:
-    x = np.asarray(x, dtype=np.float32)
-    if act == 'linear':
-        return (x.astype(np.float32), np.ones_like(x, dtype=np.float32))
-    if act == 'relu':
-        return (np.maximum(x, neuron_contract_f32(0.0)).astype(np.float32), (x > neuron_contract_f32(0.0)).astype(np.float32))
-    if act == 'tanh':
-        t = np.tanh(x).astype(np.float32)
-        return (t, (neuron_contract_f32(1.0) - t * t).astype(np.float32))
-    if act == 'sigmoid':
-        s = (neuron_contract_f32(1.0) / (neuron_contract_f32(1.0) + np.exp(-x))).astype(np.float32)
-        return (s, (s * (neuron_contract_f32(1.0) - s)).astype(np.float32))
-    raise ValueError(f'unknown act: {act}')
+    return phi_pair(x, act)
 
 def neuron_contract_step(state: dict[str, np.ndarray | np.float32], x_vec: np.ndarray, back_in: np.ndarray, act: str, x_set: bool, clamp_hard: bool) -> dict[str, np.float32]:
     theta = np.asarray(state['theta'], dtype=np.float32).copy()
@@ -176,42 +225,22 @@ def neuron_contract_main() -> None:
     parser.add_argument('--csv', required=True)
     parser.add_argument('--n', type=int, required=True)
     parser.add_argument('--m', type=int, required=True)
-    parser.add_argument('--act', choices=['linear', 'relu', 'tanh', 'sigmoid'], default='linear')
+    parser.add_argument('--act', choices=ACT_CHOICES, default='linear')
     parser.add_argument('--x-set', action='store_true')
     parser.add_argument('--clamp-hard', action='store_true')
     parser.add_argument('--tol', type=float, default=1e-05)
     args = parser.parse_args()
-    with Path(args.csv).open(newline='') as f:
-        got_rows = list(csv.DictReader(f))
+    got_rows = read_csv_rows(args.csv)
     want_rows = neuron_contract_expected_rows(args.n, args.m, args.act, args.x_set, args.clamp_hard)
     fields = ['mu', 'eps', 'backsum', 'back0', 'back_last', 'theta0', 'theta_last', 'bias', 'x_state']
-    failures = []
-    max_abs = 0.0
-    for idx, (got, want) in enumerate(zip(got_rows, want_rows), start=1):
-        for field in fields:
-            g = float(got[field])
-            w = float(want[field])
-            err = abs(g - w)
-            max_abs = max(max_abs, err)
-            if err > args.tol:
-                failures.append((idx, field, g, w, err))
-    print(f'rows={len(got_rows)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if len(got_rows) != len(want_rows):
-        print(f'FAIL row count got={len(got_rows)} expected={len(want_rows)}')
-        raise SystemExit(1)
-    if failures:
-        for tick, field, got, want, err in failures[:40]:
-            print(f'FAIL tick={tick} field={field} got={got:.9g} expected={want:.9g} abs={err:.9g}')
-        if len(failures) > 40:
-            print(f'... {len(failures) - 40} more failures')
-        raise SystemExit(1)
+    compare_fields(got_rows, want_rows, fields, args.tol)
     print('PASS neuron contract RTL matches Python oracle')
 
 # Layer Contract
 # Source: 02_scripts/check_layer_contract_trace.py
 # Check pc_layer tile contract traces against a Python oracle.
 def layer_contract_f32(x: float) -> np.float32:
-    return np.float32(x)
+    return f32(x)
 
 def layer_contract_x_value(j: int) -> np.float32:
     return layer_contract_f32(0.01 * float(j % 23 - 11))
@@ -220,18 +249,7 @@ def layer_contract_back_value(r: int, i: int) -> np.float32:
     return layer_contract_f32(0.002 * float((r * 7 + i * 3) % 19 - 9))
 
 def layer_contract_phi_pair(x: np.ndarray, act: str) -> tuple[np.ndarray, np.ndarray]:
-    x = np.asarray(x, dtype=np.float32)
-    if act == 'linear':
-        return (x.astype(np.float32), np.ones_like(x, dtype=np.float32))
-    if act == 'relu':
-        return (np.maximum(x, layer_contract_f32(0.0)).astype(np.float32), (x > layer_contract_f32(0.0)).astype(np.float32))
-    if act == 'tanh':
-        t = np.tanh(x).astype(np.float32)
-        return (t, (layer_contract_f32(1.0) - t * t).astype(np.float32))
-    if act == 'sigmoid':
-        s = (layer_contract_f32(1.0) / (layer_contract_f32(1.0) + np.exp(-x))).astype(np.float32)
-        return (s, (s * (layer_contract_f32(1.0) - s)).astype(np.float32))
-    raise ValueError(f'unknown act: {act}')
+    return phi_pair(x, act)
 
 def layer_contract_step(state: dict[str, np.ndarray], x_up: np.ndarray, back_down: np.ndarray, act: str) -> dict[str, float]:
     w = state['w'].copy()
@@ -285,33 +303,13 @@ def layer_contract_main() -> None:
     parser.add_argument('--k', type=int, required=True)
     parser.add_argument('--n', type=int, required=True)
     parser.add_argument('--m', type=int, required=True)
-    parser.add_argument('--act', choices=['linear', 'relu', 'tanh', 'sigmoid'], default='linear')
+    parser.add_argument('--act', choices=ACT_CHOICES, default='linear')
     parser.add_argument('--tol', type=float, default=1e-05)
     args = parser.parse_args()
-    with Path(args.csv).open(newline='') as f:
-        got_rows = list(csv.DictReader(f))
+    got_rows = read_csv_rows(args.csv)
     want_rows = layer_contract_expected_rows(args.k, args.n, args.m, args.act)
     fields = ['x0', 'x_last', 'back00', 'back0_last', 'backlast0', 'backlast_last', 'backnk00', 'backnk_last_last', 'theta00', 'theta_last', 'bias0', 'bias_last']
-    failures = []
-    max_abs = 0.0
-    for idx, (got, want) in enumerate(zip(got_rows, want_rows), start=1):
-        for field in fields:
-            g = float(got[field])
-            w = float(want[field])
-            err = abs(g - w)
-            max_abs = max(max_abs, err)
-            if err > args.tol:
-                failures.append((idx, field, g, w, err))
-    print(f'rows={len(got_rows)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if len(got_rows) != len(want_rows):
-        print(f'FAIL row count got={len(got_rows)} expected={len(want_rows)}')
-        raise SystemExit(1)
-    if failures:
-        for tick, field, got, want, err in failures[:40]:
-            print(f'FAIL tick={tick} field={field} got={got:.9g} expected={want:.9g} abs={err:.9g}')
-        if len(failures) > 40:
-            print(f'... {len(failures) - 40} more failures')
-        raise SystemExit(1)
+    compare_fields(got_rows, want_rows, fields, args.tol)
     print('PASS layer tile RTL matches Python oracle')
 
 # Network Tick
@@ -340,31 +338,13 @@ def network_tick_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--csv', default='runs/network_tick_trace.csv')
     parser.add_argument('--tol', type=float, default=5e-06)
-    parser.add_argument('--act-lut', nargs=3, default=['linear', 'relu', 'linear'], choices=['linear', 'relu', 'tanh', 'sigmoid'])
+    parser.add_argument('--act-lut', nargs=3, default=['linear', 'relu', 'linear'], choices=ACT_CHOICES)
     parser.add_argument('--alpha', type=float, default=0.05)
     parser.add_argument('--gamma', type=float, default=0.1)
     args = parser.parse_args()
-    with Path(args.csv).open(newline='') as f:
-        got_rows = list(csv.DictReader(f))
+    got_rows = read_csv_rows(args.csv)
     want_rows = network_tick_expected_rows(args.act_lut, args.alpha, args.gamma)
-    failures = []
-    max_abs = 0.0
-    for got, want in zip(got_rows, want_rows):
-        tick = int(got['tick'])
-        for field in network_tick_FIELDS:
-            g = float(got[field])
-            w = float(want[field])
-            err = abs(g - w)
-            max_abs = max(max_abs, err)
-            if err > args.tol:
-                failures.append((tick, field, g, w, err))
-    print(f'rows={len(got_rows)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if failures:
-        for tick, field, got, want, err in failures[:40]:
-            print(f'FAIL tick={tick} field={field} got={got:.9g} expected={want:.9g} abs={err:.9g}')
-        if len(failures) > 40:
-            print(f'... {len(failures) - 40} more failures')
-        raise SystemExit(1)
+    compare_fields(got_rows, want_rows, network_tick_FIELDS, args.tol)
     print('PASS network tick RTL matches PCNetNLayer')
 
 # Supervised File
@@ -413,33 +393,11 @@ def supervised_file_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--csv', required=True)
     parser.add_argument('--data', required=True)
-    parser.add_argument('--k0', type=int, required=True)
-    parser.add_argument('--k1', type=int, required=True)
-    parser.add_argument('--k2', type=int, required=True)
+    add_shape_args(parser, required=True)
     parser.add_argument('--samples', type=int, required=True)
-    parser.add_argument('--epochs', type=int, default=2)
-    parser.add_argument('--infer-ticks', type=int, default=10)
-    parser.add_argument('--learn-ticks', type=int, default=2)
-    parser.add_argument('--eval-ticks', type=int, default=16)
-    parser.add_argument('--alpha', type=float, default=0.03)
-    parser.add_argument('--gamma', type=float, default=0.06)
-    parser.add_argument('--tol', type=float, default=5e-05)
+    add_learning_args(parser, epochs=2, infer_ticks=10, learn_ticks=2, eval_ticks=16, alpha=0.03, gamma=0.06, tol=5e-05)
     args = parser.parse_args()
-    with Path(args.csv).open(newline='') as f:
-        got = [(int(r['epoch']), float(r['mse'])) for r in csv.DictReader(f)]
-    want = supervised_file_expected_rows(args)
-    max_abs = 0.0
-    failures = []
-    for (ge, gm), (we, wm) in zip(got, want):
-        err = abs(gm - wm)
-        max_abs = max(max_abs, err)
-        if ge != we or err > args.tol:
-            failures.append((ge, gm, we, wm, err))
-    print(f'rows={len(got)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if failures:
-        for ge, gm, we, wm, err in failures:
-            print(f'FAIL got_epoch={ge} got_mse={gm:.9g} expected_epoch={we} expected_mse={wm:.9g} abs={err:.9g}')
-        raise SystemExit(1)
+    compare_curve(read_curve(args.csv), supervised_file_expected_rows(args), args.tol)
     print('PASS file-driven supervised RTL learning curve matches PCNetNLayer')
 
 # Supervised Fixed
@@ -478,29 +436,10 @@ def supervised_fixed_expected_rows(epochs: int, infer_ticks: int, learn_ticks: i
 def supervised_fixed_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--csv', default='runs/supervised_fixed_trace.csv')
-    parser.add_argument('--tol', type=float, default=5e-05)
-    parser.add_argument('--epochs', type=int, default=3)
-    parser.add_argument('--infer-ticks', type=int, default=10)
-    parser.add_argument('--learn-ticks', type=int, default=2)
-    parser.add_argument('--eval-ticks', type=int, default=20)
-    parser.add_argument('--alpha', type=float, default=0.05)
-    parser.add_argument('--gamma', type=float, default=0.1)
+    add_learning_args(parser, epochs=3, infer_ticks=10, learn_ticks=2, eval_ticks=20, alpha=0.05, gamma=0.1, tol=5e-05)
     args = parser.parse_args()
-    with Path(args.csv).open(newline='') as f:
-        got = [(int(r['epoch']), float(r['mse'])) for r in csv.DictReader(f)]
     want = supervised_fixed_expected_rows(args.epochs, args.infer_ticks, args.learn_ticks, args.eval_ticks, args.alpha, args.gamma)
-    max_abs = 0.0
-    failures = []
-    for (ge, gm), (we, wm) in zip(got, want):
-        err = abs(gm - wm)
-        max_abs = max(max_abs, err)
-        if ge != we or err > args.tol:
-            failures.append((ge, gm, we, wm, err))
-    print(f'rows={len(got)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if failures:
-        for ge, gm, we, wm, err in failures:
-            print(f'FAIL got_epoch={ge} got_mse={gm:.9g} expected_epoch={we} expected_mse={wm:.9g} abs={err:.9g}')
-        raise SystemExit(1)
+    compare_curve(read_curve(args.csv), want, args.tol)
     print('PASS supervised fixed RTL learning curve matches PCNetNLayer')
 
 # Supervised Grid
@@ -585,33 +524,11 @@ def supervised_grid_expected_rows(args) -> list[tuple[int, float]]:
 def supervised_grid_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--csv', default='runs/supervised_grid_trace.csv')
-    parser.add_argument('--k0', type=int, default=3)
-    parser.add_argument('--k1', type=int, default=4)
-    parser.add_argument('--k2', type=int, default=2)
+    add_shape_args(parser, required=False, defaults=(3, 4, 2))
     parser.add_argument('--samples', type=int, default=8)
-    parser.add_argument('--epochs', type=int, default=3)
-    parser.add_argument('--infer-ticks', type=int, default=10)
-    parser.add_argument('--learn-ticks', type=int, default=2)
-    parser.add_argument('--eval-ticks', type=int, default=20)
-    parser.add_argument('--alpha', type=float, default=0.05)
-    parser.add_argument('--gamma', type=float, default=0.1)
-    parser.add_argument('--tol', type=float, default=5e-05)
+    add_learning_args(parser, epochs=3, infer_ticks=10, learn_ticks=2, eval_ticks=20, alpha=0.05, gamma=0.1, tol=5e-05)
     args = parser.parse_args()
-    with Path(args.csv).open(newline='') as f:
-        got = [(int(r['epoch']), float(r['mse'])) for r in csv.DictReader(f)]
-    want = supervised_grid_expected_rows(args)
-    max_abs = 0.0
-    failures = []
-    for (ge, gm), (we, wm) in zip(got, want):
-        err = abs(gm - wm)
-        max_abs = max(max_abs, err)
-        if ge != we or err > args.tol:
-            failures.append((ge, gm, we, wm, err))
-    print(f'rows={len(got)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if failures:
-        for ge, gm, we, wm, err in failures:
-            print(f'FAIL got_epoch={ge} got_mse={gm:.9g} expected_epoch={we} expected_mse={wm:.9g} abs={err:.9g}')
-        raise SystemExit(1)
+    compare_curve(read_curve(args.csv), supervised_grid_expected_rows(args), args.tol)
     print('PASS supervised grid RTL learning curve matches PCNetNLayer')
 
 # Supervised Sequence
@@ -661,33 +578,12 @@ def supervised_sequence_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--csv', required=True)
     parser.add_argument('--data', required=True)
-    parser.add_argument('--k0', type=int, required=True)
-    parser.add_argument('--k1', type=int, required=True)
-    parser.add_argument('--k2', type=int, required=True)
+    add_shape_args(parser, required=True)
     parser.add_argument('--updates', type=int, required=True)
     parser.add_argument('--samples-per-update', type=int, required=True)
-    parser.add_argument('--infer-ticks', type=int, default=10)
-    parser.add_argument('--learn-ticks', type=int, default=2)
-    parser.add_argument('--eval-ticks', type=int, default=16)
-    parser.add_argument('--alpha', type=float, default=0.03)
-    parser.add_argument('--gamma', type=float, default=0.06)
-    parser.add_argument('--tol', type=float, default=5e-05)
+    add_learning_args(parser, epochs=None, infer_ticks=10, learn_ticks=2, eval_ticks=16, alpha=0.03, gamma=0.06, tol=5e-05)
     args = parser.parse_args()
-    with Path(args.csv).open(newline='') as f:
-        got = [(int(r['update']), float(r['mse'])) for r in csv.DictReader(f)]
-    want = supervised_sequence_expected_rows(args)
-    max_abs = 0.0
-    failures = []
-    for (gu, gm), (wu, wm) in zip(got, want):
-        err = abs(gm - wm)
-        max_abs = max(max_abs, err)
-        if gu != wu or err > args.tol:
-            failures.append((gu, gm, wu, wm, err))
-    print(f'rows={len(got)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if failures:
-        for gu, gm, wu, wm, err in failures:
-            print(f'FAIL got_update={gu} got_mse={gm:.9g} expected_update={wu} expected_mse={wm:.9g} abs={err:.9g}')
-        raise SystemExit(1)
+    compare_curve(read_curve(args.csv, index_field='update'), supervised_sequence_expected_rows(args), args.tol, index_name='update')
     print('PASS persistent sequence RTL learning curve matches PCNetNLayer')
 
 # Supervised Sequence4
@@ -736,34 +632,13 @@ def supervised_sequence4_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--csv', required=True)
     parser.add_argument('--data', required=True)
-    parser.add_argument('--k0', type=int, default=1)
-    parser.add_argument('--k1', type=int, default=16)
-    parser.add_argument('--k2', type=int, default=16)
+    add_shape_args(parser, required=False, defaults=(1, 16, 16))
     parser.add_argument('--k3', type=int, default=23)
     parser.add_argument('--updates', type=int, default=2)
     parser.add_argument('--samples-per-update', type=int, default=6)
-    parser.add_argument('--infer-ticks', type=int, default=8)
-    parser.add_argument('--learn-ticks', type=int, default=2)
-    parser.add_argument('--eval-ticks', type=int, default=10)
-    parser.add_argument('--alpha', type=float, default=0.02)
-    parser.add_argument('--gamma', type=float, default=0.05)
-    parser.add_argument('--tol', type=float, default=5e-05)
+    add_learning_args(parser, epochs=None, infer_ticks=8, learn_ticks=2, eval_ticks=10, alpha=0.02, gamma=0.05, tol=5e-05)
     args = parser.parse_args()
-    with Path(args.csv).open(newline='') as f:
-        got = [(int(r['update']), float(r['mse'])) for r in csv.DictReader(f)]
-    want = supervised_sequence4_expected_rows(args)
-    max_abs = 0.0
-    failures = []
-    for (gu, gm), (wu, wm) in zip(got, want):
-        err = abs(gm - wm)
-        max_abs = max(max_abs, err)
-        if gu != wu or err > args.tol:
-            failures.append((gu, gm, wu, wm, err))
-    print(f'rows={len(got)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if failures:
-        for gu, gm, wu, wm, err in failures:
-            print(f'FAIL got_update={gu} got_mse={gm:.9g} expected_update={wu} expected_mse={wm:.9g} abs={err:.9g}')
-        raise SystemExit(1)
+    compare_curve(read_curve(args.csv, index_field='update'), supervised_sequence4_expected_rows(args), args.tol, index_name='update')
     print('PASS four-layer persistent RTL learning curve matches PCNetNLayer')
 
 # Deep Scheduler
@@ -800,30 +675,9 @@ def deep_scheduler_main() -> None:
     parser.add_argument('--h', type=int, required=True)
     parser.add_argument('--tol', type=float, default=1e-05)
     args = parser.parse_args()
-    with Path(args.csv).open(newline='') as f:
-        got_rows = list(csv.DictReader(f))
+    got_rows = read_csv_rows(args.csv)
     want_rows = deep_scheduler_expected_rows(args.h)
-    failures = []
-    max_abs = 0.0
-    for got, want in zip(got_rows, want_rows):
-        tick = int(got['tick'])
-        for field in deep_scheduler_FIELDS:
-            g = float(got[field])
-            w = float(want[field])
-            err = abs(g - w)
-            max_abs = max(max_abs, err)
-            if err > args.tol:
-                failures.append((tick, field, g, w, err))
-    print(f'rows={len(got_rows)} max_abs_error={max_abs:.9g} tol={args.tol:g}')
-    if len(got_rows) != len(want_rows):
-        print(f'FAIL row count got={len(got_rows)} expected={len(want_rows)}')
-        raise SystemExit(1)
-    if failures:
-        for tick, field, got, want, err in failures[:40]:
-            print(f'FAIL tick={tick} field={field} got={got:.9g} expected={want:.9g} abs={err:.9g}')
-        if len(failures) > 40:
-            print(f'... {len(failures) - 40} more failures')
-        raise SystemExit(1)
+    compare_fields(got_rows, want_rows, deep_scheduler_FIELDS, args.tol)
     print('PASS deep scheduler RTL matches PCNetNLayer')
 
 # Four Layer
