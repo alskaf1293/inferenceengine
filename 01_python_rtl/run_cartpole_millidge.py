@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""Millidge-style CartPole runners: BP reference and BP/PC hybrid."""
-
-# === BP / PC hybrid runner ===
-
-"""
-run_cartpole_millidge_hybrid.py — Millidge-style CartPole with swappable
-backprop / predictive-coding value and policy networks.
-
-This lets us replace the original backprop networks one by one while keeping
-the outer Millidge training loop fixed.
-"""
+"""Millidge-style CartPole with swappable BP/PC value and policy networks."""
 import argparse
 import csv
 import os
@@ -1172,16 +1162,16 @@ def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]
     env.close()
     return (rewards, plosses, vlosses)
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, default_out_csv: str='python_runs/cartpole_millidge_hybrid.csv') -> argparse.Namespace:
     ap = argparse.ArgumentParser()
-    ap.add_argument('--episodes', type=int, default=2000)
+    ap.add_argument('--episodes', type=int, default=default_episodes)
     ap.add_argument('--hidden', type=int, default=100)
     ap.add_argument('--discount', type=float, default=0.99)
     ap.add_argument('--lr-policy', type=float, default=0.001)
     ap.add_argument('--lr-value', type=float, default=0.001)
     ap.add_argument('--infotime', type=int, default=50)
     ap.add_argument('--seed', type=int, default=42)
-    ap.add_argument('--out-csv', type=str, default='python_runs/cartpole_millidge_hybrid.csv')
+    ap.add_argument('--out-csv', type=str, default=default_out_csv)
     ap.add_argument('--value-backend', choices=['bp', 'pc'], default='bp')
     ap.add_argument('--policy-backend', choices=['bp', 'pc'], default='bp')
     ap.add_argument('--policy-train-every', type=int, default=5)
@@ -1218,224 +1208,27 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument('--critic-drift-batch', type=int, default=128)
     ap.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     ap.add_argument('--print-device', action='store_true')
-    return ap.parse_args()
-
-# === BP reference runner ===
-
-import argparse
-import csv
-import os
-import random
-from dataclasses import dataclass, field
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-try:
-    import gymnasium as gym
-except ImportError:
-    import gym
-bp_MEM_SIZE = 100000
-bp_BATCH_SIZE = 200
-bp_STATE_SIZE = 4
-bp_ACTION_SIZE = 2
-
-@dataclass
-class BPHistory:
-    nS: int
-    nA: int
-    gamma: float
-    states: list[np.ndarray] = field(default_factory=list)
-    actions: list[int] = field(default_factory=list)
-    rewards: list[float] = field(default_factory=list)
-
-class BPReferenceMLP(nn.Module):
-
-    def __init__(self, in_dim: int, hidden: int, out_dim: int):
-        super().__init__()
-        self.fc1 = nn.Linear(in_dim, hidden)
-        self.fc2 = nn.Linear(hidden, out_dim)
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        for layer in (self.fc1, self.fc2):
-            nn.init.xavier_uniform_(layer.weight)
-            nn.init.zeros_(layer.bias)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(F.relu(self.fc1(x)))
-
-def bp_set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-def bp_sample_action(probs: torch.Tensor) -> int:
-    return int(torch.multinomial(probs, num_samples=1).item())
-
-def bp_history_policy_loss(history: BPHistory, policynet: BPReferenceMLP, valuenet: BPReferenceMLP, device: torch.device) -> torch.Tensor:
-    states = torch.as_tensor(np.asarray(history.states, dtype=np.float32), device=device)
-    p = F.softmax(policynet(states), dim=1)
-    with torch.no_grad():
-        v = valuenet(states)
-    return -(p * F.log_softmax(v, dim=1)).sum(dim=1).mean()
-
-def bp_mean_history_policy_loss(histories: list[BPHistory], policynet: BPReferenceMLP, valuenet: BPReferenceMLP, device: torch.device) -> torch.Tensor:
-    losses = [bp_history_policy_loss(hist, policynet, valuenet, device) for hist in histories if hist.states]
-    if not losses:
-        return torch.zeros((), device=device)
-    return torch.stack(losses).mean()
-
-def bp_replay_expectation(memory: list[tuple[np.ndarray, int, float, np.ndarray, bool]], valuenet: BPReferenceMLP, target_value_net: BPReferenceMLP, policynet: BPReferenceMLP, opt_v: torch.optim.Optimizer, discount: float, device: torch.device) -> float:
-    if not memory:
-        return 0.0
-    batch_size = min(bp_BATCH_SIZE, len(memory))
-    minibatch = random.sample(memory, batch_size)
-    states = np.stack([item[0] for item in minibatch]).astype(np.float32)
-    next_states = np.stack([item[3] for item in minibatch]).astype(np.float32)
-    actions = np.asarray([item[1] for item in minibatch], dtype=np.int64)
-    rewards = np.asarray([item[2] for item in minibatch], dtype=np.float32)
-    dones = np.asarray([item[4] for item in minibatch], dtype=np.bool_)
-    x = torch.as_tensor(states, device=device)
-    x_next = torch.as_tensor(next_states, device=device)
-    rewards_t = torch.as_tensor(rewards, device=device)
-    actions_t = torch.as_tensor(actions, device=device)
-    dones_t = torch.as_tensor(dones, device=device)
-    with torch.no_grad():
-        policy_probs = F.softmax(policynet(x_next), dim=1)
-        next_values = target_value_net(x_next)
-        targets = rewards_t + (~dones_t).float() * discount * (policy_probs * next_values).sum(dim=1)
-        y = valuenet(x).detach().clone()
-        y[torch.arange(batch_size, device=device), actions_t] = targets
-    qhats = valuenet(x)
-    loss = F.mse_loss(qhats, y)
-    opt_v.zero_grad()
-    loss.backward()
-    opt_v.step()
-    return float(loss.detach().cpu().item())
-
-def bp_main(episodes: int=15000, hidden: int=100, discount: float=0.99, lr_policy: float=0.001, lr_value: float=0.001, infotime: int=50, seed: int=42, out_csv: str='python_runs/cartpole_millidge_bp.csv') -> tuple[list[int], list[float], list[float]]:
-    bp_set_seed(seed)
-    device = torch.device('cpu')
-    env = gym.make('CartPole-v1')
-    env.reset(seed=seed)
-    valuenet = BPReferenceMLP(bp_STATE_SIZE, hidden, bp_ACTION_SIZE).to(device)
-    policynet = BPReferenceMLP(bp_STATE_SIZE, hidden, bp_ACTION_SIZE).to(device)
-    target_value_net = BPReferenceMLP(bp_STATE_SIZE, hidden, bp_ACTION_SIZE).to(device)
-    target_value_net.load_state_dict(valuenet.state_dict())
-    opt_p = torch.optim.Adam(list(valuenet.parameters()) + list(policynet.parameters()), lr=lr_policy)
-    opt_v = torch.optim.Adam(valuenet.parameters(), lr=lr_value)
-    avgreward = 0.0
-    histories: list[BPHistory] = []
-    ep_rewards: list[int] = []
-    plosses: list[float] = []
-    vlosses: list[float] = []
-    memory: list[tuple[np.ndarray, int, float, np.ndarray, bool]] = []
-    os.makedirs(os.path.dirname(out_csv) or '.', exist_ok=True)
-    with open(out_csv, 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(['episode', 'reward', 'avg_reward_ema', 'policy_loss', 'value_loss'])
-        for episode in range(1, episodes + 1):
-            obs, _ = env.reset()
-            state = np.asarray(obs, dtype=np.float32)
-            episode_rewards = 0
-            history = BPHistory(bp_STATE_SIZE, bp_ACTION_SIZE, discount)
-            for _ in range(10000):
-                state_t = torch.as_tensor(state, device=device).unsqueeze(0)
-                probs = F.softmax(policynet(state_t), dim=1).squeeze(0)
-                action = bp_sample_action(probs)
-                obs, reward, terminated, truncated, _ = env.step(action)
-                next_state = np.asarray(obs, dtype=np.float32)
-                done = bool(terminated or truncated)
-                history.states.append(state.copy())
-                history.actions.append(action)
-                history.rewards.append(float(reward))
-                if len(memory) == bp_MEM_SIZE:
-                    del memory[0]
-                memory.append((state.copy(), action, float(reward), next_state.copy(), done))
-                state = next_state
-                episode_rewards += reward
-                if done:
-                    break
-            histories.append(history)
-            avgreward = 0.1 * episode_rewards + 0.9 * avgreward
-            if episode % infotime == 0:
-                print(f'(episode:{episode}, avgreward:{avgreward})')
-            if episode % 5 == 0:
-                ploss = bp_mean_history_policy_loss(histories, policynet, valuenet, device)
-                opt_p.zero_grad()
-                ploss.backward()
-                opt_p.step()
-                histories = []
-            else:
-                ploss = bp_history_policy_loss(history, policynet, valuenet, device)
-            if episode % 50 == 0:
-                target_value_net.load_state_dict(valuenet.state_dict())
-            vloss = bp_replay_expectation(memory, valuenet, target_value_net, policynet, opt_v, discount, device)
-            ep_rewards.append(int(episode_rewards))
-            plosses.append(float(ploss.detach().cpu().item()))
-            vlosses.append(vloss)
-            writer.writerow([episode, episode_rewards, avgreward, plosses[-1], vloss])
-    env.close()
-    return (ep_rewards, plosses, vlosses)
-
-def bp_parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--episodes', type=int, default=15000)
-    ap.add_argument('--hidden', type=int, default=100)
-    ap.add_argument('--discount', type=float, default=0.99)
-    ap.add_argument('--lr-policy', type=float, default=0.001)
-    ap.add_argument('--lr-value', type=float, default=0.001)
-    ap.add_argument('--infotime', type=int, default=50)
-    ap.add_argument('--seed', type=int, default=42)
-    ap.add_argument('--out-csv', type=str, default='python_runs/cartpole_millidge_bp.csv')
-    return ap.parse_args()
+    return ap.parse_args(argv)
 
 
-CARTPOLE_COMMANDS = {
-    "hybrid": (parse_args, main, "hybrid"),
-    "bp": (bp_parse_args, bp_main, "bp"),
-}
+CARTPOLE_COMMANDS = {"hybrid": (2000, 'python_runs/cartpole_millidge_hybrid.csv'), "bp": (15000, 'python_runs/cartpole_millidge_bp.csv')}
 
 
-def _run_with_argv(parse_fn, run_fn, argv):
-    old_argv = sys.argv[:]
-    try:
-        sys.argv = [old_argv[0], *argv]
-        parsed = parse_fn()
-        result = run_fn(parsed) if run_fn is main else run_fn(
-            episodes=parsed.episodes,
-            hidden=parsed.hidden,
-            discount=parsed.discount,
-            lr_policy=parsed.lr_policy,
-            lr_value=parsed.lr_value,
-            infotime=parsed.infotime,
-            seed=parsed.seed,
-            out_csv=parsed.out_csv,
-        )
-    finally:
-        sys.argv = old_argv
-    return parsed, result
+def _run_command(label: str, argv: list[str]):
+    default_episodes, default_out_csv = CARTPOLE_COMMANDS[label]
+    parsed = parse_args(argv, default_episodes=default_episodes, default_out_csv=default_out_csv)
+    if label == "bp":
+        parsed.value_backend = "bp"
+        parsed.policy_backend = "bp"
+    return parsed, main(parsed)
 
 
 def run_cli() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] in CARTPOLE_COMMANDS:
-        parse_fn, run_fn, label = CARTPOLE_COMMANDS[sys.argv[1]]
-        parsed, result = _run_with_argv(parse_fn, run_fn, sys.argv[2:])
-        rewards, _, _ = result
-        print({
-            "mode": label,
-            "final_avg50": float(np.mean(rewards[-50:])) if len(rewards) >= 50 else float(np.mean(rewards)),
-            "best": int(max(rewards)) if rewards else 0,
-            "episodes": len(rewards),
-            "csv": parsed.out_csv,
-        })
-        return
     command_parser = argparse.ArgumentParser(description="Run Millidge-style CartPole experiments.")
     command_parser.add_argument("command", choices=sorted(CARTPOLE_COMMANDS))
     command_args, rest = command_parser.parse_known_args()
-    parse_fn, run_fn, label = CARTPOLE_COMMANDS[command_args.command]
-    parsed, result = _run_with_argv(parse_fn, run_fn, rest)
+    label = command_args.command
+    parsed, result = _run_command(label, rest)
     rewards, _, _ = result
     print({
         "mode": label,
