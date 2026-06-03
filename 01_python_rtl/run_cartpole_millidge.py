@@ -70,6 +70,124 @@ def softmax_np(logits: np.ndarray, beta: float=1.0) -> np.ndarray:
     e = np.exp(z)
     return e / np.sum(e)
 
+def init_pc3_from_bp_or_xavier(net: PCNet3Layer, init: str, seed: int, hidden: int, device: Optional[torch.device]) -> None:
+    if init == 'pc':
+        return
+    if init == 'from_bp':
+        bp = BPMLP(STATE_SIZE, hidden, ACTION_SIZE)
+        if device is not None:
+            bp = bp.to(device)
+        with torch.no_grad():
+            net.layer1.W = bp.fc1.weight.detach().cpu().numpy().astype(np.float64).copy()
+            net.layer1.bias = bp.fc1.bias.detach().cpu().numpy().astype(np.float64).copy()
+            net.layer0.W = bp.fc2.weight.detach().cpu().numpy().astype(np.float64).copy()
+            net.layer0.bias = bp.fc2.bias.detach().cpu().numpy().astype(np.float64).copy()
+        return
+    if init != 'xavier':
+        raise ValueError(f"Unknown PC init '{init}'")
+    rng = np.random.default_rng(seed)
+    for layer in (net.layer1, net.layer0):
+        fan_out, fan_in = layer.W.shape
+        bound = np.sqrt(6.0 / float(fan_in + fan_out))
+        layer.W = rng.uniform(-bound, bound, size=layer.W.shape)
+        layer.bias.fill(0.0)
+
+def pc_adam_buffers(hidden: int) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    m = {
+        'W0': np.zeros((ACTION_SIZE, hidden), dtype=np.float64),
+        'b0': np.zeros(ACTION_SIZE, dtype=np.float64),
+        'W1': np.zeros((hidden, STATE_SIZE), dtype=np.float64),
+        'b1': np.zeros(hidden, dtype=np.float64),
+    }
+    return m, {k: np.zeros_like(v) for k, v in m.items()}
+
+def pc_params(net: PCNet3Layer) -> dict[str, np.ndarray]:
+    return {'W0': net.layer0.W, 'b0': net.layer0.bias, 'W1': net.layer1.W, 'b1': net.layer1.bias}
+
+def zero_pc_grads(net: PCNet3Layer) -> dict[str, np.ndarray]:
+    return {key: np.zeros_like(value) for key, value in pc_params(net).items()}
+
+def pc_diagnostics(prefix: str, calls: int, ticks: int, cap_hits: int, final_delta: float) -> dict[str, float]:
+    denom = max(1, calls)
+    return {
+        f'{prefix}_settle_avg_ticks': ticks / denom,
+        f'{prefix}_settle_cap_rate': cap_hits / denom,
+        f'{prefix}_settle_avg_delta': final_delta / denom,
+    }
+
+def run_pc_ticks(owner: object, state: np.ndarray, y_bottom: Optional[np.ndarray], clamp_bottom: bool, n_ticks: int, max_ticks: int) -> None:
+    total_ticks = n_ticks if not owner.adaptive_inference else max(n_ticks, max_ticks)
+    final_delta = float('inf')
+    ticks_used = 0
+    for ticks_run in range(total_ticks):
+        prev_hidden = owner.net.layer1.x_state.copy()
+        prev_bottom = None if clamp_bottom else owner.net.layer0.x_state.copy()
+        owner.net.tick(state, y_bottom, clamp_top=True, clamp_bottom=clamp_bottom)
+        ticks_used = ticks_run + 1
+        if not owner.adaptive_inference or ticks_run + 1 < n_ticks:
+            continue
+        max_delta = float(np.max(np.abs(owner.net.layer1.x_state - prev_hidden)))
+        if prev_bottom is not None:
+            max_delta = max(max_delta, float(np.max(np.abs(owner.net.layer0.x_state - prev_bottom))))
+        final_delta = max_delta
+        if max_delta <= owner.settle_tol:
+            break
+    owner.settle_calls += 1
+    owner.settle_ticks += ticks_used
+    owner.settle_cap_hits += int(owner.adaptive_inference and ticks_used >= total_ticks and (final_delta > owner.settle_tol))
+    if final_delta != float('inf'):
+        owner.settle_final_delta += final_delta
+
+def pc_apply_adam(net: PCNet3Layer, grads: dict[str, np.ndarray], m: dict[str, np.ndarray], v: dict[str, np.ndarray], t: int, lr: float) -> None:
+    beta1, beta2, eps = (0.9, 0.999, 1e-08)
+    for key, param in pc_params(net).items():
+        grad = grads[key]
+        m[key] = beta1 * m[key] + (1.0 - beta1) * grad
+        v[key] = beta2 * v[key] + (1.0 - beta2) * (grad * grad)
+        m_hat = m[key] / (1.0 - beta1 ** t)
+        v_hat = v[key] / (1.0 - beta2 ** t)
+        param -= lr * m_hat / (np.sqrt(v_hat) + eps)
+        np.clip(param, -net.layer0.wclip, net.layer0.wclip, out=param)
+
+def pc_apply_trace(net: PCNet3Layer, grads: dict[str, np.ndarray], m: dict[str, np.ndarray], v: dict[str, np.ndarray], lr: float, trace_scale: float) -> None:
+    beta1, beta2, eps = (0.9, 0.999, 1e-06)
+    for key, param in pc_params(net).items():
+        grad = grads[key]
+        m[key] = beta1 * m[key] + (1.0 - beta1) * grad
+        v[key] = beta2 * v[key] + (1.0 - beta2) * (grad * grad)
+        param -= trace_scale * lr * m[key] / (np.sqrt(v[key]) + eps)
+        np.clip(param, -net.layer0.wclip, net.layer0.wclip, out=param)
+
+def make_torch_pc_state(net: PCNet3Layer, device: torch.device, lr: float):
+    dtype = torch.float32
+    tW0 = nn.Parameter(torch.as_tensor(net.layer0.W, dtype=dtype, device=device))
+    tb0 = nn.Parameter(torch.as_tensor(net.layer0.bias, dtype=dtype, device=device))
+    tW1 = nn.Parameter(torch.as_tensor(net.layer1.W, dtype=dtype, device=device))
+    tb1 = nn.Parameter(torch.as_tensor(net.layer1.bias, dtype=dtype, device=device))
+    return tW0, tb0, tW1, tb1, torch.optim.Adam([tW0, tb0, tW1, tb1], lr=lr)
+
+def torch_pc_tick_query(states: torch.Tensor, W0: torch.Tensor, b0: torch.Tensor, W1: torch.Tensor, b1: torch.Tensor, gamma: float, n_ticks: int) -> torch.Tensor:
+    batch = states.shape[0]
+    x1 = torch.full((batch, W1.shape[0]), 0.001, dtype=states.dtype, device=states.device)
+    x0 = torch.full((batch, W0.shape[0]), 0.001, dtype=states.dtype, device=states.device)
+    back0 = torch.zeros((batch, W1.shape[0]), dtype=states.dtype, device=states.device)
+    for _ in range(n_ticks):
+        mu1 = F.linear(states, W1, b1)
+        eps1 = x1 - mu1
+        x1 = x1 + gamma * (back0 - eps1)
+        phi1 = F.relu(x1)
+        mu0 = F.linear(phi1, W0, b0)
+        eps0 = x0 - mu0
+        back0 = eps0 @ W0
+        x0 = x0 - gamma * eps0
+    return x0
+
+def apply_manual_torch_grads(opt: torch.optim.Optimizer, params: tuple[nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter], grads: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]) -> None:
+    opt.zero_grad()
+    for param, grad in zip(params, grads):
+        param.grad = grad.detach().clone()
+    opt.step()
+
 class BPValueModel:
 
     def __init__(self, hidden: int, lr: float, discount: float, seed: int, device: torch.device):
@@ -158,44 +276,15 @@ class PCValueModel:
         self.settle_cap_hits = 0
         self.settle_final_delta = 0.0
         self._adam_t = 0
-        self._adam_m = {'W0': np.zeros((ACTION_SIZE, hidden), dtype=np.float64), 'b0': np.zeros(ACTION_SIZE, dtype=np.float64), 'W1': np.zeros((hidden, STATE_SIZE), dtype=np.float64), 'b1': np.zeros(hidden, dtype=np.float64)}
-        self._adam_v = {k: np.zeros_like(v) for k, v in self._adam_m.items()}
+        self._adam_m, self._adam_v = pc_adam_buffers(hidden)
         if self.torch_fast or self.torch_tick:
             self._init_torch_fast_state()
 
     def _init_weights(self, init: str, seed: int, hidden: int, device: Optional[torch.device]) -> None:
-        if init == 'pc':
-            return
-        if init == 'from_bp':
-            bp = BPMLP(STATE_SIZE, hidden, ACTION_SIZE)
-            if device is not None:
-                bp = bp.to(device)
-            with torch.no_grad():
-                self.net.layer1.W = bp.fc1.weight.detach().cpu().numpy().astype(np.float64).copy()
-                self.net.layer1.bias = bp.fc1.bias.detach().cpu().numpy().astype(np.float64).copy()
-                self.net.layer0.W = bp.fc2.weight.detach().cpu().numpy().astype(np.float64).copy()
-                self.net.layer0.bias = bp.fc2.bias.detach().cpu().numpy().astype(np.float64).copy()
-            return
-        if init != 'xavier':
-            raise ValueError(f"Unknown PC init '{init}'")
-        rng = np.random.default_rng(seed)
-
-        def xavier(shape: tuple[int, int]) -> np.ndarray:
-            fan_out, fan_in = shape
-            bound = np.sqrt(6.0 / float(fan_in + fan_out))
-            return rng.uniform(-bound, bound, size=shape)
-        self.net.layer1.W = xavier((self.net.layer1.k, self.net.layer1.n))
-        self.net.layer1.bias.fill(0.0)
-        self.net.layer0.W = xavier((self.net.layer0.k, self.net.layer0.n))
-        self.net.layer0.bias.fill(0.0)
+        init_pc3_from_bp_or_xavier(self.net, init, seed, hidden, device)
 
     def _init_torch_fast_state(self) -> None:
-        dtype = torch.float32
-        self.tW0 = nn.Parameter(torch.as_tensor(self.net.layer0.W, dtype=dtype, device=self.device))
-        self.tb0 = nn.Parameter(torch.as_tensor(self.net.layer0.bias, dtype=dtype, device=self.device))
-        self.tW1 = nn.Parameter(torch.as_tensor(self.net.layer1.W, dtype=dtype, device=self.device))
-        self.tb1 = nn.Parameter(torch.as_tensor(self.net.layer1.bias, dtype=dtype, device=self.device))
-        self.topt = torch.optim.Adam([self.tW0, self.tb0, self.tW1, self.tb1], lr=self.lr)
+        self.tW0, self.tb0, self.tW1, self.tb1, self.topt = make_torch_pc_state(self.net, self.device, self.lr)
         self._sync_torch_target()
 
     def _sync_torch_target(self) -> None:
@@ -213,43 +302,8 @@ class PCValueModel:
     def _torch_tick_query(self, states: torch.Tensor, target: bool=False, ticks: Optional[int]=None, raw_units: bool=True) -> torch.Tensor:
         W0, b0, W1, b1 = (self.t_target_W0, self.t_target_b0, self.t_target_W1, self.t_target_b1) if target else (self.tW0, self.tb0, self.tW1, self.tb1)
         n_ticks = self.n_query if ticks is None else ticks
-        batch = states.shape[0]
-        x1 = torch.full((batch, W1.shape[0]), 0.001, dtype=states.dtype, device=states.device)
-        x0 = torch.full((batch, W0.shape[0]), 0.001, dtype=states.dtype, device=states.device)
-        back0 = torch.zeros((batch, W1.shape[0]), dtype=states.dtype, device=states.device)
-        for _ in range(n_ticks):
-            mu1 = F.linear(states, W1, b1)
-            eps1 = x1 - mu1
-            x1 = x1 + self.gamma_pc * (back0 - eps1)
-            phi1 = F.relu(x1)
-            mu0 = F.linear(phi1, W0, b0)
-            eps0 = x0 - mu0
-            back0 = eps0 @ W0
-            x0 = x0 - self.gamma_pc * eps0
+        x0 = torch_pc_tick_query(states, W0, b0, W1, b1, self.gamma_pc, n_ticks)
         return x0 * self.value_scale if raw_units else x0
-
-    def _run_ticks(self, state: np.ndarray, y_bottom: Optional[np.ndarray], clamp_bottom: bool, n_ticks: int, max_ticks: int) -> None:
-        total_ticks = n_ticks if not self.adaptive_inference else max(n_ticks, max_ticks)
-        final_delta = float('inf')
-        ticks_used = 0
-        for ticks_run in range(total_ticks):
-            prev_hidden = self.net.layer1.x_state.copy()
-            prev_bottom = None if clamp_bottom else self.net.layer0.x_state.copy()
-            self.net.tick(state, y_bottom, clamp_top=True, clamp_bottom=clamp_bottom)
-            ticks_used = ticks_run + 1
-            if not self.adaptive_inference or ticks_run + 1 < n_ticks:
-                continue
-            max_delta = float(np.max(np.abs(self.net.layer1.x_state - prev_hidden)))
-            if prev_bottom is not None:
-                max_delta = max(max_delta, float(np.max(np.abs(self.net.layer0.x_state - prev_bottom))))
-            final_delta = max_delta
-            if max_delta <= self.settle_tol:
-                break
-        self.settle_calls += 1
-        self.settle_ticks += ticks_used
-        self.settle_cap_hits += int(self.adaptive_inference and ticks_used >= total_ticks and (final_delta > self.settle_tol))
-        if final_delta != float('inf'):
-            self.settle_final_delta += final_delta
 
     def _value_pcnet_nlayer(self, target: bool=False) -> PCNetNLayer:
         """Build a same-weight PCNetNLayer view of the value PC kernel.
@@ -304,8 +358,7 @@ class PCValueModel:
         return np.stack([self._query_state_rtl(s, target=target) for s in arr], axis=0)
 
     def diagnostics(self) -> dict[str, float]:
-        calls = max(1, self.settle_calls)
-        return {'pc_value_settle_avg_ticks': self.settle_ticks / calls, 'pc_value_settle_cap_rate': self.settle_cap_hits / calls, 'pc_value_settle_avg_delta': self.settle_final_delta / calls}
+        return pc_diagnostics('pc_value', self.settle_calls, self.settle_ticks, self.settle_cap_hits, self.settle_final_delta)
 
     def query_drift_diagnostics(self, states: np.ndarray) -> dict[str, float]:
         if not (self.torch_fast or self.torch_tick):
@@ -337,7 +390,7 @@ class PCValueModel:
             self.net.layer1.bias = self._target_b1
         self.net.reset_state()
         self.net.set_rates(alpha=0.0, gamma=self.gamma_pc)
-        self._run_ticks(np.asarray(state, dtype=np.float64), None, False, self.n_query, self.max_query_ticks)
+        run_pc_ticks(self, np.asarray(state, dtype=np.float64), None, False, self.n_query, self.max_query_ticks)
         out = self.net.x0 * self.value_scale
         if target:
             self.net.layer0.W = W0_live
@@ -376,7 +429,7 @@ class PCValueModel:
         target_norm = np.asarray(target_vec_raw, dtype=np.float64) / self.value_scale
         self.net.reset_state()
         self.net.set_rates(alpha=0.0, gamma=self.gamma_pc)
-        self._run_ticks(np.asarray(state, dtype=np.float64), target_norm, True, self.n_infer, self.max_infer_ticks)
+        run_pc_ticks(self, np.asarray(state, dtype=np.float64), target_norm, True, self.n_infer, self.max_infer_ticks)
         self.net.set_rates(alpha=self.lr, gamma=0.0)
         for _ in range(self.n_learn):
             self.net.tick(np.asarray(state, dtype=np.float64), target_norm, clamp_top=True, clamp_bottom=True)
@@ -390,7 +443,7 @@ class PCValueModel:
         state64 = np.asarray(state, dtype=np.float64)
         self.net.reset_state()
         self.net.set_rates(alpha=0.0, gamma=self.gamma_pc)
-        self._run_ticks(state64, target_norm, True, self.n_infer, self.max_infer_ticks)
+        run_pc_ticks(self, state64, target_norm, True, self.n_infer, self.max_infer_ticks)
         hidden_phi, _ = self.net.layer0.phi_fn(self.net.layer1.x_state)
         input_phi, _ = self.net.layer1.phi_fn(self.net.layer2.x_state)
         return {'W0': -np.outer(self.net.layer0.eps, hidden_phi), 'b0': -self.net.layer0.eps.copy(), 'W1': -np.outer(self.net.layer1.eps, input_phi), 'b1': -self.net.layer1.eps.copy()}
@@ -403,7 +456,7 @@ class PCValueModel:
         nudged_target = pred_norm + beta * (target_norm - pred_norm)
         self.net.reset_state()
         self.net.set_rates(alpha=0.0, gamma=self.gamma_pc)
-        self._run_ticks(state64, nudged_target, True, self.n_infer, self.max_infer_ticks)
+        run_pc_ticks(self, state64, nudged_target, True, self.n_infer, self.max_infer_ticks)
         hidden_phi, hidden_prime = self.net.layer0.phi_fn(self.net.layer1.x_state)
         input_phi, _ = self.net.layer1.phi_fn(self.net.layer2.x_state)
         gated_hidden_eps = self.net.layer1.eps * hidden_prime
@@ -427,31 +480,8 @@ class PCValueModel:
         dz1 = dh * (z1 > 0.0)
         return {'W0': np.outer(dy, h), 'b0': dy, 'W1': np.outer(dz1, state64), 'b1': dz1}
 
-    def _apply_adam(self, grads: dict[str, np.ndarray]) -> None:
-        self._adam_t += 1
-        beta1, beta2, eps = (0.9, 0.999, 1e-08)
-        params = {'W0': self.net.layer0.W, 'b0': self.net.layer0.bias, 'W1': self.net.layer1.W, 'b1': self.net.layer1.bias}
-        for key, param in params.items():
-            grad = grads[key]
-            self._adam_m[key] = beta1 * self._adam_m[key] + (1.0 - beta1) * grad
-            self._adam_v[key] = beta2 * self._adam_v[key] + (1.0 - beta2) * (grad * grad)
-            m_hat = self._adam_m[key] / (1.0 - beta1 ** self._adam_t)
-            v_hat = self._adam_v[key] / (1.0 - beta2 ** self._adam_t)
-            param -= self.lr * m_hat / (np.sqrt(v_hat) + eps)
-            np.clip(param, -self.net.layer0.wclip, self.net.layer0.wclip, out=param)
-
-    def _apply_local_trace(self, grads: dict[str, np.ndarray]) -> None:
-        beta1, beta2, eps = (0.9, 0.999, 1e-06)
-        params = {'W0': self.net.layer0.W, 'b0': self.net.layer0.bias, 'W1': self.net.layer1.W, 'b1': self.net.layer1.bias}
-        for key, param in params.items():
-            grad = grads[key]
-            self._adam_m[key] = beta1 * self._adam_m[key] + (1.0 - beta1) * grad
-            self._adam_v[key] = beta2 * self._adam_v[key] + (1.0 - beta2) * (grad * grad)
-            param -= self.trace_scale * self.lr * self._adam_m[key] / (np.sqrt(self._adam_v[key]) + eps)
-            np.clip(param, -self.net.layer0.wclip, self.net.layer0.wclip, out=param)
-
     def _learn_batch_adam(self, states: np.ndarray, targets_raw: np.ndarray) -> None:
-        grads = {'W0': np.zeros_like(self.net.layer0.W), 'b0': np.zeros_like(self.net.layer0.bias), 'W1': np.zeros_like(self.net.layer1.W), 'b1': np.zeros_like(self.net.layer1.bias)}
+        grads = zero_pc_grads(self.net)
         for state, target_vec in zip(states, targets_raw):
             sample_grads = self._pc_gradient_single(state, target_vec)
             for key in grads:
@@ -459,7 +489,8 @@ class PCValueModel:
         scale = 1.0 / max(1, len(states))
         for key in grads:
             grads[key] *= scale
-        self._apply_adam(grads)
+        self._adam_t += 1
+        pc_apply_adam(self.net, grads, self._adam_m, self._adam_v, self._adam_t, self.lr)
 
     def replay_update(self, memory: list[tuple[np.ndarray, int, float, np.ndarray, bool]], policy_model: 'PolicyModel') -> float:
         if not memory:
@@ -485,7 +516,7 @@ class PCValueModel:
             if self.optimizer == 'hebbian':
                 self._learn_single(state, current)
             elif self.optimizer == 'trace':
-                self._apply_local_trace(self._pc_gradient_single(state, current))
+                pc_apply_trace(self.net, self._pc_gradient_single(state, current), self._adam_m, self._adam_v, self.lr, self.trace_scale)
         if self.optimizer == 'adam' and states:
             self._learn_batch_adam(np.stack(states), np.stack(targets_raw))
         self.last_loss = float(np.mean(losses)) if losses else 0.0
@@ -555,12 +586,7 @@ class PCValueModel:
             grad_b0 = out_delta.mean(dim=0)
             grad_W1 = hidden_delta.T @ states_t / batch
             grad_b1 = hidden_delta.mean(dim=0)
-        self.topt.zero_grad()
-        self.tW0.grad = grad_W0.detach().clone()
-        self.tb0.grad = grad_b0.detach().clone()
-        self.tW1.grad = grad_W1.detach().clone()
-        self.tb1.grad = grad_b1.detach().clone()
-        self.topt.step()
+        apply_manual_torch_grads(self.topt, (self.tW0, self.tb0, self.tW1, self.tb1), (grad_W0, grad_b0, grad_W1, grad_b1))
         with torch.no_grad():
             per_sample_error = torch.abs(targets - pred[torch.arange(states_t.shape[0], device=self.device), actions_t])
             self.last_loss = float(per_sample_error.mean().detach().cpu().item())
@@ -596,12 +622,7 @@ class PCValueModel:
             grad_b0 = -scale * eps0.mean(dim=0)
             grad_W1 = -scale * (gated_eps1.T @ states_t) / batch
             grad_b1 = -scale * gated_eps1.mean(dim=0)
-        self.topt.zero_grad()
-        self.tW0.grad = grad_W0.detach().clone()
-        self.tb0.grad = grad_b0.detach().clone()
-        self.tW1.grad = grad_W1.detach().clone()
-        self.tb1.grad = grad_b1.detach().clone()
-        self.topt.step()
+        apply_manual_torch_grads(self.topt, (self.tW0, self.tb0, self.tW1, self.tb1), (grad_W0, grad_b0, grad_W1, grad_b1))
         with torch.no_grad():
             per_sample_error = torch.abs(targets - pred[torch.arange(states_t.shape[0], device=self.device), actions_t])
             self.last_loss = float(per_sample_error.mean().detach().cpu().item())
@@ -704,44 +725,15 @@ class PCPolicyModel:
         self.settle_cap_hits = 0
         self.settle_final_delta = 0.0
         self._adam_t = 0
-        self._adam_m = {'W0': np.zeros((ACTION_SIZE, hidden), dtype=np.float64), 'b0': np.zeros(ACTION_SIZE, dtype=np.float64), 'W1': np.zeros((hidden, STATE_SIZE), dtype=np.float64), 'b1': np.zeros(hidden, dtype=np.float64)}
-        self._adam_v = {k: np.zeros_like(v) for k, v in self._adam_m.items()}
+        self._adam_m, self._adam_v = pc_adam_buffers(hidden)
         if self.torch_fast or self.torch_tick:
             self._init_torch_fast_state()
 
     def _init_weights(self, init: str, seed: int, hidden: int, device: Optional[torch.device]) -> None:
-        if init == 'pc':
-            return
-        if init == 'from_bp':
-            bp = BPMLP(STATE_SIZE, hidden, ACTION_SIZE)
-            if device is not None:
-                bp = bp.to(device)
-            with torch.no_grad():
-                self.net.layer1.W = bp.fc1.weight.detach().cpu().numpy().astype(np.float64).copy()
-                self.net.layer1.bias = bp.fc1.bias.detach().cpu().numpy().astype(np.float64).copy()
-                self.net.layer0.W = bp.fc2.weight.detach().cpu().numpy().astype(np.float64).copy()
-                self.net.layer0.bias = bp.fc2.bias.detach().cpu().numpy().astype(np.float64).copy()
-            return
-        if init != 'xavier':
-            raise ValueError(f"Unknown PC init '{init}'")
-        rng = np.random.default_rng(seed)
-
-        def xavier(shape: tuple[int, int]) -> np.ndarray:
-            fan_out, fan_in = shape
-            bound = np.sqrt(6.0 / float(fan_in + fan_out))
-            return rng.uniform(-bound, bound, size=shape)
-        self.net.layer1.W = xavier((self.net.layer1.k, self.net.layer1.n))
-        self.net.layer1.bias.fill(0.0)
-        self.net.layer0.W = xavier((self.net.layer0.k, self.net.layer0.n))
-        self.net.layer0.bias.fill(0.0)
+        init_pc3_from_bp_or_xavier(self.net, init, seed, hidden, device)
 
     def _init_torch_fast_state(self) -> None:
-        dtype = torch.float32
-        self.tW0 = nn.Parameter(torch.as_tensor(self.net.layer0.W, dtype=dtype, device=self.device))
-        self.tb0 = nn.Parameter(torch.as_tensor(self.net.layer0.bias, dtype=dtype, device=self.device))
-        self.tW1 = nn.Parameter(torch.as_tensor(self.net.layer1.W, dtype=dtype, device=self.device))
-        self.tb1 = nn.Parameter(torch.as_tensor(self.net.layer1.bias, dtype=dtype, device=self.device))
-        self.topt = torch.optim.Adam([self.tW0, self.tb0, self.tW1, self.tb1], lr=self.lr)
+        self.tW0, self.tb0, self.tW1, self.tb1, self.topt = make_torch_pc_state(self.net, self.device, self.lr)
 
     def _torch_forward(self, states: torch.Tensor) -> torch.Tensor:
         hidden = F.relu(F.linear(states, self.tW1, self.tb1))
@@ -749,47 +741,10 @@ class PCPolicyModel:
 
     def _torch_tick_query(self, states: torch.Tensor, ticks: Optional[int]=None) -> torch.Tensor:
         n_ticks = self.n_query if ticks is None else ticks
-        batch = states.shape[0]
-        x1 = torch.full((batch, self.tW1.shape[0]), 0.001, dtype=states.dtype, device=states.device)
-        x0 = torch.full((batch, self.tW0.shape[0]), 0.001, dtype=states.dtype, device=states.device)
-        back0 = torch.zeros((batch, self.tW1.shape[0]), dtype=states.dtype, device=states.device)
-        for _ in range(n_ticks):
-            mu1 = F.linear(states, self.tW1, self.tb1)
-            eps1 = x1 - mu1
-            x1 = x1 + self.gamma_pc * (back0 - eps1)
-            phi1 = F.relu(x1)
-            mu0 = F.linear(phi1, self.tW0, self.tb0)
-            eps0 = x0 - mu0
-            back0 = eps0 @ self.tW0
-            x0 = x0 - self.gamma_pc * eps0
-        return x0
-
-    def _run_ticks(self, state: np.ndarray, y_bottom: Optional[np.ndarray], clamp_bottom: bool, n_ticks: int, max_ticks: int) -> None:
-        total_ticks = n_ticks if not self.adaptive_inference else max(n_ticks, max_ticks)
-        final_delta = float('inf')
-        ticks_used = 0
-        for ticks_run in range(total_ticks):
-            prev_hidden = self.net.layer1.x_state.copy()
-            prev_bottom = None if clamp_bottom else self.net.layer0.x_state.copy()
-            self.net.tick(state, y_bottom, clamp_top=True, clamp_bottom=clamp_bottom)
-            ticks_used = ticks_run + 1
-            if not self.adaptive_inference or ticks_run + 1 < n_ticks:
-                continue
-            max_delta = float(np.max(np.abs(self.net.layer1.x_state - prev_hidden)))
-            if prev_bottom is not None:
-                max_delta = max(max_delta, float(np.max(np.abs(self.net.layer0.x_state - prev_bottom))))
-            final_delta = max_delta
-            if max_delta <= self.settle_tol:
-                break
-        self.settle_calls += 1
-        self.settle_ticks += ticks_used
-        self.settle_cap_hits += int(self.adaptive_inference and ticks_used >= total_ticks and (final_delta > self.settle_tol))
-        if final_delta != float('inf'):
-            self.settle_final_delta += final_delta
+        return torch_pc_tick_query(states, self.tW0, self.tb0, self.tW1, self.tb1, self.gamma_pc, n_ticks)
 
     def diagnostics(self) -> dict[str, float]:
-        calls = max(1, self.settle_calls)
-        return {'pc_policy_settle_avg_ticks': self.settle_ticks / calls, 'pc_policy_settle_cap_rate': self.settle_cap_hits / calls, 'pc_policy_settle_avg_delta': self.settle_final_delta / calls}
+        return pc_diagnostics('pc_policy', self.settle_calls, self.settle_ticks, self.settle_cap_hits, self.settle_final_delta)
 
     def _query_state(self, state: np.ndarray) -> np.ndarray:
         l0_x = self.net.layer0.x_state.copy()
@@ -797,7 +752,7 @@ class PCPolicyModel:
         l2_x = self.net.layer2.x_state.copy()
         self.net.reset_state()
         self.net.set_rates(alpha=0.0, gamma=self.gamma_pc)
-        self._run_ticks(np.asarray(state, dtype=np.float64), None, False, self.n_query, self.max_query_ticks)
+        run_pc_ticks(self, np.asarray(state, dtype=np.float64), None, False, self.n_query, self.max_query_ticks)
         logits = self.net.x0.copy()
         self.net.layer0.x_state[:] = l0_x
         self.net.layer1.x_state[:] = l1_x
@@ -848,7 +803,7 @@ class PCPolicyModel:
         target = np.asarray(target_logits, dtype=np.float64)
         self.net.reset_state()
         self.net.set_rates(alpha=0.0, gamma=self.gamma_pc)
-        self._run_ticks(np.asarray(state, dtype=np.float64), target, True, self.n_infer, self.max_infer_ticks)
+        run_pc_ticks(self, np.asarray(state, dtype=np.float64), target, True, self.n_infer, self.max_infer_ticks)
         self.net.set_rates(alpha=self.lr, gamma=0.0)
         for _ in range(self.n_learn):
             self.net.tick(np.asarray(state, dtype=np.float64), target, clamp_top=True, clamp_bottom=True)
@@ -870,36 +825,13 @@ class PCPolicyModel:
         target = logits - grad_logits
         self.net.reset_state()
         self.net.set_rates(alpha=0.0, gamma=self.gamma_pc)
-        self._run_ticks(state64, target, True, self.n_infer, self.max_infer_ticks)
+        run_pc_ticks(self, state64, target, True, self.n_infer, self.max_infer_ticks)
         hidden_phi, _ = self.net.layer0.phi_fn(self.net.layer1.x_state)
         input_phi, _ = self.net.layer1.phi_fn(self.net.layer2.x_state)
         return (loss, {'W0': -np.outer(self.net.layer0.eps, hidden_phi), 'b0': -self.net.layer0.eps.copy(), 'W1': -np.outer(self.net.layer1.eps, input_phi), 'b1': -self.net.layer1.eps.copy()})
 
-    def _apply_adam(self, grads: dict[str, np.ndarray]) -> None:
-        self._adam_t += 1
-        beta1, beta2, eps = (0.9, 0.999, 1e-08)
-        params = {'W0': self.net.layer0.W, 'b0': self.net.layer0.bias, 'W1': self.net.layer1.W, 'b1': self.net.layer1.bias}
-        for key, param in params.items():
-            grad = grads[key]
-            self._adam_m[key] = beta1 * self._adam_m[key] + (1.0 - beta1) * grad
-            self._adam_v[key] = beta2 * self._adam_v[key] + (1.0 - beta2) * (grad * grad)
-            m_hat = self._adam_m[key] / (1.0 - beta1 ** self._adam_t)
-            v_hat = self._adam_v[key] / (1.0 - beta2 ** self._adam_t)
-            param -= self.lr * m_hat / (np.sqrt(v_hat) + eps)
-            np.clip(param, -self.net.layer0.wclip, self.net.layer0.wclip, out=param)
-
-    def _apply_local_trace(self, grads: dict[str, np.ndarray]) -> None:
-        beta1, beta2, eps = (0.9, 0.999, 1e-06)
-        params = {'W0': self.net.layer0.W, 'b0': self.net.layer0.bias, 'W1': self.net.layer1.W, 'b1': self.net.layer1.bias}
-        for key, param in params.items():
-            grad = grads[key]
-            self._adam_m[key] = beta1 * self._adam_m[key] + (1.0 - beta1) * grad
-            self._adam_v[key] = beta2 * self._adam_v[key] + (1.0 - beta2) * (grad * grad)
-            param -= self.trace_scale * self.lr * self._adam_m[key] / (np.sqrt(self._adam_v[key]) + eps)
-            np.clip(param, -self.net.layer0.wclip, self.net.layer0.wclip, out=param)
-
     def _update_histories_adam(self, histories: list[History], value_model: object) -> float:
-        grads = {'W0': np.zeros_like(self.net.layer0.W), 'b0': np.zeros_like(self.net.layer0.bias), 'W1': np.zeros_like(self.net.layer1.W), 'b1': np.zeros_like(self.net.layer1.bias)}
+        grads = zero_pc_grads(self.net)
         losses = []
         n = 0
         for hist in histories:
@@ -917,7 +849,8 @@ class PCPolicyModel:
             scale = 1.0 / n
             for key in grads:
                 grads[key] *= scale
-            self._apply_adam(grads)
+            self._adam_t += 1
+            pc_apply_adam(self.net, grads, self._adam_m, self._adam_v, self._adam_t, self.lr)
         return float(np.mean(losses)) if losses else 0.0
 
     def _update_histories_trace(self, histories: list[History], value_model: object) -> float:
@@ -930,7 +863,7 @@ class PCPolicyModel:
             for state, values in zip(states, values_batch):
                 loss, sample_grads = self._pc_gradient_single(state, values)
                 losses.append(loss)
-                self._apply_local_trace(sample_grads)
+                pc_apply_trace(self.net, sample_grads, self._adam_m, self._adam_v, self.lr, self.trace_scale)
         return float(np.mean(losses)) if losses else 0.0
 
     def update_histories(self, histories: list[History], value_model: object) -> float:
@@ -1017,12 +950,7 @@ class PCPolicyModel:
                 hidden_eps = eps1 * (x1 > 0.0).float() if self.torch_tick_gated else eps1
                 grad_W1 = -scale * (hidden_eps.T @ states_t) / batch
                 grad_b1 = -scale * hidden_eps.mean(dim=0)
-            self.topt.zero_grad()
-            self.tW0.grad = grad_W0.detach().clone()
-            self.tb0.grad = grad_b0.detach().clone()
-            self.tW1.grad = grad_W1.detach().clone()
-            self.tb1.grad = grad_b1.detach().clone()
-            self.topt.step()
+            apply_manual_torch_grads(self.topt, (self.tW0, self.tb0, self.tW1, self.tb1), (grad_W0, grad_b0, grad_W1, grad_b1))
             losses.append(-expected.mean())
         if not losses:
             self.last_loss = 0.0
@@ -1066,12 +994,7 @@ class PCPolicyModel:
             hidden_eps = eps1 * (x1 > 0.0).float() if self.torch_tick_gated else eps1
             grad_W1 = -scale * (hidden_eps.T @ states_t) / batch
             grad_b1 = -scale * hidden_eps.mean(dim=0)
-        self.topt.zero_grad()
-        self.tW0.grad = grad_W0.detach().clone()
-        self.tb0.grad = grad_b0.detach().clone()
-        self.tW1.grad = grad_W1.detach().clone()
-        self.tb1.grad = grad_b1.detach().clone()
-        self.topt.step()
+        apply_manual_torch_grads(self.topt, (self.tW0, self.tb0, self.tW1, self.tb1), (grad_W0, grad_b0, grad_W1, grad_b1))
         self.last_loss = float((-expected.mean()).detach().cpu().item())
         return self.last_loss
 
