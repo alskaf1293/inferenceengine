@@ -138,6 +138,7 @@ def run_pc_ticks(owner: object, state: np.ndarray, y_bottom: Optional[np.ndarray
     if final_delta != float('inf'):
         owner.settle_final_delta += final_delta
 
+# applies an Adam optimizer update to the NumPy predictive-coding network weights.
 def pc_apply_adam(net: PCNet3Layer, grads: dict[str, np.ndarray], m: dict[str, np.ndarray], v: dict[str, np.ndarray], t: int, lr: float) -> None:
     beta1, beta2, eps = (0.9, 0.999, 1e-08)
     for key, param in pc_params(net).items():
@@ -149,6 +150,9 @@ def pc_apply_adam(net: PCNet3Layer, grads: dict[str, np.ndarray], m: dict[str, n
         param -= lr * m_hat / (np.sqrt(v_hat) + eps)
         np.clip(param, -net.layer0.wclip, net.layer0.wclip, out=param)
 
+# another optimizer-like update for NumPy PC network,
+# but applies each sample/update more like an online trace rule
+# instead of full Adam with bias correction.
 def pc_apply_trace(net: PCNet3Layer, grads: dict[str, np.ndarray], m: dict[str, np.ndarray], v: dict[str, np.ndarray], lr: float, trace_scale: float) -> None:
     beta1, beta2, eps = (0.9, 0.999, 1e-06)
     for key, param in pc_params(net).items():
@@ -166,6 +170,7 @@ def make_torch_pc_state(net: PCNet3Layer, device: torch.device, lr: float):
     tb1 = nn.Parameter(torch.as_tensor(net.layer1.bias, dtype=dtype, device=device))
     return tW0, tb0, tW1, tb1, torch.optim.Adam([tW0, tb0, tW1, tb1], lr=lr)
 
+# batched predictive-coding forward pass
 def torch_pc_tick_query(states: torch.Tensor, W0: torch.Tensor, b0: torch.Tensor, W1: torch.Tensor, b1: torch.Tensor, gamma: float, n_ticks: int) -> torch.Tensor:
     batch = states.shape[0]
     x1 = torch.full((batch, W1.shape[0]), 0.001, dtype=states.dtype, device=states.device)
@@ -200,6 +205,7 @@ class BPValueModel:
         self.opt = torch.optim.Adam(self.net.parameters(), lr=lr)
         self.last_loss = 0.0
 
+    # give me action values for these states
     def predict_np(self, states: np.ndarray, target: bool=False) -> np.ndarray:
         model = self.target_net if target else self.net
         x = torch.as_tensor(np.asarray(states, dtype=np.float32), device=self.device)
@@ -209,9 +215,14 @@ class BPValueModel:
             y = model(x).cpu().numpy()
         return y
 
+    # copies the live value network's weights into the target value network
     def sync_target(self) -> None:
         self.target_net.load_state_dict(self.net.state_dict())
 
+    # replay_update() trains the value model using old experience from replay memory
+    # the replay memory stores transitions (state, action, reward, next_state, done)
+    # the goal is to teach the value model:
+    # value(state, action_taken) = reward + discount * expected_value(next_state)
     def replay_update(self, memory: list[tuple[np.ndarray, int, float, np.ndarray, bool]], policy_model: 'PolicyModel') -> float:
         if not memory:
             return 0.0
@@ -299,6 +310,7 @@ class PCValueModel:
         out_norm = F.linear(hidden, W0, b0)
         return out_norm * self.value_scale if raw_units else out_norm
 
+    # asks the PC value model for predition by running predictive-coding ticks in Torch
     def _torch_tick_query(self, states: torch.Tensor, target: bool=False, ticks: Optional[int]=None, raw_units: bool=True) -> torch.Tensor:
         W0, b0, W1, b1 = (self.t_target_W0, self.t_target_b0, self.t_target_W1, self.t_target_b1) if target else (self.tW0, self.tb0, self.tW1, self.tb1)
         n_ticks = self.n_query if ticks is None else ticks
@@ -341,8 +353,9 @@ class PCValueModel:
             net.layers[1].bias = self.net.layer1.bias.copy()
         return net
 
+    # builds RTL PC Network, then queries it.
+    # does the same conceptual job as _torch_tick_query but using RTL
     def _query_state_rtl(self, state: np.ndarray, target: bool=False) -> np.ndarray:
-        """Query value predictions through the PCNetNLayer/RTL boundary path."""
         net = self._value_pcnet_nlayer(target=target)
         net.set_rates(alpha=0.0, gamma=self.gamma_pc)
         total_ticks = self.n_query if not self.adaptive_inference else max(self.n_query, self.max_query_ticks)
@@ -350,6 +363,8 @@ class PCValueModel:
             net.tick_parallel(np.asarray(state, dtype=np.float64), None, clamp_top=True, clamp_bottom=False)
         return np.asarray(net.x0 * self.value_scale, dtype=np.float64)
 
+    # numpy wrapper around RTL-facing PC query path
+    # takes either one state or a batch of states then returns predicted action values
     def pcnet_nlayer_query_np(self, states: np.ndarray, target: bool=False) -> np.ndarray:
         """Public bridge query used by RTL/kernel equivalence checks."""
         arr = np.asarray(states, dtype=np.float64)
@@ -360,6 +375,7 @@ class PCValueModel:
     def diagnostics(self) -> dict[str, float]:
         return pc_diagnostics('pc_value', self.settle_calls, self.settle_ticks, self.settle_cap_hits, self.settle_final_delta)
 
+    # measures whether two different query methods disagree.
     def query_drift_diagnostics(self, states: np.ndarray) -> dict[str, float]:
         if not (self.torch_fast or self.torch_tick):
             return {}
@@ -377,31 +393,7 @@ class PCValueModel:
             target_gap = torch.sqrt(((self.tW0 - self.t_target_W0) ** 2).sum() + ((self.tb0 - self.t_target_b0) ** 2).sum() + ((self.tW1 - self.t_target_W1) ** 2).sum() + ((self.tb1 - self.t_target_b1) ** 2).sum())
             return {'pc_value_query_mse': float((drift ** 2).mean().detach().cpu().item()), 'pc_value_query_max_abs': float(drift.abs().max().detach().cpu().item()), 'pc_value_query_direct_abs_mean': float(direct.abs().mean().detach().cpu().item()), 'pc_value_query_tick_abs_mean': float(tick.abs().mean().detach().cpu().item()), 'pc_value_target_query_mse': float((target_drift ** 2).mean().detach().cpu().item()), 'pc_value_target_query_max_abs': float(target_drift.abs().max().detach().cpu().item()), 'pc_value_weight_norm': float(weight_norm.detach().cpu().item()), 'pc_value_target_weight_gap': float(target_gap.detach().cpu().item())}
 
-    def _query_state(self, state: np.ndarray, target: bool=False) -> np.ndarray:
-        l0_x = self.net.layer0.x_state.copy()
-        l1_x = self.net.layer1.x_state.copy()
-        l2_x = self.net.layer2.x_state.copy()
-        if target:
-            W0_live, b0_live = (self.net.layer0.W, self.net.layer0.bias)
-            W1_live, b1_live = (self.net.layer1.W, self.net.layer1.bias)
-            self.net.layer0.W = self._target_W0
-            self.net.layer0.bias = self._target_b0
-            self.net.layer1.W = self._target_W1
-            self.net.layer1.bias = self._target_b1
-        self.net.reset_state()
-        self.net.set_rates(alpha=0.0, gamma=self.gamma_pc)
-        run_pc_ticks(self, np.asarray(state, dtype=np.float64), None, False, self.n_query, self.max_query_ticks)
-        out = self.net.x0 * self.value_scale
-        if target:
-            self.net.layer0.W = W0_live
-            self.net.layer0.bias = b0_live
-            self.net.layer1.W = W1_live
-            self.net.layer1.bias = b1_live
-        self.net.layer0.x_state[:] = l0_x
-        self.net.layer1.x_state[:] = l1_x
-        self.net.layer2.x_state[:] = l2_x
-        return np.asarray(out, dtype=np.float64)
-
+    # either use the Torch path or the pcnet_nlayer_query_np() path
     def predict_np(self, states: np.ndarray, target: bool=False) -> np.ndarray:
         if self.torch_fast or self.torch_tick:
             x = torch.as_tensor(np.asarray(states, dtype=np.float32), device=self.device)
@@ -425,6 +417,9 @@ class PCValueModel:
         self._target_W1 = self.net.layer1.W.copy()
         self._target_b1 = self.net.layer1.bias.copy()
 
+    # settle internal hidden states,
+    # update weights to better predict those settled states/targets
+    # clamp input/output -> settle hidden states -> local PC weight update ticks
     def _learn_single(self, state: np.ndarray, target_vec_raw: np.ndarray) -> None:
         target_norm = np.asarray(target_vec_raw, dtype=np.float64) / self.value_scale
         self.net.reset_state()
@@ -434,6 +429,9 @@ class PCValueModel:
         for _ in range(self.n_learn):
             self.net.tick(np.asarray(state, dtype=np.float64), target_norm, clamp_top=True, clamp_bottom=True)
 
+    # does almost the same "clamp and settle" setup as _learn_single()
+    # but instead of directly updating the weights,
+    # extracts a gradient-like update and returns it
     def _pc_gradient_single(self, state: np.ndarray, target_vec_raw: np.ndarray) -> dict[str, np.ndarray]:
         if self.gradient_mode == 'bp_equiv':
             return self._bp_equiv_gradient_single(state, target_vec_raw)
@@ -448,10 +446,11 @@ class PCValueModel:
         input_phi, _ = self.net.layer1.phi_fn(self.net.layer2.x_state)
         return {'W0': -np.outer(self.net.layer0.eps, hidden_phi), 'b0': -self.net.layer0.eps.copy(), 'W1': -np.outer(self.net.layer1.eps, input_phi), 'b1': -self.net.layer1.eps.copy()}
 
+    # a more careful, more BP-like version of _pc_gradient_single()
     def _pc_nudge_gated_gradient_single(self, state: np.ndarray, target_vec_raw: np.ndarray) -> dict[str, np.ndarray]:
         beta = max(float(self.nudge_beta), 1e-12)
         state64 = np.asarray(state, dtype=np.float64)
-        pred_norm = self._query_state(state64, target=False) / self.value_scale
+        pred_norm = self.pcnet_nlayer_query_np(state64, target=False)[0] / self.value_scale
         target_norm = np.asarray(target_vec_raw, dtype=np.float64) / self.value_scale
         nudged_target = pred_norm + beta * (target_norm - pred_norm)
         self.net.reset_state()
@@ -463,6 +462,9 @@ class PCValueModel:
         scale = 1.0 / beta
         return {'W0': -scale * np.outer(self.net.layer0.eps, hidden_phi), 'b0': -scale * self.net.layer0.eps.copy(), 'W1': -scale * np.outer(gated_hidden_eps, input_phi), 'b1': -scale * gated_hidden_eps.copy()}
 
+    # the "forget the PC learning rule, compute the exact backprop gradient by hand" diagnostic path.
+    # belongs to PCValueModel, but it does not use PC settling dynamics.
+    # Treats the PC value model's weights as a normal two-layer MLP
     def _bp_equiv_gradient_single(self, state: np.ndarray, target_vec_raw: np.ndarray) -> dict[str, np.ndarray]:
         """Exact BP gradient for the PC value net's current two-layer MLP.
 
@@ -480,6 +482,10 @@ class PCValueModel:
         dz1 = dh * (z1 > 0.0)
         return {'W0': np.outer(dy, h), 'b0': dy, 'W1': np.outer(dz1, state64), 'b1': dz1}
 
+    # wrapper around _pc_gradient_single()
+    # takes in a batch of states and target value vectors,
+    # computes a PC gradient for each sample, averages those gradients,
+    # then applies Adam to update the PC value model weights.
     def _learn_batch_adam(self, states: np.ndarray, targets_raw: np.ndarray) -> None:
         grads = zero_pc_grads(self.net)
         for state, target_vec in zip(states, targets_raw):
@@ -566,6 +572,8 @@ class PCValueModel:
             x1 = torch.full((batch, self.tW1.shape[0]), 0.001, dtype=states_t.dtype, device=self.device)
             x0 = torch.full((batch, self.tW0.shape[0]), 0.001, dtype=states_t.dtype, device=self.device)
             back0 = torch.zeros((batch, self.tW1.shape[0]), dtype=states_t.dtype, device=self.device)
+
+            # predictive coding settling process
             for _ in range(self.n_query):
                 mu1 = F.linear(states_t, self.tW1, self.tb1)
                 eps1 = x1 - mu1
@@ -628,6 +636,7 @@ class PCValueModel:
             self.last_loss = float(per_sample_error.mean().detach().cpu().item())
         return self.last_loss
 
+    # trains the PC value model to copy a BP value model.
     def distill_from_teacher(self, memory: list[tuple[np.ndarray, int, float, np.ndarray, bool]], teacher_model: BPValueModel) -> float:
         if not memory:
             return 0.0
