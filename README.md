@@ -22,16 +22,39 @@ runs/              RTL and bridge sweep outputs
 
 ### `01_python_rtl/`
 
-This is the Python side of the project. It contains the TD3/AIF dynamics,
-CartPole/MuJoCo runners, and the predictive-coding network reference used as a
-software oracle.
+This is the Python side of the project. It contains the active CartPole
+Millidge bridge, online PC engine reference, and predictive-coding network
+oracle used by the RTL checkers.
 
 Important files:
 
-- `run_mujoco.py`: MuJoCo TD3/AIF runner, including Q-style TD3 and signed AIF-style critic semantics.
 - `run_cartpole_millidge.py`: CartPole Millidge-style BP/PC runner.
 - `pc_network.py`: Python predictive-coding network reference.
+- `online_pc_engine.py`: Hardware-shaped streaming PC engine API backed by `PCNetNLayer`.
 - `neuralcomputer/`: Legacy Python testbench reproductions kept with the Python reference code.
+
+CartPole's PC value kernel can be checked against the online substrate with:
+
+```bash
+python3 01_python_rtl/run_cartpole_millidge.py online-check
+python3 01_python_rtl/run_cartpole_millidge.py online
+python3 01_python_rtl/run_cartpole_millidge.py online --export-op-artifact runs/cartpole_online_ops/cartpole_online_ops.npz --export-op-csv runs/cartpole_online_ops/cartpole_online_ops.csv
+python3 02_scripts/check_rtl_trace.py --kind cartpole-online-ops --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
+python3 02_scripts/rtl_sweep.py --suite cartpole-online-value --generate
+python3 01_python_rtl/run_cartpole_millidge.py hybrid --value-backend pc --pc-value-substrate online --pc-optimizer online
+python3 01_python_rtl/run_cartpole_millidge.py hybrid --value-backend pc --policy-backend pc --pc-value-substrate online --pc-policy-substrate online --pc-optimizer online
+```
+
+The `online` command is the hardware-facing CartPole loop: each environment
+step runs policy query ticks, emits an action, computes immediate value/policy
+targets, runs PC learn ticks, and repeats. It does not use replay memory,
+history batches, target networks, or episode-end learning.
+
+Run the first RTL online operation-sequence check with:
+
+```bash
+python3 02_scripts/rtl_sweep.py --suite online-engine
+```
 
 ### `02_scripts/`
 
@@ -45,7 +68,6 @@ Important files:
 - `rtl_sweep.py`: Runs RTL testbench sweeps and calls the trace checker.
 - `run_test.sh`: Compiles and runs a SystemVerilog testbench with Verilator.
 - `cartpole_bridge.py`: CartPole bridge diagnostics and alignment reports.
-- `mujoco_td3_sweep.py`: MuJoCo TD3/AIF parameter sweep harness.
 - `neuralcomputer/`: Legacy neural-computer scripts kept for reference.
 
 ### `03_rtl/`
@@ -99,8 +121,8 @@ The RTL simulation path requires:
 - Bash
 - Python 3 with the Python packages used by the selected runner/checker
 
-MuJoCo, Gymnasium, PyTorch, Stable-Baselines3, and plotting dependencies are only
-needed for the corresponding Python experiments and sweeps.
+Gymnasium, PyTorch, and plotting dependencies are only needed for the
+corresponding Python experiments and sweeps.
 
 ## Typical Flow
 

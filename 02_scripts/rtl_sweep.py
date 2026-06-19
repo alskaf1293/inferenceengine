@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import random
 import struct
@@ -16,7 +17,6 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
@@ -31,13 +31,6 @@ from run_cartpole_millidge import (
     BPPolicyModel,
     BPValueModel,
     PCValueModel,
-)
-from run_mujoco import (
-    Actor,
-    PCTickCritic,
-    Transition,
-    set_seed,
-    td3_target,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -786,23 +779,16 @@ class four_layer_Case:
     data_kind: str
     k1: int
     k2: int
-four_layer_DATA_KINDS = {'synthetic': 'synthetic', 'halfcheetah_q': 'halfcheetah_q', 'halfcheetah_aif': 'halfcheetah_aif'}
+four_layer_DATA_KINDS = {'synthetic': 'synthetic'}
 
 def four_layer_build_cases(widths: list[int], data_kinds: list[str]) -> list[four_layer_Case]:
     cases = []
     for width in widths:
         for data_kind in data_kinds:
-            if data_kind == 'synthetic':
-                name = f'halfcheetah_shape_synthetic_1_{width}_{width}_23'
-                kind = 'synthetic'
-            elif data_kind == 'halfcheetah_q':
-                name = f'halfcheetah_q_td_batch_1_{width}_{width}_23'
-                kind = 'halfcheetah_q'
-            elif data_kind == 'halfcheetah_aif':
-                name = f'halfcheetah_aif_td_batch_1_{width}_{width}_23'
-                kind = 'halfcheetah_aif'
-            else:
+            if data_kind != 'synthetic':
                 raise ValueError(f'unknown data kind {data_kind}')
+            name = f'four_layer_synthetic_1_{width}_{width}_23'
+            kind = 'synthetic'
             cases.append(four_layer_Case(name, kind, data_kind, width, width))
     return cases
 
@@ -818,63 +804,9 @@ def four_layer_make_synthetic_data(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savetxt(path, data, fmt='%.9g')
 
-def four_layer_make_halfcheetah_data(path: Path, critic_semantics: str, hidden: int) -> None:
-    seed = 42
-    set_seed(seed)
-    device = torch.device('cpu')
-    env = gym.make('HalfCheetah-v5')
-    obs, _ = env.reset(seed=seed)
-    env.action_space.seed(seed)
-    obs_dim = int(np.prod(env.observation_space.shape))
-    act_dim = int(np.prod(env.action_space.shape))
-    action_low = np.asarray(env.action_space.low, dtype=np.float32)
-    action_high = np.asarray(env.action_space.high, dtype=np.float32)
-    action_scale = action_high
-    action_scale_t = torch.as_tensor(action_scale, dtype=torch.float32, device=device).unsqueeze(0)
-    actor_target = Actor(obs_dim, act_dim, hidden, action_scale).to(device)
-    signed_efe = critic_semantics == 'aif'
-    value_scale = 1.0
-    critic1_target = PCTickCritic(obs_dim, act_dim, hidden, 0.2, 20, value_scale, signed_efe).to(device)
-    critic2_target = PCTickCritic(obs_dim, act_dim, hidden, 0.2, 20, value_scale, signed_efe).to(device)
-    replay: list[Transition] = []
-    while len(replay) < 96:
-        action = env.action_space.sample()
-        next_obs, reward, terminated, truncated, _ = env.step(action.astype(np.float32))
-        done = bool(terminated or truncated)
-        replay.append(Transition(state=np.asarray(obs, dtype=np.float32), action=np.asarray(action, dtype=np.float32), reward=float(reward), next_state=np.asarray(next_obs, dtype=np.float32), done=done))
-        obs = env.reset(seed=seed + len(replay))[0] if done else next_obs
-    env.close()
-    args = SimpleNamespace(critic_semantics=critic_semantics, discount=0.99, policy_noise=0.2, noise_clip=0.5)
-    rng = np.random.default_rng(seed + (300 if signed_efe else 250))
-    rows = []
-    for _ in range(four_layer_UPDATES):
-        indices = rng.choice(len(replay), size=four_layer_SAMPLES_PER_UPDATE, replace=False)
-        batch = [replay[int(i)] for i in indices]
-        states = torch.as_tensor(np.stack([t.state for t in batch]), dtype=torch.float32, device=device)
-        actions = torch.as_tensor(np.stack([t.action for t in batch]), dtype=torch.float32, device=device)
-        rewards = torch.as_tensor([[t.reward] for t in batch], dtype=torch.float32, device=device)
-        next_states = torch.as_tensor(np.stack([t.next_state for t in batch]), dtype=torch.float32, device=device)
-        dones = torch.as_tensor([[t.done] for t in batch], dtype=torch.float32, device=device)
-        with torch.no_grad():
-            noise = torch.randn_like(actions) * args.policy_noise
-            noise = noise.clamp(-args.noise_clip, args.noise_clip)
-            next_actions = (actor_target(next_states) + noise).clamp(-action_scale_t, action_scale_t)
-            targets = td3_target(args, critic1_target, critic2_target, next_states, next_actions, rewards, dones)
-        target_raw = -targets if signed_efe else targets
-        target_norm = (target_raw / value_scale).cpu().numpy().astype(np.float64)
-        inputs = torch.cat([states, actions], dim=1).cpu().numpy().astype(np.float64)
-        rows.append(np.concatenate([inputs, target_norm], axis=1))
-    data = np.vstack(rows)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.savetxt(path, data, fmt='%.9g')
-
 def four_layer_make_data(case: four_layer_Case, data_path: Path) -> None:
     if case.data_kind == 'synthetic':
         four_layer_make_synthetic_data(data_path)
-    elif case.data_kind == 'halfcheetah_q':
-        four_layer_make_halfcheetah_data(data_path, 'q', case.k1)
-    elif case.data_kind == 'halfcheetah_aif':
-        four_layer_make_halfcheetah_data(data_path, 'aif', case.k1)
     else:
         raise ValueError(f'unknown data kind {case.data_kind}')
 
@@ -902,7 +834,7 @@ def four_layer_main() -> None:
     global four_layer_GAMMA, four_layer_TOL
     parser = argparse.ArgumentParser()
     parser.add_argument('--hidden-widths', default='16,32,64', help='comma-separated hidden widths to test; use 64 or 256 as targeted longer runs')
-    parser.add_argument('--data-kinds', default='synthetic,halfcheetah_q,halfcheetah_aif', help=f"comma-separated data kinds from {','.join(four_layer_DATA_KINDS)}")
+    parser.add_argument('--data-kinds', default='synthetic', help=f"comma-separated data kinds from {','.join(four_layer_DATA_KINDS)}")
     parser.add_argument('--reuse-existing', action='store_true', help='reuse existing CSV traces and only rerun the Python checker/summary')
     parser.add_argument('--updates', type=int, default=four_layer_UPDATES)
     parser.add_argument('--samples-per-update', type=int, default=four_layer_SAMPLES_PER_UPDATE)
@@ -1035,11 +967,6 @@ def kernel_bridge_artifact_spec(row: dict[str, object]) -> dict[str, object]:
         inputs = data["states"]
         num_layers = 3
         act_ids = [1, 0, 0]
-    elif case in {"mujoco_pctick_q", "mujoco_pctick_aif"}:
-        weights = [data["out_W"], data["fc2_W"], data["fc1_W"]]
-        inputs = data["inputs"]
-        num_layers = 4
-        act_ids = [0, 1, 1, 0]
     else:
         raise ValueError(f"unknown kernel bridge case: {case}")
     k_lut = [int(weights[0].shape[0]), *[int(w.shape[1]) for w in weights]]
@@ -1205,59 +1132,6 @@ def kernel_bridge_cartpole_value(out_dir: Path) -> dict[str, object]:
         "artifact": rel(artifact),
     }
 
-def kernel_bridge_mujoco_pctick(out_dir: Path, signed_efe: bool) -> dict[str, object]:
-    seed = 42 + int(signed_efe)
-    set_seed(seed)
-    obs_dim, act_dim, hidden = 17, 6, 16
-    gamma_pc = 0.2
-    query_ticks = 20
-    value_scale = 1.0
-    critic = PCTickCritic(obs_dim, act_dim, hidden, gamma_pc, query_ticks, value_scale, signed_efe)
-    rng = np.random.default_rng(seed)
-    states_np = rng.normal(0.0, 0.5, size=(8, obs_dim)).astype(np.float32)
-    actions_np = rng.normal(0.0, 0.3, size=(8, act_dim)).astype(np.float32)
-    states = torch.as_tensor(states_np, dtype=torch.float32)
-    actions = torch.as_tensor(actions_np, dtype=torch.float32)
-    with torch.no_grad():
-        legacy_norm, _, _ = critic.tick_query_raw_norm(states, actions)
-    inputs = np.concatenate([states_np, actions_np], axis=1).astype(np.float64)
-    active = critic.pcnet_query_raw_norm_np(states_np, actions_np) * value_scale
-    pcnet = active.copy()
-    legacy = legacy_norm.detach().numpy().astype(np.float64) * value_scale
-    name = "mujoco_pctick_aif" if signed_efe else "mujoco_pctick_q"
-    artifact = out_dir / f"{name}_kernel.npz"
-    np.savez(
-        artifact,
-        states=states_np,
-        actions=actions_np,
-        inputs=inputs,
-        active_outputs=active,
-        legacy_tick_outputs=legacy,
-        pcnet_outputs=pcnet,
-        fc1_W=critic.fc1.weight.detach().numpy(),
-        fc1_b=critic.fc1.bias.detach().numpy(),
-        fc2_W=critic.fc2.weight.detach().numpy(),
-        fc2_b=critic.fc2.bias.detach().numpy(),
-        out_W=critic.out.weight.detach().numpy(),
-        out_b=critic.out.bias.detach().numpy(),
-    )
-    return {
-        "case": name,
-        "active_kernel": "PCTickCritic.pcnet_query_raw_norm_np",
-        "pcnet_oracle": "PCTickCritic.pcnet_query_raw_norm_np",
-        "legacy_kernel": "PCTickCritic.tick_query_raw_norm",
-        "shape": f"1->{hidden}->{hidden}->{obs_dim + act_dim}",
-        "samples": len(inputs),
-        "ticks": query_ticks,
-        "gamma": gamma_pc,
-        "scale": value_scale,
-        "max_abs_active_vs_pcnet": kernel_bridge_abs_stats(active, pcnet)[0],
-        "mean_abs_active_vs_pcnet": kernel_bridge_abs_stats(active, pcnet)[1],
-        "max_abs_legacy_vs_pcnet": kernel_bridge_abs_stats(legacy, pcnet)[0],
-        "mean_abs_legacy_vs_pcnet": kernel_bridge_abs_stats(legacy, pcnet)[1],
-        "artifact": rel(artifact),
-    }
-
 def kernel_bridge_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", type=Path, default=ROOT / "runs" / "pc_kernel_bridge")
@@ -1265,11 +1139,7 @@ def kernel_bridge_main() -> None:
     args = parser.parse_args()
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    rows = [
-        kernel_bridge_cartpole_value(out_dir),
-        kernel_bridge_mujoco_pctick(out_dir, signed_efe=False),
-        kernel_bridge_mujoco_pctick(out_dir, signed_efe=True),
-    ]
+    rows = [kernel_bridge_cartpole_value(out_dir)]
     summary_path = out_dir / "summary.csv"
     with summary_path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -1297,8 +1167,159 @@ def kernel_bridge_main() -> None:
             writer.writerows(rtl_rows)
         print(f"Saved kernel RTL summary: {rel(rtl_summary_path)}")
 
+
+def cartpole_online_load_artifact(path: Path) -> tuple[dict[str, object], dict[str, np.ndarray]]:
+    data = np.load(path, allow_pickle=False)
+    meta = json.loads(str(data["meta_json"]))
+    arrays = {name: np.asarray(data[name], dtype=np.float32) for name in data.files if name != "meta_json"}
+    return meta, arrays
+
+
+def cartpole_online_write_value_ops(meta: dict[str, object], path: Path) -> int:
+    value_ops = [op for op in meta["ops"] if op["kernel"] == "value"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for op in value_ops:
+            bottom = op["bottom"] if op["bottom"] is not None else [0.0, 0.0]
+            values = [
+                int(op["op_index"]),
+                int(op["ticks"]),
+                float(op["alpha"]),
+                float(op["gamma"]),
+                int(bool(op["clamp_bottom"])),
+                *[float(v) for v in op["top"]],
+                *[float(v) for v in bottom],
+            ]
+            f.write(" ".join(str(v) for v in values) + "\n")
+    return len(value_ops)
+
+
+def cartpole_online_write_value_theta(arrays: dict[str, np.ndarray]) -> None:
+    weights = [arrays["value_W0"], arrays["value_W1"]]
+    kernel_bridge_write_theta_pkg(weights, "cartpole_online_value")
+
+
+def cartpole_online_value_rtl_main() -> None:
+    parser = argparse.ArgumentParser(description="Replay exported CartPole online value ops in RTL.")
+    parser.add_argument("--artifact", type=Path, default=ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "runs" / "cartpole_online_ops")
+    parser.add_argument("--tol", type=float, default=5e-04)
+    parser.add_argument("--generate", action="store_true", help="generate a compact CartPole online artifact before RTL replay")
+    parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--hidden", type=int, default=8)
+    args = parser.parse_args()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.generate:
+        cmd = [
+            PY,
+            "01_python_rtl/run_cartpole_millidge.py",
+            "online",
+            "--episodes",
+            "1",
+            "--hidden",
+            str(args.hidden),
+            "--device",
+            "cpu",
+            "--pc-query",
+            "3",
+            "--pc-infer",
+            "3",
+            "--pc-learn",
+            "1",
+            "--no-adaptive-inference",
+            "--continuous-pc-state",
+            "--max-steps-per-episode",
+            str(args.steps),
+            "--infotime",
+            "1",
+            "--out-csv",
+            str(args.out_dir / "cartpole_online_trace.csv"),
+            "--export-op-artifact",
+            str(args.artifact),
+            "--export-op-csv",
+            str(args.out_dir / "cartpole_online_ops.csv"),
+        ]
+        print("Generating compact CartPole online op artifact...", flush=True)
+        print(run_cmd(cmd).stdout, end="")
+
+    meta, arrays = cartpole_online_load_artifact(args.artifact)
+    if not bool(meta.get("continuous_state")):
+        raise SystemExit("artifact must be generated with --continuous-pc-state for single-pass RTL replay")
+    hidden = int(meta["hidden"])
+    value_ops_path = args.out_dir / "value_ops.dat"
+    rtl_csv = args.out_dir / "value_ops_rtl.csv"
+    op_count = cartpole_online_write_value_ops(meta, value_ops_path)
+
+    theta_path = ROOT / "03_rtl" / "includes" / "theta_init_pkg.sv"
+    original_theta = theta_path.read_text(encoding="utf-8")
+    try:
+        cartpole_online_write_value_theta(arrays)
+        env = os.environ.copy()
+        env["VERILATOR_MDIR"] = "obj_dir/cartpole_online_value_ops"
+        run_cmd([
+            "./02_scripts/run_test.sh",
+            "03_rtl/tb/tb_cartpole_online_value_ops.sv",
+            "tb_cartpole_online_value_ops",
+            "-GK0=2",
+            f"-GK1={hidden}",
+            "-GK2=4",
+            f"-GMAX_K={max(8, hidden)}",
+            f"-GOPS={op_count}",
+            "--",
+            f"+DATA={value_ops_path}",
+            f"+CSV={rtl_csv}",
+        ], env=env)
+        check = run_cmd([
+            PY,
+            "02_scripts/check_rtl_trace.py",
+            "--kind",
+            "cartpole-online-value-rtl",
+            "--artifact",
+            str(args.artifact),
+            "--csv",
+            str(rtl_csv),
+            "--tol",
+            str(args.tol),
+        ])
+        print(check.stdout, end="")
+        print(f"Saved CartPole online value RTL trace: {rel(rtl_csv)}")
+    finally:
+        theta_path.write_text(original_theta, encoding="utf-8")
+
+
+def online_engine_main() -> None:
+    parser = argparse.ArgumentParser(description="Run the online engine RTL operation trace.")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "runs" / "online_engine")
+    parser.add_argument("--tol", type=float, default=5e-06)
+    args = parser.parse_args()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = args.out_dir / "online_engine_trace.csv"
+    env = os.environ.copy()
+    env["VERILATOR_MDIR"] = "obj_dir/online_engine_trace"
+    run_cmd([
+        "./02_scripts/run_test.sh",
+        "03_rtl/tb/tb_online_engine_trace.sv",
+        "tb_online_engine_trace",
+        "--",
+        f"+CSV={csv_path}",
+    ], env=env)
+    check = run_cmd([
+        PY,
+        "02_scripts/check_rtl_trace.py",
+        "--kind",
+        "online-engine",
+        "--csv",
+        str(csv_path),
+        "--tol",
+        str(args.tol),
+    ])
+    print(check.stdout, end="")
+    print(f"Saved online engine RTL trace: {rel(csv_path)}")
+
 SWEEPS = {
     '256-smoke': smoke_256_main,
+    'cartpole-online-value': cartpole_online_value_rtl_main,
     'contract': contract_main,
     'deep-scheduler': deep_scheduler_main,
     'four-layer': four_layer_main,
@@ -1306,6 +1327,7 @@ SWEEPS = {
     'kernel-bridge': kernel_bridge_main,
     'layer-contract': layer_contract_main,
     'network': network_main,
+    'online-engine': online_engine_main,
     'primitive': primitive_main,
     'runner-batch': runner_batch_main,
     'runner-persistent': runner_persistent_main,

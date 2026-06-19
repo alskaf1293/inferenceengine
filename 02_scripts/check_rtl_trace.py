@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import re
 import struct
@@ -21,8 +22,10 @@ import numpy as np
 sys.path.insert(0, "01_python_rtl")
 try:
     from pc_network import PCNet3Layer, PCNetNLayer
+    from online_pc_engine import OnlinePCEngine, OnlinePCOp, deterministic_ops
 except ImportError:
     PCNet3Layer = PCNetNLayer = None
+    OnlinePCEngine = OnlinePCOp = deterministic_ops = None
 
 ACT_CHOICES = ['linear', 'relu', 'tanh', 'sigmoid']
 
@@ -346,6 +349,218 @@ def network_tick_main() -> None:
     want_rows = network_tick_expected_rows(args.act_lut, args.alpha, args.gamma)
     compare_fields(got_rows, want_rows, network_tick_FIELDS, args.tol)
     print('PASS network tick RTL matches PCNetNLayer')
+
+
+# Online Engine
+# Compare hardware-shaped online operation traces against OnlinePCEngine.
+online_engine_FIELDS = [
+    'global_tick', 'op_tick', 'alpha', 'gamma', 'clamp_top', 'clamp_bottom',
+    'top_0', 'top_1', 'bottom_0', 'bottom_1',
+    'out_0', 'out_1',
+    'l1_x_0', 'l1_x_1', 'l1_x_2',
+    'l2_x_0', 'l2_x_1',
+    'l0_eps_0', 'l1_eps_0',
+    'l0_w_0_0', 'l0_w_0_1', 'l0_b_0',
+    'l1_w_0_0', 'l1_w_0_1', 'l1_b_0',
+]
+
+def online_engine_expected_rows() -> list[dict[str, object]]:
+    engine = OnlinePCEngine(
+        k_lut=[2, 3, 2],
+        act_lut=['linear', 'relu', 'linear'],
+        gen_k_lut=[8, 256, 256],
+    )
+    full_rows = engine.run_ops(deterministic_ops('alternating'))
+    rows = []
+    for row in full_rows:
+        rows.append({
+            'global_tick': row['global_tick'],
+            'op': row['op'],
+            'op_tick': row['op_tick'],
+            'alpha': row['alpha'],
+            'gamma': row['gamma'],
+            'clamp_top': row['clamp_top'],
+            'clamp_bottom': row['clamp_bottom'],
+            'top_0': row['top_0'],
+            'top_1': row['top_1'],
+            'bottom_0': row['bottom_0'],
+            'bottom_1': row['bottom_1'],
+            'out_0': row['out_0'],
+            'out_1': row['out_1'],
+            'l1_x_0': row['l1_x_0'],
+            'l1_x_1': row['l1_x_1'],
+            'l1_x_2': row['l1_x_2'],
+            'l2_x_0': row['l2_x_0'],
+            'l2_x_1': row['l2_x_1'],
+            'l0_eps_0': row['l0_eps_0'],
+            'l1_eps_0': row['l1_eps_0'],
+            'l0_w_0_0': row['l0_w_0_0'],
+            'l0_w_0_1': row['l0_w_0_1'],
+            'l0_b_0': row['l0_b_0'],
+            'l1_w_0_0': row['l1_w_0_0'],
+            'l1_w_0_1': row['l1_w_0_1'],
+            'l1_b_0': row['l1_b_0'],
+        })
+    return rows
+
+def compare_online_engine_rows(got_rows, want_rows, fields, tol: float) -> None:
+    max_abs = 0.0
+    failures = []
+    if len(got_rows) != len(want_rows):
+        print(f'FAIL row count got={len(got_rows)} expected={len(want_rows)}')
+        raise SystemExit(1)
+    for idx, (got, want) in enumerate(zip(got_rows, want_rows), start=1):
+        if got['op'] != want['op']:
+            failures.append((idx, 'op', got['op'], want['op'], None))
+        for field in fields:
+            g = float(got[field])
+            w = float(want[field])
+            err = abs(g - w)
+            max_abs = max(max_abs, err)
+            if err > tol:
+                failures.append((idx, field, g, w, err))
+    print(f'rows={len(got_rows)} max_abs_error={max_abs:.9g} tol={tol:g}')
+    if failures:
+        for idx, field, got, want, err in failures[:40]:
+            if err is None:
+                print(f'FAIL row={idx} field={field} got={got} expected={want}')
+            else:
+                print(f'FAIL row={idx} field={field} got={got:.9g} expected={want:.9g} abs={err:.9g}')
+        if len(failures) > 40:
+            print(f'... {len(failures) - 40} more failures')
+        raise SystemExit(1)
+
+def online_engine_main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--csv', default='runs/online_engine_trace.csv')
+    parser.add_argument('--tol', type=float, default=5e-06)
+    args = parser.parse_args()
+    got_rows = read_csv_rows(args.csv)
+    want_rows = online_engine_expected_rows()
+    compare_online_engine_rows(got_rows, want_rows, online_engine_FIELDS, args.tol)
+    print('PASS online engine RTL trace matches OnlinePCEngine')
+
+
+# CartPole Online Ops
+# Replay a Millidge-derived online CartPole operation artifact through OnlinePCEngine.
+def cartpole_online_load_artifact(path: str | Path) -> tuple[dict[str, object], dict[str, np.ndarray]]:
+    data = np.load(path, allow_pickle=False)
+    meta = json.loads(str(data['meta_json']))
+    arrays = {name: np.asarray(data[name], dtype=np.float64) for name in data.files if name != 'meta_json'}
+    return meta, arrays
+
+
+def cartpole_online_make_engine(meta: dict[str, object], arrays: dict[str, np.ndarray], prefix: str) -> OnlinePCEngine:
+    hidden = int(meta['hidden'])
+    engine = OnlinePCEngine(
+        k_lut=[2, hidden, 4],
+        act_lut=['relu', 'linear', 'linear'],
+        alpha=0.0,
+        gamma=0.1,
+        seed=0,
+        rtl_init=True,
+        gen_k_lut=[8, 64, 64],
+        top_rtl_width=True,
+    )
+    engine.net.layers[0].W = arrays[f'{prefix}_W0'].copy()
+    engine.net.layers[0].bias = arrays[f'{prefix}_b0'].copy()
+    engine.net.layers[1].W = arrays[f'{prefix}_W1'].copy()
+    engine.net.layers[1].bias = arrays[f'{prefix}_b1'].copy()
+    return engine
+
+
+def cartpole_online_replay(meta: dict[str, object], arrays: dict[str, np.ndarray], tol: float) -> None:
+    if meta.get('format') != 'cartpole_online_ops_v1':
+        raise SystemExit(f"unsupported artifact format: {meta.get('format')}")
+    engines = {
+        'value': cartpole_online_make_engine(meta, arrays, 'value'),
+        'policy': cartpole_online_make_engine(meta, arrays, 'policy'),
+    }
+    value_scale = float(meta['value_scale'])
+    failures = []
+    max_abs = 0.0
+    ops = list(meta['ops'])
+    for op in ops:
+        kernel = str(op['kernel'])
+        engine = engines[kernel]
+        bottom = op['bottom']
+        rows = engine.run_op(OnlinePCOp(
+            name=str(op['name']),
+            ticks=int(op['ticks']),
+            alpha=float(op['alpha']),
+            gamma=float(op['gamma']),
+            top=np.asarray(op['top'], dtype=np.float64),
+            bottom=None if bottom is None else np.asarray(bottom, dtype=np.float64),
+            clamp_top=bool(op['clamp_top']),
+            clamp_bottom=bool(op['clamp_bottom']),
+            reset_state=bool(op['reset_state']),
+        ))
+        got = np.asarray(engine.read_bottom(), dtype=np.float64)
+        if kernel == 'value':
+            got = got * value_scale
+        want = np.asarray(op['output'], dtype=np.float64)
+        diff = np.abs(got - want)
+        err = float(np.max(diff)) if diff.size else 0.0
+        max_abs = max(max_abs, err)
+        if err > tol:
+            failures.append((int(op['op_index']), kernel, str(op['name']), got, want, err))
+    print(f"ops={len(ops)} max_abs_error={max_abs:.9g} tol={tol:g}")
+    if failures:
+        for op_index, kernel, name, got, want, err in failures[:20]:
+            print(f"FAIL op={op_index} kernel={kernel} name={name} got={got} expected={want} abs={err:.9g}")
+        if len(failures) > 20:
+            print(f"... {len(failures) - 20} more failures")
+        raise SystemExit(1)
+
+
+def cartpole_online_ops_main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--artifact', required=True)
+    parser.add_argument('--tol', type=float, default=5e-09)
+    args = parser.parse_args()
+    meta, arrays = cartpole_online_load_artifact(args.artifact)
+    cartpole_online_replay(meta, arrays, args.tol)
+    print('PASS CartPole online op artifact replays through OnlinePCEngine')
+
+
+def cartpole_online_value_rtl_main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--artifact', required=True)
+    parser.add_argument('--csv', required=True)
+    parser.add_argument('--tol', type=float, default=5e-04)
+    args = parser.parse_args()
+    meta, _ = cartpole_online_load_artifact(args.artifact)
+    value_ops = {int(op['op_index']): op for op in meta['ops'] if op['kernel'] == 'value'}
+    rows = read_csv_rows(args.csv)
+    failures = []
+    max_abs = 0.0
+    if len(rows) != len(value_ops):
+        print(f"FAIL row count got={len(rows)} expected={len(value_ops)}")
+        raise SystemExit(1)
+    for row in rows:
+        op_index = int(row['op_index'])
+        op = value_ops.get(op_index)
+        if op is None:
+            failures.append((op_index, 'missing_op', None, None, None))
+            continue
+        got = np.asarray([float(row['out_0']), float(row['out_1'])], dtype=np.float64)
+        want = np.asarray(op['output'], dtype=np.float64)
+        diff = np.abs(got - want)
+        err = float(np.max(diff))
+        max_abs = max(max_abs, err)
+        if err > args.tol:
+            failures.append((op_index, str(op['name']), got, want, err))
+    print(f"rows={len(rows)} max_abs_error={max_abs:.9g} tol={args.tol:g}")
+    if failures:
+        for op_index, name, got, want, err in failures[:20]:
+            if err is None:
+                print(f"FAIL op={op_index} {name}")
+            else:
+                print(f"FAIL op={op_index} name={name} got={got} expected={want} abs={err:.9g}")
+        if len(failures) > 20:
+            print(f"... {len(failures) - 20} more failures")
+        raise SystemExit(1)
+    print('PASS CartPole online value RTL replay matches artifact')
 
 # Supervised File
 # Source: 02_scripts/check_supervised_file_trace.py
@@ -885,6 +1100,8 @@ def kernel_query_main() -> None:
     print('PASS frozen kernel RTL query trace matches PCNetNLayer artifact')
 
 CHECKS = {
+    'cartpole-online-ops': cartpole_online_ops_main,
+    'cartpole-online-value-rtl': cartpole_online_value_rtl_main,
     'deep-scheduler': deep_scheduler_main,
     'four-layer': four_layer_main,
     'kernel-query': kernel_query_main,
@@ -895,6 +1112,7 @@ CHECKS = {
     'neuron': neuron_tick_main,
     'neuron-contract': neuron_contract_main,
     'neuron-tick': neuron_tick_main,
+    'online-engine': online_engine_main,
     'pcnet-nlayer': pcnet_nlayer_main,
     'supervised-file': supervised_file_main,
     'supervised-fixed': supervised_fixed_main,

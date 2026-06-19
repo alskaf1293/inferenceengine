@@ -88,3 +88,111 @@ Those are useful for understanding the Millidge Julia implementation, but they a
 4. Compare those traces against existing RTL primitives where possible.
 5. Only then add or modify RTL wrapper/control logic to execute the same online operation sequences.
 
+## Current Software Entry Point
+
+`01_python_rtl/online_pc_engine.py` is the first software reference for this
+direction. It wraps `PCNetNLayer` and exposes one small operation object with:
+
+- rates: `alpha`, `gamma`
+- boundary vectors: top/input and bottom/output target
+- clamp controls: top and bottom
+- state reset/preserve behavior
+- one or more ticks per operation
+
+Generate the tiny deterministic traces with:
+
+```sh
+python3 01_python_rtl/online_pc_engine.py --suite all --out-dir runs/online_engine
+```
+
+These traces are intentionally software-only for now. The next step is to add an
+RTL checker/testbench path that runs the same operation sequence against the
+existing `pc_network_nlayer` substrate.
+
+## CartPole Millidge Bridge
+
+`01_python_rtl/run_cartpole_millidge.py` can now route the CartPole PC kernels
+through the online substrate:
+
+```sh
+python3 01_python_rtl/run_cartpole_millidge.py online-check
+python3 01_python_rtl/run_cartpole_millidge.py online
+python3 01_python_rtl/run_cartpole_millidge.py online --export-op-artifact runs/cartpole_online_ops/cartpole_online_ops.npz --export-op-csv runs/cartpole_online_ops/cartpole_online_ops.csv
+python3 02_scripts/check_rtl_trace.py --kind cartpole-online-ops --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
+python3 02_scripts/rtl_sweep.py --suite cartpole-online-value --generate
+python3 01_python_rtl/run_cartpole_millidge.py hybrid --value-backend pc --pc-value-substrate online
+python3 01_python_rtl/run_cartpole_millidge.py hybrid --value-backend pc --pc-value-substrate online --pc-optimizer online
+python3 01_python_rtl/run_cartpole_millidge.py hybrid --value-backend pc --policy-backend pc --pc-value-substrate online --pc-policy-substrate online --pc-optimizer online
+```
+
+The first command checks that `PCNetNLayer` and `OnlinePCEngine` query paths
+match exactly on deterministic CartPole-shaped states for both the value and
+policy PC kernels. The `online` optimizer uses online engine operations for
+clamped value/policy learn steps, then copies the locally updated PC weights
+back into the Millidge models.
+
+This is still a bridge, not the final hardware story: the outer CartPole runner
+can continue to use replay/history for experiments, but the PC value and policy
+kernels now have hardware-shaped query/learn operation paths. The RTL
+operation-sequence checker remains the next step.
+
+## Online CartPole Loop
+
+The `online` command is the current software version of the desired engine loop:
+
+```text
+observe state
+query policy PC ticks
+emit action
+step environment
+compute immediate value and policy targets
+learn value PC ticks
+learn policy PC ticks
+repeat
+```
+
+This loop is Millidge-derived, but not a literal reproduction of the paper's
+experiment machinery. It deliberately avoids replay memory, history batches,
+target networks, and episode-end learning so the outer loop matches the intended
+streaming hardware control pattern.
+
+With `--export-op-artifact`, the loop freezes the value/policy initial weights
+and records every hardware-shaped query/infer/learn operation. The
+`cartpole-online-ops` checker reloads that artifact and replays the operation
+stream through `OnlinePCEngine`, proving that the CartPole workload has been
+compiled down to the same PC engine API used by the RTL trace path.
+
+The `cartpole-online-value` RTL sweep is the first file-driven replay of that
+workload. It generates a compact continuous-state CartPole stream, emits the
+value-kernel operation file and theta package, runs `pc_network_nlayer` in RTL,
+and checks the RTL value outputs against the frozen artifact.
+
+## Removed MuJoCo Runner
+
+The old MuJoCo TD3/AIF runner and sweep harness are no longer part of the active
+tree. Use CartPole-derived online streams as the representative workload source
+while the hardware path is being built. The active implementation should stay
+centered on `online_pc_engine.py`, `pc_network.py`, `run_cartpole_millidge.py`,
+and the RTL operation-sequence checker.
+
+## RTL Online Engine Trace
+
+The first RTL operation-sequence testbench is:
+
+```text
+03_rtl/tb/tb_online_engine_trace.sv
+```
+
+It drives the existing `pc_network_nlayer` substrate with the same online
+operation sequence as `OnlinePCEngine`'s alternating trace: query, clamped
+learn, query, clamped learn, query-after-learn. Run it with:
+
+```sh
+python3 02_scripts/rtl_sweep.py --suite online-engine
+```
+
+The checker entry point is:
+
+```sh
+python3 02_scripts/check_rtl_trace.py --kind online-engine --csv runs/online_engine/online_engine_trace.csv
+```

@@ -2,6 +2,7 @@
 """Millidge-style CartPole with swappable BP/PC value and policy networks."""
 import argparse
 import csv
+import json
 import os
 import random
 from dataclasses import dataclass, field
@@ -17,10 +18,15 @@ except ImportError:
 import sys
 sys.path.insert(0, os.path.dirname(__file__))
 from pc_network import PCNet3Layer, PCNetNLayer
+from online_pc_engine import OnlinePCEngine, OnlinePCOp
 MEM_SIZE = 100000
 BATCH_SIZE = 200
 STATE_SIZE = 4
 ACTION_SIZE = 2
+
+
+def as_float_list(values: np.ndarray) -> list[float]:
+    return [float(v) for v in np.asarray(values, dtype=np.float64).reshape(-1)]
 
 @dataclass
 class History:
@@ -251,7 +257,7 @@ class BPValueModel:
 
 class PCValueModel:
 
-    def __init__(self, hidden: int, lr: float, discount: float, seed: int, gamma_pc: float, n_infer: int, n_learn: int, n_query: int, adaptive_inference: bool, settle_tol: float, max_infer_ticks: int, max_query_ticks: int, value_scale: float=100.0, value_clip: Optional[float]=None, hidden_clip: Optional[float]=None, eps_clip: Optional[float]=None, init: str='from_bp', device: Optional[torch.device]=None, optimizer: str='adam', trace_scale: float=1.0, gradient_mode: str='pc', nudge_beta: float=0.001, tick_grad_scale: float=1.0, tick_td_mode: str='forward'):
+    def __init__(self, hidden: int, lr: float, discount: float, seed: int, gamma_pc: float, n_infer: int, n_learn: int, n_query: int, adaptive_inference: bool, settle_tol: float, max_infer_ticks: int, max_query_ticks: int, value_scale: float=100.0, value_clip: Optional[float]=None, hidden_clip: Optional[float]=None, eps_clip: Optional[float]=None, init: str='from_bp', device: Optional[torch.device]=None, optimizer: str='adam', trace_scale: float=1.0, gradient_mode: str='pc', nudge_beta: float=0.001, tick_grad_scale: float=1.0, tick_td_mode: str='forward', query_substrate: str='pcnet'):
         set_seed(seed)
         self.discount = discount
         self.lr = lr
@@ -270,6 +276,7 @@ class PCValueModel:
         self.nudge_beta = nudge_beta
         self.tick_grad_scale = tick_grad_scale
         self.tick_td_mode = tick_td_mode
+        self.query_substrate = query_substrate
         self.torch_fast = gradient_mode in ('pc_nudge_gated_fast', 'bp_equiv_fast')
         self.torch_tick_exactlocal = gradient_mode == 'pc_nudge_gated_torch_exactlocal'
         self.torch_tick = gradient_mode in ('pc_nudge_gated_torch_tick', 'pc_nudge_gated_torch_backvec', 'pc_nudge_gated_torch_exactlocal')
@@ -363,6 +370,41 @@ class PCValueModel:
             net.tick_parallel(np.asarray(state, dtype=np.float64), None, clamp_top=True, clamp_bottom=False)
         return np.asarray(net.x0 * self.value_scale, dtype=np.float64)
 
+    def _value_online_engine(self, target: bool=False, alpha: float=0.0) -> OnlinePCEngine:
+        engine = OnlinePCEngine(
+            k_lut=[ACTION_SIZE, self.net.layer1.k, STATE_SIZE],
+            act_lut=['relu', 'linear', 'linear'],
+            alpha=alpha,
+            gamma=self.gamma_pc,
+            seed=0,
+            rtl_init=True,
+            gen_k_lut=[8, 64, 64],
+            top_rtl_width=True,
+        )
+        engine.net = self._value_pcnet_nlayer(target=target)
+        engine.set_rates(alpha=alpha, gamma=self.gamma_pc)
+        return engine
+
+    def _query_state_online(self, state: np.ndarray, target: bool=False) -> np.ndarray:
+        engine = self._value_online_engine(target=target, alpha=0.0)
+        total_ticks = self.n_query if not self.adaptive_inference else max(self.n_query, self.max_query_ticks)
+        engine.run_op(OnlinePCOp(
+            name='cartpole_value_query_target' if target else 'cartpole_value_query',
+            ticks=total_ticks,
+            alpha=0.0,
+            gamma=self.gamma_pc,
+            top=np.asarray(state, dtype=np.float64),
+            clamp_top=True,
+            clamp_bottom=False,
+        ))
+        return np.asarray(engine.read_bottom() * self.value_scale, dtype=np.float64)
+
+    def _copy_online_weights_to_live(self, engine: OnlinePCEngine) -> None:
+        self.net.layer0.W = engine.net.layers[0].W.copy()
+        self.net.layer0.bias = engine.net.layers[0].bias.copy()
+        self.net.layer1.W = engine.net.layers[1].W.copy()
+        self.net.layer1.bias = engine.net.layers[1].bias.copy()
+
     # numpy wrapper around RTL-facing PC query path
     # takes either one state or a batch of states then returns predicted action values
     def pcnet_nlayer_query_np(self, states: np.ndarray, target: bool=False) -> np.ndarray:
@@ -371,6 +413,22 @@ class PCValueModel:
         if arr.ndim == 1:
             return self._query_state_rtl(arr, target=target)[None, :]
         return np.stack([self._query_state_rtl(s, target=target) for s in arr], axis=0)
+
+    def online_query_np(self, states: np.ndarray, target: bool=False) -> np.ndarray:
+        """Hardware-shaped online-engine query path for the CartPole value kernel."""
+        arr = np.asarray(states, dtype=np.float64)
+        if arr.ndim == 1:
+            return self._query_state_online(arr, target=target)[None, :]
+        return np.stack([self._query_state_online(s, target=target) for s in arr], axis=0)
+
+    def online_query_equivalence(self, states: np.ndarray, target: bool=False) -> dict[str, float]:
+        pcnet = self.pcnet_nlayer_query_np(states, target=target)
+        online = self.online_query_np(states, target=target)
+        diff = online - pcnet
+        return {
+            'pc_value_online_query_max_abs': float(np.max(np.abs(diff))),
+            'pc_value_online_query_mean_abs': float(np.mean(np.abs(diff))),
+        }
 
     def diagnostics(self) -> dict[str, float]:
         return pc_diagnostics('pc_value', self.settle_calls, self.settle_ticks, self.settle_cap_hits, self.settle_final_delta)
@@ -406,6 +464,8 @@ class PCValueModel:
                     pred = self._torch_forward(x, target=target, raw_units=True)
                 return pred.detach().cpu().numpy()
         arr = np.asarray(states, dtype=np.float64)
+        if self.query_substrate == 'online':
+            return self.online_query_np(arr, target=target)
         return self.pcnet_nlayer_query_np(arr, target=target)
 
     def sync_target(self) -> None:
@@ -428,6 +488,32 @@ class PCValueModel:
         self.net.set_rates(alpha=self.lr, gamma=0.0)
         for _ in range(self.n_learn):
             self.net.tick(np.asarray(state, dtype=np.float64), target_norm, clamp_top=True, clamp_bottom=True)
+
+    def _learn_single_online(self, state: np.ndarray, target_vec_raw: np.ndarray) -> None:
+        state64 = np.asarray(state, dtype=np.float64)
+        target_norm = np.asarray(target_vec_raw, dtype=np.float64) / self.value_scale
+        engine = self._value_online_engine(target=False, alpha=0.0)
+        engine.run_op(OnlinePCOp(
+            name='cartpole_value_infer',
+            ticks=self.n_infer if not self.adaptive_inference else max(self.n_infer, self.max_infer_ticks),
+            alpha=0.0,
+            gamma=self.gamma_pc,
+            top=state64,
+            bottom=target_norm,
+            clamp_top=True,
+            clamp_bottom=True,
+        ))
+        engine.run_op(OnlinePCOp(
+            name='cartpole_value_learn',
+            ticks=self.n_learn,
+            alpha=self.lr,
+            gamma=0.0,
+            top=state64,
+            bottom=target_norm,
+            clamp_top=True,
+            clamp_bottom=True,
+        ))
+        self._copy_online_weights_to_live(engine)
 
     # does almost the same "clamp and settle" setup as _learn_single()
     # but instead of directly updating the weights,
@@ -521,6 +607,8 @@ class PCValueModel:
             targets_raw.append(current)
             if self.optimizer == 'hebbian':
                 self._learn_single(state, current)
+            elif self.optimizer == 'online':
+                self._learn_single_online(state, current)
             elif self.optimizer == 'trace':
                 pc_apply_trace(self.net, self._pc_gradient_single(state, current), self._adam_m, self._adam_v, self.lr, self.trace_scale)
         if self.optimizer == 'adam' and states:
@@ -704,7 +792,7 @@ class BPPolicyModel:
 
 class PCPolicyModel:
 
-    def __init__(self, hidden: int, lr: float, seed: int, gamma_pc: float, n_infer: int, n_learn: int, n_query: int, adaptive_inference: bool, settle_tol: float, max_infer_ticks: int, max_query_ticks: int, policy_clip: float=5.0, hidden_clip: Optional[float]=None, smoothing: float=0.02, eps_clip: Optional[float]=None, init: str='from_bp', device: Optional[torch.device]=None, optimizer: str='adam', trace_scale: float=1.0, gradient_mode: str='pc', tick_grad_scale: float=1.0, batch_histories: bool=False):
+    def __init__(self, hidden: int, lr: float, seed: int, gamma_pc: float, n_infer: int, n_learn: int, n_query: int, adaptive_inference: bool, settle_tol: float, max_infer_ticks: int, max_query_ticks: int, policy_clip: float=5.0, hidden_clip: Optional[float]=None, smoothing: float=0.02, eps_clip: Optional[float]=None, init: str='from_bp', device: Optional[torch.device]=None, optimizer: str='adam', trace_scale: float=1.0, gradient_mode: str='pc', tick_grad_scale: float=1.0, batch_histories: bool=False, query_substrate: str='pc3'):
         set_seed(seed)
         self.lr = lr
         self.gamma_pc = gamma_pc
@@ -722,6 +810,7 @@ class PCPolicyModel:
         self.gradient_mode = gradient_mode
         self.tick_grad_scale = tick_grad_scale
         self.batch_histories = batch_histories
+        self.query_substrate = query_substrate
         self.torch_fast = gradient_mode == 'fast'
         self.torch_tick = gradient_mode in ('torch_tick', 'torch_tick_gated')
         self.torch_tick_gated = gradient_mode == 'torch_tick_gated'
@@ -755,6 +844,71 @@ class PCPolicyModel:
     def diagnostics(self) -> dict[str, float]:
         return pc_diagnostics('pc_policy', self.settle_calls, self.settle_ticks, self.settle_cap_hits, self.settle_final_delta)
 
+    def _policy_pcnet_nlayer(self) -> PCNetNLayer:
+        net = PCNetNLayer(
+            k_lut=[ACTION_SIZE, self.net.layer1.k, STATE_SIZE],
+            act_lut=['relu', 'linear', 'linear'],
+            wclip=self.net.layer0.wclip,
+            xclip_lut=[self.net.layer0.xclip, self.net.layer1.xclip, self.net.layer2.xclip],
+            eps_clip_lut=[self.net.layer0.eps_clip, self.net.layer1.eps_clip, self.net.layer2.eps_clip],
+            gamma=self.gamma_pc,
+            alpha=0.0,
+            bias_lr_scale=self.net.layer0.bls,
+            seed=0,
+            rtl_init=True,
+            gen_k_lut=[8, 64, 64],
+            bias_init_scale=0.0,
+            top_rtl_width=True,
+        )
+        net.layers[0].W = self.net.layer0.W.copy()
+        net.layers[0].bias = self.net.layer0.bias.copy()
+        net.layers[1].W = self.net.layer1.W.copy()
+        net.layers[1].bias = self.net.layer1.bias.copy()
+        return net
+
+    def _policy_online_engine(self, alpha: float=0.0) -> OnlinePCEngine:
+        engine = OnlinePCEngine(
+            k_lut=[ACTION_SIZE, self.net.layer1.k, STATE_SIZE],
+            act_lut=['relu', 'linear', 'linear'],
+            alpha=alpha,
+            gamma=self.gamma_pc,
+            seed=0,
+            rtl_init=True,
+            gen_k_lut=[8, 64, 64],
+            top_rtl_width=True,
+        )
+        engine.net = self._policy_pcnet_nlayer()
+        engine.set_rates(alpha=alpha, gamma=self.gamma_pc)
+        return engine
+
+    def _query_state_pcnet(self, state: np.ndarray) -> np.ndarray:
+        net = self._policy_pcnet_nlayer()
+        net.set_rates(alpha=0.0, gamma=self.gamma_pc)
+        total_ticks = self.n_query if not self.adaptive_inference else max(self.n_query, self.max_query_ticks)
+        for _ in range(total_ticks):
+            net.tick_parallel(np.asarray(state, dtype=np.float64), None, clamp_top=True, clamp_bottom=False)
+        return np.asarray(net.x0, dtype=np.float64)
+
+    def _query_state_online(self, state: np.ndarray) -> np.ndarray:
+        engine = self._policy_online_engine(alpha=0.0)
+        total_ticks = self.n_query if not self.adaptive_inference else max(self.n_query, self.max_query_ticks)
+        engine.run_op(OnlinePCOp(
+            name='cartpole_policy_query',
+            ticks=total_ticks,
+            alpha=0.0,
+            gamma=self.gamma_pc,
+            top=np.asarray(state, dtype=np.float64),
+            clamp_top=True,
+            clamp_bottom=False,
+        ))
+        return np.asarray(engine.read_bottom(), dtype=np.float64)
+
+    def _copy_online_weights_to_live(self, engine: OnlinePCEngine) -> None:
+        self.net.layer0.W = engine.net.layers[0].W.copy()
+        self.net.layer0.bias = engine.net.layers[0].bias.copy()
+        self.net.layer1.W = engine.net.layers[1].W.copy()
+        self.net.layer1.bias = engine.net.layers[1].bias.copy()
+
     def _query_state(self, state: np.ndarray) -> np.ndarray:
         l0_x = self.net.layer0.x_state.copy()
         l1_x = self.net.layer1.x_state.copy()
@@ -777,9 +931,29 @@ class PCPolicyModel:
                 pred = self._torch_tick_query(x) if self.torch_tick else self._torch_forward(x)
                 return pred.detach().cpu().numpy()
         arr = np.asarray(states, dtype=np.float64)
+        if self.query_substrate == 'online':
+            if arr.ndim == 1:
+                return self._query_state_online(arr)[None, :]
+            return np.stack([self._query_state_online(s) for s in arr], axis=0)
+        if self.query_substrate == 'pcnet':
+            if arr.ndim == 1:
+                return self._query_state_pcnet(arr)[None, :]
+            return np.stack([self._query_state_pcnet(s) for s in arr], axis=0)
         if arr.ndim == 1:
             return self._query_state(arr)[None, :]
         return np.stack([self._query_state(s) for s in arr], axis=0)
+
+    def online_query_equivalence(self, states: np.ndarray) -> dict[str, float]:
+        arr = np.asarray(states, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        pcnet = np.stack([self._query_state_pcnet(s) for s in arr], axis=0)
+        online = np.stack([self._query_state_online(s) for s in arr], axis=0)
+        diff = online - pcnet
+        return {
+            'pc_policy_online_query_max_abs': float(np.max(np.abs(diff))),
+            'pc_policy_online_query_mean_abs': float(np.mean(np.abs(diff))),
+        }
 
     def probs_np(self, states: np.ndarray) -> np.ndarray:
         logits = self.logits_np(states)
@@ -816,6 +990,32 @@ class PCPolicyModel:
         self.net.set_rates(alpha=self.lr, gamma=0.0)
         for _ in range(self.n_learn):
             self.net.tick(np.asarray(state, dtype=np.float64), target, clamp_top=True, clamp_bottom=True)
+
+    def _learn_single_online(self, state: np.ndarray, target_logits: np.ndarray) -> None:
+        state64 = np.asarray(state, dtype=np.float64)
+        target = np.asarray(target_logits, dtype=np.float64)
+        engine = self._policy_online_engine(alpha=0.0)
+        engine.run_op(OnlinePCOp(
+            name='cartpole_policy_infer',
+            ticks=self.n_infer if not self.adaptive_inference else max(self.n_infer, self.max_infer_ticks),
+            alpha=0.0,
+            gamma=self.gamma_pc,
+            top=state64,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+        ))
+        engine.run_op(OnlinePCOp(
+            name='cartpole_policy_learn',
+            ticks=self.n_learn,
+            alpha=self.lr,
+            gamma=0.0,
+            top=state64,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+        ))
+        self._copy_online_weights_to_live(engine)
 
     def _policy_loss_grad(self, logits: np.ndarray, values: np.ndarray) -> tuple[float, np.ndarray]:
         probs = softmax_np(logits)
@@ -893,7 +1093,10 @@ class PCPolicyModel:
                 target_logits = self._target_logits_from_values(values)
                 pred = self.logits_np(np.asarray(state, dtype=np.float64))[0]
                 losses.append(float(np.mean((pred - target_logits) ** 2)))
-                self._learn_single(state, target_logits)
+                if self.optimizer == 'online':
+                    self._learn_single_online(state, target_logits)
+                else:
+                    self._learn_single(state, target_logits)
         self.last_loss = float(np.mean(losses)) if losses else 0.0
         return self.last_loss
 
@@ -1011,12 +1214,287 @@ def make_models(args: argparse.Namespace, device: torch.device):
     if args.value_backend == 'bp':
         value_model = BPValueModel(args.hidden, args.lr_value, args.discount, args.seed, device)
     else:
-        value_model = PCValueModel(hidden=args.hidden, lr=args.lr_value, discount=args.discount, seed=args.seed, gamma_pc=args.gamma_pc, n_infer=args.pc_infer, n_learn=args.pc_learn, n_query=args.pc_value_query if args.pc_value_query is not None else args.pc_query, adaptive_inference=not args.no_adaptive_inference, settle_tol=args.settle_tol, max_infer_ticks=args.max_infer_ticks, max_query_ticks=args.max_query_ticks, value_scale=args.pc_value_scale, value_clip=args.pc_value_clip, hidden_clip=args.pc_hidden_clip, eps_clip=args.pc_eps_clip, init=args.pc_init, device=device, optimizer=args.pc_optimizer, trace_scale=args.pc_trace_scale, gradient_mode=args.pc_gradient_mode, nudge_beta=args.pc_nudge_beta, tick_grad_scale=args.pc_value_tick_grad_scale, tick_td_mode=args.pc_tick_td_mode)
+        value_model = PCValueModel(hidden=args.hidden, lr=args.lr_value, discount=args.discount, seed=args.seed, gamma_pc=args.gamma_pc, n_infer=args.pc_infer, n_learn=args.pc_learn, n_query=args.pc_value_query if args.pc_value_query is not None else args.pc_query, adaptive_inference=not args.no_adaptive_inference, settle_tol=args.settle_tol, max_infer_ticks=args.max_infer_ticks, max_query_ticks=args.max_query_ticks, value_scale=args.pc_value_scale, value_clip=args.pc_value_clip, hidden_clip=args.pc_hidden_clip, eps_clip=args.pc_eps_clip, init=args.pc_init, device=device, optimizer=args.pc_optimizer, trace_scale=args.pc_trace_scale, gradient_mode=args.pc_gradient_mode, nudge_beta=args.pc_nudge_beta, tick_grad_scale=args.pc_value_tick_grad_scale, tick_td_mode=args.pc_tick_td_mode, query_substrate=args.pc_value_substrate)
     if args.policy_backend == 'bp':
         policy_model = BPPolicyModel(args.hidden, args.lr_policy, args.seed + 1, device)
     else:
-        policy_model = PCPolicyModel(hidden=args.hidden, lr=args.lr_policy, seed=args.seed + 1, gamma_pc=args.gamma_pc, n_infer=args.pc_infer, n_learn=args.pc_learn, n_query=args.pc_policy_query if args.pc_policy_query is not None else args.pc_query, adaptive_inference=not args.no_adaptive_inference, settle_tol=args.settle_tol, max_infer_ticks=args.max_infer_ticks, max_query_ticks=args.max_query_ticks, policy_clip=args.pc_policy_clip, hidden_clip=args.pc_hidden_clip, smoothing=args.pc_policy_smoothing, eps_clip=args.pc_eps_clip, init=args.pc_init, device=device, optimizer=args.pc_optimizer, trace_scale=args.pc_trace_scale, gradient_mode=args.pc_policy_gradient_mode, tick_grad_scale=args.pc_policy_tick_grad_scale, batch_histories=args.pc_policy_batch_histories)
+        policy_model = PCPolicyModel(hidden=args.hidden, lr=args.lr_policy, seed=args.seed + 1, gamma_pc=args.gamma_pc, n_infer=args.pc_infer, n_learn=args.pc_learn, n_query=args.pc_policy_query if args.pc_policy_query is not None else args.pc_query, adaptive_inference=not args.no_adaptive_inference, settle_tol=args.settle_tol, max_infer_ticks=args.max_infer_ticks, max_query_ticks=args.max_query_ticks, policy_clip=args.pc_policy_clip, hidden_clip=args.pc_hidden_clip, smoothing=args.pc_policy_smoothing, eps_clip=args.pc_eps_clip, init=args.pc_init, device=device, optimizer=args.pc_optimizer, trace_scale=args.pc_trace_scale, gradient_mode=args.pc_policy_gradient_mode, tick_grad_scale=args.pc_policy_tick_grad_scale, batch_histories=args.pc_policy_batch_histories, query_substrate=args.pc_policy_substrate)
     return (value_model, policy_model)
+
+
+class CartPoleOnlineTrace:
+    """Frozen operation stream emitted by the online CartPole loop."""
+
+    def __init__(self, args: argparse.Namespace, value_model: PCValueModel, policy_model: PCPolicyModel):
+        self.args = args
+        self.value_model = value_model
+        self.policy_model = policy_model
+        self.continuous_state = bool(args.continuous_pc_state)
+        self.ops: list[dict[str, object]] = []
+        self.value_initial = self._weights(value_model.net)
+        self.policy_initial = self._weights(policy_model.net)
+        self.value_engine = value_model._value_online_engine(target=False, alpha=0.0) if self.continuous_state else None
+        self.policy_engine = policy_model._policy_online_engine(alpha=0.0) if self.continuous_state else None
+
+    @staticmethod
+    def _weights(net: PCNet3Layer) -> dict[str, np.ndarray]:
+        return {
+            'W0': net.layer0.W.copy(),
+            'b0': net.layer0.bias.copy(),
+            'W1': net.layer1.W.copy(),
+            'b1': net.layer1.bias.copy(),
+        }
+
+    def _record(
+        self,
+        *,
+        kernel: str,
+        name: str,
+        ticks: int,
+        alpha: float,
+        gamma: float,
+        top: np.ndarray,
+        bottom: np.ndarray | None,
+        clamp_bottom: bool,
+        reset_state: bool,
+        output: np.ndarray,
+        episode: int,
+        step: int,
+    ) -> None:
+        self.ops.append({
+            'op_index': len(self.ops),
+            'episode': episode,
+            'step': step,
+            'kernel': kernel,
+            'name': name,
+            'ticks': int(ticks),
+            'alpha': float(alpha),
+            'gamma': float(gamma),
+            'top': as_float_list(top),
+            'bottom': None if bottom is None else as_float_list(bottom),
+            'clamp_top': True,
+            'clamp_bottom': bool(clamp_bottom),
+            'reset_state': bool(reset_state),
+            'output': as_float_list(output),
+        })
+
+    def value_query(self, state: np.ndarray, *, name: str, episode: int, step: int) -> np.ndarray:
+        state64 = np.asarray(state, dtype=np.float64)
+        ticks = self.value_model.n_query if not self.value_model.adaptive_inference else max(self.value_model.n_query, self.value_model.max_query_ticks)
+        engine = self.value_engine if self.value_engine is not None else self.value_model._value_online_engine(target=False, alpha=0.0)
+        reset_state = not self.continuous_state
+        engine.run_op(OnlinePCOp(
+            name=name,
+            ticks=ticks,
+            alpha=0.0,
+            gamma=self.value_model.gamma_pc,
+            top=state64,
+            clamp_top=True,
+            clamp_bottom=False,
+            reset_state=reset_state,
+        ))
+        output = np.asarray(engine.read_bottom() * self.value_model.value_scale, dtype=np.float64)
+        self._record(
+            kernel='value',
+            name=name,
+            ticks=ticks,
+            alpha=0.0,
+            gamma=self.value_model.gamma_pc,
+            top=state64,
+            bottom=None,
+            clamp_bottom=False,
+            reset_state=reset_state,
+            output=output,
+            episode=episode,
+            step=step,
+        )
+        return output
+
+    def value_learn(self, state: np.ndarray, target_values: np.ndarray, *, episode: int, step: int) -> None:
+        state64 = np.asarray(state, dtype=np.float64)
+        target_raw = np.asarray(target_values, dtype=np.float64)
+        target_norm = target_raw / self.value_model.value_scale
+        infer_ticks = self.value_model.n_infer if not self.value_model.adaptive_inference else max(self.value_model.n_infer, self.value_model.max_infer_ticks)
+        engine = self.value_engine if self.value_engine is not None else self.value_model._value_online_engine(target=False, alpha=0.0)
+        reset_state = not self.continuous_state
+        engine.run_op(OnlinePCOp(
+            name='cartpole_value_infer',
+            ticks=infer_ticks,
+            alpha=0.0,
+            gamma=self.value_model.gamma_pc,
+            top=state64,
+            bottom=target_norm,
+            clamp_top=True,
+            clamp_bottom=True,
+            reset_state=reset_state,
+        ))
+        self._record(
+            kernel='value',
+            name='cartpole_value_infer',
+            ticks=infer_ticks,
+            alpha=0.0,
+            gamma=self.value_model.gamma_pc,
+            top=state64,
+            bottom=target_norm,
+            clamp_bottom=True,
+            reset_state=reset_state,
+            output=np.asarray(engine.read_bottom() * self.value_model.value_scale, dtype=np.float64),
+            episode=episode,
+            step=step,
+        )
+        engine.run_op(OnlinePCOp(
+            name='cartpole_value_learn',
+            ticks=self.value_model.n_learn,
+            alpha=self.value_model.lr,
+            gamma=0.0,
+            top=state64,
+            bottom=target_norm,
+            clamp_top=True,
+            clamp_bottom=True,
+            reset_state=False,
+        ))
+        self._record(
+            kernel='value',
+            name='cartpole_value_learn',
+            ticks=self.value_model.n_learn,
+            alpha=self.value_model.lr,
+            gamma=0.0,
+            top=state64,
+            bottom=target_norm,
+            clamp_bottom=True,
+            reset_state=False,
+            output=np.asarray(engine.read_bottom() * self.value_model.value_scale, dtype=np.float64),
+            episode=episode,
+            step=step,
+        )
+        self.value_model._copy_online_weights_to_live(engine)
+
+    def policy_query(self, state: np.ndarray, *, name: str, episode: int, step: int) -> np.ndarray:
+        state64 = np.asarray(state, dtype=np.float64)
+        ticks = self.policy_model.n_query if not self.policy_model.adaptive_inference else max(self.policy_model.n_query, self.policy_model.max_query_ticks)
+        engine = self.policy_engine if self.policy_engine is not None else self.policy_model._policy_online_engine(alpha=0.0)
+        reset_state = not self.continuous_state
+        engine.run_op(OnlinePCOp(
+            name=name,
+            ticks=ticks,
+            alpha=0.0,
+            gamma=self.policy_model.gamma_pc,
+            top=state64,
+            clamp_top=True,
+            clamp_bottom=False,
+            reset_state=reset_state,
+        ))
+        output = np.asarray(engine.read_bottom(), dtype=np.float64)
+        self._record(
+            kernel='policy',
+            name=name,
+            ticks=ticks,
+            alpha=0.0,
+            gamma=self.policy_model.gamma_pc,
+            top=state64,
+            bottom=None,
+            clamp_bottom=False,
+            reset_state=reset_state,
+            output=output,
+            episode=episode,
+            step=step,
+        )
+        return output
+
+    def policy_learn(self, state: np.ndarray, target_logits: np.ndarray, *, episode: int, step: int) -> None:
+        state64 = np.asarray(state, dtype=np.float64)
+        target = np.asarray(target_logits, dtype=np.float64)
+        infer_ticks = self.policy_model.n_infer if not self.policy_model.adaptive_inference else max(self.policy_model.n_infer, self.policy_model.max_infer_ticks)
+        engine = self.policy_engine if self.policy_engine is not None else self.policy_model._policy_online_engine(alpha=0.0)
+        reset_state = not self.continuous_state
+        engine.run_op(OnlinePCOp(
+            name='cartpole_policy_infer',
+            ticks=infer_ticks,
+            alpha=0.0,
+            gamma=self.policy_model.gamma_pc,
+            top=state64,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+            reset_state=reset_state,
+        ))
+        self._record(
+            kernel='policy',
+            name='cartpole_policy_infer',
+            ticks=infer_ticks,
+            alpha=0.0,
+            gamma=self.policy_model.gamma_pc,
+            top=state64,
+            bottom=target,
+            clamp_bottom=True,
+            reset_state=reset_state,
+            output=np.asarray(engine.read_bottom(), dtype=np.float64),
+            episode=episode,
+            step=step,
+        )
+        engine.run_op(OnlinePCOp(
+            name='cartpole_policy_learn',
+            ticks=self.policy_model.n_learn,
+            alpha=self.policy_model.lr,
+            gamma=0.0,
+            top=state64,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+            reset_state=False,
+        ))
+        self._record(
+            kernel='policy',
+            name='cartpole_policy_learn',
+            ticks=self.policy_model.n_learn,
+            alpha=self.policy_model.lr,
+            gamma=0.0,
+            top=state64,
+            bottom=target,
+            clamp_bottom=True,
+            reset_state=False,
+            output=np.asarray(engine.read_bottom(), dtype=np.float64),
+            episode=episode,
+            step=step,
+        )
+        self.policy_model._copy_online_weights_to_live(engine)
+
+    def save(self, artifact_path: str, csv_path: str | None = None) -> None:
+        meta = {
+            'format': 'cartpole_online_ops_v1',
+            'state_size': STATE_SIZE,
+            'action_size': ACTION_SIZE,
+            'hidden': int(self.args.hidden),
+            'discount': float(self.args.discount),
+            'value_scale': float(self.value_model.value_scale),
+            'continuous_state': self.continuous_state,
+            'ops': self.ops,
+        }
+        os.makedirs(os.path.dirname(artifact_path) or '.', exist_ok=True)
+        np.savez(
+            artifact_path,
+            meta_json=np.asarray(json.dumps(meta, indent=2)),
+            value_W0=self.value_initial['W0'],
+            value_b0=self.value_initial['b0'],
+            value_W1=self.value_initial['W1'],
+            value_b1=self.value_initial['b1'],
+            policy_W0=self.policy_initial['W0'],
+            policy_b0=self.policy_initial['b0'],
+            policy_W1=self.policy_initial['W1'],
+            policy_b1=self.policy_initial['b1'],
+        )
+        if csv_path:
+            os.makedirs(os.path.dirname(csv_path) or '.', exist_ok=True)
+            with open(csv_path, 'w', newline='') as f:
+                fields = ['op_index', 'episode', 'step', 'kernel', 'name', 'ticks', 'alpha', 'gamma', 'clamp_top', 'clamp_bottom', 'reset_state', 'top', 'bottom', 'output']
+                writer = csv.DictWriter(f, fieldnames=fields)
+                writer.writeheader()
+                for op in self.ops:
+                    row = dict(op)
+                    row['top'] = json.dumps(row['top'])
+                    row['bottom'] = json.dumps(row['bottom'])
+                    row['output'] = json.dumps(row['output'])
+                    writer.writerow(row)
 
 def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]:
     set_seed(args.seed)
@@ -1038,7 +1516,7 @@ def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]
     os.makedirs(os.path.dirname(args.out_csv) or '.', exist_ok=True)
     with open(args.out_csv, 'w', newline='') as f:
         writer = csv.writer(f)
-        writer.writerow(['episode', 'reward', 'avg_reward_ema', 'policy_loss', 'value_loss', 'value_backend', 'policy_backend', 'pc_value_settle_avg_ticks', 'pc_value_settle_cap_rate', 'pc_value_settle_avg_delta', 'pc_policy_settle_avg_ticks', 'pc_policy_settle_cap_rate', 'pc_policy_settle_avg_delta', 'pc_value_query_mse', 'pc_value_query_max_abs', 'pc_value_query_direct_abs_mean', 'pc_value_query_tick_abs_mean', 'pc_value_target_query_mse', 'pc_value_target_query_max_abs', 'pc_value_weight_norm', 'pc_value_target_weight_gap'])
+        writer.writerow(['episode', 'reward', 'avg_reward_ema', 'policy_loss', 'value_loss', 'value_backend', 'policy_backend', 'pc_value_substrate', 'pc_policy_substrate', 'pc_value_settle_avg_ticks', 'pc_value_settle_cap_rate', 'pc_value_settle_avg_delta', 'pc_policy_settle_avg_ticks', 'pc_policy_settle_cap_rate', 'pc_policy_settle_avg_delta', 'pc_value_query_mse', 'pc_value_query_max_abs', 'pc_value_query_direct_abs_mean', 'pc_value_query_tick_abs_mean', 'pc_value_target_query_mse', 'pc_value_target_query_max_abs', 'pc_value_weight_norm', 'pc_value_target_weight_gap'])
         for episode in range(1, args.episodes + 1):
             obs, _ = env.reset()
             state = np.asarray(obs, dtype=np.float32)
@@ -1090,13 +1568,149 @@ def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]
                 diag.update(value_model.query_drift_diagnostics(drift_states))
             if hasattr(policy_model, 'diagnostics'):
                 diag.update(policy_model.diagnostics())
-            writer.writerow([episode, episode_reward, avgreward, plosses[-1], vlosses[-1], args.value_backend, args.policy_backend, diag.get('pc_value_settle_avg_ticks', ''), diag.get('pc_value_settle_cap_rate', ''), diag.get('pc_value_settle_avg_delta', ''), diag.get('pc_policy_settle_avg_ticks', ''), diag.get('pc_policy_settle_cap_rate', ''), diag.get('pc_policy_settle_avg_delta', ''), diag.get('pc_value_query_mse', ''), diag.get('pc_value_query_max_abs', ''), diag.get('pc_value_query_direct_abs_mean', ''), diag.get('pc_value_query_tick_abs_mean', ''), diag.get('pc_value_target_query_mse', ''), diag.get('pc_value_target_query_max_abs', ''), diag.get('pc_value_weight_norm', ''), diag.get('pc_value_target_weight_gap', '')])
+            writer.writerow([episode, episode_reward, avgreward, plosses[-1], vlosses[-1], args.value_backend, args.policy_backend, args.pc_value_substrate, args.pc_policy_substrate, diag.get('pc_value_settle_avg_ticks', ''), diag.get('pc_value_settle_cap_rate', ''), diag.get('pc_value_settle_avg_delta', ''), diag.get('pc_policy_settle_avg_ticks', ''), diag.get('pc_policy_settle_cap_rate', ''), diag.get('pc_policy_settle_avg_delta', ''), diag.get('pc_value_query_mse', ''), diag.get('pc_value_query_max_abs', ''), diag.get('pc_value_query_direct_abs_mean', ''), diag.get('pc_value_query_tick_abs_mean', ''), diag.get('pc_value_target_query_mse', ''), diag.get('pc_value_target_query_max_abs', ''), diag.get('pc_value_weight_norm', ''), diag.get('pc_value_target_weight_gap', '')])
     env.close()
+    return (rewards, plosses, vlosses)
+
+
+def run_online_loop(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]:
+    """Run the hardware-facing online CartPole loop.
+
+    This is the Millidge-derived streaming loop: query the policy, act, compute
+    immediate value/policy targets, learn with PC ticks, and repeat. It does not
+    allocate replay memory, collect histories, train at episode boundaries, or
+    use a target network.
+    """
+    set_seed(args.seed)
+    device = select_device(args.device)
+    if args.print_device:
+        print(f'using device: {device}')
+    env = gym.make('CartPole-v1')
+    obs, _ = env.reset(seed=args.seed)
+    env.action_space.seed(args.seed)
+    value_model, policy_model = make_models(args, device)
+    if not isinstance(value_model, PCValueModel) or not isinstance(policy_model, PCPolicyModel):
+        raise TypeError("online loop requires PC value and PC policy models")
+    trace = None
+    if args.export_op_artifact:
+        trace = CartPoleOnlineTrace(args, value_model, policy_model)
+
+    rewards: list[int] = []
+    plosses: list[float] = []
+    vlosses: list[float] = []
+    avgreward = 0.0
+    os.makedirs(os.path.dirname(args.out_csv) or '.', exist_ok=True)
+    with open(args.out_csv, 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            'episode',
+            'step',
+            'reward',
+            'episode_reward',
+            'avg_reward_ema',
+            'action',
+            'value_loss',
+            'policy_loss',
+            'value_target',
+            'value_pred_action',
+            'policy_entropy',
+            'pc_value_substrate',
+            'pc_policy_substrate',
+            'pc_optimizer',
+        ])
+        for episode in range(1, args.episodes + 1):
+            obs, _ = env.reset()
+            state = np.asarray(obs, dtype=np.float64)
+            episode_reward = 0.0
+            last_policy_loss = 0.0
+            last_value_loss = 0.0
+            for step in range(1, args.max_steps_per_episode + 1):
+                if trace is None:
+                    logits = policy_model.logits_np(state)[0]
+                else:
+                    logits = trace.policy_query(state, name='cartpole_policy_query', episode=episode, step=step)
+                probs = softmax_np(logits)
+                action = sample_action_from_probs(torch.as_tensor(probs, dtype=torch.float32, device=device))
+                obs, reward, terminated, truncated, _ = env.step(action)
+                next_state = np.asarray(obs, dtype=np.float64)
+                done = bool(terminated or truncated)
+
+                if trace is None:
+                    current_values = value_model.predict_np(state)[0]
+                    next_values = value_model.predict_np(next_state)[0]
+                    next_probs = policy_model.probs_np(next_state)[0]
+                else:
+                    current_values = trace.value_query(state, name='cartpole_value_query_current', episode=episode, step=step)
+                    next_values = trace.value_query(next_state, name='cartpole_value_query_next', episode=episode, step=step)
+                    next_logits = trace.policy_query(next_state, name='cartpole_policy_query_next', episode=episode, step=step)
+                    next_probs = softmax_np(next_logits)
+                bootstrap = 0.0 if done else float(np.dot(next_probs, next_values))
+                value_target = float(reward) + args.discount * bootstrap
+                target_values = current_values.copy()
+                target_values[action] = value_target
+                last_value_loss = float((current_values[action] - value_target) ** 2)
+                if trace is None:
+                    value_model._learn_single_online(state, target_values)
+                else:
+                    trace.value_learn(state, target_values, episode=episode, step=step)
+
+                if trace is None:
+                    policy_values = value_model.predict_np(state)[0]
+                else:
+                    policy_values = trace.value_query(state, name='cartpole_value_query_after_value_learn', episode=episode, step=step)
+                target_logits = policy_model._target_logits_from_values(policy_values)
+                if trace is None:
+                    pred_logits = policy_model.logits_np(state)[0]
+                else:
+                    pred_logits = trace.policy_query(state, name='cartpole_policy_query_before_learn', episode=episode, step=step)
+                last_policy_loss = float(np.mean((pred_logits - target_logits) ** 2))
+                if trace is None:
+                    policy_model._learn_single_online(state, target_logits)
+                else:
+                    trace.policy_learn(state, target_logits, episode=episode, step=step)
+                policy_model.last_loss = last_policy_loss
+
+                episode_reward += float(reward)
+                entropy = float(-np.sum(probs * np.log(np.clip(probs, 1e-12, 1.0))))
+                writer.writerow([
+                    episode,
+                    step,
+                    float(reward),
+                    episode_reward,
+                    avgreward,
+                    action,
+                    last_value_loss,
+                    last_policy_loss,
+                    value_target,
+                    float(current_values[action]),
+                    entropy,
+                    args.pc_value_substrate,
+                    args.pc_policy_substrate,
+                    args.pc_optimizer,
+                ])
+                state = next_state
+                if done:
+                    break
+            avgreward = 0.1 * episode_reward + 0.9 * avgreward
+            rewards.append(int(episode_reward))
+            vlosses.append(last_value_loss)
+            plosses.append(last_policy_loss)
+            if episode % args.infotime == 0:
+                print(f'(episode:{episode}, avgreward:{avgreward})', flush=True)
+    env.close()
+    if trace is not None:
+        trace.save(args.export_op_artifact, args.export_op_csv)
+        print({
+            'op_artifact': args.export_op_artifact,
+            'op_csv': args.export_op_csv,
+            'ops': len(trace.ops),
+        })
     return (rewards, plosses, vlosses)
 
 def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, default_out_csv: str='python_runs/cartpole_millidge_hybrid.csv') -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument('--episodes', type=int, default=default_episodes)
+    ap.add_argument('--max-steps-per-episode', type=int, default=10000)
     ap.add_argument('--hidden', type=int, default=100)
     ap.add_argument('--discount', type=float, default=0.99)
     ap.add_argument('--lr-policy', type=float, default=0.001)
@@ -1104,6 +1718,9 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
     ap.add_argument('--infotime', type=int, default=50)
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--out-csv', type=str, default=default_out_csv)
+    ap.add_argument('--export-op-artifact', type=str, default=None)
+    ap.add_argument('--export-op-csv', type=str, default=None)
+    ap.add_argument('--continuous-pc-state', action='store_true', help='preserve PC state across exported online ops, matching the RTL engine stream')
     ap.add_argument('--value-backend', choices=['bp', 'pc'], default='bp')
     ap.add_argument('--policy-backend', choices=['bp', 'pc'], default='bp')
     ap.add_argument('--policy-train-every', type=int, default=5)
@@ -1120,6 +1737,8 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
     ap.add_argument('--no-adaptive-inference', action='store_true')
     ap.add_argument('--pc-value-query', type=int, default=None)
     ap.add_argument('--pc-policy-query', type=int, default=None)
+    ap.add_argument('--pc-value-substrate', choices=['pcnet', 'online'], default='pcnet')
+    ap.add_argument('--pc-policy-substrate', choices=['pc3', 'pcnet', 'online'], default='pc3')
     ap.add_argument('--pc-value-scale', type=float, default=1.0)
     ap.add_argument('--pc-value-clip', type=float, default=None)
     ap.add_argument('--pc-hidden-clip', type=float, default=None)
@@ -1127,7 +1746,7 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
     ap.add_argument('--pc-policy-smoothing', type=float, default=0.02)
     ap.add_argument('--pc-eps-clip', type=float, default=None)
     ap.add_argument('--pc-init', choices=['from_bp', 'xavier', 'pc'], default='from_bp')
-    ap.add_argument('--pc-optimizer', choices=['adam', 'trace', 'hebbian'], default='adam')
+    ap.add_argument('--pc-optimizer', choices=['adam', 'trace', 'hebbian', 'online'], default='adam')
     ap.add_argument('--pc-trace-scale', type=float, default=1.0)
     ap.add_argument('--pc-gradient-mode', choices=['pc', 'pc_nudge_gated', 'pc_nudge_gated_fast', 'pc_nudge_gated_torch_tick', 'pc_nudge_gated_torch_backvec', 'pc_nudge_gated_torch_exactlocal', 'bp_equiv', 'bp_equiv_fast'], default='pc')
     ap.add_argument('--pc-nudge-beta', type=float, default=0.001)
@@ -1143,7 +1762,35 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
     return ap.parse_args(argv)
 
 
-CARTPOLE_COMMANDS = {"hybrid": (2000, 'python_runs/cartpole_millidge_hybrid.csv'), "bp": (15000, 'python_runs/cartpole_millidge_bp.csv')}
+CARTPOLE_COMMANDS = {
+    "hybrid": (2000, 'python_runs/cartpole_millidge_hybrid.csv'),
+    "online": (2000, 'python_runs/cartpole_online_stream.csv'),
+    "bp": (15000, 'python_runs/cartpole_millidge_bp.csv'),
+    "online-check": (1, 'python_runs/cartpole_online_check.csv'),
+}
+
+
+def run_online_check(args: argparse.Namespace) -> dict[str, float]:
+    args.value_backend = 'pc'
+    args.policy_backend = 'pc'
+    device = select_device(args.device)
+    value_model, policy_model = make_models(args, device)
+    states = np.asarray([
+        [0.02, -0.03, 0.04, -0.05],
+        [0.10, 0.00, -0.08, 0.03],
+        [-0.04, 0.07, 0.02, -0.01],
+    ], dtype=np.float64)
+    live = value_model.online_query_equivalence(states, target=False)
+    target = value_model.online_query_equivalence(states, target=True)
+    policy = policy_model.online_query_equivalence(states)
+    out = {
+        **live,
+        'pc_value_online_target_query_max_abs': target['pc_value_online_query_max_abs'],
+        'pc_value_online_target_query_mean_abs': target['pc_value_online_query_mean_abs'],
+        **policy,
+    }
+    print(out)
+    return out
 
 
 def _run_command(label: str, argv: list[str]):
@@ -1152,6 +1799,16 @@ def _run_command(label: str, argv: list[str]):
     if label == "bp":
         parsed.value_backend = "bp"
         parsed.policy_backend = "bp"
+    if label == "online":
+        parsed.value_backend = "pc"
+        parsed.policy_backend = "pc"
+        parsed.pc_value_substrate = "online"
+        parsed.pc_policy_substrate = "online"
+        parsed.pc_optimizer = "online"
+    if label == "online-check":
+        return parsed, run_online_check(parsed)
+    if label == "online":
+        return parsed, run_online_loop(parsed)
     return parsed, main(parsed)
 
 
@@ -1161,6 +1818,8 @@ def run_cli() -> None:
     command_args, rest = command_parser.parse_known_args()
     label = command_args.command
     parsed, result = _run_command(label, rest)
+    if label == "online-check":
+        return
     rewards, _, _ = result
     print({
         "mode": label,
