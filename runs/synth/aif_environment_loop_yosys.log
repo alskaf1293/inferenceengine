@@ -1,0 +1,50 @@
+
+ /----------------------------------------------------------------------------\
+ |  yosys -- Yosys Open SYnthesis Suite                                       |
+ |  Copyright (C) 2012 - 2026  Claire Xenia Wolf <claire@yosyshq.com>         |
+ |  Distributed under an ISC-like license, type "license" to see terms        |
+ \----------------------------------------------------------------------------/
+ Yosys 0.66 (git sha1 7f8fdfd8d7bc08c749a2a969388d3425d4f369d5, clang++ 17.0.0 -fPIC -O3)
+
+-- Running command `read_verilog runs/synth/aif_environment_loop_sv2v.v; hierarchy -check -top aif_environment_loop_top; proc; check; stat -top aif_environment_loop_top' --
+
+1. Executing Verilog-2005 frontend: runs/synth/aif_environment_loop_sv2v.v
+Parsing Verilog input from `runs/synth/aif_environment_loop_sv2v.v' to AST representation.
+Generating RTLIL representation for module `\reverse'.
+Generating RTLIL representation for module `\lowMaskHiLo'.
+Generating RTLIL representation for module `\lowMaskLoHi'.
+Generating RTLIL representation for module `\countLeadingZeros'.
+Generating RTLIL representation for module `\compressBy2'.
+Generating RTLIL representation for module `\compressBy4'.
+Generating RTLIL representation for module `\recFNToRawFN'.
+Generating RTLIL representation for module `\roundAnyRawFNToRecFN'.
+Generating RTLIL representation for module `\roundRawFNToRecFN'.
+Generating RTLIL representation for module `\addRecFNToRaw'.
+runs/synth/aif_environment_loop_sv2v.v:459: Warning: Range [2:1] select out of bounds on signal `\alignDist': Setting 1 MSB bits to undef.
+Generating RTLIL representation for module `\addRecFN'.
+Generating RTLIL representation for module `\compareRecFN'.
+Generating RTLIL representation for module `\fNToRecFN'.
+Generating RTLIL representation for module `\isSigNaNRecFN'.
+Generating RTLIL representation for module `\mulAddRecFNToRaw_preMul'.
+Generating RTLIL representation for module `\mulAddRecFNToRaw_postMul'.
+runs/synth/aif_environment_loop_sv2v.v:956: Warning: Range [2:1] select out of bounds on signal `\intermed_CDom_CAlignDist': Setting 1 MSB bits to undef.
+Generating RTLIL representation for module `\mulAddRecFNToRaw'.
+Generating RTLIL representation for module `\mulAddRecFN'.
+Generating RTLIL representation for module `\mulRecFNToRaw'.
+Generating RTLIL representation for module `\mulRecFN'.
+Generating RTLIL representation for module `\recFNToFN'.
+Generating RTLIL representation for module `\propagateFloatNaN_add'.
+Generating RTLIL representation for module `\propagateFloatNaN_mul'.
+Generating RTLIL representation for module `\propagateFloatNaN_mulAdd'.
+Generating RTLIL representation for module `\hf_f2rec32'.
+Generating RTLIL representation for module `\hf_rec2f32'.
+Generating RTLIL representation for module `\hf_add32'.
+Generating RTLIL representation for module `\hf_mul32'.
+Generating RTLIL representation for module `\activation_relu32'.
+Generating RTLIL representation for module `\activation_tanh32_pwl'.
+Generating RTLIL representation for module `\activation_sigmoid32_synth'.
+Generating RTLIL representation for module `\activation32'.
+Generating RTLIL representation for module `\neuron_core_single_back'.
+Warning: Replacing memory \back_vec_rec with list of registers. See runs/synth/aif_environment_loop_sv2v.v:2366
+Warning: Replacing memory \x_col_ieee with list of registers. See runs/synth/aif_environment_loop_sv2v.v:2361
+Warning: Replacing memory \theta with list of registers. See runs/synth/aif_environment_loop_sv2v.v:2355

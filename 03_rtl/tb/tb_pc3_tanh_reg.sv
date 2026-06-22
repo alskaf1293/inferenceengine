@@ -108,6 +108,7 @@ module tb_pc3_tanh_reg;
     .clk(clk),
     .rst_n(rst_n),
     .start_tick(start_tick),
+    .state_reset_i(1'b0),
 
     .alpha_ieee(alpha_ieee),
     .gamma_ieee(gamma_ieee),

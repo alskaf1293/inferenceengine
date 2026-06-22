@@ -85,6 +85,7 @@ module tb_neuron_contract_trace #(
     .rst_n(rst_n),
     .theta_preset_ieee(theta_preset_ieee),
     .start_tick(start_tick),
+    .state_reset_i(1'b0),
     .busy_o(busy_o),
     .done_o(done_o),
     .alpha_ieee(alpha_ieee),

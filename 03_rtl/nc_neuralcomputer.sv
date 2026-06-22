@@ -93,6 +93,7 @@ module neuron_core_single_back #(
 
     // Tick control
     input  logic                     start_tick,
+    input  logic                     state_reset_i,
     output logic                     busy_o,
     output logic                     done_o,
 
@@ -348,6 +349,20 @@ module neuron_core_single_back #(
         for (int k=0; k<N; k++) back_vec_rec[k] <= rec_zero;
 
         x_i <= x_i_init_rec;
+      end else if (state_reset_i) begin
+        st               <= S_IDLE;
+        j                <= '0;
+        r                <= '0;
+        busy_o           <= 1'b0;
+        done_o           <= 1'b0;
+        back_vec_valid_o <= 1'b0;
+        mu_acc           <= rec_zero;
+        eps_i            <= rec_zero;
+        m_i              <= rec_zero;
+        back_sum         <= rec_zero;
+        for (int k=0; k<N; k++) x_col_ieee[k]   <= 32'h0000_0000;
+        for (int k=0; k<N; k++) back_vec_rec[k] <= rec_zero;
+        x_i <= x_i_init_rec;
       end else begin
         // per-cycle defaults
         done_o           <= 1'b0;
@@ -468,6 +483,7 @@ module pc_layer #(
 
   // Tick control (fanout to all neurons)
   input  logic                     start_tick,
+  input  logic                     state_reset_i,
   output logic                     busy_o,       // OR of all cores' busy
   output logic                     done_o,       // one-shot when all cores done (per tick)
 
@@ -566,6 +582,7 @@ module pc_layer #(
       ) u_core (
         .clk(clk), .rst_n(rst_n),
         .start_tick(start_tick),
+        .state_reset_i(state_reset_i),
         .busy_o(busy_vec[gi]),
         .done_o(done_vec[gi]),
 
@@ -623,8 +640,10 @@ endmodule
 
 `timescale 1ns/1ps
 `default_nettype none
+`ifndef SYNTH_SANITY_ZERO_THETA
 `include "03_rtl/includes/theta_init_pkg.sv"
 import theta_init_pkg::*;
+`endif
 
 module pc_network_nlayer #(
     parameter int NUM_LAYERS = 3,
@@ -645,12 +664,25 @@ module pc_network_nlayer #(
     // Per-layer activation kinds
     parameter act_kind_e ACT_LUT[NUM_LAYERS] = '{default:ACT_RELU},
 
+`ifdef SYNTH_SANITY_ZERO_THETA
+    parameter logic [31:0] THETA_L0_PARAM [K_LUT[0]][K_LUT[1]] = '{default:'{default:32'h0000_0000}},
+    parameter logic [31:0] THETA_L1_PARAM [K_LUT[1]][K_LUT[2]] = '{default:'{default:32'h0000_0000}},
+    parameter int THETA_L2_WIDTH = 32,
+    parameter logic [31:0] THETA_L2_PARAM [K_LUT[2]][THETA_L2_WIDTH] = '{default:'{default:32'h0000_0000}},
+`else
+    parameter logic [31:0] THETA_L0_PARAM [K_LUT[0]][K_LUT[1]] = THETA_L0,
+    parameter logic [31:0] THETA_L1_PARAM [K_LUT[1]][K_LUT[2]] = THETA_L1,
+    parameter int THETA_L2_WIDTH = 32,
+    parameter logic [31:0] THETA_L2_PARAM [K_LUT[2]][THETA_L2_WIDTH] = THETA_L2,
+`endif
+
     parameter int EXP = 8,
     parameter int SIG = 24
 )(
     input  logic clk,
     input  logic rst_n,
     input  logic start_tick,
+    input  logic state_reset_i,
 
     input  logic [31:0] alpha_ieee,
     input  logic [31:0] gamma_ieee,
@@ -660,7 +692,10 @@ module pc_network_nlayer #(
     input  logic [NUM_LAYERS-1:0][32*MAX_K-1:0] x_obs_flat_all,
 
     output logic busy_o,
-    output logic done_o
+    output logic done_o,
+
+    // Padded per-layer state readback, [layer][32*neuron +: 32].
+    output logic [NUM_LAYERS-1:0][32*MAX_K-1:0] x_state_flat_all
 );
 
     // ------------------------------------------------------------------
@@ -766,12 +801,13 @@ module pc_network_nlayer #(
             .SIG(SIG),
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
             .ACT_THIS_LAYER(ACT_THIS),
-            .THETA_PRESET_IEEE_PER_NEURON(THETA_L0),
+            .THETA_PRESET_IEEE_PER_NEURON(THETA_L0_PARAM),
             .X_INIT_IEEE_THIS_LAYER(X_INIT_SEED)
           ) L (
             .clk(clk),
             .rst_n(rst_n),
             .start_tick(start_tick_int),
+            .state_reset_i(state_reset_i),
 
             .busy_o(busy_vec[ul]),
             .done_o(done_vec[ul]),
@@ -802,12 +838,13 @@ module pc_network_nlayer #(
             .SIG(SIG),
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
             .ACT_THIS_LAYER(ACT_THIS),
-            .THETA_PRESET_IEEE_PER_NEURON(THETA_L1),
+            .THETA_PRESET_IEEE_PER_NEURON(THETA_L1_PARAM),
             .X_INIT_IEEE_THIS_LAYER(X_INIT_SEED)
           ) L (
             .clk(clk),
             .rst_n(rst_n),
             .start_tick(start_tick_int),
+            .state_reset_i(state_reset_i),
 
             .busy_o(busy_vec[ul]),
             .done_o(done_vec[ul]),
@@ -837,12 +874,13 @@ module pc_network_nlayer #(
             .SIG(SIG),
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
             .ACT_THIS_LAYER(ACT_THIS),
-            .THETA_PRESET_IEEE_PER_NEURON(THETA_L2),
+            .THETA_PRESET_IEEE_PER_NEURON(THETA_L2_PARAM),
             .X_INIT_IEEE_THIS_LAYER(X_INIT_SEED)
           ) L (
             .clk(clk),
             .rst_n(rst_n),
             .start_tick(start_tick_int),
+            .state_reset_i(state_reset_i),
 
             .busy_o(busy_vec[ul]),
             .done_o(done_vec[ul]),
@@ -873,15 +911,12 @@ module pc_network_nlayer #(
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
             .ACT_THIS_LAYER(ACT_THIS),
 
-            // Top or unsupported deeper layers keep zero theta presets.
-            // Nonzero L2 presets are enabled above for four-layer networks.
-            .THETA_PRESET_IEEE_PER_NEURON('{default:'{default:32'h0000_0000}}),
-
             .X_INIT_IEEE_THIS_LAYER(X_INIT_SEED)
           ) L (
             .clk(clk),
             .rst_n(rst_n),
             .start_tick(start_tick_int),
+            .state_reset_i(state_reset_i),
 
             .busy_o(busy_vec[ul]),
             .done_o(done_vec[ul]),
@@ -908,6 +943,10 @@ module pc_network_nlayer #(
         // state
         for (genvar i2 = 0; i2 < K_CUR; i2++) begin : G_STATE_EXPORT
           assign x_state_global[ul][i2] = x_state_l[i2];
+          assign x_state_flat_all[ul][32*i2 +: 32] = x_state_l[i2];
+        end
+        for (genvar i2z = K_CUR; i2z < MAX_K; i2z++) begin : G_STATE_PAD_EXPORT
+          assign x_state_flat_all[ul][32*i2z +: 32] = 32'h0000_0000;
         end
 
         // back_kn: K_CUR x N_CUR -> padded

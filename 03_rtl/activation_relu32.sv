@@ -127,6 +127,28 @@ module activation_tanh32_pwl #(
   // ---- segment coefficients (secants), k=0..7 for [bp[k], bp[k+1]] ----
   localparam int NS = 8;
 
+  logic [RECW-1:0] m_rec [NS];
+  logic [RECW-1:0] b_rec [NS];
+
+`ifdef SYNTH_SANITY_ZERO_THETA
+  hf_f2rec32 UM0 (.in_ieee(32'h3F7ACBF5), .out_rec(m_rec[0]));
+  hf_f2rec32 UM1 (.in_ieee(32'h3F5E6948), .out_rec(m_rec[1]));
+  hf_f2rec32 UM2 (.in_ieee(32'h3F312F3F), .out_rec(m_rec[2]));
+  hf_f2rec32 UM3 (.in_ieee(32'h3F017ADA), .out_rec(m_rec[3]));
+  hf_f2rec32 UM4 (.in_ieee(32'h3EB18A42), .out_rec(m_rec[4]));
+  hf_f2rec32 UM5 (.in_ieee(32'h3E68EADF), .out_rec(m_rec[5]));
+  hf_f2rec32 UM6 (.in_ieee(32'h3DF12B73), .out_rec(m_rec[6]));
+  hf_f2rec32 UM7 (.in_ieee(32'h3CFE2CB3), .out_rec(m_rec[7]));
+
+  hf_f2rec32 UB0 (.in_ieee(32'h00000000), .out_rec(b_rec[0]));
+  hf_f2rec32 UB1 (.in_ieee(32'h3CE31568), .out_rec(b_rec[1]));
+  hf_f2rec32 UB2 (.in_ieee(32'h3DEDAD7E), .out_rec(b_rec[2]));
+  hf_f2rec32 UB3 (.in_ieee(32'h3E82F9F7), .out_rec(b_rec[3]));
+  hf_f2rec32 UB4 (.in_ieee(32'h3ED4656A), .out_rec(b_rec[4]));
+  hf_f2rec32 UB5 (.in_ieee(32'h3F105FB8), .out_rec(b_rec[5]));
+  hf_f2rec32 UB6 (.in_ieee(32'h3F3A7FA6), .out_rec(b_rec[6]));
+  hf_f2rec32 UB7 (.in_ieee(32'h3F66E7B8), .out_rec(b_rec[7]));
+`else
   // m IEEE32:
   localparam logic [31:0] M_IEEE [NS] = '{
     32'h3F7ACBF5, // [0.00,0.25]
@@ -151,15 +173,13 @@ module activation_tanh32_pwl #(
     32'h3F66E7B8
   };
 
-  logic [RECW-1:0] m_rec [NS];
-  logic [RECW-1:0] b_rec [NS];
-
   generate
     for (genvar k=0; k<NS; k++) begin : G_MB
       hf_f2rec32 UM (.in_ieee(M_IEEE[k]), .out_rec(m_rec[k]));
       hf_f2rec32 UB (.in_ieee(B_IEEE[k]), .out_rec(b_rec[k]));
     end
   endgenerate
+`endif
 
   // ---- sign + abs (robust in recFN) ----
   logic lt_zero, un_zero;

@@ -69,6 +69,7 @@ module tb_supervised_fixed_trace;
     .clk(clk),
     .rst_n(rst_n),
     .start_tick(start_tick),
+    .state_reset_i(1'b0),
     .alpha_ieee(alpha_ieee),
     .gamma_ieee(gamma_ieee),
     .x_set_en_all(x_set_en_all),

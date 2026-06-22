@@ -1,0 +1,2 @@
+seed,episodes,steps_per_episode,aif_terms,done_terms,env_steps,audit_ops,artifact,machine_trace_json,machine_trace_csv,env_rtl_csv,audit_rtl_csv
+42,1,2,2,1,2,64,runs/full_aif_long_replay/seed_42/full_aif_ops.npz,runs/full_aif_long_replay/seed_42/full_aif_machine_trace.json,runs/full_aif_long_replay/seed_42/full_aif_machine_trace.csv,runs/full_aif_long_replay/seed_42/aif_environment_loop_rtl.csv,runs/full_aif_long_replay/seed_42/aif_learning_audit_rtl.csv

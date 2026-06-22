@@ -82,6 +82,7 @@ module tb_layer_contract_trace #(
     .clk(clk),
     .rst_n(rst_n),
     .start_tick(start_tick),
+    .state_reset_i(1'b0),
     .busy_o(busy_o),
     .done_o(done_o),
     .alpha_ieee(alpha_ieee),

@@ -33,16 +33,10 @@ Important files:
 - `online_pc_engine.py`: Hardware-shaped streaming PC engine API backed by `PCNetNLayer`.
 - `neuralcomputer/`: Legacy Python testbench reproductions kept with the Python reference code.
 
-CartPole's PC value kernel can be checked against the online substrate with:
+CartPole's current Algorithm-1 PC/RTL proof path can be checked with:
 
 ```bash
-python3 01_python_rtl/run_cartpole_millidge.py online-check
-python3 01_python_rtl/run_cartpole_millidge.py online
-python3 01_python_rtl/run_cartpole_millidge.py online --export-op-artifact runs/cartpole_online_ops/cartpole_online_ops.npz --export-op-csv runs/cartpole_online_ops/cartpole_online_ops.csv
-python3 02_scripts/check_rtl_trace.py --kind cartpole-online-ops --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
-python3 02_scripts/rtl_sweep.py --suite cartpole-online-value --generate
-python3 01_python_rtl/run_cartpole_millidge.py hybrid --value-backend pc --pc-value-substrate online --pc-optimizer online
-python3 01_python_rtl/run_cartpole_millidge.py hybrid --value-backend pc --policy-backend pc --pc-value-substrate online --pc-policy-substrate online --pc-optimizer online
+python3 02_scripts/rtl_sweep.py --suite aif-long-replay --seeds 42 --episodes 1 --steps 2
 ```
 
 The `online` command is the hardware-facing CartPole loop: each environment
@@ -50,10 +44,10 @@ step runs policy query ticks, emits an action, computes immediate value/policy
 targets, runs PC learn ticks, and repeats. It does not use replay memory,
 history batches, target networks, or episode-end learning.
 
-Run the first RTL online operation-sequence check with:
+Run the current RTL Algorithm-1 environment-loop proof with:
 
 ```bash
-python3 02_scripts/rtl_sweep.py --suite online-engine
+python3 02_scripts/rtl_sweep.py --suite aif-environment-loop --artifact runs/full_aif_algorithm1_ops/full_aif_ops.npz --out-dir runs/full_aif_algorithm1_ops --tol 0.005
 ```
 
 ### `02_scripts/`
@@ -64,8 +58,9 @@ oracles.
 
 Important files:
 
-- `check_rtl_trace.py`: Compares RTL trace CSVs against Python reference logic.
-- `rtl_sweep.py`: Runs RTL testbench sweeps and calls the trace checker.
+- `check_rtl_trace.py`: Current Algorithm-1 RTL trace checkers.
+- `rtl_sweep.py`: Current Algorithm-1 RTL proof sweeps.
+- `legacy/`: Archived substrate/research sweeps and checkers.
 - `run_test.sh`: Compiles and runs a SystemVerilog testbench with Verilator.
 - `cartpole_bridge.py`: CartPole bridge diagnostics and alignment reports.
 - `neuralcomputer/`: Legacy neural-computer scripts kept for reference.
@@ -91,19 +86,22 @@ Run lightweight Python syntax checks:
 ```bash
 PYTHONPYCACHEPREFIX=/private/tmp/inferenceengine_pycache \
 python3 -m py_compile 01_python_rtl/*.py 02_scripts/*.py 02_scripts/neuralcomputer/*.py 03_rtl/gen_theta_init_pkg.py
+PYTHONPYCACHEPREFIX=/private/tmp/inferenceengine_pycache \
+python3 -m py_compile 02_scripts/legacy/*.py
 ```
 
-Check the theta package against the Python RNG recipe:
+Legacy substrate checks are archived under `02_scripts/legacy/`. For example,
+to check the theta package against the Python RNG recipe:
 
 ```bash
-python3 02_scripts/check_rtl_trace.py --kind theta-init
+python3 02_scripts/legacy/check_rtl_trace_legacy.py --kind theta-init
 ```
 
 Run a small RTL smoke test and compare the trace against Python:
 
 ```bash
 ./02_scripts/run_test.sh 03_rtl/tb/tb_neuron_tick_trace.sv tb_neuron_tick_trace -- +CSV=/private/tmp/neuron_tick_trace.csv
-python3 02_scripts/check_rtl_trace.py --kind neuron-tick --csv /private/tmp/neuron_tick_trace.csv
+python3 02_scripts/legacy/check_rtl_trace_legacy.py --kind neuron-tick --csv /private/tmp/neuron_tick_trace.csv
 ```
 
 Run the legacy neural-computer Verilator tests:

@@ -82,6 +82,11 @@ COMMON_SRCS=(
   "$ROOT/03_rtl/hf_mac32.sv"
   "$ROOT/03_rtl/activation_relu32.sv"
   "$ROOT/03_rtl/nc_neuralcomputer.sv"
+  "$ROOT/03_rtl/online_pc_engine_top.sv"
+  "$ROOT/03_rtl/aif_engine_top.sv"
+  "$ROOT/03_rtl/aif_scalar_terms.sv"
+  "$ROOT/03_rtl/aif_algorithm1_step_top.sv"
+  "$ROOT/03_rtl/aif_environment_loop_top.sv"
 )
 
 DPI="$ROOT/03_rtl/tb/dpi_casts.cc"

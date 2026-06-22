@@ -49,6 +49,7 @@ module tb_online_engine_trace;
   logic [31:0] alpha_ieee, gamma_ieee;
   logic [NUM_LAYERS-1:0][MAX_K-1:0] x_set_en_all;
   logic [NUM_LAYERS-1:0][32*MAX_K-1:0] x_obs_flat_all;
+  logic [NUM_LAYERS-1:0][32*MAX_K-1:0] x_state_flat_all_unused;
 
   pc_network_nlayer #(
     .NUM_LAYERS(NUM_LAYERS),
@@ -60,12 +61,14 @@ module tb_online_engine_trace;
     .clk(clk),
     .rst_n(rst_n),
     .start_tick(start_tick),
+    .state_reset_i(1'b0),
     .alpha_ieee(alpha_ieee),
     .gamma_ieee(gamma_ieee),
     .x_set_en_all(x_set_en_all),
     .x_obs_flat_all(x_obs_flat_all),
     .busy_o(busy_o),
-    .done_o(done_o)
+    .done_o(done_o),
+    .x_state_flat_all(x_state_flat_all_unused)
   );
 
   logic [31:0] l0_w00_ieee, l0_w01_ieee, l0_b0_ieee;

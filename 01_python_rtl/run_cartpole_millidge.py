@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Millidge-style CartPole with swappable BP/PC value and policy networks."""
+from __future__ import annotations
+
 import argparse
 import csv
+import hashlib
 import json
 import os
 import random
@@ -36,6 +39,74 @@ class History:
     states: list[np.ndarray] = field(default_factory=list)
     actions: list[int] = field(default_factory=list)
     rewards: list[float] = field(default_factory=list)
+
+
+@dataclass
+class AIFStepTerms:
+    """Named scalar terms used to clamp the G_psi / value PC network."""
+
+    reward_term: float
+    epistemic_term: float
+    ambiguity_term: float
+    bootstrapped_efe: float
+    efe_target: float
+    transition_error: float
+    decoder_recon_error: float
+
+    def as_dict(self) -> dict[str, float]:
+        return {
+            'reward_term': self.reward_term,
+            'epistemic_term': self.epistemic_term,
+            'ambiguity_term': self.ambiguity_term,
+            'bootstrapped_efe': self.bootstrapped_efe,
+            'efe_target': self.efe_target,
+            'transition_error': self.transition_error,
+            'decoder_recon_error': self.decoder_recon_error,
+        }
+
+
+def mse_np(a: np.ndarray, b: np.ndarray) -> float:
+    delta = np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)
+    return float(np.mean(delta ** 2))
+
+
+def build_aif_step_terms(
+    *,
+    reward: float,
+    done: bool,
+    transition_error: float,
+    decoder_recon_error: float,
+    next_probs: np.ndarray,
+    next_values: np.ndarray,
+    args: argparse.Namespace,
+) -> AIFStepTerms:
+    """Build the Algorithm-1-shaped bootstrapped G target.
+
+    The current code still uses a utility-style G_psi proxy where larger values
+    drive preferred actions. In `legacy` mode this reproduces the existing
+    reward + epistemic + bootstrap target. In `algorithm1` mode the decoder
+    reconstruction error is exposed as an ambiguity penalty term.
+    """
+
+    reward_term = float(reward)
+    epistemic_term = float(args.aif_epistemic_scale * transition_error)
+    ambiguity_term = float(args.aif_ambiguity_scale * decoder_recon_error)
+    bootstrapped_efe = 0.0 if done else float(np.dot(next_probs, next_values))
+    if args.aif_target_mode == 'legacy':
+        efe_target = reward_term + epistemic_term + args.discount * bootstrapped_efe
+    elif args.aif_target_mode == 'algorithm1':
+        efe_target = reward_term + epistemic_term - ambiguity_term + args.discount * bootstrapped_efe
+    else:
+        raise ValueError(f"Unknown AIF target mode '{args.aif_target_mode}'")
+    return AIFStepTerms(
+        reward_term=reward_term,
+        epistemic_term=epistemic_term,
+        ambiguity_term=ambiguity_term,
+        bootstrapped_efe=bootstrapped_efe,
+        efe_target=float(efe_target),
+        transition_error=float(transition_error),
+        decoder_recon_error=float(decoder_recon_error),
+    )
 
 class BPMLP(nn.Module):
 
@@ -75,6 +146,19 @@ def softmax_np(logits: np.ndarray, beta: float=1.0) -> np.ndarray:
     z = z - np.max(z)
     e = np.exp(z)
     return e / np.sum(e)
+
+def one_hot_action(action: int) -> np.ndarray:
+    out = np.zeros(ACTION_SIZE, dtype=np.float64)
+    out[int(action)] = 1.0
+    return out
+
+def cartpole_target_logits(values: np.ndarray, smoothing: float = 0.02, clip: float = 5.0) -> np.ndarray:
+    greedy = int(np.argmax(values))
+    probs = np.full(ACTION_SIZE, smoothing / max(1, ACTION_SIZE - 1), dtype=np.float64)
+    probs[greedy] = 1.0 - smoothing
+    logits = np.log(np.clip(probs, 1e-06, 1.0))
+    logits -= np.mean(logits)
+    return np.clip(logits, -clip, clip)
 
 def init_pc3_from_bp_or_xavier(net: PCNet3Layer, init: str, seed: int, hidden: int, device: Optional[torch.device]) -> None:
     if init == 'pc':
@@ -253,6 +337,388 @@ class BPValueModel:
         loss.backward()
         self.opt.step()
         self.last_loss = float(loss.detach().cpu().item())
+        return self.last_loss
+
+class BPTransitionModel:
+    """Learned p_phi(s_next | s, a) for the fuller AIF loop.
+
+    CartPole exposes state directly as observation, so this first transition
+    model operates in observed-state space. It is deliberately small and
+    separate from value/policy so the existing runner stays intact.
+    """
+
+    def __init__(self, hidden: int, lr: float, seed: int, device: torch.device):
+        set_seed(seed)
+        self.device = device
+        self.net = BPMLP(STATE_SIZE + ACTION_SIZE, hidden, STATE_SIZE).to(device)
+        self.opt = torch.optim.Adam(self.net.parameters(), lr=lr)
+        self.last_loss = 0.0
+
+    def _features_np(self, states: np.ndarray, actions: np.ndarray) -> np.ndarray:
+        state_arr = np.asarray(states, dtype=np.float32)
+        if state_arr.ndim == 1:
+            state_arr = state_arr[None, :]
+        action_arr = np.asarray(actions, dtype=np.int64).reshape(-1)
+        if action_arr.shape[0] == 1 and state_arr.shape[0] > 1:
+            action_arr = np.full(state_arr.shape[0], int(action_arr[0]), dtype=np.int64)
+        if action_arr.shape[0] != state_arr.shape[0]:
+            raise ValueError("actions must have one entry per state")
+        action_oh = np.zeros((state_arr.shape[0], ACTION_SIZE), dtype=np.float32)
+        action_oh[np.arange(state_arr.shape[0]), action_arr] = 1.0
+        return np.concatenate([state_arr, action_oh], axis=1)
+
+    def predict_np(self, states: np.ndarray, actions: np.ndarray | int) -> np.ndarray:
+        feats = self._features_np(states, np.asarray(actions))
+        x = torch.as_tensor(feats, device=self.device)
+        with torch.no_grad():
+            return self.net(x).detach().cpu().numpy()
+
+    def learn_single(self, state: np.ndarray, action: int, next_state: np.ndarray) -> float:
+        feats = self._features_np(np.asarray(state, dtype=np.float32), np.asarray([action]))
+        x = torch.as_tensor(feats, device=self.device)
+        y = torch.as_tensor(np.asarray(next_state, dtype=np.float32)[None, :], device=self.device)
+        pred = self.net(x)
+        loss = F.mse_loss(pred, y)
+        self.opt.zero_grad()
+        loss.backward()
+        self.opt.step()
+        self.last_loss = float(loss.detach().cpu().item())
+        return self.last_loss
+
+class PCObservationModel:
+    """PC observation/state model for Algorithm-1 encoder and decoder kernels.
+
+    CartPole observes the state directly, so both Q_theta(s|o) and p_theta(o|s)
+    are 4 -> hidden -> 4 PC networks in this first explicit Algorithm-1 lane.
+    The distinction is semantic: encoder maps observation to expected state;
+    decoder maps expected state back to observation.
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        hidden: int,
+        lr: float,
+        seed: int,
+        gamma_pc: float,
+        n_infer: int,
+        n_learn: int,
+        n_query: int,
+        adaptive_inference: bool,
+        max_infer_ticks: int,
+        max_query_ticks: int,
+        hidden_clip: Optional[float] = None,
+        eps_clip: Optional[float] = None,
+        init: str = 'from_bp',
+        query_substrate: str = 'online',
+    ):
+        self.name = name
+        self.lr = lr
+        self.gamma_pc = gamma_pc
+        self.n_infer = n_infer
+        self.n_learn = n_learn
+        self.n_query = n_query
+        self.adaptive_inference = adaptive_inference
+        self.max_infer_ticks = max_infer_ticks
+        self.max_query_ticks = max_query_ticks
+        self.query_substrate = query_substrate
+        self.net = PCNet3Layer(
+            k_lut=[STATE_SIZE, hidden, STATE_SIZE],
+            act_lut=['linear', 'relu', 'linear'],
+            wclip=20.0,
+            xclip_lut=[None, hidden_clip, None],
+            eps_clip_lut=[eps_clip, eps_clip, eps_clip],
+            gamma=gamma_pc,
+            alpha=lr,
+            seed=seed,
+            rtl_init=False,
+            gen_k_lut=None,
+        )
+        self._init_weights(init, seed)
+        self.last_loss = 0.0
+
+    def _init_weights(self, init: str, seed: int) -> None:
+        if init == 'pc':
+            return
+        if init != 'xavier' and init != 'from_bp':
+            raise ValueError(f"Unknown PC observation init '{init}'")
+        rng = np.random.default_rng(seed)
+        for layer in (self.net.layer1, self.net.layer0):
+            fan_out, fan_in = layer.W.shape
+            bound = np.sqrt(6.0 / float(fan_in + fan_out))
+            layer.W = rng.uniform(-bound, bound, size=layer.W.shape)
+            layer.bias.fill(0.0)
+
+    def _pcnet_nlayer(self) -> PCNetNLayer:
+        net = PCNetNLayer(
+            k_lut=[STATE_SIZE, self.net.layer1.k, STATE_SIZE],
+            act_lut=['linear', 'relu', 'linear'],
+            wclip=self.net.layer0.wclip,
+            xclip_lut=[self.net.layer0.xclip, self.net.layer1.xclip, self.net.layer2.xclip],
+            eps_clip_lut=[self.net.layer0.eps_clip, self.net.layer1.eps_clip, self.net.layer2.eps_clip],
+            gamma=self.gamma_pc,
+            alpha=0.0,
+            bias_lr_scale=self.net.layer0.bls,
+            seed=0,
+            rtl_init=False,
+            gen_k_lut=None,
+            bias_init_scale=0.0,
+            top_rtl_width=True,
+        )
+        net.layers[0].W = self.net.layer0.W.copy()
+        net.layers[0].bias = self.net.layer0.bias.copy()
+        net.layers[1].W = self.net.layer1.W.copy()
+        net.layers[1].bias = self.net.layer1.bias.copy()
+        return net
+
+    def _online_engine(self, alpha: float = 0.0) -> OnlinePCEngine:
+        engine = OnlinePCEngine(
+            k_lut=[STATE_SIZE, self.net.layer1.k, STATE_SIZE],
+            act_lut=['linear', 'relu', 'linear'],
+            alpha=alpha,
+            gamma=self.gamma_pc,
+            seed=0,
+            rtl_init=False,
+            gen_k_lut=None,
+            top_rtl_width=True,
+        )
+        engine.net = self._pcnet_nlayer()
+        engine.set_rates(alpha=alpha, gamma=self.gamma_pc)
+        return engine
+
+    def _copy_online_weights_to_live(self, engine: OnlinePCEngine) -> None:
+        self.net.layer0.W = engine.net.layers[0].W.copy()
+        self.net.layer0.bias = engine.net.layers[0].bias.copy()
+        self.net.layer1.W = engine.net.layers[1].W.copy()
+        self.net.layer1.bias = engine.net.layers[1].bias.copy()
+
+    def _query_state_pcnet(self, top: np.ndarray) -> np.ndarray:
+        top64 = np.asarray(top, dtype=np.float64)
+        net = self._pcnet_nlayer()
+        net.set_rates(alpha=0.0, gamma=self.gamma_pc)
+        ticks = self.n_query if not self.adaptive_inference else max(self.n_query, self.max_query_ticks)
+        for _ in range(ticks):
+            net.tick_parallel(top64, None, clamp_top=True, clamp_bottom=False)
+        return np.asarray(net.x0, dtype=np.float64)
+
+    def _query_state_online(self, top: np.ndarray) -> np.ndarray:
+        top64 = np.asarray(top, dtype=np.float64)
+        engine = self._online_engine(alpha=0.0)
+        ticks = self.n_query if not self.adaptive_inference else max(self.n_query, self.max_query_ticks)
+        engine.run_op(OnlinePCOp(
+            name=f'cartpole_{self.name}_query',
+            ticks=ticks,
+            alpha=0.0,
+            gamma=self.gamma_pc,
+            top=top64,
+            clamp_top=True,
+            clamp_bottom=False,
+        ))
+        return np.asarray(engine.read_bottom(), dtype=np.float64)
+
+    def predict_np(self, tops: np.ndarray) -> np.ndarray:
+        top_arr = np.asarray(tops, dtype=np.float64)
+        if top_arr.ndim == 1:
+            top_arr = top_arr[None, :]
+        query = self._query_state_online if self.query_substrate == 'online' else self._query_state_pcnet
+        return np.stack([query(top) for top in top_arr], axis=0)
+
+    def learn_single(self, top: np.ndarray, bottom: np.ndarray) -> float:
+        top64 = np.asarray(top, dtype=np.float64)
+        target = np.asarray(bottom, dtype=np.float64)
+        pred = self.predict_np(top64)[0]
+        self.last_loss = float(np.mean((pred - target) ** 2))
+        engine = self._online_engine(alpha=0.0)
+        infer_ticks = self.n_infer if not self.adaptive_inference else max(self.n_infer, self.max_infer_ticks)
+        engine.run_op(OnlinePCOp(
+            name=f'cartpole_{self.name}_infer',
+            ticks=infer_ticks,
+            alpha=0.0,
+            gamma=self.gamma_pc,
+            top=top64,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+        ))
+        engine.run_op(OnlinePCOp(
+            name=f'cartpole_{self.name}_learn',
+            ticks=self.n_learn,
+            alpha=self.lr,
+            gamma=0.0,
+            top=top64,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+        ))
+        self._copy_online_weights_to_live(engine)
+        return self.last_loss
+
+class PCTransitionModel:
+    """PC version of p_phi(s_next | s, a)."""
+
+    def __init__(
+        self,
+        hidden: int,
+        lr: float,
+        seed: int,
+        gamma_pc: float,
+        n_infer: int,
+        n_learn: int,
+        n_query: int,
+        adaptive_inference: bool,
+        max_infer_ticks: int,
+        max_query_ticks: int,
+        hidden_clip: Optional[float] = None,
+        eps_clip: Optional[float] = None,
+        init: str = 'from_bp',
+        query_substrate: str = 'online',
+    ):
+        self.lr = lr
+        self.gamma_pc = gamma_pc
+        self.n_infer = n_infer
+        self.n_learn = n_learn
+        self.n_query = n_query
+        self.adaptive_inference = adaptive_inference
+        self.max_infer_ticks = max_infer_ticks
+        self.max_query_ticks = max_query_ticks
+        self.query_substrate = query_substrate
+        self.net = PCNet3Layer(
+            k_lut=[STATE_SIZE, hidden, STATE_SIZE + ACTION_SIZE],
+            act_lut=['linear', 'relu', 'linear'],
+            wclip=20.0,
+            xclip_lut=[None, hidden_clip, None],
+            eps_clip_lut=[eps_clip, eps_clip, eps_clip],
+            gamma=gamma_pc,
+            alpha=lr,
+            seed=seed,
+            rtl_init=False,
+            gen_k_lut=None,
+        )
+        self._init_weights(init, seed)
+        self.last_loss = 0.0
+
+    def _features_np(self, state: np.ndarray, action: int) -> np.ndarray:
+        return np.concatenate([np.asarray(state, dtype=np.float64), one_hot_action(action)])
+
+    def _init_weights(self, init: str, seed: int) -> None:
+        if init == 'pc':
+            return
+        if init != 'xavier' and init != 'from_bp':
+            raise ValueError(f"Unknown PC transition init '{init}'")
+        rng = np.random.default_rng(seed)
+        for layer in (self.net.layer1, self.net.layer0):
+            fan_out, fan_in = layer.W.shape
+            bound = np.sqrt(6.0 / float(fan_in + fan_out))
+            layer.W = rng.uniform(-bound, bound, size=layer.W.shape)
+            layer.bias.fill(0.0)
+
+    def _pcnet_nlayer(self) -> PCNetNLayer:
+        net = PCNetNLayer(
+            k_lut=[STATE_SIZE, self.net.layer1.k, STATE_SIZE + ACTION_SIZE],
+            act_lut=['linear', 'relu', 'linear'],
+            wclip=self.net.layer0.wclip,
+            xclip_lut=[self.net.layer0.xclip, self.net.layer1.xclip, self.net.layer2.xclip],
+            eps_clip_lut=[self.net.layer0.eps_clip, self.net.layer1.eps_clip, self.net.layer2.eps_clip],
+            gamma=self.gamma_pc,
+            alpha=0.0,
+            bias_lr_scale=self.net.layer0.bls,
+            seed=0,
+            rtl_init=False,
+            gen_k_lut=None,
+            bias_init_scale=0.0,
+            top_rtl_width=True,
+        )
+        net.layers[0].W = self.net.layer0.W.copy()
+        net.layers[0].bias = self.net.layer0.bias.copy()
+        net.layers[1].W = self.net.layer1.W.copy()
+        net.layers[1].bias = self.net.layer1.bias.copy()
+        return net
+
+    def _online_engine(self, alpha: float = 0.0) -> OnlinePCEngine:
+        engine = OnlinePCEngine(
+            k_lut=[STATE_SIZE, self.net.layer1.k, STATE_SIZE + ACTION_SIZE],
+            act_lut=['linear', 'relu', 'linear'],
+            alpha=alpha,
+            gamma=self.gamma_pc,
+            seed=0,
+            rtl_init=False,
+            gen_k_lut=None,
+            top_rtl_width=True,
+        )
+        engine.net = self._pcnet_nlayer()
+        engine.set_rates(alpha=alpha, gamma=self.gamma_pc)
+        return engine
+
+    def _copy_online_weights_to_live(self, engine: OnlinePCEngine) -> None:
+        self.net.layer0.W = engine.net.layers[0].W.copy()
+        self.net.layer0.bias = engine.net.layers[0].bias.copy()
+        self.net.layer1.W = engine.net.layers[1].W.copy()
+        self.net.layer1.bias = engine.net.layers[1].bias.copy()
+
+    def _query_state_pcnet(self, state: np.ndarray, action: int) -> np.ndarray:
+        top = self._features_np(state, action)
+        net = self._pcnet_nlayer()
+        net.set_rates(alpha=0.0, gamma=self.gamma_pc)
+        ticks = self.n_query if not self.adaptive_inference else max(self.n_query, self.max_query_ticks)
+        for _ in range(ticks):
+            net.tick_parallel(top, None, clamp_top=True, clamp_bottom=False)
+        return np.asarray(net.x0, dtype=np.float64)
+
+    def _query_state_online(self, state: np.ndarray, action: int) -> np.ndarray:
+        top = self._features_np(state, action)
+        engine = self._online_engine(alpha=0.0)
+        ticks = self.n_query if not self.adaptive_inference else max(self.n_query, self.max_query_ticks)
+        engine.run_op(OnlinePCOp(
+            name='cartpole_transition_query',
+            ticks=ticks,
+            alpha=0.0,
+            gamma=self.gamma_pc,
+            top=top,
+            clamp_top=True,
+            clamp_bottom=False,
+        ))
+        return np.asarray(engine.read_bottom(), dtype=np.float64)
+
+    def predict_np(self, states: np.ndarray, actions: np.ndarray | int) -> np.ndarray:
+        state_arr = np.asarray(states, dtype=np.float64)
+        if state_arr.ndim == 1:
+            state_arr = state_arr[None, :]
+        action_arr = np.asarray(actions, dtype=np.int64).reshape(-1)
+        if action_arr.shape[0] == 1 and state_arr.shape[0] > 1:
+            action_arr = np.full(state_arr.shape[0], int(action_arr[0]), dtype=np.int64)
+        if action_arr.shape[0] != state_arr.shape[0]:
+            raise ValueError("actions must have one entry per state")
+        query = self._query_state_online if self.query_substrate == 'online' else self._query_state_pcnet
+        return np.stack([query(s, int(a)) for s, a in zip(state_arr, action_arr)], axis=0)
+
+    def learn_single(self, state: np.ndarray, action: int, next_state: np.ndarray) -> float:
+        top = self._features_np(state, action)
+        target = np.asarray(next_state, dtype=np.float64)
+        pred = self.predict_np(state, action)[0]
+        self.last_loss = float(np.mean((pred - target) ** 2))
+        engine = self._online_engine(alpha=0.0)
+        engine.run_op(OnlinePCOp(
+            name='cartpole_transition_infer',
+            ticks=self.n_infer if not self.adaptive_inference else max(self.n_infer, self.max_infer_ticks),
+            alpha=0.0,
+            gamma=self.gamma_pc,
+            top=top,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+        ))
+        engine.run_op(OnlinePCOp(
+            name='cartpole_transition_learn',
+            ticks=self.n_learn,
+            alpha=self.lr,
+            gamma=0.0,
+            top=top,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+        ))
+        self._copy_online_weights_to_live(engine)
         return self.last_loss
 
 class PCValueModel:
@@ -866,6 +1332,7 @@ class PCPolicyModel:
         net.layers[1].bias = self.net.layer1.bias.copy()
         return net
 
+    # creates online engine object
     def _policy_online_engine(self, alpha: float=0.0) -> OnlinePCEngine:
         engine = OnlinePCEngine(
             k_lut=[ACTION_SIZE, self.net.layer1.k, STATE_SIZE],
@@ -1225,16 +1692,36 @@ def make_models(args: argparse.Namespace, device: torch.device):
 class CartPoleOnlineTrace:
     """Frozen operation stream emitted by the online CartPole loop."""
 
-    def __init__(self, args: argparse.Namespace, value_model: PCValueModel, policy_model: PCPolicyModel):
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        value_model: PCValueModel,
+        policy_model: PCPolicyModel,
+        transition_model: PCTransitionModel | None = None,
+        encoder_model: PCObservationModel | None = None,
+        decoder_model: PCObservationModel | None = None,
+    ):
         self.args = args
         self.value_model = value_model
         self.policy_model = policy_model
+        self.transition_model = transition_model
+        self.encoder_model = encoder_model
+        self.decoder_model = decoder_model
         self.continuous_state = bool(args.continuous_pc_state)
         self.ops: list[dict[str, object]] = []
         self.value_initial = self._weights(value_model.net)
         self.policy_initial = self._weights(policy_model.net)
+        self.transition_initial = None if transition_model is None else self._weights(transition_model.net)
+        self.encoder_initial = None if encoder_model is None else self._weights(encoder_model.net)
+        self.decoder_initial = None if decoder_model is None else self._weights(decoder_model.net)
         self.value_engine = value_model._value_online_engine(target=False, alpha=0.0) if self.continuous_state else None
         self.policy_engine = policy_model._policy_online_engine(alpha=0.0) if self.continuous_state else None
+        self.transition_engine = transition_model._online_engine(alpha=0.0) if (self.continuous_state and transition_model is not None) else None
+        self.encoder_engine = encoder_model._online_engine(alpha=0.0) if (self.continuous_state and encoder_model is not None) else None
+        self.decoder_engine = decoder_model._online_engine(alpha=0.0) if (self.continuous_state and decoder_model is not None) else None
+        self._last_episode_by_kernel: dict[str, int] = {}
+        self.aif_terms: list[dict[str, object]] = []
+        self.machine_steps: list[dict[str, object]] = []
 
     @staticmethod
     def _weights(net: PCNet3Layer) -> dict[str, np.ndarray]:
@@ -1244,6 +1731,66 @@ class CartPoleOnlineTrace:
             'W1': net.layer1.W.copy(),
             'b1': net.layer1.bias.copy(),
         }
+
+    @staticmethod
+    def _array_checksum(value: np.ndarray) -> str:
+        arr = np.asarray(value, dtype=np.float32)
+        return hashlib.sha256(arr.tobytes()).hexdigest()[:16]
+
+    @classmethod
+    def _weight_checksums(cls, weights: dict[str, np.ndarray]) -> dict[str, object]:
+        pieces = {key: cls._array_checksum(value) for key, value in sorted(weights.items())}
+        combined = hashlib.sha256()
+        for key in sorted(weights):
+            combined.update(key.encode("ascii"))
+            combined.update(np.asarray(weights[key], dtype=np.float32).tobytes())
+        return {**pieces, 'combined': combined.hexdigest()[:16]}
+
+    def _current_weight_sets(self) -> dict[str, dict[str, np.ndarray]]:
+        out = {
+            'value': self._weights(self.value_model.net),
+            'policy': self._weights(self.policy_model.net),
+        }
+        if self.transition_model is not None:
+            out['transition'] = self._weights(self.transition_model.net)
+        if self.encoder_model is not None:
+            out['encoder'] = self._weights(self.encoder_model.net)
+        if self.decoder_model is not None:
+            out['decoder'] = self._weights(self.decoder_model.net)
+        return out
+
+    def _current_weight_checksums(self) -> dict[str, dict[str, object]]:
+        return {
+            kernel: self._weight_checksums(weights)
+            for kernel, weights in self._current_weight_sets().items()
+        }
+
+    def _op_outputs_for_step(self, episode: int, step: int) -> dict[str, dict[str, object]]:
+        grouped: dict[str, dict[str, object]] = {}
+        for op in self.ops:
+            if int(op['episode']) != int(episode) or int(op['step']) != int(step):
+                continue
+            kernel = str(op['kernel'])
+            grouped.setdefault(kernel, {})[str(op['name'])] = {
+                'op_index': int(op['op_index']),
+                'output': op['output'],
+            }
+        return grouped
+
+    def _reset_markers_for_step(self, episode: int, step: int) -> dict[str, bool]:
+        kernels = ['encoder', 'decoder', 'transition', 'value', 'policy']
+        markers = {kernel: False for kernel in kernels}
+        for op in self.ops:
+            if int(op['episode']) == int(episode) and int(op['step']) == int(step):
+                markers[str(op['kernel'])] = markers.get(str(op['kernel']), False) or bool(op['reset_state'])
+        return markers
+
+    def _op_reset_state(self, kernel: str, episode: int) -> bool:
+        if not self.continuous_state:
+            return True
+        previous = self._last_episode_by_kernel.get(kernel)
+        self._last_episode_by_kernel[kernel] = int(episode)
+        return previous is not None and previous != int(episode)
 
     def _record(
         self,
@@ -1278,11 +1825,48 @@ class CartPoleOnlineTrace:
             'output': as_float_list(output),
         })
 
+    def record_aif_terms(self, terms: AIFStepTerms, *, episode: int, step: int, action: int, done: bool = False) -> None:
+        row: dict[str, object] = {
+            'episode': int(episode),
+            'step': int(step),
+            'action': int(action),
+            'done': bool(done),
+        }
+        row.update(terms.as_dict())
+        self.aif_terms.append(row)
+
+    def record_machine_step(
+        self,
+        *,
+        episode: int,
+        step: int,
+        observation: np.ndarray,
+        next_observation: np.ndarray,
+        reward: float,
+        action: int,
+        done: bool,
+        terms: AIFStepTerms,
+    ) -> None:
+        self.machine_steps.append({
+            'episode': int(episode),
+            'step': int(step),
+            'reset_before_step': bool(step == 1 and episode > 1),
+            'observation': as_float_list(observation),
+            'next_observation': as_float_list(next_observation),
+            'reward': float(reward),
+            'action': int(action),
+            'done': bool(done),
+            'scalar_terms': terms.as_dict(),
+            'kernel_outputs': self._op_outputs_for_step(episode, step),
+            'reset_markers': self._reset_markers_for_step(episode, step),
+            'learned_weight_checksums': self._current_weight_checksums(),
+        })
+
     def value_query(self, state: np.ndarray, *, name: str, episode: int, step: int) -> np.ndarray:
         state64 = np.asarray(state, dtype=np.float64)
         ticks = self.value_model.n_query if not self.value_model.adaptive_inference else max(self.value_model.n_query, self.value_model.max_query_ticks)
         engine = self.value_engine if self.value_engine is not None else self.value_model._value_online_engine(target=False, alpha=0.0)
-        reset_state = not self.continuous_state
+        reset_state = self._op_reset_state('value', episode)
         engine.run_op(OnlinePCOp(
             name=name,
             ticks=ticks,
@@ -1316,7 +1900,7 @@ class CartPoleOnlineTrace:
         target_norm = target_raw / self.value_model.value_scale
         infer_ticks = self.value_model.n_infer if not self.value_model.adaptive_inference else max(self.value_model.n_infer, self.value_model.max_infer_ticks)
         engine = self.value_engine if self.value_engine is not None else self.value_model._value_online_engine(target=False, alpha=0.0)
-        reset_state = not self.continuous_state
+        reset_state = self._op_reset_state('value', episode)
         engine.run_op(OnlinePCOp(
             name='cartpole_value_infer',
             ticks=infer_ticks,
@@ -1373,7 +1957,7 @@ class CartPoleOnlineTrace:
         state64 = np.asarray(state, dtype=np.float64)
         ticks = self.policy_model.n_query if not self.policy_model.adaptive_inference else max(self.policy_model.n_query, self.policy_model.max_query_ticks)
         engine = self.policy_engine if self.policy_engine is not None else self.policy_model._policy_online_engine(alpha=0.0)
-        reset_state = not self.continuous_state
+        reset_state = self._op_reset_state('policy', episode)
         engine.run_op(OnlinePCOp(
             name=name,
             ticks=ticks,
@@ -1406,7 +1990,7 @@ class CartPoleOnlineTrace:
         target = np.asarray(target_logits, dtype=np.float64)
         infer_ticks = self.policy_model.n_infer if not self.policy_model.adaptive_inference else max(self.policy_model.n_infer, self.policy_model.max_infer_ticks)
         engine = self.policy_engine if self.policy_engine is not None else self.policy_model._policy_online_engine(alpha=0.0)
-        reset_state = not self.continuous_state
+        reset_state = self._op_reset_state('policy', episode)
         engine.run_op(OnlinePCOp(
             name='cartpole_policy_infer',
             ticks=infer_ticks,
@@ -1459,30 +2043,273 @@ class CartPoleOnlineTrace:
         )
         self.policy_model._copy_online_weights_to_live(engine)
 
+    def transition_query(self, state: np.ndarray, action: int, *, name: str, episode: int, step: int) -> np.ndarray:
+        if self.transition_model is None:
+            raise RuntimeError("transition_query requires a PCTransitionModel")
+        top = self.transition_model._features_np(state, action)
+        ticks = self.transition_model.n_query if not self.transition_model.adaptive_inference else max(self.transition_model.n_query, self.transition_model.max_query_ticks)
+        engine = self.transition_engine if self.transition_engine is not None else self.transition_model._online_engine(alpha=0.0)
+        reset_state = self._op_reset_state('transition', episode)
+        engine.run_op(OnlinePCOp(
+            name=name,
+            ticks=ticks,
+            alpha=0.0,
+            gamma=self.transition_model.gamma_pc,
+            top=top,
+            clamp_top=True,
+            clamp_bottom=False,
+            reset_state=reset_state,
+        ))
+        output = np.asarray(engine.read_bottom(), dtype=np.float64)
+        self._record(
+            kernel='transition',
+            name=name,
+            ticks=ticks,
+            alpha=0.0,
+            gamma=self.transition_model.gamma_pc,
+            top=top,
+            bottom=None,
+            clamp_bottom=False,
+            reset_state=reset_state,
+            output=output,
+            episode=episode,
+            step=step,
+        )
+        return output
+
+    def transition_learn(self, state: np.ndarray, action: int, next_state: np.ndarray, *, episode: int, step: int) -> None:
+        if self.transition_model is None:
+            raise RuntimeError("transition_learn requires a PCTransitionModel")
+        top = self.transition_model._features_np(state, action)
+        target = np.asarray(next_state, dtype=np.float64)
+        infer_ticks = self.transition_model.n_infer if not self.transition_model.adaptive_inference else max(self.transition_model.n_infer, self.transition_model.max_infer_ticks)
+        engine = self.transition_engine if self.transition_engine is not None else self.transition_model._online_engine(alpha=0.0)
+        reset_state = self._op_reset_state('transition', episode)
+        engine.run_op(OnlinePCOp(
+            name='cartpole_transition_infer',
+            ticks=infer_ticks,
+            alpha=0.0,
+            gamma=self.transition_model.gamma_pc,
+            top=top,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+            reset_state=reset_state,
+        ))
+        self._record(
+            kernel='transition',
+            name='cartpole_transition_infer',
+            ticks=infer_ticks,
+            alpha=0.0,
+            gamma=self.transition_model.gamma_pc,
+            top=top,
+            bottom=target,
+            clamp_bottom=True,
+            reset_state=reset_state,
+            output=np.asarray(engine.read_bottom(), dtype=np.float64),
+            episode=episode,
+            step=step,
+        )
+        engine.run_op(OnlinePCOp(
+            name='cartpole_transition_learn',
+            ticks=self.transition_model.n_learn,
+            alpha=self.transition_model.lr,
+            gamma=0.0,
+            top=top,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+            reset_state=False,
+        ))
+        self._record(
+            kernel='transition',
+            name='cartpole_transition_learn',
+            ticks=self.transition_model.n_learn,
+            alpha=self.transition_model.lr,
+            gamma=0.0,
+            top=top,
+            bottom=target,
+            clamp_bottom=True,
+            reset_state=False,
+            output=np.asarray(engine.read_bottom(), dtype=np.float64),
+            episode=episode,
+            step=step,
+        )
+        self.transition_model._copy_online_weights_to_live(engine)
+
+    def observation_query(self, model: PCObservationModel, top: np.ndarray, *, kernel: str, name: str, episode: int, step: int) -> np.ndarray:
+        engine_attr = f'{kernel}_engine'
+        top64 = np.asarray(top, dtype=np.float64)
+        ticks = model.n_query if not model.adaptive_inference else max(model.n_query, model.max_query_ticks)
+        engine = getattr(self, engine_attr)
+        if engine is None:
+            engine = model._online_engine(alpha=0.0)
+        reset_state = self._op_reset_state(kernel, episode)
+        engine.run_op(OnlinePCOp(
+            name=name,
+            ticks=ticks,
+            alpha=0.0,
+            gamma=model.gamma_pc,
+            top=top64,
+            clamp_top=True,
+            clamp_bottom=False,
+            reset_state=reset_state,
+        ))
+        output = np.asarray(engine.read_bottom(), dtype=np.float64)
+        self._record(
+            kernel=kernel,
+            name=name,
+            ticks=ticks,
+            alpha=0.0,
+            gamma=model.gamma_pc,
+            top=top64,
+            bottom=None,
+            clamp_bottom=False,
+            reset_state=reset_state,
+            output=output,
+            episode=episode,
+            step=step,
+        )
+        return output
+
+    def observation_learn(self, model: PCObservationModel, top: np.ndarray, bottom: np.ndarray, *, kernel: str, episode: int, step: int) -> None:
+        engine_attr = f'{kernel}_engine'
+        top64 = np.asarray(top, dtype=np.float64)
+        target = np.asarray(bottom, dtype=np.float64)
+        infer_ticks = model.n_infer if not model.adaptive_inference else max(model.n_infer, model.max_infer_ticks)
+        engine = getattr(self, engine_attr)
+        if engine is None:
+            engine = model._online_engine(alpha=0.0)
+        reset_state = self._op_reset_state(kernel, episode)
+        engine.run_op(OnlinePCOp(
+            name=f'cartpole_{kernel}_infer',
+            ticks=infer_ticks,
+            alpha=0.0,
+            gamma=model.gamma_pc,
+            top=top64,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+            reset_state=reset_state,
+        ))
+        self._record(
+            kernel=kernel,
+            name=f'cartpole_{kernel}_infer',
+            ticks=infer_ticks,
+            alpha=0.0,
+            gamma=model.gamma_pc,
+            top=top64,
+            bottom=target,
+            clamp_bottom=True,
+            reset_state=reset_state,
+            output=np.asarray(engine.read_bottom(), dtype=np.float64),
+            episode=episode,
+            step=step,
+        )
+        engine.run_op(OnlinePCOp(
+            name=f'cartpole_{kernel}_learn',
+            ticks=model.n_learn,
+            alpha=model.lr,
+            gamma=0.0,
+            top=top64,
+            bottom=target,
+            clamp_top=True,
+            clamp_bottom=True,
+            reset_state=False,
+        ))
+        self._record(
+            kernel=kernel,
+            name=f'cartpole_{kernel}_learn',
+            ticks=model.n_learn,
+            alpha=model.lr,
+            gamma=0.0,
+            top=top64,
+            bottom=target,
+            clamp_bottom=True,
+            reset_state=False,
+            output=np.asarray(engine.read_bottom(), dtype=np.float64),
+            episode=episode,
+            step=step,
+        )
+        model._copy_online_weights_to_live(engine)
+
     def save(self, artifact_path: str, csv_path: str | None = None) -> None:
+        initial_weight_checksums = {
+            'value': self._weight_checksums(self.value_initial),
+            'policy': self._weight_checksums(self.policy_initial),
+        }
+        if self.transition_initial is not None:
+            initial_weight_checksums['transition'] = self._weight_checksums(self.transition_initial)
+        if self.encoder_initial is not None:
+            initial_weight_checksums['encoder'] = self._weight_checksums(self.encoder_initial)
+        if self.decoder_initial is not None:
+            initial_weight_checksums['decoder'] = self._weight_checksums(self.decoder_initial)
+        machine_trace = {
+            'format': 'cartpole_machine_trace_v1',
+            'state_size': STATE_SIZE,
+            'action_size': ACTION_SIZE,
+            'hidden': int(self.args.hidden),
+            'discount': float(self.args.discount),
+            'aif_target_mode': str(self.args.aif_target_mode),
+            'aif_epistemic_scale': float(self.args.aif_epistemic_scale),
+            'aif_ambiguity_scale': float(self.args.aif_ambiguity_scale),
+            'continuous_state': self.continuous_state,
+            'initial_weight_checksums': initial_weight_checksums,
+            'final_weight_checksums': self._current_weight_checksums(),
+            'steps': self.machine_steps,
+        }
         meta = {
             'format': 'cartpole_online_ops_v1',
             'state_size': STATE_SIZE,
             'action_size': ACTION_SIZE,
             'hidden': int(self.args.hidden),
             'discount': float(self.args.discount),
+            'aif_target_mode': str(self.args.aif_target_mode),
+            'aif_epistemic_scale': float(self.args.aif_epistemic_scale),
+            'aif_ambiguity_scale': float(self.args.aif_ambiguity_scale),
             'value_scale': float(self.value_model.value_scale),
             'continuous_state': self.continuous_state,
+            'has_transition': self.transition_model is not None,
+            'has_encoder': self.encoder_model is not None,
+            'has_decoder': self.decoder_model is not None,
             'ops': self.ops,
+            'aif_terms': self.aif_terms,
+            'machine_trace': machine_trace,
         }
         os.makedirs(os.path.dirname(artifact_path) or '.', exist_ok=True)
-        np.savez(
-            artifact_path,
-            meta_json=np.asarray(json.dumps(meta, indent=2)),
-            value_W0=self.value_initial['W0'],
-            value_b0=self.value_initial['b0'],
-            value_W1=self.value_initial['W1'],
-            value_b1=self.value_initial['b1'],
-            policy_W0=self.policy_initial['W0'],
-            policy_b0=self.policy_initial['b0'],
-            policy_W1=self.policy_initial['W1'],
-            policy_b1=self.policy_initial['b1'],
-        )
+        payload = {
+            'meta_json': np.asarray(json.dumps(meta, indent=2)),
+            'value_W0': self.value_initial['W0'],
+            'value_b0': self.value_initial['b0'],
+            'value_W1': self.value_initial['W1'],
+            'value_b1': self.value_initial['b1'],
+            'policy_W0': self.policy_initial['W0'],
+            'policy_b0': self.policy_initial['b0'],
+            'policy_W1': self.policy_initial['W1'],
+            'policy_b1': self.policy_initial['b1'],
+        }
+        if self.transition_initial is not None:
+            payload.update({
+                'transition_W0': self.transition_initial['W0'],
+                'transition_b0': self.transition_initial['b0'],
+                'transition_W1': self.transition_initial['W1'],
+                'transition_b1': self.transition_initial['b1'],
+            })
+        if self.encoder_initial is not None:
+            payload.update({
+                'encoder_W0': self.encoder_initial['W0'],
+                'encoder_b0': self.encoder_initial['b0'],
+                'encoder_W1': self.encoder_initial['W1'],
+                'encoder_b1': self.encoder_initial['b1'],
+            })
+        if self.decoder_initial is not None:
+            payload.update({
+                'decoder_W0': self.decoder_initial['W0'],
+                'decoder_b0': self.decoder_initial['b0'],
+                'decoder_W1': self.decoder_initial['W1'],
+                'decoder_b1': self.decoder_initial['b1'],
+            })
+        np.savez(artifact_path, **payload)
         if csv_path:
             os.makedirs(os.path.dirname(csv_path) or '.', exist_ok=True)
             with open(csv_path, 'w', newline='') as f:
@@ -1495,6 +2322,38 @@ class CartPoleOnlineTrace:
                     row['bottom'] = json.dumps(row['bottom'])
                     row['output'] = json.dumps(row['output'])
                     writer.writerow(row)
+        artifact = os.path.abspath(artifact_path)
+        trace_base = os.path.join(os.path.dirname(artifact), 'full_aif_machine_trace')
+        with open(trace_base + '.json', 'w') as f:
+            json.dump(machine_trace, f, indent=2)
+        with open(trace_base + '.csv', 'w', newline='') as f:
+            fields = [
+                'episode', 'step', 'reset_before_step', 'done', 'action', 'reward',
+                'efe_target', 'transition_error', 'decoder_recon_error',
+                'encoder_checksum', 'decoder_checksum', 'transition_checksum',
+                'value_checksum', 'policy_checksum',
+            ]
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            for row in self.machine_steps:
+                terms = row['scalar_terms']
+                checksums = row['learned_weight_checksums']
+                writer.writerow({
+                    'episode': row['episode'],
+                    'step': row['step'],
+                    'reset_before_step': int(bool(row['reset_before_step'])),
+                    'done': int(bool(row['done'])),
+                    'action': row['action'],
+                    'reward': row['reward'],
+                    'efe_target': terms['efe_target'],
+                    'transition_error': terms['transition_error'],
+                    'decoder_recon_error': terms['decoder_recon_error'],
+                    'encoder_checksum': checksums.get('encoder', {}).get('combined', ''),
+                    'decoder_checksum': checksums.get('decoder', {}).get('combined', ''),
+                    'transition_checksum': checksums.get('transition', {}).get('combined', ''),
+                    'value_checksum': checksums.get('value', {}).get('combined', ''),
+                    'policy_checksum': checksums.get('policy', {}).get('combined', ''),
+                })
 
 def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]:
     set_seed(args.seed)
@@ -1633,7 +2492,7 @@ def run_online_loop(args: argparse.Namespace) -> tuple[list[int], list[float], l
                 action = sample_action_from_probs(torch.as_tensor(probs, dtype=torch.float32, device=device))
                 obs, reward, terminated, truncated, _ = env.step(action)
                 next_state = np.asarray(obs, dtype=np.float64)
-                done = bool(terminated or truncated)
+                done = bool(terminated or truncated or step >= args.max_steps_per_episode)
 
                 if trace is None:
                     current_values = value_model.predict_np(state)[0]
@@ -1707,6 +2566,330 @@ def run_online_loop(args: argparse.Namespace) -> tuple[list[int], list[float], l
         })
     return (rewards, plosses, vlosses)
 
+def run_full_aif_loop(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]:
+    """Run an incremental fuller-AIF CartPole loop.
+
+    This keeps the existing runner shape while exposing the Algorithm 1 network
+    roles. For CartPole, Q_theta(s|o) and p_theta(o|s) can either use the
+    identity observation shortcut or explicit 4 -> hidden -> 4 online PC
+    subnetworks via --observation-backend pc. Existing value_model is G_psi,
+    policy_model is Q_xi, and transition_model is p_phi.
+    """
+    set_seed(args.seed)
+    device = select_device(args.device)
+    if args.print_device:
+        print(f'using device: {device}')
+    env = gym.make('CartPole-v1')
+    obs, _ = env.reset(seed=args.seed)
+    env.action_space.seed(args.seed)
+    value_model, policy_model = make_models(args, device)
+    if args.transition_backend == 'pc':
+        transition_model = PCTransitionModel(
+            hidden=args.hidden,
+            lr=args.lr_transition,
+            seed=args.seed + 17,
+            gamma_pc=args.gamma_pc,
+            n_infer=args.pc_infer,
+            n_learn=args.pc_learn,
+            n_query=args.pc_query,
+            adaptive_inference=not args.no_adaptive_inference,
+            max_infer_ticks=args.max_infer_ticks,
+            max_query_ticks=args.max_query_ticks,
+            hidden_clip=args.pc_hidden_clip,
+            eps_clip=args.pc_eps_clip,
+            init=args.pc_init,
+            query_substrate=args.pc_transition_substrate,
+        )
+    else:
+        transition_model = BPTransitionModel(args.hidden, args.lr_transition, args.seed + 17, device)
+    encoder_model = None
+    decoder_model = None
+    if args.observation_backend == 'pc':
+        encoder_model = PCObservationModel(
+            name='encoder',
+            hidden=args.hidden,
+            lr=args.lr_observation,
+            seed=args.seed + 31,
+            gamma_pc=args.gamma_pc,
+            n_infer=args.pc_infer,
+            n_learn=args.pc_learn,
+            n_query=args.pc_query,
+            adaptive_inference=not args.no_adaptive_inference,
+            max_infer_ticks=args.max_infer_ticks,
+            max_query_ticks=args.max_query_ticks,
+            hidden_clip=args.pc_hidden_clip,
+            eps_clip=args.pc_eps_clip,
+            init=args.pc_init,
+            query_substrate=args.pc_observation_substrate,
+        )
+        decoder_model = PCObservationModel(
+            name='decoder',
+            hidden=args.hidden,
+            lr=args.lr_observation,
+            seed=args.seed + 37,
+            gamma_pc=args.gamma_pc,
+            n_infer=args.pc_infer,
+            n_learn=args.pc_learn,
+            n_query=args.pc_query,
+            adaptive_inference=not args.no_adaptive_inference,
+            max_infer_ticks=args.max_infer_ticks,
+            max_query_ticks=args.max_query_ticks,
+            hidden_clip=args.pc_hidden_clip,
+            eps_clip=args.pc_eps_clip,
+            init=args.pc_init,
+            query_substrate=args.pc_observation_substrate,
+        )
+    trace = None
+    if args.export_op_artifact:
+        if (
+            not isinstance(value_model, PCValueModel)
+            or not isinstance(policy_model, PCPolicyModel)
+            or not isinstance(transition_model, PCTransitionModel)
+        ):
+            raise TypeError("full-aif op export requires PC value, policy, and transition models")
+        if args.observation_backend == 'pc' and (encoder_model is None or decoder_model is None):
+            raise TypeError("full-aif observation op export requires PC encoder and decoder models")
+        trace = CartPoleOnlineTrace(
+            args,
+            value_model,
+            policy_model,
+            transition_model=transition_model,
+            encoder_model=encoder_model,
+            decoder_model=decoder_model,
+        )
+
+    rewards: list[int] = []
+    plosses: list[float] = []
+    vlosses: list[float] = []
+    avgreward = 0.0
+    os.makedirs(os.path.dirname(args.out_csv) or '.', exist_ok=True)
+    with open(args.out_csv, 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            'episode',
+            'step',
+            'reward',
+            'episode_reward',
+            'avg_reward_ema',
+            'action',
+            'value_loss',
+            'policy_loss',
+            'transition_loss',
+            'transition_error',
+            'intrinsic_term',
+            'reward_term',
+            'epistemic_term',
+            'ambiguity_term',
+            'bootstrapped_efe',
+            'efe_target',
+            'decoder_recon_error',
+            'value_target',
+            'value_pred_action',
+            'policy_entropy',
+            'value_backend',
+            'policy_backend',
+            'transition_backend',
+            'observation_backend',
+        ])
+        for episode in range(1, args.episodes + 1):
+            obs, _ = env.reset()
+            state = np.asarray(obs, dtype=np.float64)
+            episode_reward = 0.0
+            last_policy_loss = 0.0
+            last_value_loss = 0.0
+            last_transition_loss = 0.0
+            last_transition_error = 0.0
+            last_intrinsic = 0.0
+            last_decoder_recon_error = 0.0
+            for step in range(1, args.max_steps_per_episode + 1):
+                if encoder_model is None:
+                    s_hat = state
+                elif trace is None:
+                    s_hat = encoder_model.predict_np(state)[0]
+                    encoder_model.learn_single(state, state)
+                else:
+                    s_hat = trace.observation_query(encoder_model, state, kernel='encoder', name='cartpole_encoder_query_current', episode=episode, step=step)
+                    trace.observation_learn(encoder_model, state, state, kernel='encoder', episode=episode, step=step)
+                if decoder_model is not None:
+                    if trace is None:
+                        decoder_recon_current = decoder_model.predict_np(s_hat)[0]
+                        decoder_model.learn_single(s_hat, state)
+                    else:
+                        decoder_recon_current = trace.observation_query(decoder_model, s_hat, kernel='decoder', name='cartpole_decoder_query_current', episode=episode, step=step)
+                        trace.observation_learn(decoder_model, s_hat, state, kernel='decoder', episode=episode, step=step)
+                    del decoder_recon_current
+                if trace is None:
+                    logits = policy_model.logits_np(s_hat)[0]
+                else:
+                    logits = trace.policy_query(s_hat, name='cartpole_policy_query', episode=episode, step=step)
+                probs = softmax_np(logits)
+                action = sample_action_from_probs(torch.as_tensor(probs, dtype=torch.float32, device=device))
+
+                if trace is None:
+                    pred_next_state = transition_model.predict_np(s_hat, action)[0].astype(np.float64)
+                else:
+                    pred_next_state = trace.transition_query(s_hat, action, name='cartpole_transition_query', episode=episode, step=step)
+                obs, reward, terminated, truncated, _ = env.step(action)
+                next_state = np.asarray(obs, dtype=np.float64)
+                done = bool(terminated or truncated or step >= args.max_steps_per_episode)
+                if encoder_model is None:
+                    s_hat_next = next_state
+                elif trace is None:
+                    s_hat_next = encoder_model.predict_np(next_state)[0]
+                    encoder_model.learn_single(next_state, next_state)
+                else:
+                    s_hat_next = trace.observation_query(encoder_model, next_state, kernel='encoder', name='cartpole_encoder_query_next', episode=episode, step=step)
+                    trace.observation_learn(encoder_model, next_state, next_state, kernel='encoder', episode=episode, step=step)
+                if decoder_model is not None:
+                    if trace is None:
+                        decoder_recon_next = decoder_model.predict_np(s_hat_next)[0]
+                        last_decoder_recon_error = mse_np(decoder_recon_next, next_state)
+                        decoder_model.learn_single(s_hat_next, next_state)
+                    else:
+                        decoder_recon_next = trace.observation_query(decoder_model, s_hat_next, kernel='decoder', name='cartpole_decoder_query_next', episode=episode, step=step)
+                        last_decoder_recon_error = mse_np(decoder_recon_next, next_state)
+                        trace.observation_learn(decoder_model, s_hat_next, next_state, kernel='decoder', episode=episode, step=step)
+                else:
+                    last_decoder_recon_error = 0.0
+
+                transition_delta = s_hat_next - pred_next_state
+                last_transition_error = float(np.mean(transition_delta ** 2))
+                last_transition_loss = last_transition_error
+                if trace is None:
+                    last_transition_loss = transition_model.learn_single(s_hat, action, s_hat_next)
+                else:
+                    trace.transition_learn(s_hat, action, s_hat_next, episode=episode, step=step)
+
+                if trace is None:
+                    current_values = value_model.predict_np(s_hat)[0]
+                    next_values = value_model.predict_np(s_hat_next)[0]
+                    next_probs = policy_model.probs_np(s_hat_next)[0]
+                else:
+                    current_values = trace.value_query(s_hat, name='cartpole_value_query_current', episode=episode, step=step)
+                    next_values = trace.value_query(s_hat_next, name='cartpole_value_query_next', episode=episode, step=step)
+                    next_logits = trace.policy_query(s_hat_next, name='cartpole_policy_query_next', episode=episode, step=step)
+                    next_probs = softmax_np(next_logits)
+                aif_terms = build_aif_step_terms(
+                    reward=float(reward),
+                    done=done,
+                    transition_error=last_transition_error,
+                    decoder_recon_error=last_decoder_recon_error,
+                    next_probs=next_probs,
+                    next_values=next_values,
+                    args=args,
+                )
+                last_intrinsic = aif_terms.epistemic_term
+                value_target = aif_terms.efe_target
+                if trace is not None:
+                    trace.record_aif_terms(aif_terms, episode=episode, step=step, action=action, done=done)
+                target_values = current_values.copy()
+                target_values[action] = value_target
+                last_value_loss = float((current_values[action] - value_target) ** 2)
+                if trace is not None:
+                    trace.value_learn(s_hat, target_values, episode=episode, step=step)
+                elif isinstance(value_model, PCValueModel) and args.pc_optimizer == 'online':
+                    value_model._learn_single_online(s_hat, target_values)
+                elif isinstance(value_model, PCValueModel):
+                    value_model._learn_single(s_hat, target_values)
+                else:
+                    # Reuse the BP replay-style target update without replay by doing one direct step.
+                    x = torch.as_tensor(np.asarray(s_hat, dtype=np.float32)[None, :], device=device)
+                    y = torch.as_tensor(target_values.astype(np.float32)[None, :], device=device)
+                    pred = value_model.net(x)
+                    loss = F.mse_loss(pred, y)
+                    value_model.opt.zero_grad()
+                    loss.backward()
+                    value_model.opt.step()
+                    value_model.last_loss = float(loss.detach().cpu().item())
+
+                if trace is None:
+                    policy_values = value_model.predict_np(s_hat)[0]
+                else:
+                    policy_values = trace.value_query(s_hat, name='cartpole_value_query_after_value_learn', episode=episode, step=step)
+                target_logits = policy_model._target_logits_from_values(policy_values) if isinstance(policy_model, PCPolicyModel) else cartpole_target_logits(policy_values)
+                if trace is None:
+                    pred_logits = policy_model.logits_np(s_hat)[0]
+                else:
+                    pred_logits = trace.policy_query(s_hat, name='cartpole_policy_query_before_learn', episode=episode, step=step)
+                last_policy_loss = float(np.mean((pred_logits - target_logits) ** 2))
+                if trace is not None:
+                    trace.policy_learn(s_hat, target_logits, episode=episode, step=step)
+                elif isinstance(policy_model, PCPolicyModel) and args.pc_optimizer == 'online':
+                    policy_model._learn_single_online(s_hat, target_logits)
+                elif isinstance(policy_model, PCPolicyModel):
+                    policy_model._learn_single(s_hat, target_logits)
+                else:
+                    x = torch.as_tensor(np.asarray(s_hat, dtype=np.float32)[None, :], device=device)
+                    y = torch.as_tensor(target_logits.astype(np.float32)[None, :], device=device)
+                    pred = policy_model.net(x)
+                    loss = F.mse_loss(pred, y)
+                    policy_model.opt.zero_grad()
+                    loss.backward()
+                    policy_model.opt.step()
+                    policy_model.last_loss = float(loss.detach().cpu().item())
+
+                if trace is not None:
+                    trace.record_machine_step(
+                        episode=episode,
+                        step=step,
+                        observation=state,
+                        next_observation=next_state,
+                        reward=float(reward),
+                        action=action,
+                        done=done,
+                        terms=aif_terms,
+                    )
+
+                episode_reward += float(reward)
+                entropy = float(-np.sum(probs * np.log(np.clip(probs, 1e-12, 1.0))))
+                writer.writerow([
+                    episode,
+                    step,
+                    float(reward),
+                    episode_reward,
+                    avgreward,
+                    action,
+                    last_value_loss,
+                    last_policy_loss,
+                    last_transition_loss,
+                    last_transition_error,
+                    last_intrinsic,
+                    aif_terms.reward_term,
+                    aif_terms.epistemic_term,
+                    aif_terms.ambiguity_term,
+                    aif_terms.bootstrapped_efe,
+                    aif_terms.efe_target,
+                    aif_terms.decoder_recon_error,
+                    value_target,
+                    float(current_values[action]),
+                    entropy,
+                    args.value_backend,
+                    args.policy_backend,
+                    args.transition_backend,
+                    args.observation_backend,
+                ])
+                state = next_state
+                if done:
+                    break
+            avgreward = 0.1 * episode_reward + 0.9 * avgreward
+            rewards.append(int(episode_reward))
+            vlosses.append(last_value_loss)
+            plosses.append(last_policy_loss)
+            if episode % args.infotime == 0:
+                print(f'(episode:{episode}, avgreward:{avgreward})', flush=True)
+    env.close()
+    if trace is not None:
+        trace.save(args.export_op_artifact, args.export_op_csv)
+        print({
+            'op_artifact': args.export_op_artifact,
+            'op_csv': args.export_op_csv,
+            'machine_trace_json': os.path.join(os.path.dirname(os.path.abspath(args.export_op_artifact)), 'full_aif_machine_trace.json'),
+            'machine_trace_csv': os.path.join(os.path.dirname(os.path.abspath(args.export_op_artifact)), 'full_aif_machine_trace.csv'),
+            'ops': len(trace.ops),
+            'machine_steps': len(trace.machine_steps),
+        })
+    return (rewards, plosses, vlosses)
+
 def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, default_out_csv: str='python_runs/cartpole_millidge_hybrid.csv') -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument('--episodes', type=int, default=default_episodes)
@@ -1715,6 +2898,11 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
     ap.add_argument('--discount', type=float, default=0.99)
     ap.add_argument('--lr-policy', type=float, default=0.001)
     ap.add_argument('--lr-value', type=float, default=0.001)
+    ap.add_argument('--lr-transition', type=float, default=0.001)
+    ap.add_argument('--lr-observation', type=float, default=0.001)
+    ap.add_argument('--aif-epistemic-scale', type=float, default=0.01)
+    ap.add_argument('--aif-ambiguity-scale', type=float, default=0.0)
+    ap.add_argument('--aif-target-mode', choices=['legacy', 'algorithm1'], default='legacy')
     ap.add_argument('--infotime', type=int, default=50)
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--out-csv', type=str, default=default_out_csv)
@@ -1723,6 +2911,8 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
     ap.add_argument('--continuous-pc-state', action='store_true', help='preserve PC state across exported online ops, matching the RTL engine stream')
     ap.add_argument('--value-backend', choices=['bp', 'pc'], default='bp')
     ap.add_argument('--policy-backend', choices=['bp', 'pc'], default='bp')
+    ap.add_argument('--transition-backend', choices=['bp', 'pc'], default='bp')
+    ap.add_argument('--observation-backend', choices=['identity', 'pc'], default='identity')
     ap.add_argument('--policy-train-every', type=int, default=5)
     ap.add_argument('--target-update-every', type=int, default=50)
     ap.add_argument('--replay-updates-per-episode', type=int, default=1)
@@ -1739,6 +2929,8 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
     ap.add_argument('--pc-policy-query', type=int, default=None)
     ap.add_argument('--pc-value-substrate', choices=['pcnet', 'online'], default='pcnet')
     ap.add_argument('--pc-policy-substrate', choices=['pc3', 'pcnet', 'online'], default='pc3')
+    ap.add_argument('--pc-transition-substrate', choices=['pcnet', 'online'], default='online')
+    ap.add_argument('--pc-observation-substrate', choices=['pcnet', 'online'], default='online')
     ap.add_argument('--pc-value-scale', type=float, default=1.0)
     ap.add_argument('--pc-value-clip', type=float, default=None)
     ap.add_argument('--pc-hidden-clip', type=float, default=None)
@@ -1763,6 +2955,7 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
 
 
 CARTPOLE_COMMANDS = {
+    "full-aif": (2000, 'python_runs/cartpole_full_aif.csv'),
     "hybrid": (2000, 'python_runs/cartpole_millidge_hybrid.csv'),
     "online": (2000, 'python_runs/cartpole_online_stream.csv'),
     "bp": (15000, 'python_runs/cartpole_millidge_bp.csv'),
@@ -1807,6 +3000,8 @@ def _run_command(label: str, argv: list[str]):
         parsed.pc_optimizer = "online"
     if label == "online-check":
         return parsed, run_online_check(parsed)
+    if label == "full-aif":
+        return parsed, run_full_aif_loop(parsed)
     if label == "online":
         return parsed, run_online_loop(parsed)
     return parsed, main(parsed)
