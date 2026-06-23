@@ -22,7 +22,7 @@ module tb_supervised_sequence_file_trace4 #(
   parameter int MAX_K = 32,
   parameter int MAX_TOTAL_SAMPLES = 256
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   localparam int NUM_LAYERS = 4;
   localparam int K_LUT[NUM_LAYERS] = '{K0, K1, K2, K3};

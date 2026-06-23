@@ -173,7 +173,7 @@ def run_supervised_grid_trace(case, out_dir: Path, summary_extra: dict[str, obje
     knobs = [f'+EPOCHS={case.epochs}', f'+INFER_TICKS={case.infer_ticks}', f'+LEARN_TICKS={case.learn_ticks}', f'+EVAL_TICKS={case.eval_ticks}', f'+ALPHA={case.alpha}', f'+GAMMA={case.gamma}']
     check_dims = ['--k0', str(case.k0), '--k1', str(case.k1), '--k2', str(case.k2), '--samples', str(case.samples)]
     check_knobs = ['--epochs', str(case.epochs), '--infer-ticks', str(case.infer_ticks), '--learn-ticks', str(case.learn_ticks), '--eval-ticks', str(case.eval_ticks), '--alpha', str(case.alpha), '--gamma', str(case.gamma), '--tol', str(case.tol)]
-    run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/tb_supervised_grid_trace.sv', 'tb_supervised_grid_trace', *dims, '--', f'+CSV={csv_path}', *knobs])
+    run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_supervised_grid_trace.sv', 'tb_supervised_grid_trace', *dims, '--', f'+CSV={csv_path}', *knobs])
     max_abs = parse_max_abs(run_cmd([PY, '02_scripts/legacy/check_rtl_trace_legacy.py', '--kind', 'supervised-grid', '--csv', str(csv_path), *check_dims, *check_knobs]).stdout)
     row = {
         'case': case.name,
@@ -205,14 +205,14 @@ def run_supervised_file_trace(case, data_path: Path, out_dir: Path, sequence: bo
     knobs = [f'+INFER_TICKS={case.infer_ticks}', f'+LEARN_TICKS={case.learn_ticks}', f'+EVAL_TICKS={case.eval_ticks}', f'+ALPHA={case.alpha}', f'+GAMMA={case.gamma}']
     check_knobs = ['--infer-ticks', str(case.infer_ticks), '--learn-ticks', str(case.learn_ticks), '--eval-ticks', str(case.eval_ticks), '--alpha', str(case.alpha), '--gamma', str(case.gamma), '--tol', str(case.tol)]
     if sequence:
-        tb = '03_rtl/tb/tb_supervised_sequence_file_trace.sv'
+        tb = '03_rtl/tb/neuralcomputer/tb_supervised_sequence_file_trace.sv'
         top = 'tb_supervised_sequence_file_trace'
         generics = [*base_dims, f'-GUPDATES={case.updates}', f'-GSAMPLES_PER_UPDATE={case.samples_per_update}']
         check_dims = ['--updates', str(case.updates), '--samples-per-update', str(case.samples_per_update)]
         check_kind = 'supervised-sequence'
         epoch_knob = []
     else:
-        tb = '03_rtl/tb/tb_supervised_file_trace.sv'
+        tb = '03_rtl/tb/neuralcomputer/tb_supervised_file_trace.sv'
         top = 'tb_supervised_file_trace'
         generics = [*base_dims, f'-GNUM_SAMPLES={case.samples}']
         check_dims = ['--samples', str(case.samples), '--epochs', str(case.epochs)]
@@ -287,7 +287,7 @@ def primitive_main() -> None:
     rows = []
     for case in primitive_CASES:
         csv_path = out_dir / f'{case.name}.csv'
-        verilator_args = ['./02_scripts/run_test.sh', '03_rtl/tb/tb_neuron_tick_trace.sv', 'tb_neuron_tick_trace', f'-GACT_ID={case.act_id}', f'-GCLAMP_HARD_PARAM={(1 if case.clamp_hard else 0)}', '--', f'+CSV={csv_path}']
+        verilator_args = ['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_neuron_tick_trace.sv', 'tb_neuron_tick_trace', f'-GACT_ID={case.act_id}', f'-GCLAMP_HARD_PARAM={(1 if case.clamp_hard else 0)}', '--', f'+CSV={csv_path}']
         if case.x_set:
             verilator_args.append('+XSET=1')
         run_cmd(verilator_args)
@@ -318,7 +318,7 @@ def contract_run_case(case: contract_Case, out_dir: Path, tol: float, reuse_exis
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     env = cached_verilator_env(f'contract_{case.name}')
     if not (reuse_existing and csv_path.exists()):
-        args = ['./02_scripts/run_test.sh', '03_rtl/tb/tb_neuron_contract_trace.sv', 'tb_neuron_contract_trace', f'-GN={case.n}', f'-GM={case.m}', f'-GACT_ID={ACT_ID[case.act]}', f'-GCLAMP_HARD_PARAM={(1 if case.clamp_hard else 0)}', '--', f'+CSV={csv_path}']
+        args = ['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_neuron_contract_trace.sv', 'tb_neuron_contract_trace', f'-GN={case.n}', f'-GM={case.m}', f'-GACT_ID={ACT_ID[case.act]}', f'-GCLAMP_HARD_PARAM={(1 if case.clamp_hard else 0)}', '--', f'+CSV={csv_path}']
         if case.x_set:
             args.append('+XSET=1')
         run_cmd(args, env=env)
@@ -358,7 +358,7 @@ def layer_contract_run_case(case: layer_contract_Case, out_dir: Path, tol: float
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     env = cached_verilator_env(f'layer_contract_{case.name}')
     if not (reuse_existing and csv_path.exists()):
-        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/tb_layer_contract_trace.sv', 'tb_layer_contract_trace', f'-GK={case.k}', f'-GN={case.n}', f'-GM={case.m}', f'-GACT_ID={ACT_ID[case.act]}', '--', f'+CSV={csv_path}'], env=env)
+        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_layer_contract_trace.sv', 'tb_layer_contract_trace', f'-GK={case.k}', f'-GN={case.n}', f'-GM={case.m}', f'-GACT_ID={ACT_ID[case.act]}', '--', f'+CSV={csv_path}'], env=env)
     max_abs = parse_max_abs(run_cmd([PY, '02_scripts/legacy/check_rtl_trace_legacy.py', '--kind', 'layer-contract', '--csv', str(csv_path), '--k', str(case.k), '--n', str(case.n), '--m', str(case.m), '--act', case.act, '--tol', str(tol)]).stdout)
     print(f'PASS {case.name} max_abs_error={max_abs}', flush=True)
     return {'case': case.name, 'k': case.k, 'n': case.n, 'm': case.m, 'act': case.act, 'max_abs_error': max_abs, 'tol': tol, 'csv': rel(csv_path), 'status': 'pass'}
@@ -393,7 +393,7 @@ def network_main() -> None:
     for case in network_CASES:
         csv_path = out_dir / f'{case.name}.csv'
         act0, act1, act2 = case.act_lut
-        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/tb_network_tick_trace.sv', 'tb_network_tick_trace', f'-GACT0_ID={ACT_ID[act0]}', f'-GACT1_ID={ACT_ID[act1]}', f'-GACT2_ID={ACT_ID[act2]}', '--', f'+CSV={csv_path}', f'+ALPHA={case.alpha}', f'+GAMMA={case.gamma}'])
+        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_network_tick_trace.sv', 'tb_network_tick_trace', f'-GACT0_ID={ACT_ID[act0]}', f'-GACT1_ID={ACT_ID[act1]}', f'-GACT2_ID={ACT_ID[act2]}', '--', f'+CSV={csv_path}', f'+ALPHA={case.alpha}', f'+GAMMA={case.gamma}'])
         max_abs = parse_max_abs(run_cmd([PY, '02_scripts/legacy/check_rtl_trace_legacy.py', '--kind', 'network-tick', '--csv', str(csv_path), '--tol', str(case.tol), '--act-lut', *case.act_lut, '--alpha', str(case.alpha), '--gamma', str(case.gamma)]).stdout)
         rows.append({'case': case.name, 'act_lut': '/'.join(case.act_lut), 'alpha': case.alpha, 'gamma': case.gamma, 'tol': case.tol, 'max_abs_error': max_abs, 'status': 'pass', 'csv': rel(csv_path)})
         print(f'PASS {case.name} max_abs_error={max_abs}')
@@ -421,7 +421,7 @@ def supervised_fixed_main() -> None:
     rows = []
     for case in supervised_fixed_CASES:
         csv_path = out_dir / f'{case.name}.csv'
-        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/tb_supervised_fixed_trace.sv', 'tb_supervised_fixed_trace', '--', f'+CSV={csv_path}', f'+EPOCHS={case.epochs}', f'+INFER_TICKS={case.infer_ticks}', f'+LEARN_TICKS={case.learn_ticks}', f'+EVAL_TICKS={case.eval_ticks}', f'+ALPHA={case.alpha}', f'+GAMMA={case.gamma}'])
+        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_supervised_fixed_trace.sv', 'tb_supervised_fixed_trace', '--', f'+CSV={csv_path}', f'+EPOCHS={case.epochs}', f'+INFER_TICKS={case.infer_ticks}', f'+LEARN_TICKS={case.learn_ticks}', f'+EVAL_TICKS={case.eval_ticks}', f'+ALPHA={case.alpha}', f'+GAMMA={case.gamma}'])
         max_abs = parse_max_abs(run_cmd([PY, '02_scripts/legacy/check_rtl_trace_legacy.py', '--kind', 'supervised-fixed', '--csv', str(csv_path), '--tol', str(case.tol), '--epochs', str(case.epochs), '--infer-ticks', str(case.infer_ticks), '--learn-ticks', str(case.learn_ticks), '--eval-ticks', str(case.eval_ticks), '--alpha', str(case.alpha), '--gamma', str(case.gamma)]).stdout)
         mse = final_mse(csv_path)
         rows.append({'case': case.name, 'epochs': case.epochs, 'infer_ticks': case.infer_ticks, 'learn_ticks': case.learn_ticks, 'eval_ticks': case.eval_ticks, 'alpha': case.alpha, 'gamma': case.gamma, 'max_abs_error': max_abs, 'final_mse': mse, 'status': 'pass', 'csv': rel(csv_path)})
@@ -486,7 +486,7 @@ def deep_scheduler_run_h(h: int, out_dir: Path, tol: float, reuse_existing: bool
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     env = cached_verilator_env(f'deep_scheduler_h{h}')
     if not (reuse_existing and csv_path.exists()):
-        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/tb_deep_scheduler_trace.sv', 'tb_deep_scheduler_trace', f'-GH={h}', '--', f'+CSV={csv_path}'], env=env)
+        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_deep_scheduler_trace.sv', 'tb_deep_scheduler_trace', f'-GH={h}', '--', f'+CSV={csv_path}'], env=env)
     max_abs = parse_max_abs(run_cmd([PY, '02_scripts/legacy/check_rtl_trace_legacy.py', '--kind', 'deep-scheduler', '--csv', str(csv_path), '--h', str(h), '--tol', str(tol)]).stdout)
     print(f'PASS deep_scheduler_h{h} max_abs_error={max_abs}', flush=True)
     return {'case': f'deep_scheduler_h{h}', 'h': h, 'layers': 5, 'shape': f'1->{h}->{h}->{h}->23', 'max_abs_error': max_abs, 'tol': tol, 'csv': rel(csv_path), 'status': 'pass'}
@@ -686,7 +686,7 @@ def runner_update_main() -> None:
     rows = []
     for update_idx, data_path in enumerate(data_paths):
         csv_path = out_dir / f'{runner_update_CASE.name}_update{update_idx}.csv'
-        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/tb_supervised_file_trace.sv', 'tb_supervised_file_trace', f'-GK0={runner_update_CASE.k0}', f'-GK1={runner_update_CASE.k1}', f'-GK2={runner_update_CASE.k2}', f'-GNUM_SAMPLES={runner_update_CASE.samples_per_update}', '--', f'+DATA={data_path}', f'+CSV={csv_path}', '+EPOCHS=1', f'+INFER_TICKS={runner_update_CASE.infer_ticks}', f'+LEARN_TICKS={runner_update_CASE.learn_ticks}', f'+EVAL_TICKS={runner_update_CASE.eval_ticks}', f'+ALPHA={runner_update_CASE.alpha}', f'+GAMMA={runner_update_CASE.gamma}'])
+        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_supervised_file_trace.sv', 'tb_supervised_file_trace', f'-GK0={runner_update_CASE.k0}', f'-GK1={runner_update_CASE.k1}', f'-GK2={runner_update_CASE.k2}', f'-GNUM_SAMPLES={runner_update_CASE.samples_per_update}', '--', f'+DATA={data_path}', f'+CSV={csv_path}', '+EPOCHS=1', f'+INFER_TICKS={runner_update_CASE.infer_ticks}', f'+LEARN_TICKS={runner_update_CASE.learn_ticks}', f'+EVAL_TICKS={runner_update_CASE.eval_ticks}', f'+ALPHA={runner_update_CASE.alpha}', f'+GAMMA={runner_update_CASE.gamma}'])
         max_abs = parse_max_abs(run_cmd([PY, '02_scripts/legacy/check_rtl_trace_legacy.py', '--kind', 'supervised-file', '--csv', str(csv_path), '--data', str(data_path), '--k0', str(runner_update_CASE.k0), '--k1', str(runner_update_CASE.k1), '--k2', str(runner_update_CASE.k2), '--samples', str(runner_update_CASE.samples_per_update), '--epochs', '1', '--infer-ticks', str(runner_update_CASE.infer_ticks), '--learn-ticks', str(runner_update_CASE.learn_ticks), '--eval-ticks', str(runner_update_CASE.eval_ticks), '--alpha', str(runner_update_CASE.alpha), '--gamma', str(runner_update_CASE.gamma), '--tol', str(runner_update_CASE.tol)]).stdout)
         mse = final_mse(csv_path)
         rows.append({'case': runner_update_CASE.name, 'update': update_idx, 'k0': runner_update_CASE.k0, 'k1': runner_update_CASE.k1, 'k2': runner_update_CASE.k2, 'samples': runner_update_CASE.samples_per_update, 'infer_ticks': runner_update_CASE.infer_ticks, 'learn_ticks': runner_update_CASE.learn_ticks, 'eval_ticks': runner_update_CASE.eval_ticks, 'alpha': runner_update_CASE.alpha, 'gamma': runner_update_CASE.gamma, 'max_abs_error': max_abs, 'final_mse': mse, 'status': 'pass', 'data': rel(data_path), 'csv': rel(csv_path), 'manifest': rel(manifest_path)})
@@ -832,7 +832,7 @@ def four_layer_run_case(case: four_layer_Case, out_dir: Path, reuse_existing: bo
         if cache_binaries:
             env['VERILATOR_MDIR'] = f'obj_dir/trace4_k{four_layer_K0}_{case.k1}_{case.k2}_{four_layer_K3}_max{max_k}_u{four_layer_UPDATES}_s{four_layer_SAMPLES_PER_UPDATE}'
             env['VERILATOR_REUSE_BINARY'] = '1'
-        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/tb_supervised_sequence_file_trace4.sv', 'tb_supervised_sequence_file_trace4', f'-GK0={four_layer_K0}', f'-GK1={case.k1}', f'-GK2={case.k2}', f'-GK3={four_layer_K3}', f'-GMAX_K={max_k}', f'-GUPDATES={four_layer_UPDATES}', f'-GSAMPLES_PER_UPDATE={four_layer_SAMPLES_PER_UPDATE}', '--', f'+DATA={data_path}', f'+CSV={csv_path}', f'+INFER_TICKS={four_layer_INFER_TICKS}', f'+LEARN_TICKS={four_layer_LEARN_TICKS}', f'+EVAL_TICKS={four_layer_EVAL_TICKS}', f'+ALPHA={four_layer_ALPHA}', f'+GAMMA={four_layer_GAMMA}'], env=env)
+        run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_supervised_sequence_file_trace4.sv', 'tb_supervised_sequence_file_trace4', f'-GK0={four_layer_K0}', f'-GK1={case.k1}', f'-GK2={case.k2}', f'-GK3={four_layer_K3}', f'-GMAX_K={max_k}', f'-GUPDATES={four_layer_UPDATES}', f'-GSAMPLES_PER_UPDATE={four_layer_SAMPLES_PER_UPDATE}', '--', f'+DATA={data_path}', f'+CSV={csv_path}', f'+INFER_TICKS={four_layer_INFER_TICKS}', f'+LEARN_TICKS={four_layer_LEARN_TICKS}', f'+EVAL_TICKS={four_layer_EVAL_TICKS}', f'+ALPHA={four_layer_ALPHA}', f'+GAMMA={four_layer_GAMMA}'], env=env)
     max_abs = parse_max_abs(run_cmd([PY, '02_scripts/legacy/check_rtl_trace_legacy.py', '--kind', 'supervised-sequence4', '--csv', str(csv_path), '--data', str(data_path), '--k0', str(four_layer_K0), '--k1', str(case.k1), '--k2', str(case.k2), '--k3', str(four_layer_K3), '--updates', str(four_layer_UPDATES), '--samples-per-update', str(four_layer_SAMPLES_PER_UPDATE), '--infer-ticks', str(four_layer_INFER_TICKS), '--learn-ticks', str(four_layer_LEARN_TICKS), '--eval-ticks', str(four_layer_EVAL_TICKS), '--alpha', str(four_layer_ALPHA), '--gamma', str(four_layer_GAMMA), '--tol', str(four_layer_TOL)]).stdout)
     with csv_path.open(newline='') as f:
         curve = list(csv.DictReader(f))
@@ -914,7 +914,7 @@ def smoke_256_main() -> None:
     env['VERILATOR_OUTPUT_SPLIT_CFUNCS'] = str(args.verilator_output_split_cfuncs)
     (ROOT / args.mdir).mkdir(parents=True, exist_ok=True)
     if not args.reuse_existing:
-        result = run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/tb_four_layer_256_smoke.sv', 'tb_four_layer_256_smoke', '--', f'+CSV={csv_path}'], env=env)
+        result = run_cmd(['./02_scripts/run_test.sh', '03_rtl/tb/neuralcomputer/tb_four_layer_256_smoke.sv', 'tb_four_layer_256_smoke', '--', f'+CSV={csv_path}'], env=env)
         if result.stdout:
             print(result.stdout, end='')
     result = run_cmd([PY, '02_scripts/legacy/check_rtl_trace_legacy.py', '--kind', 'four-layer', '--csv', str(csv_path), '--tol', str(args.tol)])
@@ -1029,7 +1029,7 @@ def kernel_bridge_run_rtl(rows: list[dict[str, object]], out_dir: Path) -> list[
             env["VERILATOR_BUILD_JOBS"] = env.get("VERILATOR_BUILD_JOBS", "1")
             env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
             if spec["num_layers"] == 3:
-                tb = "03_rtl/tb/tb_kernel_query_trace3.sv"
+                tb = "03_rtl/tb/neuralcomputer/tb_kernel_query_trace3.sv"
                 top = "tb_kernel_query_trace3"
                 generics = [
                     f"-GK0={k_lut[0]}",
@@ -1041,7 +1041,7 @@ def kernel_bridge_run_rtl(rows: list[dict[str, object]], out_dir: Path) -> list[
                     f"-GACT2_ID={spec['act_ids'][2]}",
                 ]
             else:
-                tb = "03_rtl/tb/tb_kernel_query_trace4.sv"
+                tb = "03_rtl/tb/neuralcomputer/tb_kernel_query_trace4.sv"
                 top = "tb_kernel_query_trace4"
                 generics = [
                     f"-GK0={k_lut[0]}",
@@ -1864,7 +1864,7 @@ def cartpole_online_mixed_top_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_online_engine_top_mixed_ops.sv",
+            "03_rtl/tb/online/tb_online_engine_top_mixed_ops.sv",
             "tb_online_engine_top_mixed_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -2001,7 +2001,7 @@ def aif_engine_top_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_engine_top_ops.sv",
+            "03_rtl/tb/aif/tb_aif_engine_top_ops.sv",
             "tb_aif_engine_top_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -2138,7 +2138,7 @@ def aif_engine_top_scalar_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_engine_top_scalar_ops.sv",
+            "03_rtl/tb/aif/tb_aif_engine_top_scalar_ops.sv",
             "tb_aif_engine_top_scalar_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -2275,7 +2275,7 @@ def aif_algorithm1_step_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_algorithm1_step_ops.sv",
+            "03_rtl/tb/aif/tb_aif_algorithm1_step_ops.sv",
             "tb_aif_algorithm1_step_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -2412,7 +2412,7 @@ def aif_environment_loop_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_environment_loop_ops.sv",
+            "03_rtl/tb/aif/tb_aif_environment_loop_ops.sv",
             "tb_aif_environment_loop_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -2505,7 +2505,7 @@ def aif_learning_audit_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_engine_top_ops.sv",
+            "03_rtl/tb/aif/tb_aif_engine_top_ops.sv",
             "tb_aif_engine_top_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -2635,7 +2635,7 @@ def aif_long_replay_rtl_main() -> None:
             env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
             run_cmd([
                 "./02_scripts/run_test.sh",
-                "03_rtl/tb/tb_aif_environment_loop_ops.sv",
+                "03_rtl/tb/aif/tb_aif_environment_loop_ops.sv",
                 "tb_aif_environment_loop_ops",
                 f"-GHIDDEN={hidden}",
                 "-GMAX_K=8",
@@ -2676,7 +2676,7 @@ def aif_long_replay_rtl_main() -> None:
             env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
             run_cmd([
                 "./02_scripts/run_test.sh",
-                "03_rtl/tb/tb_aif_engine_top_ops.sv",
+                "03_rtl/tb/aif/tb_aif_engine_top_ops.sv",
                 "tb_aif_engine_top_ops",
                 f"-GHIDDEN={hidden}",
                 "-GMAX_K=8",
@@ -2792,7 +2792,7 @@ def aif_scalar_terms_rtl_main() -> None:
     env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
     run_cmd([
         "./02_scripts/run_test.sh",
-        "03_rtl/tb/tb_aif_scalar_terms.sv",
+        "03_rtl/tb/aif/tb_aif_scalar_terms.sv",
         "tb_aif_scalar_terms",
         f"-GROWS={row_count}",
         "--",
@@ -2919,7 +2919,7 @@ def cartpole_online_top_rtl_main() -> None:
             env["VERILATOR_MDIR"] = f"obj_dir/online_engine_top_{kernel}_ops"
             run_cmd([
                 "./02_scripts/run_test.sh",
-                "03_rtl/tb/tb_online_engine_top_ops.sv",
+                "03_rtl/tb/online/tb_online_engine_top_ops.sv",
                 "tb_online_engine_top_ops",
                 f"-GK0={k0}",
                 f"-GK1={k1}",
@@ -3011,7 +3011,7 @@ def cartpole_online_value_rtl_main() -> None:
         env["VERILATOR_MDIR"] = "obj_dir/cartpole_online_value_ops"
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_cartpole_online_value_ops.sv",
+            "03_rtl/tb/online/tb_cartpole_online_value_ops.sv",
             "tb_cartpole_online_value_ops",
             "-GK0=2",
             f"-GK1={hidden}",
@@ -3051,7 +3051,7 @@ def online_engine_main() -> None:
     env["VERILATOR_MDIR"] = "obj_dir/online_engine_trace"
     run_cmd([
         "./02_scripts/run_test.sh",
-        "03_rtl/tb/tb_online_engine_trace.sv",
+        "03_rtl/tb/online/tb_online_engine_trace.sv",
         "tb_online_engine_trace",
         "--",
         f"+CSV={csv_path}",
@@ -3080,7 +3080,7 @@ def online_engine_top_main() -> None:
     env["VERILATOR_MDIR"] = "obj_dir/online_engine_top_smoke"
     run_cmd([
         "./02_scripts/run_test.sh",
-        "03_rtl/tb/tb_online_engine_top_smoke.sv",
+        "03_rtl/tb/online/tb_online_engine_top_smoke.sv",
         "tb_online_engine_top_smoke",
         "--",
         f"+CSV={csv_path}",
@@ -3100,7 +3100,7 @@ def mortality_reset_rtl_main() -> None:
     env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
     run_cmd([
         "./02_scripts/run_test.sh",
-        "03_rtl/tb/tb_mortality_clean_reset.sv",
+        "03_rtl/tb/aif/tb_mortality_clean_reset.sv",
         "tb_mortality_clean_reset",
         "--",
         f"+CSV={csv_path}",

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tb_scale_function.py — Python reproduction of 03_rtl/tb/tb_scale_function.sv.
+tb_scale_function.py — Python reproduction of 03_rtl/tb/neuralcomputer/tb_scale_function.sv.
 
 Generic 3-layer PC scaling testbench; runs three configurations:
   K2→K1→K0 = 2→4→3   → python_runs/scale_2_4_3.csv

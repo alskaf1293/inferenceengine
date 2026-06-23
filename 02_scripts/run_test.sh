@@ -11,8 +11,28 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 "$ROOT/02_scripts/neuralcomputer/check_env.sh"
 cd "$ROOT"
 
+PY="${PY:-python3}"
+if [[ ! -f "$ROOT/03_rtl/includes/theta_init_pkg.sv" ]]; then
+  "$PY" "$ROOT/03_rtl/gen_theta_init_pkg.py"
+fi
+
 MDIR="${VERILATOR_MDIR:-obj_dir}"
-BIN="$ROOT/$MDIR/V${TOP}"
+if [[ "$MDIR" = /* ]]; then
+  MDIR_PATH="$MDIR"
+else
+  MDIR_PATH="$ROOT/$MDIR"
+fi
+mkdir -p "$MDIR_PATH"
+BIN="$MDIR_PATH/V${TOP}"
+TOP_MK="$MDIR_PATH/V${TOP}.mk"
+OLD_DPI="$ROOT/03_rtl/tb/dpi_casts.cc"
+
+if [[ -f "$TOP_MK" ]] && grep -q "$OLD_DPI" "$TOP_MK"; then
+  rm -f "$MDIR_PATH"/V"${TOP}"*
+fi
+if [[ -f "$MDIR_PATH/dpi_casts.d" ]] && grep -q "$OLD_DPI" "$MDIR_PATH/dpi_casts.d"; then
+  rm -f "$MDIR_PATH/dpi_casts.o" "$MDIR_PATH/dpi_casts.d"
+fi
 
 VERILATOR_EXTRA=()
 SIM_EXTRA=()
@@ -38,7 +58,7 @@ COMMON_FLAGS=(
   -Wno-GENUNNAMED -Wno-VARHIDDEN -Wno-PROCASSINIT -Wno-UNUSEDSIGNAL
   -Wno-UNOPTFLAT -Wno-UNSIGNED -Wno-UNDRIVEN -Wno-LATCH -Wno-WIDTHCONCAT
   -I"$ROOT/HardFloat/source" -I"$ROOT/HardFloat/source/8086-SSE"
-  --Mdir "$ROOT/$MDIR"
+  --Mdir "$MDIR_PATH"
 )
 
 if [[ -n "${VERILATOR_BUILD_JOBS:-}" ]]; then
@@ -89,7 +109,7 @@ COMMON_SRCS=(
   "$ROOT/03_rtl/aif_environment_loop_top.sv"
 )
 
-DPI="$ROOT/03_rtl/tb/dpi_casts.cc"
+DPI="$ROOT/03_rtl/tb/common/dpi_casts.cc"
 
 if [[ "${VERILATOR_REUSE_BINARY:-0}" != "1" || ! -x "$BIN" ]]; then
   verilator "${COMMON_FLAGS[@]}" \

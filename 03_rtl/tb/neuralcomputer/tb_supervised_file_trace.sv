@@ -1,9 +1,8 @@
 // ======================================================================
-// tb_supervised_fixed_trace.sv
+// tb_supervised_file_trace.sv
 //
-// Fixed-dataset supervised learning trace for RTL/Python alignment.
-// This avoids RNG differences: the RTL and Python checker use the same four
-// top/bottom samples, tick schedule, rates, and initial theta package.
+// File-driven deterministic supervised learning trace. Each input row is:
+//   x[0] ... x[K2-1] y[0] ... y[K0-1]
 // ======================================================================
 
 `timescale 1ns/1ps
@@ -12,26 +11,25 @@
 import "DPI-C" function int unsigned real_to_f32 (real r);
 import "DPI-C" function real        f32_to_real (int unsigned bits);
 
-module tb_supervised_fixed_trace;
-  `include "03_rtl/tb/tb_logger.sv"
+module tb_supervised_file_trace #(
+  parameter int K0 = 2,
+  parameter int K1 = 16,
+  parameter int K2 = 4,
+  parameter int NUM_SAMPLES = 16,
+  parameter int MAX_K = 16,
+  parameter int MAX_SAMPLES = 128
+);
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   localparam int NUM_LAYERS = 3;
-  localparam int K0 = 3;
-  localparam int K1 = 4;
-  localparam int K2 = 2;
-  localparam int MAX_K = 16;
-  localparam int NUM_SAMPLES = 4;
   localparam int K_LUT[NUM_LAYERS] = '{K0, K1, K2};
   localparam act_kind_e ACT_LUT[NUM_LAYERS] = '{ACT_LINEAR, ACT_RELU, ACT_LINEAR};
 
-  real X[NUM_SAMPLES][K2];
-  real Y[NUM_SAMPLES][K0];
-  int EPOCHS;
-  int INFER_TICKS;
-  int LEARN_TICKS;
-  int EVAL_TICKS;
-  real ALPHA_R;
-  real GAMMA_R;
+  real X[0:MAX_SAMPLES-1][0:MAX_K-1];
+  real Y[0:MAX_SAMPLES-1][0:MAX_K-1];
+
+  int EPOCHS, INFER_TICKS, LEARN_TICKS, EVAL_TICKS;
+  real ALPHA_R, GAMMA_R;
 
   logic clk, rst_n;
   initial begin
@@ -89,18 +87,25 @@ module tb_supervised_fixed_trace;
     end
   end
 
-  task automatic build_dataset();
-    X[0][0] =  0.70; X[0][1] = -0.20;
-    Y[0][0] =  0.10; Y[0][1] = -0.30; Y[0][2] =  0.20;
-
-    X[1][0] = -0.40; X[1][1] =  0.90;
-    Y[1][0] = -0.20; Y[1][1] =  0.05; Y[1][2] =  0.30;
-
-    X[2][0] =  0.20; X[2][1] =  0.30;
-    Y[2][0] =  0.25; Y[2][1] = -0.10; Y[2][2] =  0.00;
-
-    X[3][0] = -0.80; X[3][1] = -0.50;
-    Y[3][0] = -0.15; Y[3][1] =  0.20; Y[3][2] = -0.25;
+  task automatic load_dataset(input string data_path);
+    int fd, code;
+    real value;
+    if (NUM_SAMPLES > MAX_SAMPLES) $fatal(1, "[TB] NUM_SAMPLES exceeds MAX_SAMPLES");
+    fd = $fopen(data_path, "r");
+    if (fd == 0) $fatal(1, "[TB] could not open DATA=%s", data_path);
+    for (int s = 0; s < NUM_SAMPLES; s++) begin
+      for (int j = 0; j < K2; j++) begin
+        code = $fscanf(fd, "%f", value);
+        if (code != 1) $fatal(1, "[TB] malformed x value sample=%0d j=%0d", s, j);
+        X[s][j] = value;
+      end
+      for (int i = 0; i < K0; i++) begin
+        code = $fscanf(fd, "%f", value);
+        if (code != 1) $fatal(1, "[TB] malformed y value sample=%0d i=%0d", s, i);
+        Y[s][i] = value;
+      end
+    end
+    $fclose(fd);
   endtask
 
   task automatic clear_clamps();
@@ -110,12 +115,10 @@ module tb_supervised_fixed_trace;
 
   task automatic clamp_sample(input int s, input bit clamp_bottom);
     clear_clamps();
-
     for (int i = 0; i < K2; i++) begin
       x_set_en_all[2][i] = 1'b1;
       x_obs_flat_all[2][32*i +: 32] = f2b(X[s][i]);
     end
-
     if (clamp_bottom) begin
       for (int i = 0; i < K0; i++) begin
         x_set_en_all[0][i] = 1'b1;
@@ -138,6 +141,15 @@ module tb_supervised_fixed_trace;
     @(posedge clk);
   endtask
 
+  task automatic run_ticks(input int n);
+    for (int t = 0; t < n; t++) do_tick();
+  endtask
+
+  task automatic set_rates(input real alpha_r, input real gamma_r);
+    alpha_ieee = f2b(alpha_r);
+    gamma_ieee = f2b(gamma_r);
+  endtask
+
   function automatic real mse_sample(input int s);
     real acc;
     acc = 0.0;
@@ -148,15 +160,6 @@ module tb_supervised_fixed_trace;
     end
     return acc / real'(K0);
   endfunction
-
-  task automatic set_rates(input real alpha_r, input real gamma_r);
-    alpha_ieee = f2b(alpha_r);
-    gamma_ieee = f2b(gamma_r);
-  endtask
-
-  task automatic run_ticks(input int n);
-    for (int t = 0; t < n; t++) do_tick();
-  endtask
 
   task automatic eval_mse(output real mse);
     real acc;
@@ -171,19 +174,20 @@ module tb_supervised_fixed_trace;
   endtask
 
   initial begin
-    string out_path;
-    real mse;
+    string data_path, out_path;
     int ok_int;
-    real ok_real;
+    real ok_real, mse;
 
-    out_path = "runs/supervised_fixed_trace.csv";
+    data_path = "runs/frozen_env_trace.dat";
+    out_path = "runs/supervised_file_trace.csv";
+    void'($value$plusargs("DATA=%s", data_path));
     void'($value$plusargs("CSV=%s", out_path));
-    EPOCHS = 3;
+    EPOCHS = 2;
     INFER_TICKS = 10;
     LEARN_TICKS = 2;
-    EVAL_TICKS = 20;
-    ALPHA_R = 0.05;
-    GAMMA_R = 0.10;
+    EVAL_TICKS = 16;
+    ALPHA_R = 0.03;
+    GAMMA_R = 0.06;
     ok_int = 0; if ($value$plusargs("EPOCHS=%d", ok_int)) EPOCHS = ok_int;
     ok_int = 0; if ($value$plusargs("INFER_TICKS=%d", ok_int)) INFER_TICKS = ok_int;
     ok_int = 0; if ($value$plusargs("LEARN_TICKS=%d", ok_int)) LEARN_TICKS = ok_int;
@@ -193,13 +197,12 @@ module tb_supervised_fixed_trace;
 
     start_tick = 1'b0;
     clear_clamps();
-    build_dataset();
+    load_dataset(data_path);
 
     wait(rst_n);
     repeat (5) @(posedge clk);
 
     csv_open(out_path, "epoch,mse");
-
     eval_mse(mse);
     csv_row($sformatf("%0d,%0.9f", 0, mse));
 

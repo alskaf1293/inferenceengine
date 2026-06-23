@@ -18,7 +18,7 @@ module tb_layer_contract_trace #(
   parameter int M = 1,
   parameter int ACT_ID = 0
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   localparam int EXP = 8;
   localparam int SIG = 24;

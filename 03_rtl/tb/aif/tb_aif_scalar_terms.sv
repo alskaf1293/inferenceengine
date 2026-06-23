@@ -16,7 +16,7 @@ import "DPI-C" function real        f32_to_real (int unsigned bits);
 module tb_aif_scalar_terms #(
   parameter int ROWS = 2
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   function automatic [31:0] f2b(input real r);
     f2b = real_to_f32(r);

@@ -91,8 +91,8 @@ Relevant support files:
 03_rtl/fp_add32_hf.sv
 03_rtl/includes/theta_init_pkg.sv
 03_rtl/synth_pcnet_256_top.sv
-03_rtl/tb/tb_online_engine_trace.sv
-03_rtl/tb/tb_cartpole_online_value_ops.sv
+03_rtl/tb/online/tb_online_engine_trace.sv
+03_rtl/tb/online/tb_cartpole_online_value_ops.sv
 02_scripts/rtl_sweep.py
 02_scripts/check_rtl_trace.py
 ```
@@ -193,7 +193,7 @@ Important checks:
 The first existing RTL online trace is:
 
 ```text
-03_rtl/tb/tb_online_engine_trace.sv
+03_rtl/tb/online/tb_online_engine_trace.sv
 ```
 
 Run it with:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tb_final_function.py — Python reproduction of 03_rtl/tb/tb_final_function.sv.
+tb_final_function.py — Python reproduction of 03_rtl/tb/neuralcomputer/tb_final_function.sv.
 
 Network: top=2 → hidden=4 (ReLU) → bottom=3
 K_LUT (bottom→top) = [3, 4, 2]   ACT_LUT = [linear, relu, linear]

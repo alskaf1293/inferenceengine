@@ -31,7 +31,7 @@ module tb_scale_function #(
   parameter int K2    = 2,
   parameter int MAX_K = 16
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   // --------------------------------------------------------------------
   // Derived constants

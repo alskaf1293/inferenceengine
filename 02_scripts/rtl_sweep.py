@@ -733,7 +733,7 @@ def aif_engine_top_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_engine_top_ops.sv",
+            "03_rtl/tb/aif/tb_aif_engine_top_ops.sv",
             "tb_aif_engine_top_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -870,7 +870,7 @@ def aif_engine_top_scalar_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_engine_top_scalar_ops.sv",
+            "03_rtl/tb/aif/tb_aif_engine_top_scalar_ops.sv",
             "tb_aif_engine_top_scalar_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -1007,7 +1007,7 @@ def aif_algorithm1_step_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_algorithm1_step_ops.sv",
+            "03_rtl/tb/aif/tb_aif_algorithm1_step_ops.sv",
             "tb_aif_algorithm1_step_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -1144,7 +1144,7 @@ def aif_environment_loop_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_environment_loop_ops.sv",
+            "03_rtl/tb/aif/tb_aif_environment_loop_ops.sv",
             "tb_aif_environment_loop_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -1237,7 +1237,7 @@ def aif_learning_audit_rtl_main() -> None:
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
         run_cmd([
             "./02_scripts/run_test.sh",
-            "03_rtl/tb/tb_aif_engine_top_ops.sv",
+            "03_rtl/tb/aif/tb_aif_engine_top_ops.sv",
             "tb_aif_engine_top_ops",
             f"-GHIDDEN={hidden}",
             "-GMAX_K=8",
@@ -1367,7 +1367,7 @@ def aif_long_replay_rtl_main() -> None:
             env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
             run_cmd([
                 "./02_scripts/run_test.sh",
-                "03_rtl/tb/tb_aif_environment_loop_ops.sv",
+                "03_rtl/tb/aif/tb_aif_environment_loop_ops.sv",
                 "tb_aif_environment_loop_ops",
                 f"-GHIDDEN={hidden}",
                 "-GMAX_K=8",
@@ -1408,7 +1408,7 @@ def aif_long_replay_rtl_main() -> None:
             env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
             run_cmd([
                 "./02_scripts/run_test.sh",
-                "03_rtl/tb/tb_aif_engine_top_ops.sv",
+                "03_rtl/tb/aif/tb_aif_engine_top_ops.sv",
                 "tb_aif_engine_top_ops",
                 f"-GHIDDEN={hidden}",
                 "-GMAX_K=8",
@@ -1524,7 +1524,7 @@ def aif_scalar_terms_rtl_main() -> None:
     env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
     run_cmd([
         "./02_scripts/run_test.sh",
-        "03_rtl/tb/tb_aif_scalar_terms.sv",
+        "03_rtl/tb/aif/tb_aif_scalar_terms.sv",
         "tb_aif_scalar_terms",
         f"-GROWS={row_count}",
         "--",
@@ -1559,7 +1559,7 @@ def mortality_reset_rtl_main() -> None:
     env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
     run_cmd([
         "./02_scripts/run_test.sh",
-        "03_rtl/tb/tb_mortality_clean_reset.sv",
+        "03_rtl/tb/aif/tb_mortality_clean_reset.sv",
         "tb_mortality_clean_reset",
         "--",
         f"+CSV={csv_path}",

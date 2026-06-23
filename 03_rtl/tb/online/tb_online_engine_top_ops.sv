@@ -23,7 +23,7 @@ module tb_online_engine_top_ops #(
   parameter bit TRANSITION_ACTS = 1'b0,
   parameter int TICK_COUNT_W = 16
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   localparam int NUM_LAYERS = 3;
   localparam int K_LUT[NUM_LAYERS] = '{K0, K1, K2};

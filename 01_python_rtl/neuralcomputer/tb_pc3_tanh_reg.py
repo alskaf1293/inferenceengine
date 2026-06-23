@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tb_pc3_tanh_reg.py — Python reproduction of 03_rtl/tb/tb_pc3_tanh_reg.sv.
+tb_pc3_tanh_reg.py — Python reproduction of 03_rtl/tb/neuralcomputer/tb_pc3_tanh_reg.sv.
 
 Network: top=2 → hidden=2 (TANH) → bottom=1
 K_LUT (bottom→top) = [1, 2, 2]   ACT_LUT = [linear, tanh, linear]

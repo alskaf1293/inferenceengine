@@ -35,8 +35,8 @@ Canonical artifacts:
 
 The corresponding RTL testbenches are:
 
-- `03_rtl/tb/tb_kernel_query_trace3.sv`
-- `03_rtl/tb/tb_kernel_query_trace4.sv`
+- `03_rtl/tb/neuralcomputer/tb_kernel_query_trace3.sv`
+- `03_rtl/tb/neuralcomputer/tb_kernel_query_trace4.sv`
 
 ## Python Experiment Results
 

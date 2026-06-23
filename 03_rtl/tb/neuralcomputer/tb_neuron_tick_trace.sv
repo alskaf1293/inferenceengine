@@ -1,9 +1,13 @@
 // ======================================================================
-// tb_neuron_contract_trace.sv
+// tb_neuron_tick_trace.sv
 //
-// Parameterized neuron contract trace for large fan-in/fan-out checks.
-// This verifies the scaling-sensitive primitive without instantiating a
-// full 256-wide network.
+// Minimal one-neuron trace for RTL/Python dynamics alignment.
+// Verifies the primitive equation used by every pc_layer:
+//   mu       = sum_j theta_j * phi(x_j) + bias
+//   eps      = x_eff - mu
+//   back_vec = theta_j * eps
+//   theta_j += alpha * eps * phi(x_j)
+//   x        = x + gamma * (phi'(x_eff) * sum(back_in) - eps)
 // ======================================================================
 
 `timescale 1ns/1ps
@@ -12,16 +16,17 @@
 import "DPI-C" function int unsigned real_to_f32 (real r);
 import "DPI-C" function real        f32_to_real (int unsigned bits);
 
-module tb_neuron_contract_trace #(
-  parameter int N = 256,
-  parameter int M = 1,
-  parameter int ACT_ID = 0,
+module tb_neuron_tick_trace #(
+  parameter int ACT_ID = 0,              // 0 linear, 1 relu, 2 tanh, 3 sigmoid
   parameter int CLAMP_HARD_PARAM = 0
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
+  localparam int N = 2;
+  localparam int M = 2;
   localparam int EXP = 8;
   localparam int SIG = 24;
+  localparam int RECW = EXP + SIG + 1;
   localparam act_kind_e ACT_KIND_PARAM =
       (ACT_ID == 1) ? ACT_RELU :
       (ACT_ID == 2) ? ACT_TANH :
@@ -47,18 +52,6 @@ module tb_neuron_contract_trace #(
     int unsigned u;
     u = b;
     return f32_to_real(u);
-  endfunction
-
-  function automatic real theta_value(input int j);
-    theta_value = 0.001 * real'((j % 17) - 8);
-  endfunction
-
-  function automatic real x_value(input int j);
-    x_value = 0.01 * real'((j % 23) - 11);
-  endfunction
-
-  function automatic real back_value(input int j);
-    back_value = 0.002 * real'((j % 19) - 9);
   endfunction
 
   logic start_tick, busy_o, done_o, back_valid_o;
@@ -99,9 +92,9 @@ module tb_neuron_contract_trace #(
     .back_vec_ieee(back_vec_ieee)
   );
 
-  logic [31:0] theta0_ieee, theta_last_ieee, bias_ieee, eps_ieee, mu_ieee, backsum_ieee, x_stored_ieee;
+  logic [31:0] theta0_ieee, theta1_ieee, bias_ieee, eps_ieee, mu_ieee, backsum_ieee, x_stored_ieee;
   hf_rec2f32 C_T0 (.in_rec(dut.theta[0]), .out_ieee(theta0_ieee));
-  hf_rec2f32 C_TL (.in_rec(dut.theta[N-1]), .out_ieee(theta_last_ieee));
+  hf_rec2f32 C_T1 (.in_rec(dut.theta[1]), .out_ieee(theta1_ieee));
   hf_rec2f32 C_TB (.in_rec(dut.theta[N]), .out_ieee(bias_ieee));
   hf_rec2f32 C_EP (.in_rec(dut.eps_i), .out_ieee(eps_ieee));
   hf_rec2f32 C_MU (.in_rec(dut.mu_acc), .out_ieee(mu_ieee));
@@ -128,69 +121,61 @@ module tb_neuron_contract_trace #(
     while (!done_edge) begin
       @(posedge clk);
       guard++;
-      if (guard > 20000) $fatal(1, "[TB] tick deadlock");
+      if (guard > 256) $fatal(1, "[TB] tick deadlock");
     end
     @(posedge clk);
   endtask
 
   task automatic write_trace(input int tick_idx);
     csv_row($sformatf(
-      "%0d,%0d,%0d,%0d,%0d,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f",
+      "%0d,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f,%0.9f",
       tick_idx,
-      N,
-      M,
-      ACT_ID,
-      CLAMP_HARD_PARAM,
       b2f(mu_ieee),
       b2f(eps_ieee),
       b2f(backsum_ieee),
       b2f(back_vec_ieee[0]),
-      b2f(back_vec_ieee[N-1]),
+      b2f(back_vec_ieee[1]),
       b2f(theta0_ieee),
-      b2f(theta_last_ieee),
+      b2f(theta1_ieee),
       b2f(bias_ieee),
       b2f(x_stored_ieee),
-      b2f(x_i_ieee),
-      b2f(x_obs_ieee),
-      b2f(back_in_ieee[0])
+      b2f(x_obs_ieee)
     ));
   endtask
 
   initial begin
     string csv_path;
     int ok_int;
-    csv_path = "runs/neuron_contract_trace.csv";
+    csv_path = "runs/neuron_tick_trace.csv";
     void'($value$plusargs("CSV=%s", csv_path));
 
     start_tick = 1'b0;
     x_set_en = 1'b0;
-    x_obs_ieee = f2b(0.6);
+    x_obs_ieee = f2b(0.0);
     alpha_ieee = f2b(0.05);
     gamma_ieee = f2b(0.10);
     ok_int = 0;
     if ($value$plusargs("XSET=%d", ok_int)) x_set_en = (ok_int != 0);
+    x_obs_ieee = f2b(0.6);
 
-    for (int j = 0; j < N; j++) begin
-      theta_preset_ieee[j] = f2b(theta_value(j));
-      x_vec_ieee[j] = f2b(x_value(j));
-    end
-    for (int j = 0; j < M; j++) begin
-      back_in_ieee[j] = f2b(back_value(j));
-    end
+    theta_preset_ieee[0] = f2b(0.25);
+    theta_preset_ieee[1] = f2b(-0.40);
+    x_vec_ieee[0] = f2b(0.7);
+    x_vec_ieee[1] = f2b(-0.2);
+    back_in_ieee[0] = f2b(0.15);
+    back_in_ieee[1] = f2b(-0.05);
 
     wait(rst_n);
     repeat (5) @(posedge clk);
 
-    csv_open(csv_path, "tick,N,M,act_id,clamp_hard,mu,eps,backsum,back0,back_last,theta0,theta_last,bias,x_state,x_i,x_obs,back_in0");
+    csv_open(csv_path, "tick,mu,eps,backsum,back0,back1,theta0,theta1,bias,x_state,x_obs");
     do_tick();
     write_trace(1);
 
-    for (int j = 0; j < N; j++) begin
-      x_vec_ieee[j] = f2b(-0.5 * x_value(j));
-    end
-    for (int j = 0; j < M; j++) begin
-      back_in_ieee[j] = f2b(-0.25 * back_value(j));
-    end
+    x_vec_ieee[0] = f2b(-0.4);
+    x_vec_ieee[1] = f2b(0.9);
+    back_in_ieee[0] = f2b(-0.10);
+    back_in_ieee[1] = f2b(0.05);
     do_tick();
     write_trace(2);
 

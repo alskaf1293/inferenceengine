@@ -17,7 +17,7 @@ module tb_network_tick_trace #(
   parameter int ACT1_ID = 1,
   parameter int ACT2_ID = 0
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   localparam int NUM_LAYERS = 3;
   localparam int K0 = 3;

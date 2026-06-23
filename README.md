@@ -74,9 +74,9 @@ Important files:
 
 - `nc_neuralcomputer.sv`: Main predictive-coding RTL implementation.
 - `activation_relu32.sv`, `hf_mac32.sv`, `fp_add32_hf.sv`: Floating-point RTL support modules.
-- `includes/theta_init_pkg.sv`: Generated theta initialization package.
+- `includes/theta_init_pkg.sv`: Generated theta initialization package, ignored by git.
 - `gen_theta_init_pkg.py`: Generator for `includes/theta_init_pkg.sv`.
-- `tb/`: SystemVerilog testbenches and `dpi_casts.cc`.
+- `tb/`: SystemVerilog testbenches grouped into `aif/`, `online/`, `neuralcomputer/`, and `common/`.
 - `synth_pcnet_256_top.sv`: Synthesis/elaboration top for the 256-wide PC network.
 
 ## Quick Checks
@@ -100,7 +100,7 @@ python3 02_scripts/legacy/check_rtl_trace_legacy.py --kind theta-init
 Run a small RTL smoke test and compare the trace against Python:
 
 ```bash
-./02_scripts/run_test.sh 03_rtl/tb/tb_neuron_tick_trace.sv tb_neuron_tick_trace -- +CSV=/private/tmp/neuron_tick_trace.csv
+./02_scripts/run_test.sh 03_rtl/tb/neuralcomputer/tb_neuron_tick_trace.sv tb_neuron_tick_trace -- +CSV=/private/tmp/neuron_tick_trace.csv
 python3 02_scripts/legacy/check_rtl_trace_legacy.py --kind neuron-tick --csv /private/tmp/neuron_tick_trace.csv
 ```
 
@@ -126,7 +126,7 @@ corresponding Python experiments and sweeps.
 
 1. Prototype or run the TD3/AIF or predictive-coding dynamics in `01_python_rtl/`.
 2. Use `02_scripts/` to generate sweeps, traces, or bridge diagnostics.
-3. Compile and run `03_rtl/tb/*.sv` testbenches through `02_scripts/run_test.sh`.
+3. Compile and run `03_rtl/tb/*/*.sv` testbenches through `02_scripts/run_test.sh`.
 4. Use `02_scripts/check_rtl_trace.py` to compare RTL CSV traces against Python oracles.
 
 The core RTL-faithfulness claim is established at the trace/checker level:

@@ -20,7 +20,7 @@ module tb_aif_engine_top_scalar_ops #(
   parameter int OPS = 40,
   parameter int TICK_COUNT_W = 16
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   logic clk, rst_n;
   initial begin

@@ -14,7 +14,7 @@ import "DPI-C" function real        f32_to_real (int unsigned bits);
 module tb_deep_scheduler_trace #(
   parameter int H = 8
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   localparam int NUM_LAYERS = 5;
   localparam int K0 = 1;

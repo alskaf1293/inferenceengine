@@ -5,6 +5,7 @@ archive/
 obj_dir/
 __pycache__/
 *.pyc
+03_rtl/includes/theta_init_pkg.sv
 runs/synth/*.xml
 
 python_runs/

@@ -22,7 +22,7 @@ module tb_online_engine_top_mixed_ops #(
   parameter int OPS = 40,
   parameter int TICK_COUNT_W = 16
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   localparam int NUM_LAYERS = 3;
   localparam int K_ENCODER[NUM_LAYERS]    = '{4, HIDDEN, 4};

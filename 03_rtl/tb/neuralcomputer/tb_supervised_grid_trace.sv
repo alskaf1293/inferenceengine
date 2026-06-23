@@ -1,8 +1,8 @@
 // ======================================================================
-// tb_supervised_file_trace.sv
+// tb_supervised_grid_trace.sv
 //
-// File-driven deterministic supervised learning trace. Each input row is:
-//   x[0] ... x[K2-1] y[0] ... y[K0-1]
+// Parameterized deterministic supervised learning trace for RTL/Python
+// alignment. Supports larger 3-layer configs within theta_init_pkg bounds.
 // ======================================================================
 
 `timescale 1ns/1ps
@@ -11,15 +11,15 @@
 import "DPI-C" function int unsigned real_to_f32 (real r);
 import "DPI-C" function real        f32_to_real (int unsigned bits);
 
-module tb_supervised_file_trace #(
-  parameter int K0 = 2,
-  parameter int K1 = 16,
-  parameter int K2 = 4,
-  parameter int NUM_SAMPLES = 16,
+module tb_supervised_grid_trace #(
+  parameter int K0 = 3,
+  parameter int K1 = 4,
+  parameter int K2 = 2,
+  parameter int NUM_SAMPLES = 8,
   parameter int MAX_K = 16,
-  parameter int MAX_SAMPLES = 128
+  parameter int MAX_SAMPLES = 64
 );
-  `include "03_rtl/tb/tb_logger.sv"
+  `include "03_rtl/tb/common/tb_logger.sv"
 
   localparam int NUM_LAYERS = 3;
   localparam int K_LUT[NUM_LAYERS] = '{K0, K1, K2};
@@ -27,6 +27,8 @@ module tb_supervised_file_trace #(
 
   real X[0:MAX_SAMPLES-1][0:MAX_K-1];
   real Y[0:MAX_SAMPLES-1][0:MAX_K-1];
+  real B_gt[0:MAX_K-1][0:MAX_K-1];
+  real A_gt[0:MAX_K-1][0:MAX_K-1];
 
   int EPOCHS, INFER_TICKS, LEARN_TICKS, EVAL_TICKS;
   real ALPHA_R, GAMMA_R;
@@ -50,6 +52,10 @@ module tb_supervised_file_trace #(
     int unsigned u;
     u = b;
     return f32_to_real(u);
+  endfunction
+
+  function automatic real relu_r(input real z);
+    return (z > 0.0) ? z : 0.0;
   endfunction
 
   logic start_tick, busy_o, done_o;
@@ -87,25 +93,75 @@ module tb_supervised_file_trace #(
     end
   end
 
-  task automatic load_dataset(input string data_path);
-    int fd, code;
-    real value;
-    if (NUM_SAMPLES > MAX_SAMPLES) $fatal(1, "[TB] NUM_SAMPLES exceeds MAX_SAMPLES");
-    fd = $fopen(data_path, "r");
-    if (fd == 0) $fatal(1, "[TB] could not open DATA=%s", data_path);
-    for (int s = 0; s < NUM_SAMPLES; s++) begin
-      for (int j = 0; j < K2; j++) begin
-        code = $fscanf(fd, "%f", value);
-        if (code != 1) $fatal(1, "[TB] malformed x value sample=%0d j=%0d", s, j);
-        X[s][j] = value;
-      end
-      for (int i = 0; i < K0; i++) begin
-        code = $fscanf(fd, "%f", value);
-        if (code != 1) $fatal(1, "[TB] malformed y value sample=%0d i=%0d", s, i);
-        Y[s][i] = value;
+  task automatic build_teacher();
+    for (int i = 0; i < MAX_K; i++) begin
+      for (int j = 0; j < MAX_K; j++) begin
+        B_gt[i][j] = 0.0;
+        A_gt[i][j] = 0.0;
       end
     end
-    $fclose(fd);
+
+    for (int i = 0; i < K1; i++) begin
+      int row_type, j0, j1;
+      row_type = i % 4;
+      j0 = (K2 == 1) ? 0 : (i % K2);
+      j1 = (K2 == 1) ? 0 : ((i + 1) % K2);
+      case (row_type)
+        0: begin B_gt[i][j0] =  1.00; if (K2 > 1) B_gt[i][j1] = -0.20; end
+        1: begin B_gt[i][j0] = -0.15; if (K2 > 1) B_gt[i][j1] =  0.95; end
+        2: begin B_gt[i][j0] =  0.70; if (K2 > 1) B_gt[i][j1] =  0.25; end
+        default: begin B_gt[i][j0] = 0.20; if (K2 > 1) B_gt[i][j1] =  0.80; end
+      endcase
+    end
+
+    for (int o = 0; o < K0; o++) begin
+      int row_type, base;
+      row_type = o % 3;
+      base = (K1 <= 4) ? 0 : ((2*o) % K1);
+      case (row_type)
+        0: begin
+          if (base + 0 < K1) A_gt[o][base + 0] =  0.90;
+          if (base + 1 < K1) A_gt[o][base + 1] = -0.45;
+          if (base + 2 < K1) A_gt[o][base + 2] =  0.30;
+        end
+        1: begin
+          if (base + 0 < K1) A_gt[o][base + 0] = -0.70;
+          if (base + 1 < K1) A_gt[o][base + 1] =  0.85;
+          if (base + 3 < K1) A_gt[o][base + 3] =  0.25;
+        end
+        default: begin
+          if (base + 0 < K1) A_gt[o][base + 0] =  0.50;
+          if (base + 1 < K1) A_gt[o][base + 1] =  0.60;
+          if (base + 2 < K1) A_gt[o][base + 2] = -0.20;
+          if (base + 3 < K1) A_gt[o][base + 3] =  0.35;
+        end
+      endcase
+    end
+  endtask
+
+  task automatic build_dataset();
+    real h[0:MAX_K-1];
+    if (NUM_SAMPLES > MAX_SAMPLES) $fatal(1, "[TB] NUM_SAMPLES exceeds MAX_SAMPLES");
+    build_teacher();
+    for (int s = 0; s < NUM_SAMPLES; s++) begin
+      for (int j = 0; j < K2; j++) begin
+        int raw;
+        raw = ((s * 17 + j * 11) % 25) - 12;
+        X[s][j] = real'(raw) / 10.0;
+      end
+      for (int i = 0; i < K1; i++) begin
+        real acc;
+        acc = 0.0;
+        for (int j = 0; j < K2; j++) acc += B_gt[i][j] * X[s][j];
+        h[i] = relu_r(acc);
+      end
+      for (int o = 0; o < K0; o++) begin
+        real acc;
+        acc = 0.0;
+        for (int i = 0; i < K1; i++) acc += A_gt[o][i] * h[i];
+        Y[s][o] = acc;
+      end
+    end
   endtask
 
   task automatic clear_clamps();
@@ -174,20 +230,18 @@ module tb_supervised_file_trace #(
   endtask
 
   initial begin
-    string data_path, out_path;
+    string out_path;
     int ok_int;
     real ok_real, mse;
 
-    data_path = "runs/frozen_env_trace.dat";
-    out_path = "runs/supervised_file_trace.csv";
-    void'($value$plusargs("DATA=%s", data_path));
+    out_path = "runs/supervised_grid_trace.csv";
     void'($value$plusargs("CSV=%s", out_path));
-    EPOCHS = 2;
+    EPOCHS = 3;
     INFER_TICKS = 10;
     LEARN_TICKS = 2;
-    EVAL_TICKS = 16;
-    ALPHA_R = 0.03;
-    GAMMA_R = 0.06;
+    EVAL_TICKS = 20;
+    ALPHA_R = 0.05;
+    GAMMA_R = 0.10;
     ok_int = 0; if ($value$plusargs("EPOCHS=%d", ok_int)) EPOCHS = ok_int;
     ok_int = 0; if ($value$plusargs("INFER_TICKS=%d", ok_int)) INFER_TICKS = ok_int;
     ok_int = 0; if ($value$plusargs("LEARN_TICKS=%d", ok_int)) LEARN_TICKS = ok_int;
@@ -197,7 +251,7 @@ module tb_supervised_file_trace #(
 
     start_tick = 1'b0;
     clear_clamps();
-    load_dataset(data_path);
+    build_dataset();
 
     wait(rst_n);
     repeat (5) @(posedge clk);
