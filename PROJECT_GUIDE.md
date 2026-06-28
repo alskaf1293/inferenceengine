@@ -1,0 +1,593 @@
+# Inference Engine Project Guide
+
+This guide combines the stable parts of:
+
+- `README.md`
+- `RESULTS_INDEX.md`
+- `CHAT_HANDOFF.md`
+- `EFFICIENCY_STATEMENT.md`
+
+It is intended as the single high-level orientation document.  The original
+files can remain as source-specific references, but this is the easiest place
+to understand what the repository is, what is proven, how to run the core
+checks, and what the efficiency claim actually is.
+
+## Project Purpose
+
+This repository is organized around a Python-to-RTL inference-engine path:
+high-level active-inference and predictive-coding dynamics in Python, bridge
+scripts that turn those dynamics into deterministic traces, and SystemVerilog
+RTL that is checked against Python oracles.
+
+The active hardware direction is not a hardcoded CartPole learner and not a
+conventional host-programmed accelerator.  The target is an online
+predictive-coding network substrate that can run query, inference, and learning
+through:
+
+- top/input clamps
+- optional bottom/output target clamps
+- local prediction errors
+- local weight updates
+- tick dynamics
+- hardware-shaped operation streams
+
+The design should not be centered on replay buffers, episode-end learning,
+history batches, TD replay batches, or batch optimizers.  Those are useful
+lineage and comparison machinery, but they are not the hardware substrate.
+
+## Repository Structure
+
+```text
+01_python_rtl/      Python reference dynamics and experiment runners
+02_scripts/         Bridge scripts, sweep harnesses, RTL/Python checkers
+03_rtl/             SystemVerilog RTL, testbenches, generated RTL packages
+HardFloat/          Berkeley HardFloat dependency used by RTL
+DeepActiveInference/
+                    Upstream/reference Julia Deep Active Inference code
+runs/               RTL and bridge sweep outputs
+python_runs/        Curated Python experiment outputs, when present locally
+```
+
+Important current files:
+
+```text
+01_python_rtl/online_pc_engine.py
+01_python_rtl/pc_network.py
+01_python_rtl/run_cartpole_millidge.py
+02_scripts/rtl_sweep.py
+02_scripts/check_rtl_trace.py
+03_rtl/nc_neuralcomputer.sv
+03_rtl/online_pc_engine_top.sv
+03_rtl/aif_engine_top.sv
+03_rtl/aif_environment_loop_top.sv
+03_rtl/tb/
+```
+
+The RTL uses Berkeley HardFloat from `HardFloat/source/`; no separate
+HardFloat download is needed.
+
+## Core Software And RTL Contract
+
+The current software reference is:
+
+```text
+01_python_rtl/online_pc_engine.py
+```
+
+It defines:
+
+- `OnlinePCOp`: one hardware-shaped operation packet
+- `OnlinePCEngine`: a streaming wrapper around `PCNetNLayer`
+
+The operation fields are the intended RTL command contract:
+
+```text
+name
+ticks
+alpha
+gamma
+top vector
+bottom vector
+clamp_top
+clamp_bottom
+reset_state
+```
+
+The active bridge is:
+
+```text
+OnlinePCOp stream
+  -> OnlinePCEngine / PCNetNLayer
+  -> golden software traces
+  -> online_pc_engine_top.sv
+  -> pc_network_nlayer RTL
+  -> RTL trace comparison
+```
+
+The current RTL substrate is:
+
+```text
+03_rtl/nc_neuralcomputer.sv
+  pc_network_nlayer
+  pc_layer
+  neuron_core_single_back
+```
+
+The current command wrapper is:
+
+```text
+03_rtl/online_pc_engine_top.sv
+```
+
+It is intentionally simple: one command, stable vectors/rates/clamps,
+`tick_count` internal network ticks, `busy/done`, and bottom-state readback.
+
+## CartPole Online Path
+
+The current software version of the desired hardware-facing loop is:
+
+```sh
+python3 01_python_rtl/run_cartpole_millidge.py online
+```
+
+The loop is:
+
+```text
+observe state
+query policy PC ticks
+emit action
+step environment
+compute immediate value and policy targets
+learn value PC ticks
+learn policy PC ticks
+repeat
+```
+
+This is Millidge-derived, but it deliberately avoids replay memory, history
+batches, target networks, and episode-end learning so the outer loop matches
+the intended streaming hardware control pattern.
+
+`CartPoleOnlineTrace` records the loop as hardware-shaped ops, such as:
+
+```text
+cartpole_policy_query
+cartpole_value_query_current
+cartpole_value_query_next
+cartpole_policy_query_next
+cartpole_value_infer
+cartpole_value_learn
+cartpole_policy_infer
+cartpole_policy_learn
+```
+
+The trace artifact freezes initial value/policy weights and records the
+operation stream so RTL can replay the same workload from the same starting
+point.
+
+## Algorithm-1 RTL Story
+
+The target RTL story follows the shape of Millidge Algorithm 1, with every
+learned network represented as an online predictive-coding subnetwork:
+
+```text
+Q_theta(s | o)       observation encoder / state inference PC network
+p_theta(o | s)       observation decoder / likelihood PC network
+p_phi(s' | s, a)     transition PC network
+Q_xi(a | s)          policy PC network
+G_psi(s, a)          bootstrapped EFE/value PC network
+```
+
+The engine should be described as an embodied online PC machine:
+
+```text
+observation/reward boundary conditions
+  -> clamp/query relevant PC subnetworks
+  -> act
+  -> clamp/query next observation/state
+  -> compute local scalar targets/terms outside or at the boundary controller
+  -> learn each PC subnetwork through clamped online PC ticks
+  -> keep local theta/bias synapses alive across environment steps
+```
+
+Current implementation status:
+
+```text
+Q_theta(s | o):       PC encoder first version present for CartPole
+p_theta(o | s):       PC decoder first version present for CartPole
+p_phi(s' | s, a):     PCTransitionModel first version present
+Q_xi(a | s):          PCPolicyModel present
+G_psi(s, a):          PCValueModel used as EFE/value proxy
+Algorithm 1 target:   first named scalar target builder present
+RTL scalar terms:     transition/decoder/bootstrap/EFE target block present
+RTL replay:           five-kernel PC op replay passes
+```
+
+The current RTL story has all five Algorithm-1 network roles represented as
+online PC subnetworks.  It is still not the complete paper algorithm because
+the full EFE/VFE distributional term construction remains approximate.
+
+## What Is Proven
+
+The clean engineering milestone is:
+
+```text
+We replaced the backprop networks in Algorithm 1 with PC networks,
+including encoder/decoder/transition/policy/G, with mortality-style local
+learning and reset semantics, and we can show it running in RTL on CartPole.
+```
+
+This does not mean every mathematical term in the Millidge paper is implemented
+exactly.  It means the learned network roles in the Algorithm-1 loop are
+represented by local predictive-coding subnetworks, and the CartPole hardware
+path can run the observe/infer/act/update cycle through RTL.
+
+The current proof stack covers:
+
+```text
+PC op replay against Python OnlinePCEngine
+Algorithm-1 scalar term formula
+machine trace completeness
+environment-facing RTL loop
+autonomous Algorithm-1 step-controller RTL replay
+five-kernel PC learning audit with post-learn probes
+```
+
+Latest compact proof commands:
+
+```sh
+python3 02_scripts/rtl_sweep.py --suite aif-algorithm1-step --artifact runs/full_aif_algorithm1_ops/full_aif_ops.npz --out-dir runs/full_aif_algorithm1_ops --tol 0.003
+python3 02_scripts/rtl_sweep.py --suite aif-environment-loop --artifact runs/full_aif_algorithm1_ops/full_aif_ops.npz --out-dir runs/full_aif_algorithm1_ops --tol 0.005
+python3 02_scripts/rtl_sweep.py --suite aif-long-replay --seeds 42 --episodes 1 --steps 2
+```
+
+Latest compact result categories:
+
+```text
+PASS CartPole online op artifact replays through OnlinePCEngine
+PASS CartPole AIF scalar terms match artifact formula
+PASS mixed online engine top RTL ops match op artifact
+PASS environment-loop RTL owns argmax policy probabilities and matches non-value kernels
+PASS CartPole machine trace format is complete and internally consistent
+PASS PC learn audit: all five kernels update behavior and RTL matches Python audit probes
+PASS long Algorithm-1 replay sweep
+```
+
+The learning audit is the most important local-learning evidence.  In the
+compact seed-42 proof, all five local PC kernels changed behavior after their
+learn operation:
+
+```text
+encoder
+decoder
+transition
+policy
+value/G
+```
+
+## What Is Not Yet Proven
+
+This is not yet a fully paper-faithful Millidge implementation.
+
+The current Algorithm-1 target is intentionally practical and hardware-shaped:
+
+```text
+epistemic term  ~= transition prediction error
+ambiguity term  ~= decoder reconstruction error
+G target        ~= reward + epistemic - ambiguity + discounted future G
+policy update   ~= target-logit / clamp-style PC learning
+```
+
+The paper's full variational free-energy expression contains log observation
+likelihood, KL terms between predicted and inferred state distributions, action
+posterior/precision terms, and policy entropy terms.  The current engine
+exposes and verifies a named scalar approximation of those roles, not the exact
+full distributional math.
+
+This is also not yet a general mortal Algorithm-1 engine.  The current engine
+is still CartPole-shaped:
+
+```text
+state/observation width = 4
+action width = 2
+small hidden widths in proof artifacts
+fixed five-kernel schedule
+generated theta package used as verification scaffolding
+RTL trace formats specialized to the current loop
+```
+
+## Learned Memory And Reset Semantics
+
+The reset story is:
+
+```text
+environment episode reset:
+  resets Gym/CartPole world state
+  does not reset learned value/policy/transition weights
+
+engine learned memory:
+  theta/bias weights
+  persist across steps and episodes as local synaptic state
+
+engine transient activity:
+  x_state, local prediction-error scratch, backflow scratch
+  may be reset between ops/episodes while weights persist
+```
+
+`online_pc_engine_top.sv` has state-only reset:
+
+```text
+online_pc_engine_top.reset_state_i
+  -> pc_network_nlayer.state_reset_i
+  -> pc_layer.state_reset_i
+  -> neuron_core_single_back.state_reset_i
+```
+
+The reset clears transient neuron state/scratch and returns neurons to idle,
+but intentionally does not rewrite `theta`.
+
+Mortal-computation boundary:
+
+```text
+each neural core owns its scalar state, prediction error, and synaptic weights
+weights are local physical state, not centralized parameter memory
+learning happens by local update dynamics under clamping/rate boundary conditions
+task structure is imposed through connectivity, parameters, and boundary conditions
+```
+
+Compile-time theta presets and generated testbench data are verification
+scaffolding, not the intended architectural interface.
+
+## Efficiency Statement
+
+The efficiency claim is not that this project universally beats GPUs.
+
+The claim is:
+
+```text
+For online active-inference control, task latency scales mainly with tick count
+and worst local fan-in/fan-out, while energy benefits from keeping weights and
+state local instead of repeatedly moving them through global memory.
+```
+
+For the current RTL neuron core:
+
+```text
+prediction over N inputs:      N + 1 cycles
+error:                         1 cycle
+back-sum over M inputs:        M cycles
+back-vector over N outputs:    N cycles
+weight update over N+bias:     N + 1 cycles
+state update:                  1 cycle
+```
+
+So:
+
+```text
+cycles_per_tick_layer = 3N + M + 4
+network_cycles_per_tick = max_layer(3N_layer + M_layer + 4)
+task_time = task_ticks * network_cycles_per_tick / clock
+```
+
+For dense width `H`:
+
+```text
+CPU/GPU streamed dense work:  O(H^2)
+local tick latency:           O(H)
+local area/energy:            O(H^2)
+```
+
+Approximate movement-energy ratio:
+
+```text
+local register/SRAM-like access:  5-20 pJ
+global/DRAM access:              500-1000 pJ
+```
+
+So, for the same active touches:
+
+```text
+global movement costs about 25x-200x more energy than local access
+```
+
+The companion workbook is:
+
+```text
+inference_engine_efficiency_model.xlsx
+```
+
+## Scaling And Task Interpretation
+
+CartPole:
+
+```text
+small fan-in/fan-out
+tens-of-microseconds estimated tick-loop time
+correctness and execution-model proof
+```
+
+Humanoid-scale control:
+
+```text
+H=256:   task time roughly 0.25 ms at 60 ticks / 250 MHz
+H=512:   task time roughly 0.49 ms at 60 ticks / 250 MHz
+H=1024:  task time roughly 0.98 ms at 60 ticks / 250 MHz
+```
+
+This is the likely near-term efficiency target: one embodied agent, batch size
+one, continuous observe-infer-act-update, and local learning.
+
+Larger world models:
+
+```text
+H=2048 active tile:  roughly 1.31 ms at 80 ticks / 500 MHz
+H=4096 active tile:  roughly 2.62 ms at 80 ticks / 500 MHz
+H=8192 active tile:  roughly 5.24 ms at 80 ticks / 500 MHz
+```
+
+The phrase **active tile** matters.  A naive monolithic world model that
+activates every parameter every step is not the target.  The scalable path is
+latent, tiled, sparse, or gated active computation.
+
+## Distribution Shift
+
+The distribution-shift advantage is not magic generalization.  It comes from
+fast local adaptation.
+
+Conventional deployment often looks like:
+
+```text
+train offline -> freeze policy/model -> deploy
+```
+
+This engine is designed for:
+
+```text
+continuous inference
+local state settling
+local weight updates
+persistent learned synaptic state
+```
+
+So distribution shift can be less brutal when the shift is within the model's
+reachable structure: sensor drift, dynamics changes, terrain/load changes,
+morphology calibration, latent-state mismatch, and policy/value recalibration.
+
+It can still fail if the model cannot represent the new regime, if local
+updates destabilize, or if the wrong active module is engaged.
+
+## Canonical Commands
+
+Current Algorithm-1 long replay:
+
+```sh
+python3 02_scripts/rtl_sweep.py --suite aif-long-replay --seeds 42 --episodes 1 --steps 2
+```
+
+Current environment-loop proof:
+
+```sh
+python3 02_scripts/rtl_sweep.py --suite aif-environment-loop --artifact runs/full_aif_algorithm1_ops/full_aif_ops.npz --out-dir runs/full_aif_algorithm1_ops --tol 0.005
+```
+
+Current Algorithm-1 step-controller proof:
+
+```sh
+python3 02_scripts/rtl_sweep.py --suite aif-algorithm1-step --artifact runs/full_aif_algorithm1_ops/full_aif_ops.npz --out-dir runs/full_aif_algorithm1_ops --tol 0.003
+```
+
+Machine-trace validation:
+
+```sh
+python3 02_scripts/check_rtl_trace.py --kind cartpole-machine-trace --artifact runs/full_aif_long_replay/seed_42/full_aif_ops.npz --json runs/full_aif_long_replay/seed_42/full_aif_machine_trace.json
+```
+
+Synthesis sanity:
+
+```sh
+python3 02_scripts/rtl_sweep.py --suite synth-sanity
+```
+
+Optional full Yosys pass:
+
+```sh
+python3 02_scripts/rtl_sweep.py --suite synth-sanity --full-yosys
+```
+
+Lightweight Python syntax checks:
+
+```sh
+PYTHONPYCACHEPREFIX=/private/tmp/inferenceengine_pycache \
+python3 -m py_compile 01_python_rtl/*.py 02_scripts/*.py 02_scripts/neuralcomputer/*.py 03_rtl/gen_theta_init_pkg.py
+```
+
+## Canonical Result Artifacts
+
+Most experiment output is generated and ignored by git.  Do not treat every
+local CSV as permanent evidence.
+
+Retained / important result families:
+
+```text
+runs/pc_kernel_bridge/
+runs/rtl_primitive_sweep*
+runs/rtl_layer_contract_sweep*
+runs/rtl_network_trace_sweep*
+runs/rtl_supervised_*
+runs/rtl_runner_*
+runs/rtl_four_layer_sequence*
+runs/full_aif_algorithm1_ops/
+runs/full_aif_long_replay/
+runs/synth*
+```
+
+Machine trace artifact format:
+
+```text
+cartpole_machine_trace_v1
+```
+
+Each step records:
+
+```text
+episode, step
+observation, next_observation
+reward, action, done
+reset_before_step
+scalar_terms
+kernel_outputs
+reset_markers
+learned_weight_checksums
+```
+
+Top-level trace metadata records initial/final checksums for every local PC
+kernel:
+
+```text
+encoder
+decoder
+transition
+value / G_psi
+policy
+```
+
+## Testbench Files
+
+`03_rtl/tb/` is source, not result output.  Keep it separate from `runs/` and
+`python_runs/`.
+
+Do not delete these without a deliberate RTL refactor:
+
+```text
+tb_final_function.sv
+tb_pc3_tanh_reg.sv
+tb_scale_function.sv
+tb_kernel_query_trace3.sv
+tb_kernel_query_trace4.sv
+tb_network_tick_trace.sv
+tb_layer_contract_trace.sv
+tb_neuron_*
+tb_supervised_*
+```
+
+## Cleanup Rule
+
+When adding future results, add only one of these:
+
+- a summary CSV that supports a named claim,
+- a small frozen fixture needed by an RTL checker,
+- a result explicitly referenced by this guide or `RESULTS_INDEX.md`.
+
+Everything else should stay ignored local output or move to `archive/`.
+
+## Near-Term Work
+
+The next meaningful work should strengthen the current substrate rather than
+restart from old replay/history machinery:
+
+1. Keep wrapper-level golden checking strong for `online_pc_engine_top.sv`.
+2. Keep the Algorithm-1 step/environment-loop proof green.
+3. Push synthesis/OpenROAD/OpenLane evidence from sanity to real PPA.
+4. Use the efficiency model to compare post-layout tick time and energy/tick
+   against the pre-layout estimates.
+5. Preserve the local-weight/mortal-computation story: weights are local
+   physical state, not a normal host-programmed parameter memory.
