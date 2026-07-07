@@ -32,6 +32,8 @@ from online_pc_engine import OnlinePCEngine, OnlinePCOp
 ROOT = Path(__file__).resolve().parents[1]
 PY = os.environ.get("PY", sys.executable)
 
+
+# Type 1: General helper function
 def rel(path: Path) -> str:
     path = Path(path)
     if not path.is_absolute():
@@ -39,6 +41,7 @@ def rel(path: Path) -> str:
     return str(path.relative_to(ROOT))
 
 
+# Type 1: General helper function
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     if env is None:
         env = os.environ.copy()
@@ -54,6 +57,7 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.Com
     return result
 
 
+# Type 1: General helper function
 def write_summary(path: Path, rows: list[dict[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('w', newline='') as f:
@@ -63,11 +67,13 @@ def write_summary(path: Path, rows: list[dict[str, object]]) -> None:
     print(f'Saved summary: {rel(path)}')
 
 
+# Type 3: Theta / weight-format helper function
 def kernel_bridge_f32_hex(value: float) -> str:
     bits = struct.unpack(">I", struct.pack(">f", np.float32(value)))[0]
     return f"32'h{bits:08X}"
 
 
+# Type 3: Theta / weight-format helper function
 def kernel_bridge_emit_theta_table(name: str, weights: np.ndarray) -> str:
     weights = np.asarray(weights, dtype=np.float32)
     rows = []
@@ -82,6 +88,7 @@ def kernel_bridge_emit_theta_table(name: str, weights: np.ndarray) -> str:
     )
 
 
+# Type 3: Theta / weight-format helper function
 def kernel_bridge_emit_theta_table_positional(name: str, weights: np.ndarray) -> str:
     weights = np.asarray(weights, dtype=np.float32)
     rows = []
@@ -96,6 +103,8 @@ def kernel_bridge_emit_theta_table_positional(name: str, weights: np.ndarray) ->
     )
 
 
+# Type 2: Artifact / Python-truth function
+# used in almost every AIF suite
 def cartpole_online_load_artifact(path: Path) -> tuple[dict[str, object], dict[str, np.ndarray]]:
     data = np.load(path, allow_pickle=False)
     meta = json.loads(str(data["meta_json"]))
@@ -103,6 +112,7 @@ def cartpole_online_load_artifact(path: Path) -> tuple[dict[str, object], dict[s
     return meta, arrays
 
 
+# Type 2: Artifact / Python-truth function
 def cartpole_online_full_aif_algorithm1_cmd(
     *,
     episodes: int,
@@ -142,6 +152,7 @@ def cartpole_online_full_aif_algorithm1_cmd(
     ]
 
 
+# Type 5: Python oracle helper function
 def cartpole_online_kernel_shape(prefix: str, hidden: int) -> tuple[int, int, int, bool]:
     if prefix == "transition":
         return (CARTPOLE_STATE_SIZE, hidden, CARTPOLE_STATE_SIZE + CARTPOLE_ACTION_SIZE, True)
@@ -152,6 +163,7 @@ def cartpole_online_kernel_shape(prefix: str, hidden: int) -> tuple[int, int, in
     raise ValueError(f"unknown kernel: {prefix}")
 
 
+# Type 5: Python oracle helper function
 def cartpole_online_make_engine(meta: dict[str, object], arrays: dict[str, np.ndarray], prefix: str) -> OnlinePCEngine:
     k0, k1, k2, transition_acts = cartpole_online_kernel_shape(prefix, int(meta["hidden"]))
     act_lut = ["linear", "relu", "linear"] if transition_acts else ["relu", "linear", "linear"]
@@ -172,10 +184,12 @@ def cartpole_online_make_engine(meta: dict[str, object], arrays: dict[str, np.nd
     return engine
 
 
+# Type 5: Python oracle helper function
 def cartpole_online_probe_name(op: dict[str, object]) -> str:
     return f"audit_probe_after__{op['name']}__{int(op['op_index'])}"
 
 
+# Type 5: Python oracle / learning-audit function
 def cartpole_online_generate_learning_audit(
     meta: dict[str, object],
     arrays: dict[str, np.ndarray],
@@ -335,6 +349,7 @@ ONLINE_MIXED_KERNEL_IDS = {
 }
 
 
+# Type 5: Python oracle helper function
 def cartpole_online_softmax(values: list[float] | np.ndarray) -> np.ndarray:
     z = np.asarray(values, dtype=np.float64)
     z = z - np.max(z)
@@ -342,6 +357,7 @@ def cartpole_online_softmax(values: list[float] | np.ndarray) -> np.ndarray:
     return e / np.sum(e)
 
 
+# Type 4: RTL .dat writer function
 def cartpole_online_write_mixed_ops(meta: dict[str, object], path: Path) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
@@ -372,6 +388,7 @@ def cartpole_online_write_mixed_ops(meta: dict[str, object], path: Path) -> int:
     return len(meta["ops"])
 
 
+# Type 4: RTL .dat writer function
 def cartpole_online_write_aif_engine_scalar_ops(meta: dict[str, object], path: Path) -> int:
     terms_by_step = {
         (int(term["episode"]), int(term["step"])): term
@@ -444,6 +461,7 @@ def cartpole_online_write_aif_engine_scalar_ops(meta: dict[str, object], path: P
     return len(meta["ops"])
 
 
+# Type 4: RTL .dat writer function
 def cartpole_online_write_aif_algorithm1_steps(meta: dict[str, object], path: Path) -> int:
     terms = list(meta.get("aif_terms", []))
     ops_by_key = {
@@ -496,6 +514,7 @@ def cartpole_online_write_aif_algorithm1_steps(meta: dict[str, object], path: Pa
     return len(terms)
 
 
+# Type 4: RTL .dat writer function
 def cartpole_online_write_aif_environment_steps(meta: dict[str, object], path: Path) -> int:
     terms = list(meta.get("aif_terms", []))
     ops_by_key = {
@@ -546,6 +565,7 @@ def cartpole_online_write_aif_environment_steps(meta: dict[str, object], path: P
     return len(terms)
 
 
+# Type 4: RTL .dat writer function
 def cartpole_online_write_aif_scalar_terms(meta: dict[str, object], path: Path) -> int:
     terms = list(meta.get("aif_terms", []))
     ops_by_key = {
@@ -590,6 +610,7 @@ def cartpole_online_write_aif_scalar_terms(meta: dict[str, object], path: Path) 
     return len(terms)
 
 
+# Type 3: Theta / weight-package writer function
 def cartpole_online_write_mixed_theta(arrays: dict[str, np.ndarray]) -> None:
     def pad_weight(weight: np.ndarray) -> np.ndarray:
         weight = np.asarray(weight, dtype=np.float32)
@@ -623,6 +644,7 @@ def cartpole_online_write_mixed_theta(arrays: dict[str, np.ndarray]) -> None:
     (ROOT / "03_rtl" / "includes" / "theta_init_pkg.sv").write_text("\n".join(out), encoding="utf-8")
 
 
+# Type 6: RTL suite runner function
 def aif_engine_top_rtl_main() -> None:
     parser = argparse.ArgumentParser(description="Replay full-AIF ops through synthesizable aif_engine_top.")
     parser.add_argument("--artifact", type=Path, default=ROOT / "runs" / "full_aif_algorithm1_ops" / "full_aif_ops.npz")
@@ -723,14 +745,18 @@ def aif_engine_top_rtl_main() -> None:
     op_count = cartpole_online_write_mixed_ops(meta, ops_path)
     hidden = int(meta["hidden"])
 
+    # save current theta_init_pkg.sv
     theta_path = ROOT / "03_rtl" / "includes" / "theta_init_pkg.sv"
     original_theta = theta_path.read_text(encoding="utf-8")
     try:
+        # Overwrite theta_init_pkg.sv with weights from the Python artifact.
         cartpole_online_write_mixed_theta(arrays)
         env = os.environ.copy()
         env["VERILATOR_MDIR"] = "obj_dir/aif_engine_top_ops"
         env["VERILATOR_BUILD_JOBS"] = env.get("VERILATOR_BUILD_JOBS", "1")
         env["VERILATOR_VERILATE_JOBS"] = env.get("VERILATOR_VERILATE_JOBS", "1")
+
+        # Compile/run RTL with those weights.
         run_cmd([
             "./02_scripts/run_test.sh",
             "03_rtl/tb/aif/tb_aif_engine_top_ops.sv",
@@ -757,9 +783,11 @@ def aif_engine_top_rtl_main() -> None:
         print(check.stdout, end="")
         print(f"Saved aif_engine_top RTL trace: {rel(rtl_csv)}")
     finally:
+        # restore the old theta_init_pkg.sv afterward
         theta_path.write_text(original_theta, encoding="utf-8")
 
 
+# Type 6: RTL suite runner function
 def aif_engine_top_scalar_rtl_main() -> None:
     parser = argparse.ArgumentParser(description="Replay full-AIF ops through aif_engine_top with RTL scalar EFE targets.")
     parser.add_argument("--artifact", type=Path, default=ROOT / "runs" / "full_aif_algorithm1_ops" / "full_aif_ops.npz")
@@ -772,6 +800,8 @@ def aif_engine_top_scalar_rtl_main() -> None:
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
+    # if the user runs this suite with --generate, first run the Python
+    # CartPole AIF code and export a fresh .npz artifact
     if args.generate:
         cmd = [
             "--episodes",
@@ -897,6 +927,7 @@ def aif_engine_top_scalar_rtl_main() -> None:
         theta_path.write_text(original_theta, encoding="utf-8")
 
 
+# Type 6: RTL suite runner function
 def aif_algorithm1_step_rtl_main() -> None:
     parser = argparse.ArgumentParser(description="Replay Algorithm-1 environment steps through an autonomous RTL step controller.")
     parser.add_argument("--artifact", type=Path, default=ROOT / "runs" / "full_aif_algorithm1_ops" / "full_aif_ops.npz")
@@ -1034,6 +1065,7 @@ def aif_algorithm1_step_rtl_main() -> None:
         theta_path.write_text(original_theta, encoding="utf-8")
 
 
+# Type 6: RTL suite runner function
 def aif_environment_loop_rtl_main() -> None:
     parser = argparse.ArgumentParser(description="Replay Algorithm-1 through the environment valid/ready RTL boundary.")
     parser.add_argument("--artifact", type=Path, default=ROOT / "runs" / "full_aif_algorithm1_ops" / "full_aif_ops.npz")
@@ -1171,6 +1203,7 @@ def aif_environment_loop_rtl_main() -> None:
         theta_path.write_text(original_theta, encoding="utf-8")
 
 
+# Type 6: RTL suite runner function
 def aif_learning_audit_rtl_main() -> None:
     parser = argparse.ArgumentParser(description="Audit RTL online learning for encoder/decoder/transition/policy/value PC kernels.")
     parser.add_argument("--artifact", type=Path, default=ROOT / "runs" / "full_aif_algorithm1_ops" / "full_aif_ops.npz")
@@ -1268,6 +1301,7 @@ def aif_learning_audit_rtl_main() -> None:
         theta_path.write_text(original_theta, encoding="utf-8")
 
 
+# Type 6: RTL suite runner function
 def aif_long_replay_rtl_main() -> None:
     parser = argparse.ArgumentParser(
         description="Run longer seeded Algorithm-1 replays through env-loop RTL and five-kernel learning audit."
@@ -1461,6 +1495,7 @@ def aif_long_replay_rtl_main() -> None:
     print(f"PASS long Algorithm-1 replay sweep; saved summary: {rel(summary_path)}")
 
 
+# Type 6: RTL suite runner function
 def aif_scalar_terms_rtl_main() -> None:
     parser = argparse.ArgumentParser(description="Replay Algorithm-1 scalar terms through RTL.")
     parser.add_argument("--artifact", type=Path, default=ROOT / "runs" / "full_aif_algorithm1_ops" / "full_aif_ops.npz")
@@ -1547,6 +1582,7 @@ def aif_scalar_terms_rtl_main() -> None:
     print(f"Saved AIF scalar RTL trace: {rel(rtl_csv)}")
 
 
+# Type 6: RTL suite runner function
 def mortality_reset_rtl_main() -> None:
     parser = argparse.ArgumentParser(description="Verify state reset preserves learned synapses while rst_n restores birth weights.")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "runs")
@@ -1567,6 +1603,7 @@ def mortality_reset_rtl_main() -> None:
     print(f"PASS mortality-clean reset contract; saved trace: {rel(csv_path)}")
 
 
+# Type 6: RTL suite runner function
 def synth_sanity_main() -> None:
     parser = argparse.ArgumentParser(description="Lint/Yosys sanity for the small Algorithm-1 RTL substrate.")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "runs" / "synth")
@@ -1743,6 +1780,7 @@ SWEEPS = {
 }
 
 
+# Type 7: Command-line dispatch function
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run one current Algorithm-1 RTL proof sweep; remaining args are passed through.",
