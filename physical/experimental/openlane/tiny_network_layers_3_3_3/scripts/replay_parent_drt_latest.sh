@@ -14,6 +14,26 @@ L0_GDS="${L0_GDS:-/tmp/ol_pc_layer_k3_n3_m3_mortality_serial32_shim_l0_parent_cl
 L1_GDS="${L1_GDS:-/tmp/ol_pc_layer_k3_n3_m3_mortality_serial32_shim_l1_parent_clean_byte_opt_pinorder/runs/pc_layer_k3_n3_m3_mortality_serial32_shim_l1_parent_clean_byte_opt_pinorder_drt32/results/signoff/pc_layer_k3_n3_m3_mortality_serial32_shim_l1_parent_clean.gds}"
 L2_GDS="${L2_GDS:-/tmp/ol_pc_layer_k3_n3_m3_mortality_serial32_shim_l2_parent_clean_byte_opt_pinorder/runs/pc_layer_k3_n3_m3_mortality_serial32_shim_l2_parent_clean_byte_opt_pinorder_drt32/results/signoff/pc_layer_k3_n3_m3_mortality_serial32_shim_l2_parent_clean.gds}"
 
+DRT_INPUT_ODB="${DRT_INPUT_ODB:-}"
+DRT_INPUT_GUIDE="${DRT_INPUT_GUIDE:-}"
+if [[ "${DRT_REPAIR_ANTENNAS:-0}" == "1" && "${DRT_REPAIR_REGEN_GUIDES:-0}" == "1" ]]; then
+  docker run --rm \
+    -v /tmp:/tmp \
+    -v "$REPO_ROOT:$REPO_ROOT" \
+    -v "$PDK_ROOT:$PDK_ROOT" \
+    -v "$OPENLANE_ROOT:/openlane" \
+    -e RUN_CONFIG="$RUN_CONFIG" \
+    -e OUT_PREFIX="$OUT_PREFIX" \
+    -e DRT_ANTENNA_REPAIR_ITERS="${DRT_ANTENNA_REPAIR_ITERS:-}" \
+    -e DRT_ANTENNA_RATIO_MARGIN="${DRT_ANTENNA_RATIO_MARGIN:-}" \
+    -e DRT_ALLOW_REPAIR_ANTENNA_ERROR="${DRT_ALLOW_REPAIR_ANTENNA_ERROR:-0}" \
+    -e DRT_PREINSERT_SINK_DIODES="${DRT_PREINSERT_SINK_DIODES:-0}" \
+    "$IMAGE" \
+    openroad -exit "$REPO_ROOT/physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/groute_repair_from_run.tcl"
+  DRT_INPUT_ODB="$OUT_PREFIX.grt_ant.odb"
+  DRT_INPUT_GUIDE="$OUT_PREFIX.grt_ant.guide"
+fi
+
 docker run --rm \
   -v /tmp:/tmp \
   -v "$REPO_ROOT:$REPO_ROOT" \
@@ -22,11 +42,14 @@ docker run --rm \
   -e RUN_CONFIG="$RUN_CONFIG" \
   -e OUT_PREFIX="$OUT_PREFIX" \
   -e MERGED_LEF="$MERGED_LEF" \
+  -e DRT_INPUT_ODB="$DRT_INPUT_ODB" \
+  -e DRT_INPUT_GUIDE="$DRT_INPUT_GUIDE" \
   -e DRT_MIN_ACCESS_POINTS=1 \
-  -e DRT_REPAIR_ANTENNAS="${DRT_REPAIR_ANTENNAS:-0}" \
+  -e DRT_REPAIR_ANTENNAS="${DRT_REPAIR_ANTENNAS_DURING_DRT:-0}" \
   -e DRT_ANTENNA_DIODE_CELL="${DRT_ANTENNA_DIODE_CELL:-}" \
   -e DRT_ANTENNA_REPAIR_ITERS="${DRT_ANTENNA_REPAIR_ITERS:-}" \
   -e DRT_ANTENNA_RATIO_MARGIN="${DRT_ANTENNA_RATIO_MARGIN:-}" \
+  -e DRT_ALLOW_REPAIR_ANTENNA_ERROR="${DRT_ALLOW_REPAIR_ANTENNA_ERROR:-0}" \
   "$IMAGE" \
   openroad -exit "$REPO_ROOT/physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/droute_no_pin_access_from_run.tcl"
 

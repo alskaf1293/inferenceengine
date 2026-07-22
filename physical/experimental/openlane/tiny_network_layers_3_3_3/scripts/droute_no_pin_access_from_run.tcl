@@ -8,6 +8,12 @@ if {![info exists ::env(OUT_PREFIX)]} {
 }
 
 source $::env(RUN_CONFIG)
+if {[info exists ::env(DRT_INPUT_ODB)] && $::env(DRT_INPUT_ODB) ne ""} {
+    set ::env(CURRENT_ODB) $::env(DRT_INPUT_ODB)
+}
+if {[info exists ::env(DRT_INPUT_GUIDE)] && $::env(DRT_INPUT_GUIDE) ne ""} {
+    set ::env(CURRENT_GUIDE) $::env(DRT_INPUT_GUIDE)
+}
 source $::env(SCRIPTS_DIR)/openroad/common/io.tcl
 
 read
@@ -25,7 +31,13 @@ if {[info exists ::env(DRT_REPAIR_ANTENNAS)] && $::env(DRT_REPAIR_ANTENNAS)} {
     if {[info exists ::env(DRT_ANTENNA_RATIO_MARGIN)] && $::env(DRT_ANTENNA_RATIO_MARGIN) ne ""} {
         lappend antenna_args -ratio_margin $::env(DRT_ANTENNA_RATIO_MARGIN)
     }
-    repair_antennas {*}$antenna_args
+    if {[catch {repair_antennas {*}$antenna_args} repair_error]} {
+        if {[info exists ::env(DRT_ALLOW_REPAIR_ANTENNA_ERROR)] && $::env(DRT_ALLOW_REPAIR_ANTENNA_ERROR)} {
+            puts stderr "repair_antennas failed after attempting insertion; continuing because DRT_ALLOW_REPAIR_ANTENNA_ERROR=1: $repair_error"
+        } else {
+            error $repair_error
+        }
+    }
 }
 
 read_guides $::env(CURRENT_GUIDE)
