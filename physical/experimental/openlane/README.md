@@ -764,6 +764,41 @@ Serial32 wrapper status:
       patched TritonRoute pin-access behavior, or a parent-only routing
       abstraction that removes these hard-macro RPin construction costs while
       preserving every logical byte-lane/back-matrix signal.
+  - Parent DRT route closure:
+    - Replayed the clean met4-capped global-route ODB with the locally
+      available `efabless/openlane:latest` image, whose OpenROAD reports
+      version `b16bda7e82721d10566ff7e2b68f1ff0be9f9e38`.
+    - The newer OpenROAD build completed parent pin access immediately, then
+      detailed-routed the same `{3,3,3}` parent to `0` final DRT violations.
+      First detailed-route pass had `55` violations; the first optimization
+      pass closed the last violation.
+    - Successful replay artifacts:
+      - ODB: `/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1.odb`
+      - DEF: `/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1.def`
+      - LEF: `/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1.lef`
+      - DRT report: `/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1.drc`
+        with `0` lines
+      - Netlists:
+        `/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1.nl.v` and
+        `/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1.pnl.v`
+      - KLayout GDS:
+        `/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1.klayout.gds`
+    - Route metrics from the successful DRT replay:
+      - Total wire length: `1,811,647 um`
+      - Total vias: `685`
+      - Layer wire lengths: `li1=5904 um`, `met1=760398 um`,
+        `met2=170477 um`, `met3=775919 um`, `met4=98947 um`, `met5=0 um`.
+    - KLayout stream-out was generated inside `efabless/openlane:latest`
+      because local KLayout `0.26.2` crashed and OpenLane's Python wrapper in
+      the image was missing `click`. The repo-local
+      `scripts/klayout_stream_out_direct.py` invokes KLayout's `pya` API
+      directly and emits the parent GDS with the three child GDS files merged.
+    - Reproducer:
+      `scripts/replay_parent_drt_latest.sh`, assuming the child route-clean
+      runs and met4-capped parent GRT run still exist under `/tmp`.
+    - This is a route-complete `{3,3,3}` parent milestone, not final tapeout
+      signoff. Remaining work is LVS/DRC/antenna and making the successful
+      newer-router replay fully integrated into the normal OpenLane flow.
 
 The `pc_layer_grid_k3` run expects the neuron macro final views to exist under:
 
