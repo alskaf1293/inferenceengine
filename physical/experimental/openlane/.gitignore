@@ -1,0 +1,17 @@
+runs/
+*.gds
+*.gds.gz
+*.lef
+*.lib
+*.def
+*.odb
+*.spef
+*.sdf
+*.spice
+*.mag
+*.rpt
+*.log
+work/
+out/
+__pycache__/
+*.pyc
