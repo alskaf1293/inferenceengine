@@ -732,11 +732,38 @@ Serial32 wrapper status:
       GRT again completed with `0` overflow, `171` routed nets, and
       `1,816,224 um` global wire length. DRT still stalled in pin access after
       `Complete 200 pins`.
+    - Direct DRT knob probes:
+      - `DRT_MIN_LAYER=met2` reproduced the same DRT pin-access stall at
+        `Complete 200 pins`.
+      - Met4-promoted parent signal pins were generated with
+        `scripts/make_route_facing_lef.py --promote-signal-pins met4`; this
+        preserves every signal pin name/bit but replaces each parent-facing
+        signal pin rectangle with a larger met4 edge rectangle. Parent GRT
+        stayed clean with `0` overflow, but DRT stalled during pin access
+        earlier, after `Complete 100 pins`.
+      - `RT_MAX_LAYER=met4`/`DRT_MAX_LAYER=met4` with the power-lean abstracts
+        kept GRT clean with `0` overflow and `1,822,165 um` global wire length,
+        but DRT still initialized met5/via4 region queries and stalled after
+        `Complete 200 pins`.
+      - A custom OpenROAD DRT replay script,
+        `scripts/droute_no_pin_access_from_run.tcl`, can start from an
+        existing OpenLane run `config.tcl`/global-route ODB and pass detailed
+        route options directly. `-no_pin_access` skips the old pin-access
+        checkpoint but this OpenROAD build crashes later in `initRPin`, so it
+        is not usable as a route-completion path.
+      - The gentler custom DRT variants `-min_access_points 1` and met4
+        `-via_in_pin_bottom_layer`/`-via_in_pin_top_layer` also stayed in the
+        same pin-access stall.
     - Conclusion: the byte-lane physical contract fixes the huge parent GRT
       congestion and all three child role wrappers are individually
-      route-clean. The remaining `{3,3,3}` blocker is parent TritonRoute
-      pin-access runtime/modeling around three large hard macros, not missing
-      RTL functionality and not a reason to prune the back matrix.
+      route-clean. The remaining `{3,3,3}` blocker is inside this pinned
+      OpenROAD/TritonRoute build's parent pin-access/RPin initialization around
+      the three large hard macros, not missing RTL functionality, not global
+      route congestion, and not a reason to prune the back matrix. The next
+      credible route-completion path is either a different OpenROAD build /
+      patched TritonRoute pin-access behavior, or a parent-only routing
+      abstraction that removes these hard-macro RPin construction costs while
+      preserving every logical byte-lane/back-matrix signal.
 
 The `pc_layer_grid_k3` run expects the neuron macro final views to exist under:
 
