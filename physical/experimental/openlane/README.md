@@ -693,6 +693,50 @@ Serial32 wrapper status:
     - Synth cell count stayed `823`.
     Magic still failed afterward at the known `gds_ptrs` pointer step, so this
     is a route-clean result, not a full signoff-clean result.
+  - Completed the same byte-lane/pin-order cleanup for `l0_parent_clean` and
+    `l1_parent_clean`:
+    - Added `variants/parent_clean_shim/pin_order_l0_byte.cfg` and
+      `variants/parent_clean_shim/pin_order_l1_byte.cfg`.
+    - Replaced dynamically indexed byte/pending arrays in `l0`/`l1` with
+      fixed in-order byte assemblers and bounded output FIFOs. This preserves
+      the full logical matrix transfer over byte beats; no matrix pins are
+      pruned.
+    - `l0` run:
+      `/tmp/ol_pc_layer_k3_n3_m3_mortality_serial32_shim_l0_parent_clean_byte_opt_pinorder/runs/pc_layer_k3_n3_m3_mortality_serial32_shim_l0_parent_clean_byte_opt_pinorder_drt32`.
+      Final DRT violations `0`, synth cell count `1671`, DRT wire length
+      `533300 um`, vias `16986`.
+    - `l1` run:
+      `/tmp/ol_pc_layer_k3_n3_m3_mortality_serial32_shim_l1_parent_clean_byte_opt_pinorder/runs/pc_layer_k3_n3_m3_mortality_serial32_shim_l1_parent_clean_byte_opt_pinorder_drt32`.
+      Final DRT violations `0`, synth cell count `2436`, DRT wire length
+      `848366 um`, vias `23908`.
+    - Both `l0` and `l1` still fail afterward at the known Magic
+      `gds_ptrs` pointer step, after route-clean ODB/DEF/netlist/GDS/LIB
+      artifacts are written.
+  - Parent reroutes with the three route-clean byte-lane layer views:
+    - Raw OpenROAD abstracts:
+      `/tmp/ol_tiny_network_layers_3_3_3_mortality_serial32_parent_clean_byte_pinorder/runs/tiny_network_layers_3_3_3_mortality_serial32_parent_clean_byte_pinorder_drt32`.
+      GRT completed with `0` total overflow, `171` routed nets, and
+      `1,839,822 um` global wire length. DRT then stalled in pin access after
+      `Complete 200 pins`. The raw child abstracts had `18877` blockages.
+    - Lean route-facing abstracts made with
+      `scripts/make_route_facing_lef.py`:
+      `/tmp/ol_tiny_network_layers_3_3_3_mortality_serial32_parent_clean_byte_route_lefs/runs/tiny_network_layers_3_3_3_mortality_serial32_parent_clean_byte_route_lefs_drt32`.
+      The helper now inserts coarse OBS at `END <macro>` instead of accidentally
+      matching `END UNITS`/pin endings. GRT again completed with `0` overflow,
+      `171` routed nets, and `1,816,224 um` global wire length. DRT still
+      stalled in pin access after `Complete 200 pins`.
+    - Power-lean route-facing abstracts additionally use
+      `--simplify-power-pins` to collapse `VPWR`/`VGND` to one met5 stripe each
+      while leaving every signal pin intact:
+      `/tmp/ol_tiny_network_layers_3_3_3_mortality_serial32_parent_clean_byte_powerlean_lefs/runs/tiny_network_layers_3_3_3_mortality_serial32_parent_clean_byte_powerlean_lefs_drt32`.
+      GRT again completed with `0` overflow, `171` routed nets, and
+      `1,816,224 um` global wire length. DRT still stalled in pin access after
+      `Complete 200 pins`.
+    - Conclusion: the byte-lane physical contract fixes the huge parent GRT
+      congestion and all three child role wrappers are individually
+      route-clean. The remaining `{3,3,3}` blocker is parent TritonRoute
+      pin-access runtime/modeling around three large hard macros, not missing
+      RTL functionality and not a reason to prune the back matrix.
 
 The `pc_layer_grid_k3` run expects the neuron macro final views to exist under:
 
