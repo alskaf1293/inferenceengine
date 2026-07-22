@@ -2,7 +2,7 @@
 from pathlib import Path
 
 
-PINS = [
+SCALAR_PINS = [
     ("VPWR", "input"),
     ("VGND", "input"),
     ("clk", "input"),
@@ -10,20 +10,18 @@ PINS = [
     ("start_tick", "input"),
     ("state_reset_i", "input"),
     ("x_obs_valid_i", "input"),
-    ("x_obs_index_i[0]", "input"),
-    ("x_obs_index_i[1]", "input"),
-    *[(f"x_obs_data_i[{i}]", "input") for i in range(32)],
-    ("x_set_en_vec[0]", "input"),
-    ("x_set_en_vec[1]", "input"),
-    ("x_set_en_vec[2]", "input"),
     ("busy_o", "output"),
     ("done_o", "output"),
     ("x_top_valid_o", "output"),
-    ("x_top_index_o[0]", "output"),
-    ("x_top_index_o[1]", "output"),
-    ("x_top_byte_sel_o[0]", "output"),
-    ("x_top_byte_sel_o[1]", "output"),
-    *[(f"x_top_byte_data_o[{i}]", "output") for i in range(8)],
+]
+
+BUS_PINS = [
+    ("x_obs_index_i", 2, "input"),
+    ("x_obs_data_i", 32, "input"),
+    ("x_set_en_vec", 3, "input"),
+    ("x_top_index_o", 2, "output"),
+    ("x_top_byte_sel_o", 2, "output"),
+    ("x_top_byte_data_o", 8, "output"),
 ]
 
 
@@ -46,14 +44,56 @@ def main() -> int:
         "  slew_upper_threshold_pct_rise : 80.0;",
         "  slew_lower_threshold_pct_fall : 20.0;",
         "  slew_upper_threshold_pct_fall : 80.0;",
+        "  type(bus2) {",
+        "    base_type : array;",
+        "    data_type : bit;",
+        "    bit_width : 2;",
+        "    bit_from : 1;",
+        "    bit_to : 0;",
+        "    downto : true;",
+        "  }",
+        "  type(bus3) {",
+        "    base_type : array;",
+        "    data_type : bit;",
+        "    bit_width : 3;",
+        "    bit_from : 2;",
+        "    bit_to : 0;",
+        "    downto : true;",
+        "  }",
+        "  type(bus8) {",
+        "    base_type : array;",
+        "    data_type : bit;",
+        "    bit_width : 8;",
+        "    bit_from : 7;",
+        "    bit_to : 0;",
+        "    downto : true;",
+        "  }",
+        "  type(bus32) {",
+        "    base_type : array;",
+        "    data_type : bit;",
+        "    bit_width : 32;",
+        "    bit_from : 31;",
+        "    bit_to : 0;",
+        "    downto : true;",
+        "  }",
         '  cell("tiny_network_layers_3_3_3_mortality_serial32_parent_clean") {',
         "    area : 285200.0;",
     ]
-    for name, direction in PINS:
+    for name, direction in SCALAR_PINS:
         lines.extend([
             f'    pin("{name}") {{',
             f"      direction : {direction};",
             "      capacitance : 0.001;",
+            "    }",
+        ])
+    for name, width, direction in BUS_PINS:
+        lines.extend([
+            f"    bus({name}) {{",
+            f"      bus_type : bus{width};",
+            f"      direction : {direction};",
+            f"      pin({name}[{width - 1}:0]) {{",
+            "        capacitance : 0.001;",
+            "      }",
             "    }",
         ])
     lines.extend(["  }", "}"])
