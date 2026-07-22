@@ -12,6 +12,22 @@ source $::env(SCRIPTS_DIR)/openroad/common/io.tcl
 
 read
 set_thread_count $::env(ROUTING_CORES)
+
+if {[info exists ::env(DRT_REPAIR_ANTENNAS)] && $::env(DRT_REPAIR_ANTENNAS)} {
+    set diode_cell $::env(DIODE_CELL)
+    if {[info exists ::env(DRT_ANTENNA_DIODE_CELL)] && $::env(DRT_ANTENNA_DIODE_CELL) ne ""} {
+        set diode_cell $::env(DRT_ANTENNA_DIODE_CELL)
+    }
+    set antenna_args [list $diode_cell]
+    if {[info exists ::env(DRT_ANTENNA_REPAIR_ITERS)] && $::env(DRT_ANTENNA_REPAIR_ITERS) ne ""} {
+        lappend antenna_args -iterations $::env(DRT_ANTENNA_REPAIR_ITERS)
+    }
+    if {[info exists ::env(DRT_ANTENNA_RATIO_MARGIN)] && $::env(DRT_ANTENNA_RATIO_MARGIN) ne ""} {
+        lappend antenna_args -ratio_margin $::env(DRT_ANTENNA_RATIO_MARGIN)
+    }
+    repair_antennas {*}$antenna_args
+}
+
 read_guides $::env(CURRENT_GUIDE)
 
 set min_layer $::env(RT_MIN_LAYER)

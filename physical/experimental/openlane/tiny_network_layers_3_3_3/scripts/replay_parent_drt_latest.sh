@@ -21,9 +21,24 @@ docker run --rm \
   -v "$OPENLANE_ROOT:/openlane" \
   -e RUN_CONFIG="$RUN_CONFIG" \
   -e OUT_PREFIX="$OUT_PREFIX" \
+  -e MERGED_LEF="$MERGED_LEF" \
   -e DRT_MIN_ACCESS_POINTS=1 \
+  -e DRT_REPAIR_ANTENNAS="${DRT_REPAIR_ANTENNAS:-0}" \
+  -e DRT_ANTENNA_DIODE_CELL="${DRT_ANTENNA_DIODE_CELL:-}" \
+  -e DRT_ANTENNA_REPAIR_ITERS="${DRT_ANTENNA_REPAIR_ITERS:-}" \
+  -e DRT_ANTENNA_RATIO_MARGIN="${DRT_ANTENNA_RATIO_MARGIN:-}" \
   "$IMAGE" \
   openroad -exit "$REPO_ROOT/physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/droute_no_pin_access_from_run.tcl"
+
+docker run --rm \
+  -v /tmp:/tmp \
+  -v "$REPO_ROOT:$REPO_ROOT" \
+  -v "$PDK_ROOT:$PDK_ROOT" \
+  -v "$OPENLANE_ROOT:/openlane" \
+  -e INPUT_ODB="$OUT_PREFIX.odb" \
+  -e OUTPUT_PREFIX="$OUT_PREFIX" \
+  "$IMAGE" \
+  openroad -exit "$REPO_ROOT/physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/write_parent_route_artifacts.tcl"
 
 docker run --rm \
   -v /tmp:/tmp \
