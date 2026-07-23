@@ -27,6 +27,13 @@ if {[info exists ::env(ROUTING_MAX_LAYER_OVERRIDE)] && $::env(ROUTING_MAX_LAYER_
     set ::env(DRT_MAX_LAYER) $::env(ROUTING_MAX_LAYER_OVERRIDE)
 }
 set ::env(CURRENT_ODB) $::env(INPUT_ODB)
+if {[info exists ::env(INPUT_DEF)] && $::env(INPUT_DEF) ne ""} {
+    set ::env(IO_READ_DEF) 1
+    set ::env(CURRENT_DEF) $::env(INPUT_DEF)
+    if {[info exists ::env(MERGED_LEF_OVERRIDE)] && $::env(MERGED_LEF_OVERRIDE) ne ""} {
+        set ::env(MERGED_LEF) $::env(MERGED_LEF_OVERRIDE)
+    }
+}
 source $::env(SCRIPTS_DIR)/openroad/common/io.tcl
 
 read
@@ -50,7 +57,26 @@ if {$::env(GRT_ALLOW_CONGESTION) == 1} {
 }
 
 global_route {*}$grt_args
+if {[info exists ::env(ROUTE_REPAIR_ANTENNAS)] && $::env(ROUTE_REPAIR_ANTENNAS)} {
+    set antenna_args [list $::env(DIODE_CELL)]
+    if {[info exists ::env(DRT_ANTENNA_REPAIR_ITERS)] && $::env(DRT_ANTENNA_REPAIR_ITERS) ne ""} {
+        lappend antenna_args -iterations $::env(DRT_ANTENNA_REPAIR_ITERS)
+    }
+    if {[info exists ::env(DRT_ANTENNA_RATIO_MARGIN)] && $::env(DRT_ANTENNA_RATIO_MARGIN) ne ""} {
+        lappend antenna_args -ratio_margin $::env(DRT_ANTENNA_RATIO_MARGIN)
+    }
+    if {[catch {repair_antennas {*}$antenna_args} repair_error]} {
+        if {[info exists ::env(DRT_ALLOW_REPAIR_ANTENNA_ERROR)] && $::env(DRT_ALLOW_REPAIR_ANTENNA_ERROR)} {
+            puts stderr "repair_antennas failed; continuing because DRT_ALLOW_REPAIR_ANTENNA_ERROR=1: $repair_error"
+        } else {
+            error $repair_error
+        }
+    }
+}
 write_guides $::env(OUT_PREFIX).guide
+if {[info exists ::env(GRT_ONLY)] && $::env(GRT_ONLY)} {
+    exit 0
+}
 
 set min_layer $::env(RT_MIN_LAYER)
 if {[info exists ::env(DRT_MIN_LAYER)]} {

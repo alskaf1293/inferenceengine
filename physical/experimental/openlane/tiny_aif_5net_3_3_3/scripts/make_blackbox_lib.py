@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 from pathlib import Path
 
 
@@ -26,7 +27,10 @@ BUS_PINS = [
 
 
 def main() -> int:
-    out = Path("/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1_pre_sink_ant.blackbox.lib")
+    out = Path(os.environ.get(
+        "BLACKBOX_LIB_OUT",
+        "/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1_pre_sink_ant.blackbox.lib",
+    ))
     lines = [
         'library("tiny333_parent_blackbox") {',
         "  delay_model : table_lookup;",

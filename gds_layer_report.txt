@@ -1,0 +1,71 @@
+top tiny_aif_5net_3_3_3_macro_array
+dbu 0.001
+bbox_um 96000.000 24000.000
+cells 21
+
+cells:
+  sky130_fd_sc_hd__clkbuf_16 shapes=1084 insts=0 bbox_um=9.580x3.200
+  sky130_fd_sc_hd__clkbuf_8 shapes=704 insts=0 bbox_um=5.440x3.200
+  sky130_fd_sc_hd__buf_12 shapes=976 insts=0 bbox_um=7.740x3.200
+  VIA_via5_6_1600_1600_1_1_1600_1600 shapes=2 insts=0 bbox_um=1.420x1.600
+  VIA_via5_6_1600_25000_15_1_1600_1600 shapes=2 insts=0 bbox_um=1.600x25.000
+  VIA_M3M4_PR shapes=0 insts=0 bbox_um=4294967.294x4294967.294
+  VIA_M2M3_PR shapes=6 insts=0 bbox_um=0.330x0.370
+  VIA_M1M2_PR shapes=6 insts=0 bbox_um=0.320x0.320
+  VIA_L1M1_PR shapes=6 insts=0 bbox_um=0.290x0.230
+  sky130_fd_sc_hd__or3_2 shapes=427 insts=0 bbox_um=3.140x3.200
+  sky130_fd_sc_hd__diode_2 shapes=178 insts=0 bbox_um=1.300x3.200
+  sky130_fd_sc_hd__buf_1 shapes=365 insts=0 bbox_um=1.760x3.200
+  sky130_fd_sc_hd__and3_2 shapes=510 insts=0 bbox_um=3.140x3.200
+  pc_layer_k3_n3_m3_mortality_serial32_shim_l2_parent_clean shapes=116 insts=0 bbox_um=12200.000x5000.000
+  pc_layer_k3_n3_m3_mortality_serial32_shim_l1_parent_clean shapes=203 insts=0 bbox_um=12200.000x5000.000
+  pc_layer_k3_n3_m3_mortality_serial32_shim_l0_parent_clean shapes=230 insts=0 bbox_um=12200.000x5000.000
+  tiny_network_layers_3_3_3_mortality_serial32_parent_clean shapes=3696 insts=40408 bbox_um=46000.000x6200.000
+  VIA_M3M4_PR_M shapes=0 insts=0 bbox_um=4294967.294x4294967.294
+  VIA_L1M1_PR_MR shapes=3 insts=0 bbox_um=0.290x0.230
+  VIA_M3M4_PR_MR shapes=0 insts=0 bbox_um=4294967.294x4294967.294
+  tiny_aif_5net_3_3_3_macro_array shapes=8295 insts=317964 bbox_um=96000.000x24000.000
+
+layers:
+  64/5: count=7949 big=0 samples=
+  64/16: count=7949 big=0 samples=
+  64/20: count=5458 big=0 samples=
+  64/59: count=6148 big=0 samples=
+  65/20: count=8069 big=0 samples=
+  66/20: count=5332 big=0 samples=
+  66/44: count=134569 big=0 samples=
+  67/5: count=77982 big=20 samples=45500.0x5700.0, 11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0, 45500.0x5700.0
+  67/16: count=68532 big=0 samples=
+  67/20: count=29758 big=8 samples=0.2x2914.3, 0.2x1936.6, 0.2x1352.6, 0.2x3126.1, 0.2x3126.1
+  67/44: count=86556 big=0 samples=
+  68/4: count=15 big=15 samples=11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0
+  68/5: count=14578 big=0 samples=
+  68/16: count=14578 big=0 samples=
+  68/20: count=24070 big=304 samples=1132.4x0.1, 1815.5x0.1, 15822.8x0.1, 47071.5x0.1, 2169.5x0.1
+  68/44: count=1800 big=0 samples=
+  69/4: count=15 big=15 samples=11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0
+  69/5: count=579 big=0 samples=
+  69/16: count=579 big=0 samples=
+  69/20: count=7355 big=289 samples=0.1x12804.5, 0.1x13925.2, 0.1x13677.0, 0.1x7805.1, 0.1x7752.1
+  69/44: count=3114 big=0 samples=
+  70/4: count=15 big=15 samples=11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0, 11700.0x4500.0
+  70/5: count=1140 big=0 samples=
+  70/16: count=1140 big=0 samples=
+  70/20: count=6406 big=901 samples=23992.1x0.3, 45459.8x0.3, 32490.1x0.3, 42186.9x0.3, 22564.0x0.3
+  71/5: count=12 big=0 samples=
+  71/16: count=5439 big=4839 samples=1.6x1400.0, 1.6x23897.9, 1.6x23897.9, 1.6x23897.9, 1.6x23897.9
+  71/20: count=8921 big=8173 samples=1.2x7726.5, 0.3x6218.9, 0.3x6218.9, 0.3x7502.7, 0.3x12316.5
+  72/5: count=52 big=0 samples=
+  72/16: count=766 big=762 samples=2073.6x1.6, 95899.4x1.6, 95899.4x1.6, 95899.4x1.6, 95899.4x1.6
+  72/20: count=1026784 big=1484 samples=2073.6x1.6, 95899.4x1.6, 95899.4x1.6, 95899.4x1.6, 95899.4x1.6
+  78/44: count=5458 big=0 samples=
+  81/4: count=5458 big=0 samples=
+  81/23: count=2847 big=0 samples=
+  83/44: count=5458 big=0 samples=
+  93/44: count=5458 big=0 samples=
+  94/20: count=5458 big=0 samples=
+  95/20: count=2666 big=0 samples=
+  122/5: count=1801 big=0 samples=
+  122/16: count=9770 big=0 samples=
+  235/4: count=1827 big=26 samples=96000.0x24000.0, 46000.0x6200.0, 46000.0x6200.0, 12200.0x5000.0, 12200.0x5000.0
+  236/0: count=5458 big=0 samples=

@@ -455,6 +455,122 @@ module neuron_core_single_back #(
 
 endmodule
 
+// Fixed-parameter wrapper for mortality-style physical macros.
+//
+// The core still keeps and updates theta[] internally. This wrapper only removes
+// the parallel runtime theta/alpha/gamma preset ports from the macro boundary.
+module neuron_core_single_back_fixed #(
+    parameter bit CLAMP_HARD = 1'b0,
+    parameter act_kind_e ACT_KIND = ACT_RELU,
+    parameter int N   = 1024,
+    parameter int M   = 1024,
+    parameter int EXP = 8,
+    parameter int SIG = 24,
+    parameter logic [31:0] X_I_INIT_IEEE = 32'h0000_0000,
+    parameter logic [31:0] BIAS_INIT_IEEE = 32'h0000_0000,
+    parameter logic [31:0] BIAS_LR_SCALE_IEEE = 32'h3F800000,
+    parameter bit FREEZE_BIAS = 1'b0,
+    parameter logic [31:0] ALPHA_IEEE = 32'h3D4CCCCD, // 0.05
+    parameter logic [31:0] GAMMA_IEEE = 32'h3DCCCCCD, // 0.10
+    parameter logic [31:0] THETA_INIT_IEEE [N] = '{default:32'h0000_0000}
+)(
+    input  logic                     clk,
+    input  logic                     rst_n,
+    input  logic                     start_tick,
+    input  logic                     state_reset_i,
+    output logic                     busy_o,
+    output logic                     done_o,
+    input  logic                     x_set_en,
+    input  logic [31:0]              x_obs_ieee,
+    input  logic [31:0]              x_vec_ieee [N],
+    input  logic [31:0]              back_in_ieee [M],
+    output logic [31:0]              x_i_ieee,
+    output logic                     back_vec_valid_o,
+    output logic [31:0]              back_vec_ieee [N]
+);
+    neuron_core_single_back #(
+      .CLAMP_HARD(CLAMP_HARD),
+      .ACT_KIND(ACT_KIND),
+      .N(N), .M(M), .EXP(EXP), .SIG(SIG),
+      .X_I_INIT_IEEE(X_I_INIT_IEEE),
+      .BIAS_INIT_IEEE(BIAS_INIT_IEEE),
+      .BIAS_LR_SCALE_IEEE(BIAS_LR_SCALE_IEEE),
+      .FREEZE_BIAS(FREEZE_BIAS)
+    ) u_core (
+      .clk(clk),
+      .rst_n(rst_n),
+      .theta_preset_ieee(THETA_INIT_IEEE),
+      .start_tick(start_tick),
+      .state_reset_i(state_reset_i),
+      .busy_o(busy_o),
+      .done_o(done_o),
+      .alpha_ieee(ALPHA_IEEE),
+      .gamma_ieee(GAMMA_IEEE),
+      .x_set_en(x_set_en),
+      .x_obs_ieee(x_obs_ieee),
+      .x_vec_ieee(x_vec_ieee),
+      .back_in_ieee(back_in_ieee),
+      .x_i_ieee(x_i_ieee),
+      .back_vec_valid_o(back_vec_valid_o),
+      .back_vec_ieee(back_vec_ieee)
+    );
+endmodule
+
+// Hidden-neuron specialization: no clamp/observation pins and fixed alpha/gamma.
+module neuron_core_single_back_hidden_fixed #(
+    parameter act_kind_e ACT_KIND = ACT_RELU,
+    parameter int N   = 1024,
+    parameter int M   = 1024,
+    parameter int EXP = 8,
+    parameter int SIG = 24,
+    parameter logic [31:0] X_I_INIT_IEEE = 32'h0000_0000,
+    parameter logic [31:0] BIAS_INIT_IEEE = 32'h0000_0000,
+    parameter logic [31:0] BIAS_LR_SCALE_IEEE = 32'h3F800000,
+    parameter bit FREEZE_BIAS = 1'b0,
+    parameter logic [31:0] ALPHA_IEEE = 32'h3D4CCCCD,
+    parameter logic [31:0] GAMMA_IEEE = 32'h3DCCCCCD,
+    parameter logic [31:0] THETA_INIT_IEEE [N] = '{default:32'h0000_0000}
+)(
+    input  logic                     clk,
+    input  logic                     rst_n,
+    input  logic                     start_tick,
+    input  logic                     state_reset_i,
+    output logic                     busy_o,
+    output logic                     done_o,
+    input  logic [31:0]              x_vec_ieee [N],
+    input  logic [31:0]              back_in_ieee [M],
+    output logic [31:0]              x_i_ieee,
+    output logic                     back_vec_valid_o,
+    output logic [31:0]              back_vec_ieee [N]
+);
+    neuron_core_single_back_fixed #(
+      .CLAMP_HARD(1'b0),
+      .ACT_KIND(ACT_KIND),
+      .N(N), .M(M), .EXP(EXP), .SIG(SIG),
+      .X_I_INIT_IEEE(X_I_INIT_IEEE),
+      .BIAS_INIT_IEEE(BIAS_INIT_IEEE),
+      .BIAS_LR_SCALE_IEEE(BIAS_LR_SCALE_IEEE),
+      .FREEZE_BIAS(FREEZE_BIAS),
+      .ALPHA_IEEE(ALPHA_IEEE),
+      .GAMMA_IEEE(GAMMA_IEEE),
+      .THETA_INIT_IEEE(THETA_INIT_IEEE)
+    ) u_fixed (
+      .clk(clk),
+      .rst_n(rst_n),
+      .start_tick(start_tick),
+      .state_reset_i(state_reset_i),
+      .busy_o(busy_o),
+      .done_o(done_o),
+      .x_set_en(1'b0),
+      .x_obs_ieee(32'h0000_0000),
+      .x_vec_ieee(x_vec_ieee),
+      .back_in_ieee(back_in_ieee),
+      .x_i_ieee(x_i_ieee),
+      .back_vec_valid_o(back_vec_valid_o),
+      .back_vec_ieee(back_vec_ieee)
+    );
+endmodule
+
 `default_nettype wire
 
 // ============================================================

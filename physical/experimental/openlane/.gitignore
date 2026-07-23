@@ -1,4 +1,5 @@
 runs/
+local_artifacts/
 *.gds
 *.gds.gz
 *.lef
