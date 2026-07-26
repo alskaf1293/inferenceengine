@@ -51,6 +51,15 @@ def split_csv(text: str) -> list[str]:
     return out
 
 
+def normalize_net_name(name: str | None) -> str | None:
+    if name is None:
+        return None
+    cleaned = name.strip()
+    if cleaned.startswith("\\"):
+        cleaned = cleaned[1:]
+    return cleaned.replace("\\[", "[").replace("\\]", "]")
+
+
 def parse_def(def_path: Path) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
     text = def_path.read_text(encoding="ascii", errors="ignore")
 
@@ -76,7 +85,7 @@ def parse_def(def_path: Path) -> tuple[dict[tuple[str, str], str], dict[str, str
         match = re.match(r"-\s+(\S+)\s+(.*)", header, re.S)
         if not match:
             continue
-        net = match.group(1)
+        net = normalize_net_name(match.group(1))
         for inst, pin in DEF_PIN_RE.findall(match.group(2)):
             nets[(inst, " ".join(pin.split()))] = net
     return nets, components
@@ -113,7 +122,7 @@ def parse_expr(expr: str) -> list[str]:
         return out
     if not expr or expr in {"1'b0", "1'b1"}:
         return []
-    return [expr.replace(" ", "")]
+    return [normalize_net_name(expr.replace(" ", "")) or ""]
 
 
 def verilog_pin_names(port: str, nets: list[str]) -> list[str]:

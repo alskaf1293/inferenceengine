@@ -1,0 +1,20 @@
+{
+  "def_file": "/tmp/ol_cartpole_pc_demo_query_scalar/runs/cartpole_pc_demo_query_scalar/results/final/def/cartpole_pc_demo.def",
+  "verilog": "/tmp/ol_cartpole_pc_demo_query_scalar/runs/cartpole_pc_demo_query_scalar/results/final/verilog/gl/cartpole_pc_demo.v",
+  "ignored_masters": [],
+  "ignored_pins": [
+    "VGND",
+    "VNB",
+    "VPB",
+    "VPWR"
+  ],
+  "ignored_components": [],
+  "def_component_count": 48051,
+  "verilog_component_count": 48051,
+  "compared_def_pin_count": 33074,
+  "compared_verilog_pin_count": 33074,
+  "mismatch_count": 0,
+  "mismatches": [],
+  "def_only_components": [],
+  "verilog_only_components": []
+}

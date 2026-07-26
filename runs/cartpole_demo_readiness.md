@@ -9,7 +9,7 @@
 
 ## Current Scoreboard
 
-- Gates passing: 5 / 5
+- Gates passing: 6 / 6
 - Fraction: 1.00
 
 | Gate | Status | Detail |
@@ -19,6 +19,7 @@
 | `cartpole_value_batch` | pass | value TD batch pass max_abs_error=8.20470414e-09 |
 | `cartpole_policy_batch` | pass | policy AIF batch pass max_abs_error=5.7368033e-08 |
 | `shape_flow_source` | pass | generalized OpenLane shape generator present |
+| `cartpole_physical_signal_connectivity` | pass | DEF vs post-route Verilog signal mismatches 0 |
 
 ## Primary Artifacts
 
@@ -27,6 +28,7 @@
 - `batch_trace_summary`: `runs/rtl_runner_batch_trace_summary.csv`
 - `cartpole_online_bench`: `03_rtl/tb/online/tb_cartpole_online_value_ops.sv`
 - `shape_flow`: `physical/experimental/openlane/pc_network_shape`
+- `physical_signal_connectivity`: `runs/cartpole_query_scalar_def_vs_verilog_signal.json`
 
 ## Next Build Targets
 

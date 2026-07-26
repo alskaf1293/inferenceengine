@@ -35,6 +35,12 @@ def as_float(row: dict[str, str] | None, key: str) -> float | None:
         return None
 
 
+def read_json(path: Path) -> dict[str, object]:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def gate(status: bool, detail: str) -> dict[str, object]:
     return {"pass": bool(status), "detail": detail}
 
@@ -43,6 +49,7 @@ def build_report() -> dict[str, object]:
     kernel_summary = read_rows(ROOT / "runs/pc_kernel_bridge/summary.csv")
     rtl_summary = read_rows(ROOT / "runs/pc_kernel_bridge/rtl_summary.csv")
     batch_summary = read_rows(ROOT / "runs/rtl_runner_batch_trace_summary.csv")
+    physical_connectivity = read_json(ROOT / "runs/cartpole_query_scalar_def_vs_verilog_signal.json")
 
     cartpole_kernel = find_row(kernel_summary, "case", "cartpole_value_pc")
     cartpole_rtl = find_row(rtl_summary, "case", "cartpole_value_pc")
@@ -83,6 +90,12 @@ def build_report() -> dict[str, object]:
             (ROOT / "physical/experimental/openlane/pc_network_shape/scripts/generate_shape_design.py").exists(),
             "generalized OpenLane shape generator present",
         ),
+        "cartpole_physical_signal_connectivity": gate(
+            physical_connectivity.get("mismatch_count") == 0,
+            f"DEF vs post-route Verilog signal mismatches {physical_connectivity.get('mismatch_count')}"
+            if physical_connectivity
+            else "missing runs/cartpole_query_scalar_def_vs_verilog_signal.json",
+        ),
     }
 
     passed = sum(1 for item in gates.values() if item["pass"])
@@ -107,6 +120,7 @@ def build_report() -> dict[str, object]:
             "batch_trace_summary": "runs/rtl_runner_batch_trace_summary.csv",
             "cartpole_online_bench": "03_rtl/tb/online/tb_cartpole_online_value_ops.sv",
             "shape_flow": "physical/experimental/openlane/pc_network_shape",
+            "physical_signal_connectivity": "runs/cartpole_query_scalar_def_vs_verilog_signal.json",
         },
         "next_build_targets": [
             "Generate CartPole product-demo work dir with shape 2,16,4 and io-profile query-scalar.",

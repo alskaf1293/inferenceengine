@@ -11,8 +11,8 @@
     "physical_io_profile": "query-scalar"
   },
   "readiness": {
-    "passed_gates": 5,
-    "total_gates": 5,
+    "passed_gates": 6,
+    "total_gates": 6,
     "fraction": 1.0
   },
   "gates": {
@@ -35,6 +35,10 @@
     "shape_flow_source": {
       "pass": true,
       "detail": "generalized OpenLane shape generator present"
+    },
+    "cartpole_physical_signal_connectivity": {
+      "pass": true,
+      "detail": "DEF vs post-route Verilog signal mismatches 0"
     }
   },
   "primary_artifacts": {
@@ -42,7 +46,8 @@
     "rtl_kernel_summary": "runs/pc_kernel_bridge/rtl_summary.csv",
     "batch_trace_summary": "runs/rtl_runner_batch_trace_summary.csv",
     "cartpole_online_bench": "03_rtl/tb/online/tb_cartpole_online_value_ops.sv",
-    "shape_flow": "physical/experimental/openlane/pc_network_shape"
+    "shape_flow": "physical/experimental/openlane/pc_network_shape",
+    "physical_signal_connectivity": "runs/cartpole_query_scalar_def_vs_verilog_signal.json"
   },
   "next_build_targets": [
     "Generate CartPole product-demo work dir with shape 2,16,4 and io-profile query-scalar.",

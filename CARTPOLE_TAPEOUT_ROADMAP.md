@@ -45,6 +45,12 @@ in silicon or gate-level simulation.
   `7836` total errors and antenna reports `5` pins on `5` nets. The next LVS
   fix should therefore target the abstract extraction/netlist comparison path,
   not only bus-pin spelling.
+- DEF-vs-post-route-Verilog signal connectivity for the scalar compact shell
+  is clean after normalizing DEF/Verilog escaped net names and ignoring PG
+  pins:
+  `runs/cartpole_query_scalar_def_vs_verilog_signal.json` reports `0`
+  mismatches. This is the accepted routed-connectivity confidence check while
+  the full Magic/netgen std-cell extraction path remains noisy.
 
 Regenerate the scoreboard:
 
@@ -73,8 +79,9 @@ Regenerate the scoreboard:
 
 5. Harden the CartPole block.
    Generate `--shape 2,16,4`, run OpenLane, keep artifact/routing/signoff
-   summaries, fix compact-shell LVS pin/extraction naming, and close the
-   remaining antenna policy.
+   summaries, keep the DEF-vs-Verilog signal audit clean, fix or policy-gate
+   the Magic/netgen std-cell extraction mismatch, and close the remaining
+   antenna policy.
 
 6. Build the demo harness.
    A host loop sends CartPole state to the block, reads action logits, steps the
