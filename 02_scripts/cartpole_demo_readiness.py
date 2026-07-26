@@ -50,6 +50,7 @@ def build_report() -> dict[str, object]:
     rtl_summary = read_rows(ROOT / "runs/pc_kernel_bridge/rtl_summary.csv")
     batch_summary = read_rows(ROOT / "runs/rtl_runner_batch_trace_summary.csv")
     physical_connectivity = read_json(ROOT / "runs/cartpole_query_scalar_def_vs_verilog_signal.json")
+    chip_trace = read_json(ROOT / "runs/cartpole_online_ops/value_ops_chip_compare.json")
 
     cartpole_kernel = find_row(kernel_summary, "case", "cartpole_value_pc")
     cartpole_rtl = find_row(rtl_summary, "case", "cartpole_value_pc")
@@ -96,6 +97,12 @@ def build_report() -> dict[str, object]:
             if physical_connectivity
             else "missing runs/cartpole_query_scalar_def_vs_verilog_signal.json",
         ),
+        "cartpole_chip_wrapper_value_trace": gate(
+            chip_trace.get("status") == "pass" and chip_trace.get("mismatch_count") == 0,
+            f"chip wrapper value trace {chip_trace.get('status')} max_abs_error={chip_trace.get('max_abs_error')}"
+            if chip_trace
+            else "missing runs/cartpole_online_ops/value_ops_chip_compare.json",
+        ),
     }
 
     passed = sum(1 for item in gates.values() if item["pass"])
@@ -119,14 +126,15 @@ def build_report() -> dict[str, object]:
             "rtl_kernel_summary": "runs/pc_kernel_bridge/rtl_summary.csv",
             "batch_trace_summary": "runs/rtl_runner_batch_trace_summary.csv",
             "cartpole_online_bench": "03_rtl/tb/online/tb_cartpole_online_value_ops.sv",
+            "cartpole_chip_wrapper": "03_rtl/cartpole_pc_chip_top.sv",
+            "cartpole_chip_value_trace": "runs/cartpole_online_ops/value_ops_chip_compare.json",
             "shape_flow": "physical/experimental/openlane/pc_network_shape",
             "physical_signal_connectivity": "runs/cartpole_query_scalar_def_vs_verilog_signal.json",
         },
         "next_build_targets": [
-            "Generate CartPole product-demo work dir with shape 2,16,4 and io-profile query-scalar.",
-            "Promote existing CartPole value/policy traces into a fixed golden demo vector set.",
-            "Generate behavior-faithful flattened Verilog for the CartPole PC update equations.",
-            "Run Python-vs-RTL-vs-shape-backend equivalence on the demo vector set.",
+            "Promote HIDDEN=16 CartPole value/policy traces into a fixed golden demo vector set.",
+            "Generate synthesis/OpenLane-compatible Verilog for cartpole_pc_chip_top with CartPole theta baked in.",
+            "Run Python-vs-chip-wrapper-vs-physical-netlist equivalence on the demo vector set.",
             "Run OpenLane and clear antenna/full signoff policy for the CartPole demo block.",
             "Build host chip-in-the-loop harness: state in, action logits out, env step, score.",
         ],

@@ -26,6 +26,21 @@ in silicon or gate-level simulation.
   `runs/pc_kernel_bridge/rtl_summary.csv`.
 - CartPole value TD and policy AIF batch RTL traces pass in
   `runs/rtl_runner_batch_trace_summary.csv`.
+- The product-style chip-facing value wrapper
+  `03_rtl/cartpole_pc_chip_top.sv` now drives the real
+  `pc_network_nlayer` datapath through top-level chip pins:
+  `observation[4]`, optional bottom clamp, start/tick controls, and
+  `action_logits[2]` output.
+- `02_scripts/run_cartpole_chip_value_trace.py` temporarily installs the
+  CartPole value theta from `runs/cartpole_online_ops/cartpole_online_ops.npz`,
+  runs the chip wrapper in Verilator, compares against the Python artifact,
+  restores the original theta package, and writes
+  `runs/cartpole_online_ops/value_ops_chip_compare.json`.
+- The current chip-wrapper value trace passes:
+  `runs/cartpole_online_ops/value_ops_chip_compare.json` reports `0`
+  mismatches and `0.0` max absolute error versus the checked-in RTL golden CSV;
+  the artifact checker reports `1.25880489e-07` max absolute error versus the
+  Python CartPole op artifact at `5e-4` tolerance.
 - The generalized OpenLane shape flow can produce final GDS for generated
   shapes and has explicit artifact/routing/signoff gates.
 - A full-state `2,16,4` shell is IO-bound because it exports every padded
@@ -65,13 +80,13 @@ Regenerate the scoreboard:
    budget, trained weights, reset behavior, and host protocol.
 
 2. Promote golden vectors.
-   Turn the existing CartPole value/policy traces into a fixed demo vector set:
-   state input, action logits, chosen action, and tolerance.
+   Extend the fixed demo vector set from the current HIDDEN=8 value proof to
+   the product target HIDDEN=16 value/policy traces: state input, action logits,
+   chosen action, and tolerance.
 
-3. Generate behavior-faithful RTL.
-   Replace the current physical-shape placeholder backend with flattened
-   Verilog that implements the actual CartPole PC update equations and weight
-   initialization.
+3. Generate physical-ready behavior RTL.
+   Convert or elaborate `cartpole_pc_chip_top.sv` plus the CartPole theta into
+   synthesis/OpenLane-compatible Verilog for the exact `2,16,4` product target.
 
 4. Run equivalence.
    Check Python model vs simulator-facing RTL vs flattened generated RTL on the
@@ -94,6 +109,6 @@ Regenerate the scoreboard:
 ## Current Gap
 
 The physical automation path is real. The core remaining product gap is making
-the arbitrary-shape physical backend behavior-faithful to the CartPole PC
-controller and then closing the final antenna/signoff loop for that generated
+the routed/GDS block use this behavior-faithful CartPole wrapper instead of the
+compact placeholder shape shell, then closing antenna/signoff for that generated
 CartPole block.
