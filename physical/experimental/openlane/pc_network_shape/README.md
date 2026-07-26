@@ -25,6 +25,29 @@ available for experiments with `pc_network_nlayer`, but it requires a
 SystemVerilog lowering/frontend path that is not present in the local OpenLane
 container.
 
+Shape mode has two top-level IO profiles:
+
+- `full-state`: exposes all padded layer state and observation bits. This is
+  useful for physical-flow debugging, but larger shapes can become IO-bound.
+- `query`: exposes a compact controller-style interface:
+  `obs_top_flat` in, `action_bottom_flat` out, plus clock/control/scalar
+  tuning ports. For CartPole, `--shape 2,16,4 --io-profile query` gives a
+  four-value observation input and two-value action-logit output instead of
+  exporting every internal state bit.
+- `query-scalar`: the same compact logical interface as `query`, but with
+  scalar bit ports such as `obs_top_flat_0` instead of bracketed bus pins. Use
+  this when LVS/extraction tooling is sensitive to top-level bus pin names.
+
+CartPole compact-shell example:
+
+```sh
+physical/experimental/openlane/pc_network_shape/scripts/generate_shape_design.py \
+  --shape 2,16,4 \
+  --top-module cartpole_pc_demo \
+  --io-profile query-scalar \
+  --work-dir /tmp/ol_cartpole_pc_demo_query_scalar
+```
+
 Run OpenLane:
 
 ```sh
@@ -82,6 +105,10 @@ Shape mode now defaults to a Verilog-compatible generated backend. The
 `pc_network_nlayer`, but that source uses SystemVerilog parameter arrays that
 the available OpenLane/Yosys frontend does not parse directly. That path needs
 an `sv2v` preprocessing step or a stronger SystemVerilog frontend.
+
+The compact query IO profiles are currently supported only by the `flat-synth`
+backend. They are the right shells for product-demo physical runs, while
+`full-state` remains the debug shell.
 
 This is a frontend/elaboration boundary, not a physical-flow boundary.
 `run_shape.sh` is the OpenLane driver for GDS generation once the work

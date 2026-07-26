@@ -21,10 +21,10 @@ def read_metrics(run_dir: Path) -> dict[str, str]:
 
 def read_manufacturability(run_dir: Path) -> dict[str, str]:
     report_path = run_dir / "reports" / "manufacturability.rpt"
-    if not report_path.exists():
-        return {}
-    text = report_path.read_text(encoding="utf-8", errors="replace")
     fields: dict[str, str] = {}
+    if not report_path.exists():
+        return fields
+    text = report_path.read_text(encoding="utf-8", errors="replace")
     for key, pattern in {
         "magic_drc": r"Total Magic DRC violations is\s+(\d+)",
         "antenna_pins": r"Pin violations:\s+(\d+)",
@@ -33,7 +33,26 @@ def read_manufacturability(run_dir: Path) -> dict[str, str]:
         match = re.search(pattern, text)
         if match:
             fields[key] = match.group(1)
-    fields["lvs_clean"] = "yes" if "Design is LVS clean." in text else "no"
+    return fields
+
+
+def read_lvs_status(run_dir: Path) -> dict[str, str]:
+    report_dir = run_dir / "reports" / "signoff"
+    if not report_dir.exists():
+        return {}
+    reports = sorted(report_dir.glob("*lvs.rpt"))
+    if not reports:
+        return {}
+    text = reports[-1].read_text(encoding="utf-8", errors="replace")
+    fields: dict[str, str] = {"lvs_report": str(reports[-1])}
+    match = re.search(r"Total errors\s*=\s*(\d+)", text)
+    if match:
+        fields["lvs_errors"] = match.group(1)
+        fields["lvs_clean"] = "yes" if int(match.group(1)) == 0 else "no"
+    elif "Netlists match uniquely." in text or "Netlists match." in text:
+        fields["lvs_clean"] = "yes"
+    elif "Netlists do not match." in text:
+        fields["lvs_clean"] = "no"
     return fields
 
 
@@ -77,6 +96,7 @@ def main() -> int:
     run_dir = args.run_dir.resolve()
     metrics = read_metrics(run_dir)
     manuf = read_manufacturability(run_dir)
+    lvs = read_lvs_status(run_dir)
     artifacts = final_artifacts(run_dir)
     router_drc_items = klayout_item_count(run_dir / "reports" / "routing" / "drt.klayout.xml")
     full_gds_drc_items = klayout_item_count(run_dir / "reports" / "signoff" / "drc.klayout.xml")
@@ -87,7 +107,8 @@ def main() -> int:
     print(f"runtime: {metrics.get('total_runtime', 'unknown')}")
     print(f"gds: {artifacts.get('gds', 'missing')}")
     print(f"def: {artifacts.get('def', 'missing')}")
-    print(f"lvs_clean: {manuf.get('lvs_clean', 'unknown')}")
+    print(f"lvs_clean: {lvs.get('lvs_clean', 'unknown')}")
+    print(f"lvs_errors: {lvs.get('lvs_errors', 'unknown')}")
     print(f"router_drc_items: {router_drc_items if router_drc_items is not None else 'unknown'}")
     print(f"full_gds_drc_items: {full_gds_drc_items if full_gds_drc_items is not None else 'unknown'}")
     print(f"magic_drc: {manuf.get('magic_drc', metrics.get('Magic_violations', 'unknown'))}")
@@ -105,7 +126,7 @@ def main() -> int:
     )
     signoff_clean = (
         routing_clean
-        and manuf.get("lvs_clean") == "yes"
+        and lvs.get("lvs_clean") == "yes"
         and int(manuf.get("magic_drc", metrics.get("Magic_violations", "1")) or 1) == 0
         and int(manuf.get("antenna_pins", metrics.get("pin_antenna_violations", "1")) or 1) == 0
         and int(manuf.get("antenna_nets", metrics.get("net_antenna_violations", "1")) or 1) == 0

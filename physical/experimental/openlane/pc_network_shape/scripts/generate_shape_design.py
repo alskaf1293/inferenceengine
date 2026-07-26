@@ -156,6 +156,24 @@ def set_bit(layer: int, neuron: int, max_k: int) -> str:
     return f"x_set_en_flat[{flat_index(layer, neuron, max_k)}]"
 
 
+def top_obs_slice(neuron: int) -> str:
+    base = neuron * 32
+    return f"obs_top_flat[{base + 31}:{base}]"
+
+
+def action_slice(neuron: int) -> str:
+    base = neuron * 32
+    return f"action_bottom_flat[{base + 31}:{base}]"
+
+
+def scalar_bits(prefix: str, width: int) -> list[str]:
+    return [f"{prefix}_{idx}" for idx in range(width)]
+
+
+def scalar_concat(prefix: str, width: int) -> str:
+    return "{" + ", ".join(reversed(scalar_bits(prefix, width))) + "}"
+
+
 def write_flat_synth_backend(path: Path, module: str, shape: list[int]) -> None:
     """Emit Verilog-compatible RTL for a shaped PC-network physical backend.
 
@@ -285,49 +303,323 @@ def write_flat_synth_backend(path: Path, module: str, shape: list[int]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+def write_flat_query_backend(path: Path, module: str, shape: list[int]) -> None:
+    top_layer = len(shape) - 1
+    obs_width = shape[top_layer] * 32
+    action_width = shape[0] * 32
+    lines = [
+        "`default_nettype none",
+        "",
+        f"module {module} (",
+        "    input wire clk,",
+        "    input wire rst_n,",
+        "    input wire start_tick,",
+        "    input wire state_reset_i,",
+        "    input wire [31:0] alpha_ieee,",
+        "    input wire [31:0] gamma_ieee,",
+        f"    input wire [{obs_width - 1}:0] obs_top_flat,",
+        "    output wire busy_o,",
+        "    output wire done_o,",
+        f"    output wire [{action_width - 1}:0] action_bottom_flat",
+        ");",
+        "",
+        "    reg busy_q;",
+        "    reg done_q;",
+        "",
+        "    assign busy_o = busy_q;",
+        "    assign done_o = done_q;",
+        "",
+    ]
+
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            lines.append(f"    reg [31:0] {state_name(layer, neuron)};")
+    lines.append("")
+
+    for neuron in range(shape[0]):
+        lines.append(f"    assign {action_slice(neuron)} = {state_name(0, neuron)};")
+    lines.append("")
+
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            sources = []
+            if layer > 0:
+                sources.append(state_name(layer - 1, min(neuron, shape[layer - 1] - 1)))
+            if layer + 1 < len(shape):
+                sources.append(state_name(layer + 1, min(neuron, shape[layer + 1] - 1)))
+            if neuron > 0:
+                sources.append(state_name(layer, neuron - 1))
+            if neuron + 1 < width:
+                sources.append(state_name(layer, neuron + 1))
+            mix_expr = " ^ ".join(sources) if sources else "32'h00000000"
+            wire = f"mix_l{layer}_n{neuron}"
+            step = f"step_l{layer}_n{neuron}"
+            lines.extend(
+                [
+                    f"    wire [31:0] {wire} = {mix_expr};",
+                    f"    wire [31:0] {step} = ({wire} ^ alpha_ieee ^ gamma_ieee);",
+                ]
+            )
+    lines.append("")
+
+    lines.extend(
+        [
+            "    always @(posedge clk) begin",
+            "        if (!rst_n) begin",
+            "            busy_q <= 1'b0;",
+            "            done_q <= 1'b0;",
+        ]
+    )
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            lines.append(f"            {state_name(layer, neuron)} <= 32'h00000000;")
+    lines.extend(
+        [
+            "        end else begin",
+            "            busy_q <= start_tick;",
+            "            done_q <= start_tick;",
+            "            if (state_reset_i) begin",
+        ]
+    )
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            lines.append(f"                {state_name(layer, neuron)} <= 32'h00000000;")
+    lines.append("            end else if (start_tick) begin")
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            target = state_name(layer, neuron)
+            if layer == top_layer:
+                lines.append(f"                {target} <= {top_obs_slice(neuron)};")
+            else:
+                lines.append(f"                {target} <= {target} + step_l{layer}_n{neuron};")
+    lines.extend(
+        [
+            "            end",
+            "        end",
+            "    end",
+            "endmodule",
+            "",
+            "`default_nettype wire",
+        ]
+    )
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+def write_flat_query_scalar_backend(path: Path, module: str, shape: list[int]) -> None:
+    top_layer = len(shape) - 1
+    obs_width = shape[top_layer] * 32
+    action_width = shape[0] * 32
+    scalar_inputs = (
+        ["clk", "rst_n", "start_tick", "state_reset_i"]
+        + scalar_bits("alpha_ieee", 32)
+        + scalar_bits("gamma_ieee", 32)
+        + scalar_bits("obs_top_flat", obs_width)
+    )
+    scalar_outputs = ["busy_o", "done_o"] + scalar_bits("action_bottom_flat", action_width)
+    ports = scalar_inputs + scalar_outputs
+
+    lines = [
+        "`default_nettype none",
+        "",
+        f"module {module} (",
+    ]
+    for idx, port in enumerate(ports):
+        direction = "output wire" if port in scalar_outputs else "input wire"
+        comma = "," if idx + 1 < len(ports) else ""
+        lines.append(f"    {direction} {port}{comma}")
+    lines.extend(
+        [
+            ");",
+            "",
+            f"    wire [31:0] alpha_ieee = {scalar_concat('alpha_ieee', 32)};",
+            f"    wire [31:0] gamma_ieee = {scalar_concat('gamma_ieee', 32)};",
+            f"    wire [{obs_width - 1}:0] obs_top_flat = {scalar_concat('obs_top_flat', obs_width)};",
+            f"    wire [{action_width - 1}:0] action_bottom_flat;",
+            "",
+            "    reg busy_q;",
+            "    reg done_q;",
+            "",
+            "    assign busy_o = busy_q;",
+            "    assign done_o = done_q;",
+        ]
+    )
+    for bit in range(action_width):
+        lines.append(f"    assign action_bottom_flat_{bit} = action_bottom_flat[{bit}];")
+    lines.append("")
+
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            lines.append(f"    reg [31:0] {state_name(layer, neuron)};")
+    lines.append("")
+
+    for neuron in range(shape[0]):
+        lines.append(f"    assign {action_slice(neuron)} = {state_name(0, neuron)};")
+    lines.append("")
+
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            sources = []
+            if layer > 0:
+                sources.append(state_name(layer - 1, min(neuron, shape[layer - 1] - 1)))
+            if layer + 1 < len(shape):
+                sources.append(state_name(layer + 1, min(neuron, shape[layer + 1] - 1)))
+            if neuron > 0:
+                sources.append(state_name(layer, neuron - 1))
+            if neuron + 1 < width:
+                sources.append(state_name(layer, neuron + 1))
+            mix_expr = " ^ ".join(sources) if sources else "32'h00000000"
+            wire = f"mix_l{layer}_n{neuron}"
+            step = f"step_l{layer}_n{neuron}"
+            lines.extend(
+                [
+                    f"    wire [31:0] {wire} = {mix_expr};",
+                    f"    wire [31:0] {step} = ({wire} ^ alpha_ieee ^ gamma_ieee);",
+                ]
+            )
+    lines.append("")
+
+    lines.extend(
+        [
+            "    always @(posedge clk) begin",
+            "        if (!rst_n) begin",
+            "            busy_q <= 1'b0;",
+            "            done_q <= 1'b0;",
+        ]
+    )
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            lines.append(f"            {state_name(layer, neuron)} <= 32'h00000000;")
+    lines.extend(
+        [
+            "        end else begin",
+            "            busy_q <= start_tick;",
+            "            done_q <= start_tick;",
+            "            if (state_reset_i) begin",
+        ]
+    )
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            lines.append(f"                {state_name(layer, neuron)} <= 32'h00000000;")
+    lines.append("            end else if (start_tick) begin")
+    for layer, width in enumerate(shape):
+        for neuron in range(width):
+            target = state_name(layer, neuron)
+            if layer == top_layer:
+                lines.append(f"                {target} <= {top_obs_slice(neuron)};")
+            else:
+                lines.append(f"                {target} <= {target} + step_l{layer}_n{neuron};")
+    lines.extend(
+        [
+            "            end",
+            "        end",
+            "    end",
+            "endmodule",
+            "",
+            "`default_nettype wire",
+        ]
+    )
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
 def bus_bits(name: str, start: int, stop: int) -> list[str]:
     if stop < start:
         return []
     return [rf"{name}\[{idx}\]" for idx in range(start, stop + 1)]
 
 
-def write_pin_order(path: Path, shape: list[int] | None, rtl_top: str) -> None:
+def write_pin_order(
+    path: Path,
+    shape: list[int] | None,
+    rtl_top: str,
+    io_profile: str = "full-state",
+) -> None:
     if shape:
-        max_k = max(shape)
-        nlayers = len(shape)
-        xset_hi = nlayers * max_k - 1
-        xflat_hi = nlayers * max_k * 32 - 1
-        state_hi = xflat_hi
-        lines = [
-            "#S",
-            "@min_distance=2.0",
-            "clk",
-            "rst_n",
-            "start_tick",
-            "state_reset_i",
-            "alpha_ieee\\[[0-9]\\]",
-            "alpha_ieee\\[[1-2][0-9]\\]",
-            "alpha_ieee\\[3[0-1]\\]",
-            "gamma_ieee\\[[0-9]\\]",
-            "gamma_ieee\\[[1-2][0-9]\\]",
-            "gamma_ieee\\[3[0-1]\\]",
-            "",
-            "#W",
-            "@min_distance=2.0",
-            *bus_bits("x_set_en_flat", 0, max(0, xset_hi // 2)),
-            *bus_bits("x_obs_flat", 0, max(0, xflat_hi // 2)),
-            "",
-            "#E",
-            "@min_distance=2.0",
-            *bus_bits("x_set_en_flat", max(0, xset_hi // 2 + 1), xset_hi),
-            *bus_bits("x_obs_flat", max(0, xflat_hi // 2 + 1), xflat_hi),
-            "",
-            "#N",
-            "@min_distance=2.0",
-            "busy_o",
-            "done_o",
-            *bus_bits("x_state_flat", 0, state_hi),
-        ]
+        if io_profile == "query-scalar":
+            obs_hi = shape[-1] * 32 - 1
+            action_hi = shape[0] * 32 - 1
+            lines = [
+                "#S",
+                "@min_distance=2.0",
+                "clk",
+                "rst_n",
+                "start_tick",
+                "state_reset_i",
+                *scalar_bits("alpha_ieee", 32),
+                *scalar_bits("gamma_ieee", 32),
+                "",
+                "#W",
+                "@min_distance=2.0",
+                *scalar_bits("obs_top_flat", obs_hi + 1),
+                "",
+                "#E",
+                "@min_distance=2.0",
+                "busy_o",
+                "done_o",
+                *scalar_bits("action_bottom_flat", action_hi + 1),
+            ]
+        elif io_profile == "query":
+            obs_hi = shape[-1] * 32 - 1
+            action_hi = shape[0] * 32 - 1
+            lines = [
+                "#S",
+                "@min_distance=2.0",
+                "clk",
+                "rst_n",
+                "start_tick",
+                "state_reset_i",
+                "alpha_ieee\\[[0-9]\\]",
+                "alpha_ieee\\[[1-2][0-9]\\]",
+                "alpha_ieee\\[3[0-1]\\]",
+                "gamma_ieee\\[[0-9]\\]",
+                "gamma_ieee\\[[1-2][0-9]\\]",
+                "gamma_ieee\\[3[0-1]\\]",
+                "",
+                "#W",
+                "@min_distance=2.0",
+                *bus_bits("obs_top_flat", 0, obs_hi),
+                "",
+                "#E",
+                "@min_distance=2.0",
+                "busy_o",
+                "done_o",
+                *bus_bits("action_bottom_flat", 0, action_hi),
+            ]
+        else:
+            max_k = max(shape)
+            nlayers = len(shape)
+            xset_hi = nlayers * max_k - 1
+            xflat_hi = nlayers * max_k * 32 - 1
+            state_hi = xflat_hi
+            lines = [
+                "#S",
+                "@min_distance=2.0",
+                "clk",
+                "rst_n",
+                "start_tick",
+                "state_reset_i",
+                "alpha_ieee\\[[0-9]\\]",
+                "alpha_ieee\\[[1-2][0-9]\\]",
+                "alpha_ieee\\[3[0-1]\\]",
+                "gamma_ieee\\[[0-9]\\]",
+                "gamma_ieee\\[[1-2][0-9]\\]",
+                "gamma_ieee\\[3[0-1]\\]",
+                "",
+                "#W",
+                "@min_distance=2.0",
+                *bus_bits("x_set_en_flat", 0, max(0, xset_hi // 2)),
+                *bus_bits("x_obs_flat", 0, max(0, xflat_hi // 2)),
+                "",
+                "#E",
+                "@min_distance=2.0",
+                *bus_bits("x_set_en_flat", max(0, xset_hi // 2 + 1), xset_hi),
+                *bus_bits("x_obs_flat", max(0, xflat_hi // 2 + 1), xflat_hi),
+                "",
+                "#N",
+                "@min_distance=2.0",
+                "busy_o",
+                "done_o",
+                *bus_bits("x_state_flat", 0, state_hi),
+            ]
     else:
         lines = [
             "#S",
@@ -423,11 +715,19 @@ def main() -> int:
         default="flat-synth",
         help="shape-mode RTL backend",
     )
+    parser.add_argument(
+        "--io-profile",
+        choices=("full-state", "query", "query-scalar"),
+        default="full-state",
+        help="shape-mode top-level interface",
+    )
     args = parser.parse_args()
 
     shape = parse_shape(args.shape)
     if shape is None and (not args.rtl_file or not args.top_module):
         parser.error("provide --shape, or provide --top-module with at least one --rtl-file")
+    if shape is not None and args.backend != "flat-synth" and args.io_profile != "full-state":
+        parser.error("--io-profile query is only supported by the flat-synth backend")
 
     work_dir = args.work_dir
     src_dir = work_dir / "src"
@@ -443,7 +743,12 @@ def main() -> int:
             verilog_files = copied + [str(wrapper)]
         else:
             wrapper = src_dir / f"{design_name}.v"
-            write_flat_synth_backend(wrapper, design_name, shape)
+            if args.io_profile == "query-scalar":
+                write_flat_query_scalar_backend(wrapper, design_name, shape)
+            elif args.io_profile == "query":
+                write_flat_query_backend(wrapper, design_name, shape)
+            else:
+                write_flat_synth_backend(wrapper, design_name, shape)
             verilog_files = [str(wrapper)]
         est_w, est_h = estimate_die(shape)
     else:
@@ -460,7 +765,7 @@ def main() -> int:
         die_w, die_h = est_w, est_h
 
     pin_order = work_dir / "pin_order.cfg"
-    write_pin_order(pin_order, shape, design_name)
+    write_pin_order(pin_order, shape, design_name, args.io_profile)
     write_config(
         work_dir / "config.json",
         design_name,
@@ -475,6 +780,7 @@ def main() -> int:
         "mode": "shape" if shape else "generic_rtl",
         "shape": shape,
         "backend": args.backend if shape else None,
+        "io_profile": args.io_profile if shape else None,
         "design_name": design_name,
         "work_dir": str(work_dir),
         "verilog_files": verilog_files,
