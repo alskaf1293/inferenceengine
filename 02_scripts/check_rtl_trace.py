@@ -419,7 +419,68 @@ def cartpole_online_mixed_top_rtl_main() -> None:
         raise SystemExit(1)
     print('PASS mixed online engine top RTL ops match op artifact')
 
+"""
+meta = {
+    "format": "cartpole_online_ops_v1",
+    "state_size": 4,
+    "action_size": 2,
+    "hidden": 4,
+    "discount": 0.99,
 
+    "aif_target_mode": "algorithm1",
+    "aif_epistemic_scale": 0.01,
+    "aif_ambiguity_scale": 0.01,
+
+    "value_scale": 1.0,
+    "continuous_state": True,
+
+    "has_transition": True,
+    "has_encoder": True,
+    "has_decoder": True,
+
+    "ops": [
+        {...},
+        {...},
+        ...
+    ],
+
+    "aif_terms": [
+        {...},
+        {...},
+        ...
+    ],
+}
+"""
+"""
+an individual op block looks like 
+
+{
+    "op_index": 0,
+    "episode": 1,
+    "step": 1,
+    "kernel": "encoder",
+    "name": "cartpole_encoder_query_current",
+    "ticks": 2,
+    "alpha": 0.0,
+    "gamma": 0.1,
+    "top": [
+        -0.040582265704870224,
+        0.04756223410367966,
+        0.026113970205187798,
+        0.02860642969608307
+    ],
+    "bottom": None,
+    "clamp_top": True,
+    "clamp_bottom": False,
+    "reset_state": False,
+    "output": [
+        0.0009021645661978045,
+        0.00108144527410185,
+        0.0007239169356985957,
+        0.0010653075407594517
+    ]
+}
+"""
 def cartpole_online_env_loop_rtl_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--artifact', required=True)
@@ -458,6 +519,44 @@ def cartpole_online_env_loop_rtl_main() -> None:
         probs[int(np.argmax(logits))] = 1.0
         return probs
 
+
+    """
+    terms_by_step = {
+        (0, 0): {
+            "reward_term": 1.0,
+            "epistemic_term": 0.03,
+            "ambiguity_term": 0.01,
+            "done": False,
+        },
+        (0, 1): {
+            "reward_term": 1.0,
+            "epistemic_term": 0.02,
+            "ambiguity_term": 0.015,
+            "done": False,
+        },
+    }
+    """
+    """
+    ops_by_key = {
+        (0, 3, "cartpole_policy_query_next"): {
+            "op_index": 42,
+            "episode": 0,
+            "step": 3,
+            "kernel": "policy",
+            "name": "cartpole_policy_query_next",
+            "output": [0.35, 0.65],
+        },
+
+        (0, 3, "cartpole_value_query_next"): {
+            "op_index": 43,
+            "episode": 0,
+            "step": 3,
+            "kernel": "value",
+            "name": "cartpole_value_query_next",
+            "output": [1.2, 0.8],
+        },
+    }
+    """
     target_by_op_index: dict[int, float] = {}
     discount = float(meta.get('discount', 0.99))
     for (episode, step), term in terms_by_step.items():
@@ -529,6 +628,7 @@ def cartpole_online_env_loop_rtl_main() -> None:
 
 
 def cartpole_online_learning_audit_rtl_main() -> None:
+    # parse arguments
     parser = argparse.ArgumentParser()
     parser.add_argument('--csv', required=True)
     parser.add_argument('--expected', required=True)
@@ -536,6 +636,38 @@ def cartpole_online_learning_audit_rtl_main() -> None:
     parser.add_argument('--tol', type=float, default=2e-03)
     parser.add_argument('--min-delta', type=float, default=1e-07)
     args = parser.parse_args()
+
+    """
+        [
+            {
+                "op_index": "0",
+                "kernel": "encoder",
+                "name": "cartpole_encoder_current",
+                "out_0": "0.12",
+                "out_1": "-0.03",
+                "out_2": "0.44",
+                "out_3": "0.01",
+            },
+            {
+                "op_index": "1",
+                "kernel": "policy",
+                "name": "cartpole_policy_query",
+                "out_0": "0.40",
+                "out_1": "0.60",
+                "out_2": "0.0",
+                "out_3": "0.0",
+            },
+        ]
+
+        becomes got_rows:
+
+        {
+            0: {"op_index": "0", "kernel": "encoder", ...},
+            1: {"op_index": "1", "kernel": "policy", ...},
+        }
+
+        expected_rows is the python trace
+    """
     got_rows = {int(row['op_index']): row for row in read_csv_rows(args.csv)}
     expected_rows = read_csv_rows(args.expected)
     audit_rows = read_csv_rows(args.audit)
@@ -594,15 +726,84 @@ def cartpole_online_learning_audit_rtl_main() -> None:
         raise SystemExit(1)
     print('PASS PC learn audit: all five kernels update behavior and RTL matches Python audit probes')
 
-# Supervised File
-# Source: 02_scripts/check_supervised_file_trace.py
-# Compare file-driven supervised RTL trace against PCNetNLayer.
+
+def read_two_lane_rows(path: str | Path) -> dict[int, tuple[float, float]]:
+    with Path(path).open(newline='', encoding='utf-8') as handle:
+        rows = {}
+        for row in csv.DictReader(handle):
+            rows[int(row['op_index'])] = (float(row['out_0']), float(row['out_1']))
+        return rows
 
 
+def cartpole_chip_trace_main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--actual', type=Path, default=Path('runs/cartpole_online_ops/value_ops_chip.csv'))
+    parser.add_argument('--expected', type=Path, default=Path('runs/cartpole_online_ops/value_ops_rtl.csv'))
+    parser.add_argument('--json-out', type=Path, default=Path('runs/cartpole_online_ops/value_ops_chip_compare.json'))
+    parser.add_argument('--md-out', type=Path, default=Path('runs/cartpole_online_ops/value_ops_chip_compare.md'))
+    parser.add_argument('--tolerance', type=float, default=1e-6)
+    args = parser.parse_args()
+
+    actual = read_two_lane_rows(args.actual)
+    expected = read_two_lane_rows(args.expected)
+    mismatches = []
+    max_abs_error = 0.0
+    for op_index in sorted(set(actual) | set(expected)):
+        if op_index not in actual or op_index not in expected:
+            mismatches.append({'op_index': op_index, 'reason': 'missing row'})
+            continue
+        for lane, (a_val, e_val) in enumerate(zip(actual[op_index], expected[op_index])):
+            err = abs(a_val - e_val)
+            max_abs_error = max(max_abs_error, err)
+            if err > args.tolerance:
+                mismatches.append({
+                    'op_index': op_index,
+                    'lane': lane,
+                    'actual': a_val,
+                    'expected': e_val,
+                    'abs_error': err,
+                })
+
+    report = {
+        'actual': str(args.actual),
+        'expected': str(args.expected),
+        'rows_actual': len(actual),
+        'rows_expected': len(expected),
+        'tolerance': args.tolerance,
+        'max_abs_error': max_abs_error,
+        'mismatch_count': len(mismatches),
+        'status': 'pass' if not mismatches else 'fail',
+        'mismatches': mismatches[:20],
+    }
+    args.json_out.parent.mkdir(parents=True, exist_ok=True)
+    args.json_out.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+
+    lines = [
+        '# CartPole Chip Wrapper Trace Compare',
+        '',
+        f'- Actual: `{args.actual}`',
+        f'- Expected: `{args.expected}`',
+        f'- Rows actual/expected: `{len(actual)} / {len(expected)}`',
+        f'- Max absolute error: `{max_abs_error:.9g}`',
+        f'- Tolerance: `{args.tolerance:.9g}`',
+        f"- Status: `{report['status']}`",
+    ]
+    if mismatches:
+        lines.extend(['', 'First mismatches:', ''])
+        for item in mismatches[:10]:
+            lines.append(f'- `{item}`')
+    args.md_out.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    print(args.md_out)
+    print(args.json_out)
+    print(f"status {report['status']} max_abs_error {max_abs_error:.9g}")
+    if mismatches:
+        raise SystemExit(1)
+    print('PASS CartPole chip wrapper trace matches expected two-lane value trace')
 
 CHECKS = {
     "cartpole-aif-scalar-rtl": cartpole_aif_scalar_rtl_main,
     "cartpole-aif-terms": cartpole_aif_terms_main,
+    "cartpole-chip-trace": cartpole_chip_trace_main,
     "cartpole-machine-trace": cartpole_machine_trace_main,
     "cartpole-online-env-loop-rtl": cartpole_online_env_loop_rtl_main,
     "cartpole-online-learning-audit-rtl": cartpole_online_learning_audit_rtl_main,

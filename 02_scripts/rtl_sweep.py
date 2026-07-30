@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 import json
 import os
 import shutil
@@ -55,6 +56,17 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.Com
             print(result.stdout, end='')
         raise subprocess.CalledProcessError(result.returncode, cmd, output=result.stdout)
     return result
+
+
+def load_legacy_rtl_sweep():
+    path = ROOT / "02_scripts" / "legacy" / "rtl_sweep_legacy.py"
+    spec = importlib.util.spec_from_file_location("rtl_sweep_legacy", path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"could not load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 # Type 1: General helper function
@@ -1766,6 +1778,120 @@ def synth_sanity_main() -> None:
         raise SystemExit(1)
 
 
+def gpu_smoke_main() -> None:
+    proc = subprocess.run(
+        ["nvidia-smi"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    print("=== nvidia-smi ===")
+    print((proc.stdout or "").strip() or f"nvidia-smi exited with code {proc.returncode}")
+    if proc.returncode != 0:
+        raise SystemExit(proc.returncode)
+
+    print("\n=== torch cuda ===")
+    try:
+        import torch
+    except ImportError as exc:
+        print(f"PyTorch import failed: {exc}")
+        raise SystemExit(1)
+
+    print(f"torch: {torch.__version__}")
+    print(f"torch cuda build: {torch.version.cuda}")
+    print(f"cuda available: {torch.cuda.is_available()}")
+    print(f"device count: {torch.cuda.device_count()}")
+    if not torch.cuda.is_available():
+        raise SystemExit(1)
+
+    for idx in range(torch.cuda.device_count()):
+        print(f"device {idx}: {torch.cuda.get_device_name(idx)}")
+
+    x = torch.randn(2048, 2048, device="cuda")
+    y = x @ x
+    torch.cuda.synchronize()
+    print(f"matmul smoke: shape={tuple(y.shape)} device={y.device}")
+
+
+def cartpole_chip_value_trace_main() -> None:
+    parser = argparse.ArgumentParser(description="Run the CartPole value op artifact through cartpole_pc_chip_top.")
+    parser.add_argument(
+        "--artifact",
+        type=Path,
+        default=ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz",
+    )
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "runs" / "cartpole_online_ops")
+    parser.add_argument("--tol", type=float, default=5e-4)
+    args = parser.parse_args()
+
+    legacy = load_legacy_rtl_sweep()
+    meta, arrays = legacy.cartpole_online_load_artifact(args.artifact)
+    if not bool(meta.get("continuous_state")):
+        raise SystemExit("artifact must use continuous PC state")
+    hidden = int(meta["hidden"])
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    value_ops_path = args.out_dir / "value_ops.dat"
+    chip_csv = args.out_dir / "value_ops_chip.csv"
+    compare_json = args.out_dir / "value_ops_chip_compare.json"
+    compare_md = args.out_dir / "value_ops_chip_compare.md"
+    op_count = legacy.cartpole_online_write_value_ops(meta, value_ops_path)
+
+    theta_path = ROOT / "03_rtl" / "includes" / "theta_init_pkg.sv"
+    original_theta = theta_path.read_text(encoding="utf-8")
+    try:
+        legacy.cartpole_online_write_value_theta(arrays)
+        env = os.environ.copy()
+        env["VERILATOR_MDIR"] = "obj_dir/cartpole_pc_chip_value_ops"
+        env.setdefault("VERILATOR_BUILD_JOBS", "4")
+        env.setdefault("VERILATOR_VERILATE_JOBS", "4")
+        print(run_cmd([
+            "./02_scripts/run_test.sh",
+            "03_rtl/tb/online/tb_cartpole_pc_chip_value_ops.sv",
+            "tb_cartpole_pc_chip_value_ops",
+            "03_rtl/cartpole_pc_chip_top.sv",
+            f"-GHIDDEN={hidden}",
+            f"-GOPS={op_count}",
+            "--",
+            f"+DATA={value_ops_path}",
+            f"+CSV={chip_csv}",
+        ], env=env).stdout, end="")
+        check = run_cmd([
+            PY,
+            "02_scripts/legacy/check_rtl_trace_legacy.py",
+            "--kind",
+            "cartpole-online-value-rtl",
+            "--artifact",
+            str(args.artifact),
+            "--csv",
+            str(chip_csv),
+            "--tol",
+            str(args.tol),
+        ])
+        print(check.stdout, end="")
+        print(run_cmd([
+            PY,
+            "02_scripts/check_rtl_trace.py",
+            "--kind",
+            "cartpole-chip-trace",
+            "--actual",
+            str(chip_csv),
+            "--expected",
+            str(args.out_dir / "value_ops_rtl.csv"),
+            "--json-out",
+            str(compare_json),
+            "--md-out",
+            str(compare_md),
+            "--tolerance",
+            str(args.tol),
+        ]).stdout, end="")
+    finally:
+        theta_path.write_text(original_theta, encoding="utf-8")
+
+    print(f"Saved CartPole chip value trace: {rel(chip_csv)}")
+    print(f"Saved CartPole chip compare: {rel(compare_md)}")
+
+
 
 SWEEPS = {
     "aif-algorithm1-step": aif_algorithm1_step_rtl_main,
@@ -1775,6 +1901,8 @@ SWEEPS = {
     "aif-learning-audit": aif_learning_audit_rtl_main,
     "aif-long-replay": aif_long_replay_rtl_main,
     "aif-scalar-terms": aif_scalar_terms_rtl_main,
+    "cartpole-chip-value-trace": cartpole_chip_value_trace_main,
+    "gpu-smoke": gpu_smoke_main,
     "mortality-reset": mortality_reset_rtl_main,
     "synth-sanity": synth_sanity_main,
 }

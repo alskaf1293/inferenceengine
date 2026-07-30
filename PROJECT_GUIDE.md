@@ -35,6 +35,26 @@ The design should not be centered on replay buffers, episode-end learning,
 history batches, TD replay batches, or batch optimizers.  Those are useful
 lineage and comparison machinery, but they are not the hardware substrate.
 
+## Non-Negotiable Hardware Invariant
+
+The project target is learning hardware.  Do not redefine the tapeout/product
+goal as a fixed-weight inference accelerator.
+
+Any physical implementation proposed as the main project direction must preserve
+online predictive-coding learning semantics:
+
+- learned weights/theta must be mutable in hardware
+- local prediction errors must be computed in hardware
+- local weight updates must occur in hardware under an explicit learning rate
+- query/inference/learn operation streams must remain part of the contract
+- learned state/synapses must persist across environment steps
+
+Fixed-point or fixed-weight inference-only blocks may be kept only as explicitly
+labeled negative experiments, calibration baselines, or throwaway routing
+probes.  They must never be described as the product target, tapeout target, or
+replacement for the online-learning PC substrate.  Do not remove this invariant
+unless the project itself is deliberately abandoned or renamed.
+
 ## Repository Structure
 
 ```text

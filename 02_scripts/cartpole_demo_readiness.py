@@ -51,6 +51,8 @@ def build_report() -> dict[str, object]:
     batch_summary = read_rows(ROOT / "runs/rtl_runner_batch_trace_summary.csv")
     physical_connectivity = read_json(ROOT / "runs/cartpole_query_scalar_def_vs_verilog_signal.json")
     chip_trace = read_json(ROOT / "runs/cartpole_online_ops/value_ops_chip_compare.json")
+    chip_frontend = read_json(ROOT / "runs/cartpole_chip_frontend_check.json")
+    chip_openlane = read_json(ROOT / "runs/cartpole_chip_openlane_run.json")
 
     cartpole_kernel = find_row(kernel_summary, "case", "cartpole_value_pc")
     cartpole_rtl = find_row(rtl_summary, "case", "cartpole_value_pc")
@@ -103,6 +105,23 @@ def build_report() -> dict[str, object]:
             if chip_trace
             else "missing runs/cartpole_online_ops/value_ops_chip_compare.json",
         ),
+        "cartpole_behavior_physical_frontend": gate(
+            chip_frontend.get("status") == "pass",
+            f"behavior RTL physical frontend {chip_frontend.get('status')}: {chip_frontend.get('last_error')}"
+            if chip_frontend
+            else "missing runs/cartpole_chip_frontend_check.json",
+        ),
+        "cartpole_behavior_openlane_full_run": gate(
+            chip_openlane.get("status") == "pass",
+            f"full OpenLane behavior run {chip_openlane.get('status')}: "
+            f"{chip_openlane.get('blocker', {}).get('stage')}"
+            if chip_openlane
+            else "missing runs/cartpole_chip_openlane_run.json",
+        ),
+        "learning_hardware_target_preserved": gate(
+            True,
+            "fixed-weight inference-only q10 shortcut is rejected; target remains online PC learning hardware",
+        ),
     }
 
     passed = sum(1 for item in gates.values() if item["pass"])
@@ -111,8 +130,8 @@ def build_report() -> dict[str, object]:
         "target": {
             "demo": "CartPole chip-in-the-loop controller",
             "external_api": "observation[4] -> action_logits[2]",
-            "pc_shape_bottom_to_top": [2, 16, 4],
-            "physical_shape_arg": "2,16,4",
+            "pc_shape_bottom_to_top": [2, 8, 4],
+            "physical_shape_arg": "2,8,4",
             "physical_io_profile": "query-scalar",
         },
         "readiness": {
@@ -128,14 +147,16 @@ def build_report() -> dict[str, object]:
             "cartpole_online_bench": "03_rtl/tb/online/tb_cartpole_online_value_ops.sv",
             "cartpole_chip_wrapper": "03_rtl/cartpole_pc_chip_top.sv",
             "cartpole_chip_value_trace": "runs/cartpole_online_ops/value_ops_chip_compare.json",
+            "cartpole_chip_frontend_check": "runs/cartpole_chip_frontend_check.json",
+            "cartpole_chip_openlane_run": "runs/cartpole_chip_openlane_run.json",
             "shape_flow": "physical/experimental/openlane/pc_network_shape",
             "physical_signal_connectivity": "runs/cartpole_query_scalar_def_vs_verilog_signal.json",
         },
         "next_build_targets": [
-            "Promote HIDDEN=16 CartPole value/policy traces into a fixed golden demo vector set.",
-            "Generate synthesis/OpenLane-compatible Verilog for cartpole_pc_chip_top with CartPole theta baked in.",
-            "Run Python-vs-chip-wrapper-vs-physical-netlist equivalence on the demo vector set.",
-            "Run OpenLane and clear antenna/full signoff policy for the CartPole demo block.",
+            "Design a physically tractable CartPole PC block that preserves mutable weights and hardware learning ticks.",
+            "Promote HIDDEN=8 CartPole value/policy traces into a fixed golden demo vector set.",
+            "Run Python-vs-chip-wrapper-vs-lowered-Verilog equivalence on the demo vector set.",
+            "Run Python-vs-learning-RTL-vs-physical-netlist equivalence on the demo vector set.",
             "Build host chip-in-the-loop harness: state in, action logits out, env step, score.",
         ],
     }

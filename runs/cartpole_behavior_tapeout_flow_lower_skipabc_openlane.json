@@ -1,0 +1,14 @@
+{
+  "product": "cartpole_behavior_value_pc",
+  "status": "fail",
+  "artifact": "/home/gregoryv/Documents/inferenceengine/runs/cartpole_online_ops/cartpole_online_ops.npz",
+  "work_dir": "/tmp/ol_cartpole_behavior_value",
+  "lowered_work_dir": "/tmp/ol_cartpole_behavior_value_lowered",
+  "run_tag": "cartpole_behavior_value",
+  "rtl_trace": "pass",
+  "prepare": "pass",
+  "lowering": "pass",
+  "openlane": "fail:255",
+  "openlane_log": "runs/cartpole_behavior_tapeout_flow_lower_skipabc_openlane.openlane.log",
+  "signoff": null
+}

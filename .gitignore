@@ -8,6 +8,24 @@ __pycache__/
 03_rtl/includes/theta_init_pkg.sv
 runs/synth/*.xml
 
+# Generated tapeout run evidence. Keep curated summaries in docs instead.
+runs/cartpole_chip_*_check.*
+runs/cartpole_chip_openlane_run.*
+
+# Deprecated fixed-inference/q10 scratch artifacts are explicitly not source.
+runs/cartpole_fixed_product/
+runs/cartpole_policy_fixed_q10_serial_openlane.*
+runs/cartpole_policy_tapeout_flow_*.json
+runs/cartpole_policy_tapeout_flow_*.md
+runs/serial_pc_product_*/
+runs/serial_pc_tapeout_flow/
+03_rtl/generated/pc_serial_shape_*_q10_top.sv
+03_rtl/generated/cartpole_policy_fixed_q10_top.sv
+03_rtl/generated/cartpole_policy_fixed_q20_top.sv
+03_rtl/tb/online/tb_pc_serial_shape_*_q10_top.sv
+03_rtl/tb/online/tb_cartpole_policy_fixed_q10.sv
+03_rtl/tb/online/tb_cartpole_policy_fixed_q20.sv
+
 python_runs/
 01_python_rtl/python_runs/
 
