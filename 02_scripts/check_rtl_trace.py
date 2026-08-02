@@ -481,6 +481,9 @@ an individual op block looks like
     ]
 }
 """
+
+# Given a Python artifact and an RTL-generated CSV trace, prove that the RTL environment loop
+# executed the same Algorithm-1 CartPole operation sequence that Python expected
 def cartpole_online_env_loop_rtl_main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--artifact', required=True)
@@ -626,6 +629,11 @@ def cartpole_online_env_loop_rtl_main() -> None:
         raise SystemExit(1)
     print('PASS environment-loop RTL owns argmax policy probabilities and matches non-value kernels')
 
+
+"""
+cartpole_online_env_loop_rtl_main() checks whether the machine follows the recipe in the right order.
+cartpole_online_learning_audit_rtl_main() checks whether the ingredients actually changed after cooking.
+"""
 
 def cartpole_online_learning_audit_rtl_main() -> None:
     # parse arguments

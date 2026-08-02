@@ -1,0 +1,2207 @@
+
+ /----------------------------------------------------------------------------\
+ |                                                                            |
+ |  yosys -- Yosys Open SYnthesis Suite                                       |
+ |                                                                            |
+ |  Copyright (C) 2012 - 2019  Clifford Wolf <clifford@clifford.at>           |
+ |                                                                            |
+ |  Permission to use, copy, modify, and/or distribute this software for any  |
+ |  purpose with or without fee is hereby granted, provided that the above    |
+ |  copyright notice and this permission notice appear in all copies.         |
+ |                                                                            |
+ |  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES  |
+ |  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF          |
+ |  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR   |
+ |  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES    |
+ |  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN     |
+ |  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF   |
+ |  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.            |
+ |                                                                            |
+ \----------------------------------------------------------------------------/
+
+ Yosys 0.9 (git sha1 1979e0b)
+
+
+-- Running command `read_verilog /home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v; hierarchy -top lite_core_n4_m2_area_top; proc; opt; memory; opt; fsm; opt; flatten; opt; techmap; opt; abc -liberty /home/gregoryv/.ciel/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib; stat -liberty /home/gregoryv/.ciel/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib; write_json /home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.json' --
+
+1. Executing Verilog-2005 frontend: /home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v
+Parsing Verilog input from `/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v' to AST representation.
+Generating RTLIL representation for module `\activation_q4_10'.
+Generating RTLIL representation for module `\neuron_core_single_back_q4_10_lite'.
+Generating RTLIL representation for module `\lite_core_n4_m2_area_top'.
+Successfully finished Verilog frontend.
+
+2. Executing HIERARCHY pass (managing design hierarchy).
+
+2.1. Analyzing design hierarchy..
+Top module:  \lite_core_n4_m2_area_top
+Used module:     \neuron_core_single_back_q4_10_lite
+Used module:         \activation_q4_10
+
+2.2. Executing AST frontend in derive mode using pre-parsed AST for module `\activation_q4_10'.
+Parameter \ACT_KIND = 1
+Generating RTLIL representation for module `$paramod\activation_q4_10\ACT_KIND=1'.
+
+2.3. Executing AST frontend in derive mode using pre-parsed AST for module `\activation_q4_10'.
+Parameter \ACT_KIND = 1
+Found cached RTLIL representation for module `$paramod\activation_q4_10\ACT_KIND=1'.
+
+2.4. Executing AST frontend in derive mode using pre-parsed AST for module `\neuron_core_single_back_q4_10_lite'.
+Parameter \ACT_KIND = 0
+Parameter \N = 4
+Parameter \M = 2
+Generating RTLIL representation for module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+
+2.5. Analyzing design hierarchy..
+Top module:  \lite_core_n4_m2_area_top
+Used module:     $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2
+Used module:         \activation_q4_10
+
+2.6. Executing AST frontend in derive mode using pre-parsed AST for module `\activation_q4_10'.
+Parameter \ACT_KIND = 0
+Generating RTLIL representation for module `$paramod\activation_q4_10\ACT_KIND=0'.
+
+2.7. Executing AST frontend in derive mode using pre-parsed AST for module `\activation_q4_10'.
+Parameter \ACT_KIND = 0
+Found cached RTLIL representation for module `$paramod\activation_q4_10\ACT_KIND=0'.
+
+2.8. Analyzing design hierarchy..
+Top module:  \lite_core_n4_m2_area_top
+Used module:     $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2
+Used module:         $paramod\activation_q4_10\ACT_KIND=0
+
+2.9. Analyzing design hierarchy..
+Top module:  \lite_core_n4_m2_area_top
+Used module:     $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2
+Used module:         $paramod\activation_q4_10\ACT_KIND=0
+Removing unused module `$paramod\activation_q4_10\ACT_KIND=1'.
+Removing unused module `\neuron_core_single_back_q4_10_lite'.
+Removing unused module `\activation_q4_10'.
+Removed 3 unused modules.
+
+3. Executing PROC pass (convert processes to netlists).
+
+3.1. Executing PROC_CLEAN pass (remove empty switches from decision trees).
+Found and cleaned up 5 empty switches in `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+Found and cleaned up 3 empty switches in `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+Found and cleaned up 2 empty switches in `$paramod\activation_q4_10\ACT_KIND=0.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:22$759'.
+Cleaned up 10 empty switches.
+
+3.2. Executing PROC_RMDEAD pass (remove dead branches from decision trees).
+Marked 4 switch rules as full_case in process $proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723 in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Marked 17 switch rules as full_case in process $proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494 in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Marked 4 switch rules as full_case in process $proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444 in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Removed a total of 0 dead cases.
+
+3.3. Executing PROC_INIT pass (extract init attributes).
+
+3.4. Executing PROC_ARST pass (detect async resets in processes).
+
+3.5. Executing PROC_MUX pass (convert decision trees to multiplexers).
+Creating decoders for process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:314$758'.
+     1/1: $0\_sv2v_0[0:0]
+Creating decoders for process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+     1/16: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$424$\q4_10_pkg_q_sat[13:0]$746
+     2/16: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$424$\q4_10_pkg_q_sat[13:0]$744
+     3/16: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:130$423$\l_sat[13:0]$740
+     4/16: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$424$\q4_10_pkg_q_sat[13:0]$741
+     5/16: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$424$\value[27:0]$742
+     6/16: $1$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\rounded[27:0]$736
+     7/16: $0$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$402$\l_mul[13:0]$724
+     8/16: $0$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\l_mul[13:0]$725
+     9/16: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$424$\value[27:0]$733
+    10/16: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$424$\q4_10_pkg_q_sat[13:0]$732
+    11/16: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:130$423$\l_sat[13:0]$730
+    12/16: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:130$423$\value[27:0]$731
+    13/16: $0$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\rounded[27:0]$729
+    14/16: $0$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\product[27:0]$728
+    15/16: $0$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\b[13:0]$727
+    16/16: $0$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\a[13:0]$726
+Creating decoders for process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+     1/206: $7$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\q4_10_pkg_q_sat[13:0]$722
+     2/206: $6$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\q4_10_pkg_q_sat[13:0]$720
+     3/206: $5$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\l_sat[13:0]$716
+     4/206: $5$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\q4_10_pkg_q_sat[13:0]$717
+     5/206: $5$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\value[27:0]$718
+     6/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\value[27:0]$714
+     7/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\q4_10_pkg_q_sat[13:0]$713
+     8/206: $4$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\value[27:0]$712
+     9/206: $4$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\l_sat[13:0]$711
+    10/206: $4$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\b[13:0]$710
+    11/206: $4$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\a[13:0]$709
+    12/206: $4$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\l_add[13:0]$708
+    13/206: $6$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\q4_10_pkg_q_sat[13:0]$704
+    14/206: $5$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\q4_10_pkg_q_sat[13:0]$702
+    15/206: $4$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\l_sat[13:0]$698
+    16/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\q4_10_pkg_q_sat[13:0]$699
+    17/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\value[27:0]$700
+    18/206: $6$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\q4_10_pkg_q_sat[13:0]$690
+    19/206: $5$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\q4_10_pkg_q_sat[13:0]$688
+    20/206: $4$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\l_sat[13:0]$684
+    21/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\q4_10_pkg_q_sat[13:0]$685
+    22/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\value[27:0]$686
+    23/206: $6$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\q4_10_pkg_q_sat[13:0]$676
+    24/206: $5$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\q4_10_pkg_q_sat[13:0]$674
+    25/206: $4$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\l_sat[13:0]$670
+    26/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\q4_10_pkg_q_sat[13:0]$671
+    27/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\value[27:0]$672
+    28/206: $6$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\q4_10_pkg_q_sat[13:0]$666
+    29/206: $5$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\q4_10_pkg_q_sat[13:0]$664
+    30/206: $4$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\l_sat[13:0]$660
+    31/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\q4_10_pkg_q_sat[13:0]$661
+    32/206: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\value[27:0]$662
+    33/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\value[27:0]$656
+    34/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\q4_10_pkg_q_sat[13:0]$655
+    35/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\value[27:0]$654
+    36/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\l_sat[13:0]$653
+    37/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\b[13:0]$652
+    38/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\a[13:0]$651
+    39/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\l_add[13:0]$650
+    40/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\value[27:0]$649
+    41/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\q4_10_pkg_q_sat[13:0]$648
+    42/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\value[27:0]$647
+    43/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\l_sat[13:0]$646
+    44/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\b[13:0]$645
+    45/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\a[13:0]$644
+    46/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\l_add[13:0]$643
+    47/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\value[27:0]$642
+    48/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\q4_10_pkg_q_sat[13:0]$641
+    49/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\value[27:0]$640
+    50/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\l_sat[13:0]$639
+    51/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\b[13:0]$638
+    52/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\a[13:0]$637
+    53/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\l_add[13:0]$636
+    54/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\value[27:0]$635
+    55/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\q4_10_pkg_q_sat[13:0]$634
+    56/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\value[27:0]$633
+    57/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\l_sat[13:0]$632
+    58/206: $3$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\b[13:0]$631
+    59/206: $3$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\a[13:0]$630
+    60/206: $3$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\l_sub[13:0]$629
+    61/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\value[27:0]$628
+    62/206: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\q4_10_pkg_q_sat[13:0]$627
+    63/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\value[27:0]$626
+    64/206: $3$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\l_sat[13:0]$625
+    65/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\b[13:0]$624
+    66/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\a[13:0]$623
+    67/206: $3$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\l_add[13:0]$622
+    68/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\value[27:0]$621
+    69/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\q4_10_pkg_q_sat[13:0]$620
+    70/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\value[27:0]$619
+    71/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\l_sat[13:0]$618
+    72/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\b[13:0]$617
+    73/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\a[13:0]$616
+    74/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\l_add[13:0]$615
+    75/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\value[27:0]$614
+    76/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\q4_10_pkg_q_sat[13:0]$613
+    77/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\value[27:0]$612
+    78/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\l_sat[13:0]$611
+    79/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\b[13:0]$610
+    80/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\a[13:0]$609
+    81/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\l_add[13:0]$608
+    82/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\value[27:0]$607
+    83/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\q4_10_pkg_q_sat[13:0]$606
+    84/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\value[27:0]$605
+    85/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\l_sat[13:0]$604
+    86/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\b[13:0]$603
+    87/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\a[13:0]$602
+    88/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\l_add[13:0]$601
+    89/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\value[27:0]$600
+    90/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\q4_10_pkg_q_sat[13:0]$599
+    91/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\value[27:0]$598
+    92/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\l_sat[13:0]$597
+    93/206: $2$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\b[13:0]$596
+    94/206: $2$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\a[13:0]$595
+    95/206: $2$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\l_sub[13:0]$594
+    96/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\value[27:0]$593
+    97/206: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\q4_10_pkg_q_sat[13:0]$592
+    98/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\value[27:0]$591
+    99/206: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\l_sat[13:0]$590
+   100/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\b[13:0]$589
+   101/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\a[13:0]$588
+   102/206: $2$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\l_add[13:0]$587
+   103/206: $1\sv2v_autoblock_1.k[31:0]
+   104/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\value[27:0]$586
+   105/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\q4_10_pkg_q_sat[13:0]$585
+   106/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\value[27:0]$584
+   107/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\l_sat[13:0]$583
+   108/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\b[13:0]$582
+   109/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\a[13:0]$581
+   110/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\l_add[13:0]$580
+   111/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\value[27:0]$579
+   112/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\q4_10_pkg_q_sat[13:0]$578
+   113/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\value[27:0]$577
+   114/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\l_sat[13:0]$576
+   115/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\b[13:0]$575
+   116/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\a[13:0]$574
+   117/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\l_add[13:0]$573
+   118/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\value[27:0]$572
+   119/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\q4_10_pkg_q_sat[13:0]$571
+   120/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\value[27:0]$570
+   121/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\l_sat[13:0]$569
+   122/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\b[13:0]$568
+   123/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\a[13:0]$567
+   124/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\l_add[13:0]$566
+   125/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\value[27:0]$565
+   126/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\q4_10_pkg_q_sat[13:0]$564
+   127/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\value[27:0]$563
+   128/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\l_sat[13:0]$562
+   129/206: $1$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\b[13:0]$561
+   130/206: $1$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\a[13:0]$560
+   131/206: $1$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\l_sub[13:0]$559
+   132/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\value[27:0]$558
+   133/206: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\q4_10_pkg_q_sat[13:0]$557
+   134/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\value[27:0]$556
+   135/206: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\l_sat[13:0]$555
+   136/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\b[13:0]$554
+   137/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\a[13:0]$553
+   138/206: $1$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\l_add[13:0]$552
+   139/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\value[27:0]$529
+   140/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\q4_10_pkg_q_sat[13:0]$528
+   141/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\value[27:0]$527
+   142/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\l_sat[13:0]$526
+   143/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\b[13:0]$525
+   144/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\a[13:0]$524
+   145/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\l_add[13:0]$523
+   146/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\value[27:0]$522
+   147/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\q4_10_pkg_q_sat[13:0]$521
+   148/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\value[27:0]$520
+   149/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\l_sat[13:0]$519
+   150/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\b[13:0]$518
+   151/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\a[13:0]$517
+   152/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\l_add[13:0]$516
+   153/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\value[27:0]$515
+   154/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\q4_10_pkg_q_sat[13:0]$514
+   155/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\value[27:0]$513
+   156/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\l_sat[13:0]$512
+   157/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\b[13:0]$511
+   158/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\a[13:0]$510
+   159/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\l_add[13:0]$509
+   160/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\value[27:0]$508
+   161/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\q4_10_pkg_q_sat[13:0]$507
+   162/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\value[27:0]$506
+   163/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\l_sat[13:0]$505
+   164/206: $0$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\b[13:0]$504
+   165/206: $0$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\a[13:0]$503
+   166/206: $0$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\l_sub[13:0]$502
+   167/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\value[27:0]$501
+   168/206: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\q4_10_pkg_q_sat[13:0]$500
+   169/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\value[27:0]$499
+   170/206: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\l_sat[13:0]$498
+   171/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\b[13:0]$497
+   172/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\a[13:0]$496
+   173/206: $0$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\l_add[13:0]$495
+   174/206: $0\sv2v_autoblock_1.k[31:0]
+   175/206: $0\back_vec_valid_o[0:0]
+   176/206: $0\done_o[0:0]
+   177/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$425_EN[13:0]$532
+   178/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$425_DATA[13:0]$531
+   179/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$425_ADDR[31:0]$530
+   180/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$426_EN[13:0]$535
+   181/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$426_DATA[13:0]$534
+   182/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$426_ADDR[31:0]$533
+   183/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$427_EN[13:0]$538
+   184/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$427_DATA[13:0]$537
+   185/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$427_ADDR[31:0]$536
+   186/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$428_EN[13:0]$541
+   187/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$428_DATA[13:0]$540
+   188/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$428_ADDR[31:0]$539
+   189/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:233$429_EN[13:0]$544
+   190/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:233$429_DATA[13:0]$543
+   191/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:233$429_ADDR[31:0]$542
+   192/206: $0$memwr$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:287$430_EN[13:0]$547
+   193/206: $0$memwr$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:287$430_DATA[13:0]$546
+   194/206: $0$memwr$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:287$430_ADDR[2:0]$545
+   195/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$431_EN[13:0]$550
+   196/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$431_DATA[13:0]$549
+   197/206: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$431_ADDR[2:0]$548
+   198/206: $0\back_eff[13:0]
+   199/206: $0\back_sum[13:0]
+   200/206: $0\m_i[13:0]
+   201/206: $0\eps_i[13:0]
+   202/206: $0\mu_acc[13:0]
+   203/206: $0\x_i[13:0]
+   204/206: $0\r[0:0]
+   205/206: $0\j[2:0]
+   206/206: $0\st[3:0]
+Creating decoders for process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+     1/42: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\q4_10_pkg_q_sat[13:0]$493
+     2/42: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\q4_10_pkg_q_sat[13:0]$491
+     3/42: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$400$\l_sat[13:0]$487
+     4/42: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\q4_10_pkg_q_sat[13:0]$488
+     5/42: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\value[27:0]$489
+     6/42: $4$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\q4_10_pkg_q_sat[13:0]$481
+     7/42: $3$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\q4_10_pkg_q_sat[13:0]$479
+     8/42: $2$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$397$\l_sat[13:0]$476
+     9/42: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\q4_10_pkg_q_sat[13:0]$475
+    10/42: $2$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\value[27:0]$477
+    11/42: $1\mul_b[13:0]
+    12/42: $1\mul_a[13:0]
+    13/42: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\value[27:0]$472
+    14/42: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\q4_10_pkg_q_sat[13:0]$471
+    15/42: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$400$\value[27:0]$470
+    16/42: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$400$\l_sat[13:0]$469
+    17/42: $1$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:199$399$\b[13:0]$468
+    18/42: $1$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:183$396$\a[13:0]$467
+    19/42: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\value[27:0]$466
+    20/42: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$397$\value[27:0]$465
+    21/42: $1$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$397$\l_sat[13:0]$464
+    22/42: $1$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:183$396$\b[13:0]$463
+    23/42: $1$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:183$396$\l_sub[13:0]$462
+    24/42: $1$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:199$399$\a[13:0]$461
+    25/42: $1$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:199$399$\l_sub[13:0]$460
+    26/42: $1$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\q4_10_pkg_q_sat[13:0]$459
+    27/42: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\value[27:0]$458
+    28/42: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\q4_10_pkg_q_sat[13:0]$457
+    29/42: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$400$\value[27:0]$456
+    30/42: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$400$\l_sat[13:0]$455
+    31/42: $0$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:199$399$\b[13:0]$454
+    32/42: $0$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:183$396$\a[13:0]$453
+    33/42: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\value[27:0]$452
+    34/42: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$397$\value[27:0]$451
+    35/42: $0$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$397$\l_sat[13:0]$450
+    36/42: $0$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:183$396$\b[13:0]$449
+    37/42: $0$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:183$396$\l_sub[13:0]$448
+    38/42: $0$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:199$399$\a[13:0]$447
+    39/42: $0$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:199$399$\l_sub[13:0]$446
+    40/42: $0$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\q4_10_pkg_q_sat[13:0]$445
+    41/42: $0\mul_b[13:0]
+    42/42: $0\mul_a[13:0]
+Creating decoders for process `$paramod\activation_q4_10\ACT_KIND=0.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:41$760'.
+     1/1: $0\_sv2v_0[0:0]
+Creating decoders for process `$paramod\activation_q4_10\ACT_KIND=0.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:22$759'.
+     1/4: $1\fp_q[13:0]
+     2/4: $1\f_q[13:0]
+     3/4: $0\fp_q[13:0]
+     4/4: $0\f_q[13:0]
+
+3.6. Executing PROC_DLATCH pass (convert process syncs to latches).
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\_sv2v_0' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:314$758'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$402$\l_mul' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\l_mul' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\a' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\b' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\product' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_mul$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:207$422$\rounded' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:130$423$\l_sat' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:130$423$\value' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$424$\q4_10_pkg_q_sat' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$424$\value' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\mul_a' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\mul_b' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\q4_10_pkg_q_sat' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:199$399$\l_sub' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:199$399$\a' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:183$396$\l_sub' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:183$396$\b' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$397$\l_sat' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$397$\value' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$398$\value' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:183$396$\a' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:199$399$\b' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$400$\l_sat' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$400$\value' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\q4_10_pkg_q_sat' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$401$\value' from process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+No latch inferred for signal `$paramod\activation_q4_10\ACT_KIND=0.\_sv2v_0' from process `$paramod\activation_q4_10\ACT_KIND=0.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:41$760'.
+No latch inferred for signal `$paramod\activation_q4_10\ACT_KIND=0.\f_q' from process `$paramod\activation_q4_10\ACT_KIND=0.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:22$759'.
+No latch inferred for signal `$paramod\activation_q4_10\ACT_KIND=0.\fp_q' from process `$paramod\activation_q4_10\ACT_KIND=0.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:22$759'.
+
+3.7. Executing PROC_DFF pass (convert process syncs to FFs).
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\done_o' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2429' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\back_vec_valid_o' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2430' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\st' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2431' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\j' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2432' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\r' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2433' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\x_i' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2434' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\mu_acc' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2435' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\eps_i' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2436' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\m_i' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2437' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\back_sum' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2438' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\back_eff' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2439' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.\sv2v_autoblock_1.k' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2440' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\l_add' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2441' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\a' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2442' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:258$407$\b' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2443' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\l_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2444' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$408$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2445' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\q4_10_pkg_q_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2446' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$409$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2447' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\l_sub' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2448' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\a' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2449' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:265$410$\b' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2450' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\l_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2451' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:116$411$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2452' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\q4_10_pkg_q_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2453' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$412$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2454' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\l_add' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2455' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\a' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2456' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$413$\b' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2457' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\l_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2458' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$414$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2459' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\q4_10_pkg_q_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2460' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$415$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2461' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\l_add' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2462' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\a' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2463' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$416$\b' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2464' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\l_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2465' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$417$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2466' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\q4_10_pkg_q_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2467' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$418$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2468' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\l_add' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2469' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\a' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2470' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_add$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:307$419$\b' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2471' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\l_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2472' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\l_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:111$420$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2473' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\q4_10_pkg_q_sat' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2474' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$func$\q4_10_pkg_q_sat$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:104$421$\value' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2475' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$425_ADDR' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2476' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$425_DATA' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2477' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$425_EN' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2478' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$426_ADDR' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2479' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$426_DATA' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2480' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$426_EN' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2481' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$427_ADDR' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2482' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$427_DATA' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2483' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$427_EN' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2484' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$428_ADDR' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2485' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$428_DATA' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2486' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$428_EN' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2487' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:233$429_ADDR' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2488' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:233$429_DATA' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2489' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:233$429_EN' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2490' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:287$430_ADDR' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2491' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:287$430_DATA' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2492' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:287$430_EN' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2493' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$431_ADDR' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2494' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$431_DATA' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2495' with positive edge clock.
+Creating register for signal `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$431_EN' using process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+  created $dff cell `$procdff$2496' with positive edge clock.
+
+3.8. Executing PROC_CLEAN pass (remove empty switches from decision trees).
+Removing empty process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:314$758'.
+Found and cleaned up 4 empty switches in `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+Removing empty process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:119$723'.
+Found and cleaned up 20 empty switches in `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+Removing empty process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:215$494'.
+Found and cleaned up 5 empty switches in `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+Removing empty process `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:170$444'.
+Removing empty process `$paramod\activation_q4_10\ACT_KIND=0.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:41$760'.
+Removing empty process `$paramod\activation_q4_10\ACT_KIND=0.$proc$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:22$759'.
+Cleaned up 29 empty switches.
+
+4. Executing OPT pass (performing simple optimizations).
+
+4.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module lite_core_n4_m2_area_top.
+Optimizing module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+<suppressed ~184 debug messages>
+Optimizing module $paramod\activation_q4_10\ACT_KIND=0.
+
+4.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Finding identical cells in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+<suppressed ~516 debug messages>
+Finding identical cells in module `$paramod\activation_q4_10\ACT_KIND=0'.
+Removed a total of 172 cells.
+
+4.3. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Running muxtree optimizer on module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+      Replacing known input bits on port B of cell $procmux$2202: \r -> 1'1
+  Analyzing evaluation results.
+    dead port 1/2 on $mux $procmux$2393.
+    dead port 2/2 on $mux $procmux$2393.
+    dead port 1/2 on $mux $procmux$2386.
+    dead port 2/2 on $mux $procmux$2386.
+    dead port 1/2 on $mux $procmux$2379.
+    dead port 2/2 on $mux $procmux$2379.
+    dead port 1/2 on $mux $procmux$2372.
+    dead port 2/2 on $mux $procmux$2372.
+    dead port 1/2 on $mux $procmux$2369.
+    dead port 2/2 on $mux $procmux$2369.
+    dead port 1/2 on $mux $procmux$2366.
+    dead port 2/2 on $mux $procmux$2366.
+    dead port 1/2 on $mux $procmux$2363.
+    dead port 2/2 on $mux $procmux$2363.
+    dead port 1/2 on $mux $procmux$2360.
+    dead port 2/2 on $mux $procmux$2360.
+    dead port 1/2 on $mux $procmux$1970.
+    dead port 2/2 on $mux $procmux$1970.
+    dead port 1/2 on $mux $procmux$1967.
+    dead port 2/2 on $mux $procmux$1967.
+    dead port 1/2 on $mux $procmux$1964.
+    dead port 2/2 on $mux $procmux$1964.
+    dead port 1/2 on $mux $procmux$1961.
+    dead port 2/2 on $mux $procmux$1961.
+    dead port 1/2 on $mux $procmux$1958.
+    dead port 2/2 on $mux $procmux$1958.
+    dead port 1/2 on $mux $procmux$1955.
+    dead port 2/2 on $mux $procmux$1955.
+    dead port 1/2 on $mux $procmux$1952.
+    dead port 2/2 on $mux $procmux$1952.
+    dead port 1/2 on $mux $procmux$1949.
+    dead port 2/2 on $mux $procmux$1949.
+    dead port 1/2 on $mux $procmux$1946.
+    dead port 2/2 on $mux $procmux$1946.
+    dead port 1/2 on $mux $procmux$1943.
+    dead port 2/2 on $mux $procmux$1943.
+    dead port 1/2 on $mux $procmux$1940.
+    dead port 2/2 on $mux $procmux$1940.
+    dead port 1/2 on $mux $procmux$1937.
+    dead port 2/2 on $mux $procmux$1937.
+    dead port 1/2 on $mux $procmux$1934.
+    dead port 2/2 on $mux $procmux$1934.
+    dead port 1/2 on $mux $procmux$1931.
+    dead port 2/2 on $mux $procmux$1931.
+    dead port 1/2 on $mux $procmux$1928.
+    dead port 2/2 on $mux $procmux$1928.
+    dead port 1/2 on $mux $procmux$1925.
+    dead port 2/2 on $mux $procmux$1925.
+    dead port 1/2 on $mux $procmux$1922.
+    dead port 2/2 on $mux $procmux$1922.
+    dead port 1/2 on $mux $procmux$1919.
+    dead port 2/2 on $mux $procmux$1919.
+    dead port 1/2 on $mux $procmux$1916.
+    dead port 2/2 on $mux $procmux$1916.
+    dead port 1/2 on $mux $procmux$1913.
+    dead port 2/2 on $mux $procmux$1913.
+    dead port 1/2 on $mux $procmux$1910.
+    dead port 2/2 on $mux $procmux$1910.
+    dead port 1/2 on $mux $procmux$1907.
+    dead port 2/2 on $mux $procmux$1907.
+    dead port 1/2 on $mux $procmux$1904.
+    dead port 2/2 on $mux $procmux$1904.
+    dead port 1/2 on $mux $procmux$1901.
+    dead port 2/2 on $mux $procmux$1901.
+    dead port 1/2 on $mux $procmux$1898.
+    dead port 2/2 on $mux $procmux$1898.
+    dead port 1/2 on $mux $procmux$1895.
+    dead port 2/2 on $mux $procmux$1895.
+    dead port 1/2 on $mux $procmux$1892.
+    dead port 2/2 on $mux $procmux$1892.
+    dead port 1/2 on $mux $procmux$1889.
+    dead port 2/2 on $mux $procmux$1889.
+    dead port 1/2 on $mux $procmux$1886.
+    dead port 2/2 on $mux $procmux$1886.
+    dead port 1/2 on $mux $procmux$1883.
+    dead port 2/2 on $mux $procmux$1883.
+    dead port 1/2 on $mux $procmux$1880.
+    dead port 2/2 on $mux $procmux$1880.
+    dead port 1/2 on $mux $procmux$1877.
+    dead port 2/2 on $mux $procmux$1877.
+    dead port 1/2 on $mux $procmux$1874.
+    dead port 2/2 on $mux $procmux$1874.
+    dead port 1/2 on $mux $procmux$1871.
+    dead port 2/2 on $mux $procmux$1871.
+    dead port 1/2 on $mux $procmux$1868.
+    dead port 2/2 on $mux $procmux$1868.
+    dead port 1/2 on $mux $procmux$1862.
+    dead port 2/2 on $mux $procmux$1862.
+    dead port 1/2 on $mux $procmux$1859.
+    dead port 2/2 on $mux $procmux$1859.
+    dead port 1/2 on $mux $procmux$1856.
+    dead port 2/2 on $mux $procmux$1856.
+    dead port 1/2 on $mux $procmux$1853.
+    dead port 2/2 on $mux $procmux$1853.
+    dead port 1/2 on $mux $procmux$1850.
+    dead port 2/2 on $mux $procmux$1850.
+    dead port 1/2 on $mux $procmux$1847.
+    dead port 2/2 on $mux $procmux$1847.
+    dead port 1/2 on $mux $procmux$1844.
+    dead port 2/2 on $mux $procmux$1844.
+    dead port 1/2 on $mux $procmux$1841.
+    dead port 2/2 on $mux $procmux$1841.
+    dead port 1/2 on $mux $procmux$1838.
+    dead port 2/2 on $mux $procmux$1838.
+    dead port 1/2 on $mux $procmux$1835.
+    dead port 2/2 on $mux $procmux$1835.
+    dead port 1/2 on $mux $procmux$1832.
+    dead port 2/2 on $mux $procmux$1832.
+    dead port 1/2 on $mux $procmux$1829.
+    dead port 2/2 on $mux $procmux$1829.
+    dead port 1/2 on $mux $procmux$1826.
+    dead port 2/2 on $mux $procmux$1826.
+    dead port 1/2 on $mux $procmux$1823.
+    dead port 2/2 on $mux $procmux$1823.
+    dead port 1/2 on $mux $procmux$1820.
+    dead port 2/2 on $mux $procmux$1820.
+    dead port 1/2 on $mux $procmux$1817.
+    dead port 2/2 on $mux $procmux$1817.
+    dead port 1/2 on $mux $procmux$1814.
+    dead port 2/2 on $mux $procmux$1814.
+    dead port 1/2 on $mux $procmux$1811.
+    dead port 2/2 on $mux $procmux$1811.
+    dead port 1/2 on $mux $procmux$1808.
+    dead port 2/2 on $mux $procmux$1808.
+    dead port 1/2 on $mux $procmux$1805.
+    dead port 2/2 on $mux $procmux$1805.
+    dead port 1/2 on $mux $procmux$1802.
+    dead port 2/2 on $mux $procmux$1802.
+    dead port 1/2 on $mux $procmux$1799.
+    dead port 2/2 on $mux $procmux$1799.
+    dead port 1/2 on $mux $procmux$1796.
+    dead port 2/2 on $mux $procmux$1796.
+    dead port 1/2 on $mux $procmux$1793.
+    dead port 2/2 on $mux $procmux$1793.
+    dead port 1/2 on $mux $procmux$1790.
+    dead port 2/2 on $mux $procmux$1790.
+    dead port 1/2 on $mux $procmux$1787.
+    dead port 2/2 on $mux $procmux$1787.
+    dead port 1/2 on $mux $procmux$1784.
+    dead port 2/2 on $mux $procmux$1784.
+    dead port 1/2 on $mux $procmux$1781.
+    dead port 2/2 on $mux $procmux$1781.
+    dead port 1/2 on $mux $procmux$1778.
+    dead port 2/2 on $mux $procmux$1778.
+    dead port 1/2 on $mux $procmux$1775.
+    dead port 2/2 on $mux $procmux$1775.
+    dead port 1/2 on $mux $procmux$1772.
+    dead port 2/2 on $mux $procmux$1772.
+    dead port 1/2 on $mux $procmux$1769.
+    dead port 2/2 on $mux $procmux$1769.
+    dead port 1/2 on $mux $procmux$1766.
+    dead port 2/2 on $mux $procmux$1766.
+    dead port 1/2 on $mux $procmux$1763.
+    dead port 2/2 on $mux $procmux$1763.
+    dead port 1/2 on $mux $procmux$1760.
+    dead port 2/2 on $mux $procmux$1760.
+    dead port 1/2 on $mux $procmux$1757.
+    dead port 2/2 on $mux $procmux$1757.
+    dead port 1/2 on $mux $procmux$1754.
+    dead port 2/2 on $mux $procmux$1754.
+    dead port 1/2 on $mux $procmux$1751.
+    dead port 2/2 on $mux $procmux$1751.
+    dead port 1/2 on $mux $procmux$1748.
+    dead port 2/2 on $mux $procmux$1748.
+    dead port 1/2 on $mux $procmux$1745.
+    dead port 2/2 on $mux $procmux$1745.
+    dead port 1/2 on $mux $procmux$1742.
+    dead port 2/2 on $mux $procmux$1742.
+    dead port 1/2 on $mux $procmux$1739.
+    dead port 2/2 on $mux $procmux$1739.
+    dead port 1/2 on $mux $procmux$1736.
+    dead port 2/2 on $mux $procmux$1736.
+    dead port 1/2 on $mux $procmux$1733.
+    dead port 2/2 on $mux $procmux$1733.
+    dead port 1/2 on $mux $procmux$1730.
+    dead port 2/2 on $mux $procmux$1730.
+    dead port 1/2 on $mux $procmux$1727.
+    dead port 2/2 on $mux $procmux$1727.
+    dead port 1/2 on $mux $procmux$1724.
+    dead port 2/2 on $mux $procmux$1724.
+    dead port 1/2 on $mux $procmux$1721.
+    dead port 2/2 on $mux $procmux$1721.
+    dead port 1/2 on $mux $procmux$1718.
+    dead port 2/2 on $mux $procmux$1718.
+    dead port 1/2 on $mux $procmux$1715.
+    dead port 2/2 on $mux $procmux$1715.
+    dead port 1/2 on $mux $procmux$1712.
+    dead port 2/2 on $mux $procmux$1712.
+    dead port 1/2 on $mux $procmux$1709.
+    dead port 2/2 on $mux $procmux$1709.
+    dead port 1/2 on $mux $procmux$1706.
+    dead port 2/2 on $mux $procmux$1706.
+    dead port 1/2 on $mux $procmux$1703.
+    dead port 2/2 on $mux $procmux$1703.
+    dead port 1/2 on $mux $procmux$1700.
+    dead port 2/2 on $mux $procmux$1700.
+    dead port 1/2 on $mux $procmux$1697.
+    dead port 2/2 on $mux $procmux$1697.
+    dead port 1/2 on $mux $procmux$1694.
+    dead port 2/2 on $mux $procmux$1694.
+    dead port 1/2 on $mux $procmux$1691.
+    dead port 2/2 on $mux $procmux$1691.
+    dead port 1/2 on $mux $procmux$1688.
+    dead port 2/2 on $mux $procmux$1688.
+    dead port 1/2 on $mux $procmux$1685.
+    dead port 2/2 on $mux $procmux$1685.
+    dead port 1/2 on $mux $procmux$1682.
+    dead port 2/2 on $mux $procmux$1682.
+    dead port 1/2 on $mux $procmux$1679.
+    dead port 2/2 on $mux $procmux$1679.
+    dead port 1/2 on $mux $procmux$1676.
+    dead port 2/2 on $mux $procmux$1676.
+    dead port 1/2 on $mux $procmux$1673.
+    dead port 2/2 on $mux $procmux$1673.
+    dead port 1/2 on $mux $procmux$1670.
+    dead port 2/2 on $mux $procmux$1670.
+    dead port 1/2 on $mux $procmux$1667.
+    dead port 2/2 on $mux $procmux$1667.
+    dead port 1/2 on $mux $procmux$1664.
+    dead port 2/2 on $mux $procmux$1664.
+    dead port 1/2 on $mux $procmux$1661.
+    dead port 2/2 on $mux $procmux$1661.
+    dead port 1/2 on $mux $procmux$1658.
+    dead port 2/2 on $mux $procmux$1658.
+    dead port 1/2 on $mux $procmux$1655.
+    dead port 2/2 on $mux $procmux$1655.
+    dead port 1/2 on $mux $procmux$1652.
+    dead port 2/2 on $mux $procmux$1652.
+    dead port 1/2 on $mux $procmux$1649.
+    dead port 2/2 on $mux $procmux$1649.
+    dead port 1/2 on $mux $procmux$1646.
+    dead port 2/2 on $mux $procmux$1646.
+    dead port 1/2 on $mux $procmux$1637.
+    dead port 2/2 on $mux $procmux$1637.
+    dead port 1/2 on $mux $procmux$1634.
+    dead port 2/2 on $mux $procmux$1634.
+    dead port 1/2 on $mux $procmux$1631.
+    dead port 2/2 on $mux $procmux$1631.
+    dead port 1/2 on $mux $procmux$1622.
+    dead port 2/2 on $mux $procmux$1622.
+    dead port 1/2 on $mux $procmux$1619.
+    dead port 2/2 on $mux $procmux$1619.
+    dead port 1/2 on $mux $procmux$1616.
+    dead port 2/2 on $mux $procmux$1616.
+    dead port 1/2 on $mux $procmux$1607.
+    dead port 2/2 on $mux $procmux$1607.
+    dead port 1/2 on $mux $procmux$1604.
+    dead port 2/2 on $mux $procmux$1604.
+    dead port 1/2 on $mux $procmux$1601.
+    dead port 2/2 on $mux $procmux$1601.
+    dead port 1/2 on $mux $procmux$1592.
+    dead port 2/2 on $mux $procmux$1592.
+    dead port 1/2 on $mux $procmux$1589.
+    dead port 2/2 on $mux $procmux$1589.
+    dead port 1/2 on $mux $procmux$1586.
+    dead port 2/2 on $mux $procmux$1586.
+    dead port 1/2 on $mux $procmux$1577.
+    dead port 2/2 on $mux $procmux$1577.
+    dead port 1/2 on $mux $procmux$1574.
+    dead port 2/2 on $mux $procmux$1574.
+    dead port 1/2 on $mux $procmux$1571.
+    dead port 2/2 on $mux $procmux$1571.
+    dead port 1/2 on $mux $procmux$1562.
+    dead port 2/2 on $mux $procmux$1562.
+    dead port 1/2 on $mux $procmux$1559.
+    dead port 2/2 on $mux $procmux$1559.
+    dead port 1/2 on $mux $procmux$1556.
+    dead port 2/2 on $mux $procmux$1556.
+    dead port 1/2 on $mux $procmux$1547.
+    dead port 2/2 on $mux $procmux$1547.
+    dead port 1/2 on $mux $procmux$1544.
+    dead port 2/2 on $mux $procmux$1544.
+    dead port 1/2 on $mux $procmux$1541.
+    dead port 2/2 on $mux $procmux$1541.
+    dead port 1/2 on $mux $procmux$1533.
+    dead port 2/2 on $mux $procmux$1533.
+    dead port 1/2 on $mux $procmux$1530.
+    dead port 2/2 on $mux $procmux$1530.
+    dead port 1/2 on $mux $procmux$1527.
+    dead port 2/2 on $mux $procmux$1527.
+    dead port 1/2 on $mux $procmux$1519.
+    dead port 2/2 on $mux $procmux$1519.
+    dead port 1/2 on $mux $procmux$1516.
+    dead port 2/2 on $mux $procmux$1516.
+    dead port 1/2 on $mux $procmux$1513.
+    dead port 2/2 on $mux $procmux$1513.
+    dead port 1/2 on $mux $procmux$1505.
+    dead port 2/2 on $mux $procmux$1505.
+    dead port 1/2 on $mux $procmux$1502.
+    dead port 2/2 on $mux $procmux$1502.
+    dead port 1/2 on $mux $procmux$1499.
+    dead port 2/2 on $mux $procmux$1499.
+    dead port 1/2 on $mux $procmux$1491.
+    dead port 2/2 on $mux $procmux$1491.
+    dead port 1/2 on $mux $procmux$1488.
+    dead port 2/2 on $mux $procmux$1488.
+    dead port 1/2 on $mux $procmux$1485.
+    dead port 2/2 on $mux $procmux$1485.
+    dead port 1/2 on $mux $procmux$1477.
+    dead port 2/2 on $mux $procmux$1477.
+    dead port 1/2 on $mux $procmux$1474.
+    dead port 2/2 on $mux $procmux$1474.
+    dead port 1/2 on $mux $procmux$1471.
+    dead port 2/2 on $mux $procmux$1471.
+    dead port 1/2 on $mux $procmux$1463.
+    dead port 2/2 on $mux $procmux$1463.
+    dead port 1/2 on $mux $procmux$1460.
+    dead port 2/2 on $mux $procmux$1460.
+    dead port 1/2 on $mux $procmux$1457.
+    dead port 2/2 on $mux $procmux$1457.
+    dead port 1/2 on $mux $procmux$2341.
+    dead port 2/2 on $mux $procmux$2341.
+    dead port 1/2 on $mux $procmux$1449.
+    dead port 2/2 on $mux $procmux$1449.
+    dead port 1/2 on $mux $procmux$1446.
+    dead port 2/2 on $mux $procmux$1446.
+    dead port 1/2 on $mux $procmux$1443.
+    dead port 2/2 on $mux $procmux$1443.
+    dead port 1/2 on $mux $procmux$1436.
+    dead port 2/2 on $mux $procmux$1436.
+    dead port 1/2 on $mux $procmux$1433.
+    dead port 2/2 on $mux $procmux$1433.
+    dead port 1/2 on $mux $procmux$1430.
+    dead port 2/2 on $mux $procmux$1430.
+    dead port 1/2 on $mux $procmux$2334.
+    dead port 2/2 on $mux $procmux$2334.
+    dead port 1/2 on $mux $procmux$1423.
+    dead port 2/2 on $mux $procmux$1423.
+    dead port 1/2 on $mux $procmux$1420.
+    dead port 2/2 on $mux $procmux$1420.
+    dead port 1/2 on $mux $procmux$1417.
+    dead port 2/2 on $mux $procmux$1417.
+    dead port 1/2 on $mux $procmux$1410.
+    dead port 2/2 on $mux $procmux$1410.
+    dead port 1/2 on $mux $procmux$1407.
+    dead port 2/2 on $mux $procmux$1407.
+    dead port 1/2 on $mux $procmux$1404.
+    dead port 2/2 on $mux $procmux$1404.
+    dead port 2/2 on $mux $procmux$2327.
+    dead port 1/2 on $mux $procmux$1397.
+    dead port 2/2 on $mux $procmux$1397.
+    dead port 1/2 on $mux $procmux$1394.
+    dead port 2/2 on $mux $procmux$1394.
+    dead port 1/2 on $mux $procmux$1391.
+    dead port 2/2 on $mux $procmux$1391.
+    dead port 1/2 on $mux $procmux$1384.
+    dead port 2/2 on $mux $procmux$1384.
+    dead port 1/2 on $mux $procmux$1381.
+    dead port 2/2 on $mux $procmux$1381.
+    dead port 1/2 on $mux $procmux$1378.
+    dead port 2/2 on $mux $procmux$1378.
+    dead port 2/2 on $mux $procmux$2320.
+    dead port 1/2 on $mux $procmux$1371.
+    dead port 2/2 on $mux $procmux$1371.
+    dead port 1/2 on $mux $procmux$1368.
+    dead port 2/2 on $mux $procmux$1368.
+    dead port 1/2 on $mux $procmux$1365.
+    dead port 2/2 on $mux $procmux$1365.
+    dead port 1/2 on $mux $procmux$1358.
+    dead port 2/2 on $mux $procmux$1358.
+    dead port 1/2 on $mux $procmux$1355.
+    dead port 2/2 on $mux $procmux$1355.
+    dead port 1/2 on $mux $procmux$1352.
+    dead port 2/2 on $mux $procmux$1352.
+    dead port 1/2 on $mux $procmux$1348.
+    dead port 2/2 on $mux $procmux$1348.
+    dead port 1/2 on $mux $procmux$1345.
+    dead port 2/2 on $mux $procmux$1345.
+    dead port 1/2 on $mux $procmux$1342.
+    dead port 2/2 on $mux $procmux$1342.
+    dead port 2/2 on $mux $procmux$2310.
+    dead port 1/2 on $mux $procmux$1338.
+    dead port 2/2 on $mux $procmux$1338.
+    dead port 1/2 on $mux $procmux$1335.
+    dead port 2/2 on $mux $procmux$1335.
+    dead port 1/2 on $mux $procmux$1332.
+    dead port 2/2 on $mux $procmux$1332.
+    dead port 1/2 on $mux $procmux$1328.
+    dead port 2/2 on $mux $procmux$1328.
+    dead port 1/2 on $mux $procmux$1325.
+    dead port 2/2 on $mux $procmux$1325.
+    dead port 1/2 on $mux $procmux$1322.
+    dead port 2/2 on $mux $procmux$1322.
+    dead port 1/2 on $mux $procmux$2308.
+    dead port 1/2 on $mux $procmux$1318.
+    dead port 2/2 on $mux $procmux$1318.
+    dead port 1/2 on $mux $procmux$1315.
+    dead port 2/2 on $mux $procmux$1315.
+    dead port 1/2 on $mux $procmux$1312.
+    dead port 2/2 on $mux $procmux$1312.
+    dead port 1/2 on $mux $procmux$1308.
+    dead port 2/2 on $mux $procmux$1308.
+    dead port 1/2 on $mux $procmux$1305.
+    dead port 2/2 on $mux $procmux$1305.
+    dead port 1/2 on $mux $procmux$1302.
+    dead port 2/2 on $mux $procmux$1302.
+    dead port 1/2 on $mux $procmux$2297.
+    dead port 2/2 on $mux $procmux$2297.
+    dead port 1/2 on $mux $procmux$1298.
+    dead port 2/2 on $mux $procmux$1298.
+    dead port 1/2 on $mux $procmux$1295.
+    dead port 2/2 on $mux $procmux$1295.
+    dead port 1/2 on $mux $procmux$1292.
+    dead port 2/2 on $mux $procmux$1292.
+    dead port 1/2 on $mux $procmux$1288.
+    dead port 2/2 on $mux $procmux$1288.
+    dead port 1/2 on $mux $procmux$1285.
+    dead port 2/2 on $mux $procmux$1285.
+    dead port 1/2 on $mux $procmux$1282.
+    dead port 2/2 on $mux $procmux$1282.
+    dead port 1/2 on $mux $procmux$2294.
+    dead port 2/2 on $mux $procmux$2294.
+    dead port 1/2 on $mux $procmux$1279.
+    dead port 2/2 on $mux $procmux$1279.
+    dead port 1/2 on $mux $procmux$1276.
+    dead port 2/2 on $mux $procmux$1276.
+    dead port 1/2 on $mux $procmux$1273.
+    dead port 2/2 on $mux $procmux$1273.
+    dead port 1/2 on $mux $procmux$1270.
+    dead port 2/2 on $mux $procmux$1270.
+    dead port 1/2 on $mux $procmux$1267.
+    dead port 2/2 on $mux $procmux$1267.
+    dead port 1/2 on $mux $procmux$1264.
+    dead port 2/2 on $mux $procmux$1264.
+    dead port 2/2 on $mux $procmux$2291.
+    dead port 1/2 on $mux $procmux$1261.
+    dead port 2/2 on $mux $procmux$1261.
+    dead port 1/2 on $mux $procmux$1258.
+    dead port 2/2 on $mux $procmux$1258.
+    dead port 1/2 on $mux $procmux$1255.
+    dead port 2/2 on $mux $procmux$1255.
+    dead port 1/2 on $mux $procmux$1252.
+    dead port 2/2 on $mux $procmux$1252.
+    dead port 1/2 on $mux $procmux$1249.
+    dead port 2/2 on $mux $procmux$1249.
+    dead port 1/2 on $mux $procmux$1246.
+    dead port 2/2 on $mux $procmux$1246.
+    dead port 2/2 on $mux $procmux$2288.
+    dead port 1/2 on $mux $procmux$1243.
+    dead port 2/2 on $mux $procmux$1243.
+    dead port 1/2 on $mux $procmux$1240.
+    dead port 2/2 on $mux $procmux$1240.
+    dead port 1/2 on $mux $procmux$1237.
+    dead port 2/2 on $mux $procmux$1237.
+    dead port 1/2 on $mux $procmux$1234.
+    dead port 2/2 on $mux $procmux$1234.
+    dead port 1/2 on $mux $procmux$1231.
+    dead port 2/2 on $mux $procmux$1231.
+    dead port 1/2 on $mux $procmux$1228.
+    dead port 2/2 on $mux $procmux$1228.
+    dead port 1/2 on $mux $procmux$1225.
+    dead port 2/2 on $mux $procmux$1225.
+    dead port 1/2 on $mux $procmux$1222.
+    dead port 2/2 on $mux $procmux$1222.
+    dead port 1/2 on $mux $procmux$1219.
+    dead port 2/2 on $mux $procmux$1219.
+    dead port 2/2 on $mux $procmux$2282.
+    dead port 1/2 on $mux $procmux$1210.
+    dead port 2/2 on $mux $procmux$1210.
+    dead port 1/2 on $mux $procmux$1207.
+    dead port 2/2 on $mux $procmux$1207.
+    dead port 1/2 on $mux $procmux$1204.
+    dead port 2/2 on $mux $procmux$1204.
+    dead port 2/2 on $mux $procmux$1195.
+    dead port 1/2 on $mux $procmux$1192.
+    dead port 2/2 on $mux $procmux$1189.
+    dead port 1/2 on $mux $procmux$2280.
+    dead port 2/2 on $mux $procmux$1180.
+    dead port 1/2 on $mux $procmux$1177.
+    dead port 2/2 on $mux $procmux$1174.
+    dead port 2/2 on $mux $procmux$1162.
+    dead port 1/2 on $mux $procmux$1159.
+    dead port 2/2 on $mux $procmux$1156.
+    dead port 1/2 on $mux $procmux$1154.
+    dead port 1/2 on $mux $procmux$1141.
+    dead port 2/2 on $mux $procmux$1141.
+    dead port 1/2 on $mux $procmux$1138.
+    dead port 2/2 on $mux $procmux$1138.
+    dead port 1/2 on $mux $procmux$1135.
+    dead port 2/2 on $mux $procmux$1135.
+    dead port 1/2 on $mux $procmux$1127.
+    dead port 2/2 on $mux $procmux$1127.
+    dead port 1/2 on $mux $procmux$1124.
+    dead port 2/2 on $mux $procmux$1124.
+    dead port 1/2 on $mux $procmux$1121.
+    dead port 2/2 on $mux $procmux$1121.
+    dead port 2/2 on $mux $procmux$1113.
+    dead port 1/2 on $mux $procmux$1110.
+    dead port 2/2 on $mux $procmux$1107.
+    dead port 2/2 on $mux $procmux$1099.
+    dead port 1/2 on $mux $procmux$1096.
+    dead port 2/2 on $mux $procmux$1093.
+    dead port 2/2 on $mux $procmux$1082.
+    dead port 1/2 on $mux $procmux$1079.
+    dead port 2/2 on $mux $procmux$1076.
+    dead port 1/2 on $mux $procmux$1074.
+    dead port 1/2 on $mux $procmux$1062.
+    dead port 2/2 on $mux $procmux$1062.
+    dead port 1/2 on $mux $procmux$1059.
+    dead port 2/2 on $mux $procmux$1059.
+    dead port 1/2 on $mux $procmux$1056.
+    dead port 2/2 on $mux $procmux$1056.
+    dead port 1/2 on $mux $procmux$1049.
+    dead port 2/2 on $mux $procmux$1049.
+    dead port 1/2 on $mux $procmux$1046.
+    dead port 2/2 on $mux $procmux$1046.
+    dead port 1/2 on $mux $procmux$1043.
+    dead port 2/2 on $mux $procmux$1043.
+    dead port 2/2 on $mux $procmux$1036.
+    dead port 1/2 on $mux $procmux$1033.
+    dead port 2/2 on $mux $procmux$1030.
+    dead port 2/2 on $mux $procmux$1023.
+    dead port 1/2 on $mux $procmux$1020.
+    dead port 2/2 on $mux $procmux$1017.
+    dead port 1/2 on $mux $procmux$2427.
+    dead port 2/2 on $mux $procmux$2427.
+    dead port 2/2 on $mux $procmux$1007.
+    dead port 1/2 on $mux $procmux$1004.
+    dead port 2/2 on $mux $procmux$1001.
+    dead port 1/2 on $mux $procmux$999.
+    dead port 1/2 on $mux $procmux$988.
+    dead port 2/2 on $mux $procmux$988.
+    dead port 1/2 on $mux $procmux$985.
+    dead port 2/2 on $mux $procmux$985.
+    dead port 1/2 on $mux $procmux$982.
+    dead port 2/2 on $mux $procmux$982.
+    dead port 1/2 on $mux $procmux$978.
+    dead port 2/2 on $mux $procmux$978.
+    dead port 1/2 on $mux $procmux$975.
+    dead port 2/2 on $mux $procmux$975.
+    dead port 1/2 on $mux $procmux$972.
+    dead port 2/2 on $mux $procmux$972.
+    dead port 2/2 on $mux $procmux$968.
+    dead port 1/2 on $mux $procmux$965.
+    dead port 2/2 on $mux $procmux$962.
+    dead port 1/2 on $mux $procmux$2420.
+    dead port 2/2 on $mux $procmux$2420.
+    dead port 2/2 on $mux $procmux$958.
+    dead port 1/2 on $mux $procmux$955.
+    dead port 2/2 on $mux $procmux$952.
+    dead port 2/2 on $mux $procmux$945.
+    dead port 1/2 on $mux $procmux$942.
+    dead port 2/2 on $mux $procmux$939.
+    dead port 1/2 on $mux $procmux$937.
+    dead port 1/2 on $mux $procmux$929.
+    dead port 2/2 on $mux $procmux$929.
+    dead port 1/2 on $mux $procmux$926.
+    dead port 2/2 on $mux $procmux$926.
+    dead port 1/2 on $mux $procmux$923.
+    dead port 2/2 on $mux $procmux$923.
+    dead port 1/2 on $mux $procmux$921.
+    dead port 2/2 on $mux $procmux$921.
+    dead port 1/2 on $mux $procmux$917.
+    dead port 2/2 on $mux $procmux$917.
+    dead port 1/2 on $mux $procmux$914.
+    dead port 2/2 on $mux $procmux$914.
+    dead port 1/2 on $mux $procmux$911.
+    dead port 2/2 on $mux $procmux$911.
+    dead port 1/2 on $mux $procmux$909.
+    dead port 2/2 on $mux $procmux$909.
+    dead port 1/2 on $mux $procmux$905.
+    dead port 2/2 on $mux $procmux$905.
+    dead port 1/2 on $mux $procmux$902.
+    dead port 2/2 on $mux $procmux$902.
+    dead port 1/2 on $mux $procmux$899.
+    dead port 2/2 on $mux $procmux$899.
+    dead port 1/2 on $mux $procmux$897.
+    dead port 2/2 on $mux $procmux$897.
+    dead port 1/2 on $mux $procmux$893.
+    dead port 2/2 on $mux $procmux$893.
+    dead port 1/2 on $mux $procmux$890.
+    dead port 2/2 on $mux $procmux$890.
+    dead port 1/2 on $mux $procmux$887.
+    dead port 2/2 on $mux $procmux$887.
+    dead port 1/2 on $mux $procmux$2417.
+    dead port 2/2 on $mux $procmux$2417.
+    dead port 1/2 on $mux $procmux$885.
+    dead port 2/2 on $mux $procmux$885.
+    dead port 1/2 on $mux $procmux$881.
+    dead port 2/2 on $mux $procmux$881.
+    dead port 1/2 on $mux $procmux$878.
+    dead port 2/2 on $mux $procmux$878.
+    dead port 1/2 on $mux $procmux$875.
+    dead port 2/2 on $mux $procmux$875.
+    dead port 1/2 on $mux $procmux$873.
+    dead port 2/2 on $mux $procmux$873.
+    dead port 1/2 on $mux $procmux$869.
+    dead port 2/2 on $mux $procmux$869.
+    dead port 1/2 on $mux $procmux$866.
+    dead port 2/2 on $mux $procmux$866.
+    dead port 1/2 on $mux $procmux$863.
+    dead port 2/2 on $mux $procmux$863.
+    dead port 1/2 on $mux $procmux$861.
+    dead port 2/2 on $mux $procmux$861.
+    dead port 1/2 on $mux $procmux$857.
+    dead port 2/2 on $mux $procmux$857.
+    dead port 1/2 on $mux $procmux$854.
+    dead port 2/2 on $mux $procmux$854.
+    dead port 1/2 on $mux $procmux$851.
+    dead port 2/2 on $mux $procmux$851.
+    dead port 1/2 on $mux $procmux$849.
+    dead port 2/2 on $mux $procmux$849.
+    dead port 1/2 on $mux $procmux$845.
+    dead port 2/2 on $mux $procmux$845.
+    dead port 1/2 on $mux $procmux$842.
+    dead port 2/2 on $mux $procmux$842.
+    dead port 1/2 on $mux $procmux$839.
+    dead port 2/2 on $mux $procmux$839.
+    dead port 1/2 on $mux $procmux$2414.
+    dead port 2/2 on $mux $procmux$2414.
+    dead port 1/2 on $mux $procmux$837.
+    dead port 2/2 on $mux $procmux$837.
+    dead port 1/2 on $mux $procmux$833.
+    dead port 2/2 on $mux $procmux$833.
+    dead port 1/2 on $mux $procmux$830.
+    dead port 2/2 on $mux $procmux$830.
+    dead port 1/2 on $mux $procmux$827.
+    dead port 2/2 on $mux $procmux$827.
+    dead port 1/2 on $mux $procmux$825.
+    dead port 2/2 on $mux $procmux$825.
+    dead port 2/2 on $mux $procmux$821.
+    dead port 1/2 on $mux $procmux$818.
+    dead port 2/2 on $mux $procmux$815.
+    dead port 1/2 on $mux $procmux$813.
+    dead port 2/2 on $mux $procmux$809.
+    dead port 1/2 on $mux $procmux$806.
+    dead port 2/2 on $mux $procmux$803.
+    dead port 1/2 on $mux $procmux$801.
+    dead port 2/2 on $mux $procmux$794.
+    dead port 1/2 on $mux $procmux$791.
+    dead port 2/2 on $mux $procmux$788.
+    dead port 1/2 on $mux $procmux$2407.
+    dead port 2/2 on $mux $procmux$2407.
+    dead port 1/2 on $mux $procmux$786.
+    dead port 1/2 on $mux $procmux$783.
+    dead port 1/2 on $mux $procmux$765.
+    dead port 1/2 on $mux $procmux$2400.
+    dead port 2/2 on $mux $procmux$2400.
+Running muxtree optimizer on module $paramod\activation_q4_10\ACT_KIND=0..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Removed 638 multiplexer ports.
+<suppressed ~57 debug messages>
+
+4.4. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+    Consolidated identical input bits for $mux cell $procmux$2081:
+      Old ports: A=14'00000000000000, B=14'11111111111111, Y=$procmux$2081_Y
+      New ports: A=1'0, B=1'1, Y=$procmux$2081_Y [0]
+      New connections: $procmux$2081_Y [13:1] = { $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] $procmux$2081_Y [0] }
+    Consolidated identical input bits for $mux cell $procmux$2043:
+      Old ports: A=14'00000000000000, B=14'11111111111111, Y=$procmux$2043_Y
+      New ports: A=1'0, B=1'1, Y=$procmux$2043_Y [0]
+      New connections: $procmux$2043_Y [13:1] = { $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] $procmux$2043_Y [0] }
+    Consolidated identical input bits for $mux cell $procmux$2032:
+      Old ports: A=14'11111111111111, B=14'00000000000000, Y=$procmux$2032_Y
+      New ports: A=1'1, B=1'0, Y=$procmux$2032_Y [0]
+      New connections: $procmux$2032_Y [13:1] = { $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] $procmux$2032_Y [0] }
+    Consolidated identical input bits for $mux cell $procmux$2023:
+      Old ports: A=14'11111111111111, B=14'00000000000000, Y=$procmux$2023_Y
+      New ports: A=1'1, B=1'0, Y=$procmux$2023_Y [0]
+      New connections: $procmux$2023_Y [13:1] = { $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] $procmux$2023_Y [0] }
+    Consolidated identical input bits for $mux cell $procmux$2014:
+      Old ports: A=14'11111111111111, B=14'00000000000000, Y=$procmux$2014_Y
+      New ports: A=1'1, B=1'0, Y=$procmux$2014_Y [0]
+      New connections: $procmux$2014_Y [13:1] = { $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] $procmux$2014_Y [0] }
+    Consolidated identical input bits for $mux cell $procmux$2005:
+      Old ports: A=14'11111111111111, B=14'00000000000000, Y=$procmux$2005_Y
+      New ports: A=1'1, B=1'0, Y=$procmux$2005_Y [0]
+      New connections: $procmux$2005_Y [13:1] = { $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] $procmux$2005_Y [0] }
+    Consolidated identical input bits for $mux cell $procmux$1996:
+      Old ports: A=14'11111111111111, B=14'00000000000000, Y=$procmux$1996_Y
+      New ports: A=1'1, B=1'0, Y=$procmux$1996_Y [0]
+      New connections: $procmux$1996_Y [13:1] = { $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] $procmux$1996_Y [0] }
+    New ctrl vector for $pmux cell $procmux$2344: { $procmux$2428_CMP $procmux$2356_CMP $procmux$2355_CMP $auto$opt_reduce.cc:132:opt_mux$2498 $procmux$2421_CMP }
+    New input vector for $reduce_or cell $auto$opt_reduce.cc:126:opt_mux$2497: { $procmux$2354_CMP $procmux$2358_CMP }
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+    Consolidated identical input bits for $mux cell $procmux$2084:
+      Old ports: A=$procmux$2081_Y, B=14'00000000000000, Y=$procmux$2084_Y
+      New ports: A=$procmux$2081_Y [0], B=1'0, Y=$procmux$2084_Y [0]
+      New connections: $procmux$2084_Y [13:1] = { $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] $procmux$2084_Y [0] }
+    Consolidated identical input bits for $mux cell $procmux$2045:
+      Old ports: A=14'00000000000000, B=$procmux$2043_Y, Y=$procmux$2045_Y
+      New ports: A=1'0, B=$procmux$2043_Y [0], Y=$procmux$2045_Y [0]
+      New connections: $procmux$2045_Y [13:1] = { $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] $procmux$2045_Y [0] }
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+    Consolidated identical input bits for $mux cell $procmux$2087:
+      Old ports: A=14'00000000000000, B=$procmux$2084_Y, Y=$procmux$2087_Y
+      New ports: A=1'0, B=$procmux$2084_Y [0], Y=$procmux$2087_Y [0]
+      New connections: $procmux$2087_Y [13:1] = { $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] $procmux$2087_Y [0] }
+    Consolidated identical input bits for $mux cell $procmux$2048:
+      Old ports: A=$procmux$2045_Y, B=14'00000000000000, Y=$procmux$2048_Y
+      New ports: A=$procmux$2045_Y [0], B=1'0, Y=$procmux$2048_Y [0]
+      New connections: $procmux$2048_Y [13:1] = { $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] $procmux$2048_Y [0] }
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+    Consolidated identical input bits for $mux cell $procmux$2051:
+      Old ports: A=14'00000000000000, B=$procmux$2048_Y, Y=$procmux$2051_Y
+      New ports: A=1'0, B=$procmux$2048_Y [0], Y=$procmux$2051_Y [0]
+      New connections: $procmux$2051_Y [13:1] = { $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] $procmux$2051_Y [0] }
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+  Optimizing cells in module $paramod\activation_q4_10\ACT_KIND=0.
+Performed a total of 14 changes.
+
+4.5. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Finding identical cells in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+<suppressed ~36 debug messages>
+Finding identical cells in module `$paramod\activation_q4_10\ACT_KIND=0'.
+Removed a total of 12 cells.
+
+4.6. Executing OPT_RMDFF pass (remove dff with constant values).
+Removing $procdff$2474 ($dff) from module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Removing $procdff$2475 ($dff) from module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Removing $procdff$2440 ($dff) from module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Replaced 3 DFF cells.
+
+4.7. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+Finding unused cells or wires in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+Finding unused cells or wires in module $paramod\activation_q4_10\ACT_KIND=0..
+Removed 3 unused cells and 1196 unused wires.
+<suppressed ~8 debug messages>
+
+4.8. Executing OPT_EXPR pass (perform const folding).
+Optimizing module $paramod\activation_q4_10\ACT_KIND=0.
+Optimizing module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Optimizing module lite_core_n4_m2_area_top.
+
+4.9. Rerunning OPT passes. (Maybe there is more to do..)
+
+4.10. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module $paramod\activation_q4_10\ACT_KIND=0..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Running muxtree optimizer on module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Removed 0 multiplexer ports.
+<suppressed ~38 debug messages>
+
+4.11. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module $paramod\activation_q4_10\ACT_KIND=0.
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+    New input vector for $reduce_or cell $auto$opt_reduce.cc:126:opt_mux$2497: { $procmux$1157_CMP $procmux$1293_CMP }
+    New ctrl vector for $pmux cell $procmux$2221: { $procmux$2131_CMP $procmux$1002_CMP $procmux$2114_CMP $procmux$1979_CMP $auto$opt_reduce.cc:132:opt_mux$2500 }
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 2 changes.
+
+4.12. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `$paramod\activation_q4_10\ACT_KIND=0'.
+Finding identical cells in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+4.13. Executing OPT_RMDFF pass (remove dff with constant values).
+
+4.14. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module $paramod\activation_q4_10\ACT_KIND=0..
+Finding unused cells or wires in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+
+4.15. Executing OPT_EXPR pass (perform const folding).
+Optimizing module $paramod\activation_q4_10\ACT_KIND=0.
+Optimizing module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Optimizing module lite_core_n4_m2_area_top.
+
+4.16. Rerunning OPT passes. (Maybe there is more to do..)
+
+4.17. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module $paramod\activation_q4_10\ACT_KIND=0..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Running muxtree optimizer on module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Removed 0 multiplexer ports.
+<suppressed ~38 debug messages>
+
+4.18. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module $paramod\activation_q4_10\ACT_KIND=0.
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 0 changes.
+
+4.19. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `$paramod\activation_q4_10\ACT_KIND=0'.
+Finding identical cells in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+<suppressed ~3 debug messages>
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 1 cells.
+
+4.20. Executing OPT_RMDFF pass (remove dff with constant values).
+
+4.21. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module $paramod\activation_q4_10\ACT_KIND=0..
+Finding unused cells or wires in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+Removed 0 unused cells and 1 unused wires.
+<suppressed ~1 debug messages>
+
+4.22. Executing OPT_EXPR pass (perform const folding).
+Optimizing module $paramod\activation_q4_10\ACT_KIND=0.
+Optimizing module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Optimizing module lite_core_n4_m2_area_top.
+
+4.23. Rerunning OPT passes. (Maybe there is more to do..)
+
+4.24. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module $paramod\activation_q4_10\ACT_KIND=0..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Running muxtree optimizer on module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Removed 0 multiplexer ports.
+<suppressed ~38 debug messages>
+
+4.25. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module $paramod\activation_q4_10\ACT_KIND=0.
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 0 changes.
+
+4.26. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `$paramod\activation_q4_10\ACT_KIND=0'.
+Finding identical cells in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+4.27. Executing OPT_RMDFF pass (remove dff with constant values).
+
+4.28. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module $paramod\activation_q4_10\ACT_KIND=0..
+Finding unused cells or wires in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+
+4.29. Executing OPT_EXPR pass (perform const folding).
+Optimizing module $paramod\activation_q4_10\ACT_KIND=0.
+Optimizing module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Optimizing module lite_core_n4_m2_area_top.
+
+4.30. Finished OPT passes. (There is nothing left to do.)
+
+5. Executing MEMORY pass.
+
+5.1. Executing MEMORY_DFF pass (merging $dff cells to $memrd and $memwr).
+Checking cell `$memwr$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:287$756' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': merged $dff to cell.
+Checking cell `$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$751' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': merged $dff to cell.
+Checking cell `$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$752' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': merged $dff to cell.
+Checking cell `$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$753' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': merged $dff to cell.
+Checking cell `$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$754' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': merged $dff to cell.
+Checking cell `$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:233$755' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': merged $dff to cell.
+Checking cell `$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$757' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': merged $dff to cell.
+Checking cell `$memrd$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:212$747' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': no (compatible) $dff found.
+Checking cell `$memrd$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:212$748' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': no (compatible) $dff found.
+Checking cell `$memrd$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:212$749' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': no (compatible) $dff found.
+Checking cell `$memrd$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:212$750' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': no (compatible) $dff found.
+Checking cell `$memrd$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:190$482' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': no (compatible) $dff found.
+Checking cell `$memrd$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$696' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2': merged address $dff to cell.
+
+5.2. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module $paramod\activation_q4_10\ACT_KIND=0..
+Finding unused cells or wires in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+Removed 17 unused cells and 17 unused wires.
+<suppressed ~18 debug messages>
+
+5.3. Executing MEMORY_SHARE pass (consolidating $memrd/$memwr cells).
+Consolidating write ports of memory $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.theta by address:
+  New clock domain: posedge \clk
+    Port 0 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$751) has addr 0.
+      Active bits: 11111111111111
+    Port 1 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$752) has addr 1.
+      Active bits: 11111111111111
+    Port 2 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$753) has addr 2.
+      Active bits: 11111111111111
+    Port 3 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$754) has addr 3.
+      Active bits: 11111111111111
+    Port 4 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:233$755) has addr 4.
+      Active bits: 11111111111111
+    Port 5 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$757) has addr \j.
+      Active bits: 11111111111111
+Consolidating write ports of memory $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.theta using sat-based resource sharing:
+  Port 0 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$751) on posedge \clk: considered
+  Port 1 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$752) on posedge \clk: considered
+  Port 2 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$753) on posedge \clk: considered
+  Port 3 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$754) on posedge \clk: considered
+  Port 4 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:233$755) on posedge \clk: considered
+  Port 5 ($memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$757) on posedge \clk: considered
+  Common input cone for all EN signals: 5 cells.
+  Size of unconstrained SAT problem: 47 variables, 111 clauses
+  According to SAT solver sharing of port 0 with port 1 is not possible.
+  According to SAT solver sharing of port 1 with port 2 is not possible.
+  According to SAT solver sharing of port 2 with port 3 is not possible.
+  According to SAT solver sharing of port 3 with port 4 is not possible.
+  Merging port 4 into port 5.
+
+5.4. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module $paramod\activation_q4_10\ACT_KIND=0..
+Finding unused cells or wires in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+
+5.5. Executing MEMORY_COLLECT pass (generating $mem cells).
+Collecting $memrd, $memwr and $meminit for memory `\back_vec_state_q' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2':
+  $memwr$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:287$756 ($memwr)
+  $memrd$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:212$747 ($memrd)
+  $memrd$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:212$748 ($memrd)
+  $memrd$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:212$749 ($memrd)
+  $memrd$\back_vec_state_q$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:212$750 ($memrd)
+Collecting $memrd, $memwr and $meminit for memory `\theta' in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2':
+  $memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$751 ($memwr)
+  $memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$752 ($memwr)
+  $memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$753 ($memwr)
+  $memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:231$754 ($memwr)
+  $memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$757 ($memwr)
+  $memrd$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:190$482 ($memrd)
+  $memrd$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$696 ($memrd)
+
+5.6. Executing MEMORY_MAP pass (converting $mem cells to logic and flip-flops).
+Mapping memory cell \theta in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2:
+  created 5 $dff cells and 0 static cells of width 14.
+  read interface: 1 $dff and 14 $mux cells.
+  write interface: 25 write mux blocks.
+Mapping memory cell \back_vec_state_q in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2:
+  created 4 $dff cells and 0 static cells of width 14.
+  read interface: 0 $dff and 12 $mux cells.
+  write interface: 4 write mux blocks.
+
+6. Executing OPT pass (performing simple optimizations).
+
+6.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module $paramod\activation_q4_10\ACT_KIND=0.
+Optimizing module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+<suppressed ~47 debug messages>
+Optimizing module lite_core_n4_m2_area_top.
+
+6.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `$paramod\activation_q4_10\ACT_KIND=0'.
+Finding identical cells in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+<suppressed ~3 debug messages>
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 1 cells.
+
+6.3. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module $paramod\activation_q4_10\ACT_KIND=0..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Running muxtree optimizer on module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+      Replacing known input bits on port B of cell $auto$memory_share.cc:646:consolidate_wr_using_sat$2508: $0$memwr$\theta$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:297$431_EN[13:0]$550 [13] -> 1'1
+  Analyzing evaluation results.
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Removed 0 multiplexer ports.
+<suppressed ~47 debug messages>
+
+6.4. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module $paramod\activation_q4_10\ACT_KIND=0.
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 0 changes.
+
+6.5. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `$paramod\activation_q4_10\ACT_KIND=0'.
+Finding identical cells in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+6.6. Executing OPT_RMDFF pass (remove dff with constant values).
+
+6.7. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module $paramod\activation_q4_10\ACT_KIND=0..
+Finding unused cells or wires in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+Removed 0 unused cells and 59 unused wires.
+<suppressed ~1 debug messages>
+
+6.8. Executing OPT_EXPR pass (perform const folding).
+Optimizing module $paramod\activation_q4_10\ACT_KIND=0.
+Optimizing module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Optimizing module lite_core_n4_m2_area_top.
+
+6.9. Finished OPT passes. (There is nothing left to do.)
+
+7. Executing FSM pass (extract and optimize FSM).
+
+7.1. Executing FSM_DETECT pass (finding FSMs in design).
+Not marking $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.st as FSM state register:
+    Users of register don't seem to benefit from recoding.
+
+7.2. Executing FSM_EXTRACT pass (extracting FSM from design).
+
+7.3. Executing FSM_OPT pass (simple optimizations of FSMs).
+
+7.4. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module $paramod\activation_q4_10\ACT_KIND=0..
+Finding unused cells or wires in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+
+7.5. Executing FSM_OPT pass (simple optimizations of FSMs).
+
+7.6. Executing FSM_RECODE pass (re-assigning FSM state encoding).
+
+7.7. Executing FSM_INFO pass (dumping all available information on FSM cells).
+
+7.8. Executing FSM_MAP pass (mapping FSMs to basic logic).
+
+8. Executing OPT pass (performing simple optimizations).
+
+8.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module $paramod\activation_q4_10\ACT_KIND=0.
+Optimizing module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Optimizing module lite_core_n4_m2_area_top.
+
+8.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `$paramod\activation_q4_10\ACT_KIND=0'.
+Finding identical cells in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+8.3. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module $paramod\activation_q4_10\ACT_KIND=0..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Running muxtree optimizer on module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Removed 0 multiplexer ports.
+<suppressed ~47 debug messages>
+
+8.4. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module $paramod\activation_q4_10\ACT_KIND=0.
+  Optimizing cells in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 0 changes.
+
+8.5. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `$paramod\activation_q4_10\ACT_KIND=0'.
+Finding identical cells in module `$paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2'.
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+8.6. Executing OPT_RMDFF pass (remove dff with constant values).
+
+8.7. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module $paramod\activation_q4_10\ACT_KIND=0..
+Finding unused cells or wires in module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2..
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+
+8.8. Executing OPT_EXPR pass (perform const folding).
+Optimizing module $paramod\activation_q4_10\ACT_KIND=0.
+Optimizing module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Optimizing module lite_core_n4_m2_area_top.
+
+8.9. Finished OPT passes. (There is nothing left to do.)
+
+9. Executing FLATTEN pass (flatten design).
+Using template $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2 for cells of type $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+Using template $paramod\activation_q4_10\ACT_KIND=0 for cells of type $paramod\activation_q4_10\ACT_KIND=0.
+<suppressed ~3 debug messages>
+No more expansions possible.
+Deleting now unused module $paramod\activation_q4_10\ACT_KIND=0.
+Deleting now unused module $paramod\neuron_core_single_back_q4_10_lite\ACT_KIND=0\N=4\M=2.
+
+10. Executing OPT pass (performing simple optimizations).
+
+10.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module lite_core_n4_m2_area_top.
+
+10.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+10.3. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+    dead port 1/2 on $mux $techmap\dut.$ternary$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:157$442.
+Removed 1 multiplexer ports.
+<suppressed ~46 debug messages>
+
+10.4. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+    New input vector for $reduce_or cell $techmap\dut.$auto$opt_reduce.cc:126:opt_mux$2497: { $techmap\dut.$procmux$1293_CMP $techmap\dut.$procmux$1157_CMP }
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 1 changes.
+
+10.5. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+10.6. Executing OPT_RMDFF pass (remove dff with constant values).
+
+10.7. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+Removed 0 unused cells and 1 unused wires.
+<suppressed ~1 debug messages>
+
+10.8. Executing OPT_EXPR pass (perform const folding).
+Optimizing module lite_core_n4_m2_area_top.
+
+10.9. Rerunning OPT passes. (Maybe there is more to do..)
+
+10.10. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  Evaluating internal representation of mux trees.
+  Analyzing evaluation results.
+Removed 0 multiplexer ports.
+<suppressed ~46 debug messages>
+
+10.11. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 0 changes.
+
+10.12. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+10.13. Executing OPT_RMDFF pass (remove dff with constant values).
+
+10.14. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+
+10.15. Executing OPT_EXPR pass (perform const folding).
+Optimizing module lite_core_n4_m2_area_top.
+
+10.16. Finished OPT passes. (There is nothing left to do.)
+
+11. Executing TECHMAP pass (map to technology primitives).
+
+11.1. Executing Verilog-2005 frontend: <techmap.v>
+Parsing Verilog input from `<techmap.v>' to AST representation.
+Generating RTLIL representation for module `\_90_simplemap_bool_ops'.
+Generating RTLIL representation for module `\_90_simplemap_reduce_ops'.
+Generating RTLIL representation for module `\_90_simplemap_logic_ops'.
+Generating RTLIL representation for module `\_90_simplemap_compare_ops'.
+Generating RTLIL representation for module `\_90_simplemap_various'.
+Generating RTLIL representation for module `\_90_simplemap_registers'.
+Generating RTLIL representation for module `\_90_shift_ops_shr_shl_sshl_sshr'.
+Generating RTLIL representation for module `\_90_shift_shiftx'.
+Generating RTLIL representation for module `\_90_fa'.
+Generating RTLIL representation for module `\_90_lcu'.
+Generating RTLIL representation for module `\_90_alu'.
+Generating RTLIL representation for module `\_90_macc'.
+Generating RTLIL representation for module `\_90_alumacc'.
+Generating RTLIL representation for module `\$__div_mod_u'.
+Generating RTLIL representation for module `\$__div_mod'.
+Generating RTLIL representation for module `\_90_div'.
+Generating RTLIL representation for module `\_90_mod'.
+Generating RTLIL representation for module `\_90_pow'.
+Generating RTLIL representation for module `\_90_pmux'.
+Generating RTLIL representation for module `\_90_lut'.
+Successfully finished Verilog frontend.
+
+11.2. Continuing TECHMAP pass.
+Using extmapper simplemap for cells of type $eq.
+Using template $paramod\_90_pmux\WIDTH=14\S_WIDTH=5 for cells of type $pmux.
+Using extmapper simplemap for cells of type $mux.
+Using template $paramod\_90_pmux\WIDTH=14\S_WIDTH=6 for cells of type $pmux.
+Using extmapper simplemap for cells of type $and.
+Using extmapper simplemap for cells of type $reduce_or.
+Using extmapper simplemap for cells of type $logic_not.
+Running "alumacc" on wrapper $extern:wrap:$ge:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=32:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$ge:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=32:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$ge:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=32:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Running "alumacc" on wrapper $extern:wrap:$gt:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$gt:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$gt:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Running "alumacc" on wrapper $extern:wrap:$lt:A_SIGNED=0:A_WIDTH=3:B_SIGNED=0:B_WIDTH=32:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$lt:A_SIGNED=0:A_WIDTH=3:B_SIGNED=0:B_WIDTH=32:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$lt:A_SIGNED=0:A_WIDTH=3:B_SIGNED=0:B_WIDTH=32:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Running "alumacc" on wrapper $extern:wrap:$lt:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$lt:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$lt:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Using extmapper simplemap for cells of type $dff.
+Running "alumacc" on wrapper $extern:wrap:$add:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=28:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$add:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=28:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$add:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=28:394426c56d1a028ba8fdd5469b163e04011def47.
+Running "alumacc" on wrapper $extern:wrap:$mul:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=28:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$mul:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=28:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$mul:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=28:394426c56d1a028ba8fdd5469b163e04011def47.
+Running "alumacc" on wrapper $extern:wrap:$mul:A_SIGNED=0:A_WIDTH=32:B_SIGNED=0:B_WIDTH=32:Y_WIDTH=32:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$mul:A_SIGNED=0:A_WIDTH=32:B_SIGNED=0:B_WIDTH=32:Y_WIDTH=32:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$mul:A_SIGNED=0:A_WIDTH=32:B_SIGNED=0:B_WIDTH=32:Y_WIDTH=32:394426c56d1a028ba8fdd5469b163e04011def47.
+Using extmapper simplemap for cells of type $reduce_bool.
+Running "alumacc" on wrapper $extern:wrap:$add:A_SIGNED=0:A_WIDTH=1:B_SIGNED=0:B_WIDTH=1:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$add:A_SIGNED=0:A_WIDTH=1:B_SIGNED=0:B_WIDTH=1:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$add:A_SIGNED=0:A_WIDTH=1:B_SIGNED=0:B_WIDTH=1:Y_WIDTH=1:394426c56d1a028ba8fdd5469b163e04011def47.
+Using extmapper simplemap for cells of type $not.
+Using template $paramod\_90_pmux\WIDTH=14\S_WIDTH=3 for cells of type $pmux.
+Using template $paramod\_90_pmux\WIDTH=14\S_WIDTH=2 for cells of type $pmux.
+Using template $paramod\_90_pmux\WIDTH=1\S_WIDTH=3 for cells of type $pmux.
+Using template $paramod\_90_pmux\WIDTH=3\S_WIDTH=5 for cells of type $pmux.
+Running "alumacc" on wrapper $extern:wrap:$add:A_SIGNED=0:A_WIDTH=3:B_SIGNED=0:B_WIDTH=1:Y_WIDTH=3:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$add:A_SIGNED=0:A_WIDTH=3:B_SIGNED=0:B_WIDTH=1:Y_WIDTH=3:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$add:A_SIGNED=0:A_WIDTH=3:B_SIGNED=0:B_WIDTH=1:Y_WIDTH=3:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $paramod\_90_pmux\WIDTH=4\S_WIDTH=7 for cells of type $pmux.
+Running "alumacc" on wrapper $extern:wrap:$sub:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=28:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$sub:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=28:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$sub:A_SIGNED=1:A_WIDTH=28:B_SIGNED=1:B_WIDTH=28:Y_WIDTH=28:394426c56d1a028ba8fdd5469b163e04011def47.
+Running "alumacc" on wrapper $extern:wrap:$sub:A_SIGNED=0:A_WIDTH=32:B_SIGNED=0:B_WIDTH=1:Y_WIDTH=32:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$sub:A_SIGNED=0:A_WIDTH=32:B_SIGNED=0:B_WIDTH=1:Y_WIDTH=32:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$sub:A_SIGNED=0:A_WIDTH=32:B_SIGNED=0:B_WIDTH=1:Y_WIDTH=32:394426c56d1a028ba8fdd5469b163e04011def47.
+Running "alumacc" on wrapper $extern:wrap:$sub:A_SIGNED=0:A_WIDTH=32:B_SIGNED=0:B_WIDTH=32:Y_WIDTH=32:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $extern:wrap:$sub:A_SIGNED=0:A_WIDTH=32:B_SIGNED=0:B_WIDTH=32:Y_WIDTH=32:394426c56d1a028ba8fdd5469b163e04011def47 for cells of type $extern:wrap:$sub:A_SIGNED=0:A_WIDTH=32:B_SIGNED=0:B_WIDTH=32:Y_WIDTH=32:394426c56d1a028ba8fdd5469b163e04011def47.
+Using template $paramod$constmap:54e270b4651d173b0c7ac76a322c25f011eaf704$paramod$2e3e7193352a801271dd74bb5647dc5e1a8abf8d\_90_shift_shiftx for cells of type $shiftx.
+Using template $paramod$constmap:b41ea7675ca9418dbc5dc30f4a6872122af97419$paramod$d67ac408cbf46d95f4d1f4c7b30f52c9754d6260\_90_shift_shiftx for cells of type $shiftx.
+Using template $paramod\_90_alu\A_SIGNED=1\B_SIGNED=1\A_WIDTH=28\B_WIDTH=28\Y_WIDTH=28 for cells of type $alu.
+Using extmapper maccmap for cells of type $macc.
+  add $techmap\dut.$sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:272$679_Y * 14 (32x32 bits, unsigned)
+Using extmapper simplemap for cells of type $or.
+Using extmapper simplemap for cells of type $xor.
+Using extmapper simplemap for cells of type $reduce_and.
+Using template $paramod\_90_alu\A_SIGNED=0\B_SIGNED=0\A_WIDTH=3\B_WIDTH=32\Y_WIDTH=32 for cells of type $alu.
+Using template $paramod\_90_alu\A_SIGNED=1\B_SIGNED=1\A_WIDTH=28\B_WIDTH=32\Y_WIDTH=32 for cells of type $alu.
+  add { \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a [13] \dut.mul_a } * { \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b [13] \dut.mul_b } (28x28 bits, signed)
+  add $techmap\dut.$sub$/home/gregoryv/Documents/inferenceengine/runs/synth/q4_10_area_attribution/lite_core_n4_m2.raw.v:157$438_Y * 14 (32x32 bits, unsigned)
+Using template $paramod\_90_alu\A_SIGNED=0\B_SIGNED=0\A_WIDTH=1\B_WIDTH=1\Y_WIDTH=1 for cells of type $alu.
+Using template $paramod\_90_alu\A_SIGNED=0\B_SIGNED=0\A_WIDTH=1\B_WIDTH=3\Y_WIDTH=3 for cells of type $alu.
+Using template $paramod\_90_alu\A_SIGNED=0\B_SIGNED=0\A_WIDTH=32\B_WIDTH=1\Y_WIDTH=32 for cells of type $alu.
+Using template $paramod\_90_alu\A_SIGNED=0\B_SIGNED=0\A_WIDTH=32\B_WIDTH=32\Y_WIDTH=32 for cells of type $alu.
+Using extmapper simplemap for cells of type $pos.
+Using template $paramod\_90_lcu\WIDTH=28 for cells of type $lcu.
+Using template $paramod\_90_fa\WIDTH=32 for cells of type $fa.
+Using template $paramod\_90_lcu\WIDTH=32 for cells of type $lcu.
+Using template $paramod\_90_fa\WIDTH=28 for cells of type $fa.
+Using template $paramod\_90_alu\A_SIGNED=0\B_SIGNED=0\A_WIDTH=28\B_WIDTH=28\Y_WIDTH=28 for cells of type $alu.
+Using template $paramod\_90_lcu\WIDTH=1 for cells of type $lcu.
+Using template $paramod\_90_lcu\WIDTH=3 for cells of type $lcu.
+No more expansions possible.
+<suppressed ~6280 debug messages>
+
+12. Executing OPT pass (performing simple optimizations).
+
+12.1. Executing OPT_EXPR pass (perform const folding).
+Optimizing module lite_core_n4_m2_area_top.
+<suppressed ~17302 debug messages>
+
+12.2. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+<suppressed ~8139 debug messages>
+Removed a total of 2713 cells.
+
+12.3. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Removed 0 multiplexer ports.
+
+12.4. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 0 changes.
+
+12.5. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+12.6. Executing OPT_RMDFF pass (remove dff with constant values).
+
+12.7. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+Removed 2634 unused cells and 4096 unused wires.
+<suppressed ~2636 debug messages>
+
+12.8. Executing OPT_EXPR pass (perform const folding).
+Optimizing module lite_core_n4_m2_area_top.
+<suppressed ~135 debug messages>
+
+12.9. Rerunning OPT passes. (Maybe there is more to do..)
+
+12.10. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Removed 0 multiplexer ports.
+
+12.11. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 0 changes.
+
+12.12. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+<suppressed ~99 debug messages>
+Removed a total of 33 cells.
+
+12.13. Executing OPT_RMDFF pass (remove dff with constant values).
+
+12.14. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+Removed 0 unused cells and 71 unused wires.
+<suppressed ~1 debug messages>
+
+12.15. Executing OPT_EXPR pass (perform const folding).
+Optimizing module lite_core_n4_m2_area_top.
+
+12.16. Rerunning OPT passes. (Maybe there is more to do..)
+
+12.17. Executing OPT_MUXTREE pass (detect dead branches in mux trees).
+Running muxtree optimizer on module \lite_core_n4_m2_area_top..
+  Creating internal representation of mux trees.
+  No muxes found in this module.
+Removed 0 multiplexer ports.
+
+12.18. Executing OPT_REDUCE pass (consolidate $*mux and $reduce_* inputs).
+  Optimizing cells in module \lite_core_n4_m2_area_top.
+Performed a total of 0 changes.
+
+12.19. Executing OPT_MERGE pass (detect identical cells).
+Finding identical cells in module `\lite_core_n4_m2_area_top'.
+Removed a total of 0 cells.
+
+12.20. Executing OPT_RMDFF pass (remove dff with constant values).
+
+12.21. Executing OPT_CLEAN pass (remove unused cells and wires).
+Finding unused cells or wires in module \lite_core_n4_m2_area_top..
+
+12.22. Executing OPT_EXPR pass (perform const folding).
+Optimizing module lite_core_n4_m2_area_top.
+
+12.23. Finished OPT passes. (There is nothing left to do.)
+
+13. Executing ABC pass (technology mapping using ABC).
+
+13.1. Extracting gate netlist of module `\lite_core_n4_m2_area_top' to `<abc-temp-dir>/input.blif'..
+Extracted 6271 gates and 6762 wires to a netlist network with 404 inputs and 235 outputs.
+
+13.1.1. Executing ABC.
+Running ABC command: berkeley-abc -s -f <abc-temp-dir>/abc.script 2>&1
+ABC: ABC command line: "source <abc-temp-dir>/abc.script".
+ABC: 
+ABC: + read_blif <abc-temp-dir>/input.blif 
+ABC: Warning: Constant-0 drivers added to 84 non-driven nets in network "netlist":
+ABC: ys__n998, ys__n1053, ys__n1054, ys__n1000 ...
+ABC: + read_lib -w /home/gregoryv/.ciel/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib 
+ABC: Parsing finished successfully.  Parsing time =     0.05 sec
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__decap_12" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__decap_3" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__decap_4" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__decap_6" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__decap_8" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfbbn_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfbbn_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfbbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfrbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfrbp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfrtn_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfrtp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfrtp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfrtp_4".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfsbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfsbp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfstp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfstp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfstp_4".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfxbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfxbp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfxtp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfxtp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dfxtp_4".
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__diode_2" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__dlclkp_1" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__dlclkp_2" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__dlclkp_4" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrbn_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrbn_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrbp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrtn_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrtn_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrtn_4".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrtp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrtp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlrtp_4".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlxbn_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlxbn_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlxbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlxtn_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlxtn_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlxtn_4".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__dlxtp_1".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__ebufn_1".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__ebufn_2".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__ebufn_4".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__ebufn_8".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__edfxbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__edfxtp_1".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__einvn_0".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__einvn_1".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__einvn_2".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__einvn_4".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__einvn_8".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__einvp_1".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__einvp_2".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__einvp_4".
+ABC: Scl_LibertyReadGenlib() skipped three-state cell "sky130_fd_sc_hd__einvp_8".
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__lpflow_bleeder_1" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__lpflow_decapkapwr_12" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__lpflow_decapkapwr_3" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__lpflow_decapkapwr_4" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__lpflow_decapkapwr_6" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__lpflow_decapkapwr_8" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__lpflow_inputisolatch_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfbbn_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfbbn_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfbbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfrbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfrbp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfrtn_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfrtp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfrtp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfrtp_4".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfsbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfsbp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfstp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfstp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfstp_4".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfxbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfxbp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfxtp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfxtp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sdfxtp_4".
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__sdlclkp_1" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__sdlclkp_2" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped cell "sky130_fd_sc_hd__sdlclkp_4" without logic function.
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sedfxbp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sedfxbp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sedfxtp_1".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sedfxtp_2".
+ABC: Scl_LibertyReadGenlib() skipped sequential cell "sky130_fd_sc_hd__sedfxtp_4".
+ABC: Library "sky130_fd_sc_hd__tt_025C_1v80" from "/home/gregoryv/.ciel/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib" has 334 cells (94 skipped: 63 seq; 13 tri-state; 18 no func; 0 dont_use).  Time =     0.07 sec
+ABC: Memory =   16.05 MB. Time =     0.07 sec
+ABC: Warning: Detected 9 multi-output gates (for example, "sky130_fd_sc_hd__fa_1").
+ABC: + strash 
+ABC: + ifraig 
+ABC: + scorr 
+ABC: Warning: The network is combinational (run "fraig" or "fraig_sweep").
+ABC: + dc2 
+ABC: + dretime 
+ABC: + retime 
+ABC: + strash 
+ABC: + &get -n 
+ABC: + &dch -f 
+ABC: + &nf 
+ABC: + &put 
+ABC: + write_blif <abc-temp-dir>/output.blif 
+
+13.1.2. Re-integrating ABC results.
+ABC RESULTS:          _const0_ cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__a2111o_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__a2111oi_0 cells:        3
+ABC RESULTS:   sky130_fd_sc_hd__a211o_1 cells:        5
+ABC RESULTS:   sky130_fd_sc_hd__a211oi_1 cells:       21
+ABC RESULTS:   sky130_fd_sc_hd__a21bo_1 cells:        2
+ABC RESULTS:   sky130_fd_sc_hd__a21boi_0 cells:        3
+ABC RESULTS:   sky130_fd_sc_hd__a21o_1 cells:       35
+ABC RESULTS:   sky130_fd_sc_hd__a21oi_1 cells:      224
+ABC RESULTS:   sky130_fd_sc_hd__a221o_1 cells:        2
+ABC RESULTS:   sky130_fd_sc_hd__a221oi_1 cells:       17
+ABC RESULTS:   sky130_fd_sc_hd__a222oi_1 cells:       15
+ABC RESULTS:   sky130_fd_sc_hd__a22o_1 cells:       10
+ABC RESULTS:   sky130_fd_sc_hd__a22oi_1 cells:       60
+ABC RESULTS:   sky130_fd_sc_hd__a2bb2oi_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__a311o_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__a311oi_1 cells:        4
+ABC RESULTS:   sky130_fd_sc_hd__a31o_1 cells:        5
+ABC RESULTS:   sky130_fd_sc_hd__a31oi_1 cells:       23
+ABC RESULTS:   sky130_fd_sc_hd__a32o_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__a32oi_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__a41o_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__a41oi_1 cells:        2
+ABC RESULTS:   sky130_fd_sc_hd__and2_0 cells:       35
+ABC RESULTS:   sky130_fd_sc_hd__and3_1 cells:       13
+ABC RESULTS:   sky130_fd_sc_hd__and3b_1 cells:        2
+ABC RESULTS:   sky130_fd_sc_hd__and4_1 cells:        3
+ABC RESULTS:   sky130_fd_sc_hd__clkinv_1 cells:       95
+ABC RESULTS:   sky130_fd_sc_hd__lpflow_inputiso1p_1 cells:       46
+ABC RESULTS:   sky130_fd_sc_hd__lpflow_isobufsrc_1 cells:       46
+ABC RESULTS:   sky130_fd_sc_hd__maj3_1 cells:      119
+ABC RESULTS:   sky130_fd_sc_hd__mux2_1 cells:       70
+ABC RESULTS:   sky130_fd_sc_hd__mux2i_1 cells:       59
+ABC RESULTS:   sky130_fd_sc_hd__nand2_1 cells:      389
+ABC RESULTS:   sky130_fd_sc_hd__nand2b_1 cells:       63
+ABC RESULTS:   sky130_fd_sc_hd__nand3_1 cells:       40
+ABC RESULTS:   sky130_fd_sc_hd__nand3b_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__nand4_1 cells:        4
+ABC RESULTS:   sky130_fd_sc_hd__nand4b_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__nor2_1 cells:      353
+ABC RESULTS:   sky130_fd_sc_hd__nor2b_1 cells:       11
+ABC RESULTS:   sky130_fd_sc_hd__nor3_1 cells:       61
+ABC RESULTS:   sky130_fd_sc_hd__nor3b_1 cells:       19
+ABC RESULTS:   sky130_fd_sc_hd__nor4_1 cells:        3
+ABC RESULTS:   sky130_fd_sc_hd__nor4b_1 cells:        2
+ABC RESULTS:   sky130_fd_sc_hd__o2111a_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__o2111ai_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__o211a_1 cells:        7
+ABC RESULTS:   sky130_fd_sc_hd__o211ai_1 cells:        5
+ABC RESULTS:   sky130_fd_sc_hd__o21a_1 cells:       25
+ABC RESULTS:   sky130_fd_sc_hd__o21ai_0 cells:      300
+ABC RESULTS:   sky130_fd_sc_hd__o21bai_1 cells:        4
+ABC RESULTS:   sky130_fd_sc_hd__o221ai_1 cells:        3
+ABC RESULTS:   sky130_fd_sc_hd__o22a_1 cells:        9
+ABC RESULTS:   sky130_fd_sc_hd__o22ai_1 cells:       40
+ABC RESULTS:   sky130_fd_sc_hd__o2bb2a_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__o2bb2ai_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__o311a_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__o311ai_0 cells:        7
+ABC RESULTS:   sky130_fd_sc_hd__o31a_1 cells:        8
+ABC RESULTS:   sky130_fd_sc_hd__o31ai_1 cells:       14
+ABC RESULTS:   sky130_fd_sc_hd__o32a_1 cells:        1
+ABC RESULTS:   sky130_fd_sc_hd__o32ai_1 cells:        2
+ABC RESULTS:   sky130_fd_sc_hd__o41a_1 cells:        2
+ABC RESULTS:   sky130_fd_sc_hd__or3_1 cells:       16
+ABC RESULTS:   sky130_fd_sc_hd__xnor2_1 cells:      413
+ABC RESULTS:   sky130_fd_sc_hd__xnor3_1 cells:       27
+ABC RESULTS:   sky130_fd_sc_hd__xor2_1 cells:      172
+ABC RESULTS:   sky130_fd_sc_hd__xor3_1 cells:       21
+ABC RESULTS:        internal signals:     6123
+ABC RESULTS:           input signals:      404
+ABC RESULTS:          output signals:      235
+Removing temp directory.
+
+14. Printing statistics.
+
+=== lite_core_n4_m2_area_top ===
+
+   Number of wires:               5214
+   Number of wire bits:          17441
+   Number of public wires:          84
+   Number of public wire bits:    1193
+   Number of memories:               0
+   Number of memory bits:            0
+   Number of processes:              0
+   Number of cells:               3173
+     $_DFF_P_                      220
+     sky130_fd_sc_hd__a2111o_1       1
+     sky130_fd_sc_hd__a2111oi_0      3
+     sky130_fd_sc_hd__a211o_1        5
+     sky130_fd_sc_hd__a211oi_1      21
+     sky130_fd_sc_hd__a21bo_1        2
+     sky130_fd_sc_hd__a21boi_0       3
+     sky130_fd_sc_hd__a21o_1        35
+     sky130_fd_sc_hd__a21oi_1      224
+     sky130_fd_sc_hd__a221o_1        2
+     sky130_fd_sc_hd__a221oi_1      17
+     sky130_fd_sc_hd__a222oi_1      15
+     sky130_fd_sc_hd__a22o_1        10
+     sky130_fd_sc_hd__a22oi_1       60
+     sky130_fd_sc_hd__a2bb2oi_1      1
+     sky130_fd_sc_hd__a311o_1        1
+     sky130_fd_sc_hd__a311oi_1       4
+     sky130_fd_sc_hd__a31o_1         5
+     sky130_fd_sc_hd__a31oi_1       23
+     sky130_fd_sc_hd__a32o_1         1
+     sky130_fd_sc_hd__a32oi_1        1
+     sky130_fd_sc_hd__a41o_1         1
+     sky130_fd_sc_hd__a41oi_1        2
+     sky130_fd_sc_hd__and2_0        35
+     sky130_fd_sc_hd__and3_1        13
+     sky130_fd_sc_hd__and3b_1        2
+     sky130_fd_sc_hd__and4_1         3
+     sky130_fd_sc_hd__clkinv_1      95
+     sky130_fd_sc_hd__lpflow_inputiso1p_1     46
+     sky130_fd_sc_hd__lpflow_isobufsrc_1     46
+     sky130_fd_sc_hd__maj3_1       119
+     sky130_fd_sc_hd__mux2_1        70
+     sky130_fd_sc_hd__mux2i_1       59
+     sky130_fd_sc_hd__nand2_1      389
+     sky130_fd_sc_hd__nand2b_1      63
+     sky130_fd_sc_hd__nand3_1       40
+     sky130_fd_sc_hd__nand3b_1       1
+     sky130_fd_sc_hd__nand4_1        4
+     sky130_fd_sc_hd__nand4b_1       1
+     sky130_fd_sc_hd__nor2_1       353
+     sky130_fd_sc_hd__nor2b_1       11
+     sky130_fd_sc_hd__nor3_1        61
+     sky130_fd_sc_hd__nor3b_1       19
+     sky130_fd_sc_hd__nor4_1         3
+     sky130_fd_sc_hd__nor4b_1        2
+     sky130_fd_sc_hd__o2111a_1       1
+     sky130_fd_sc_hd__o2111ai_1      1
+     sky130_fd_sc_hd__o211a_1        7
+     sky130_fd_sc_hd__o211ai_1       5
+     sky130_fd_sc_hd__o21a_1        25
+     sky130_fd_sc_hd__o21ai_0      300
+     sky130_fd_sc_hd__o21bai_1       4
+     sky130_fd_sc_hd__o221ai_1       3
+     sky130_fd_sc_hd__o22a_1         9
+     sky130_fd_sc_hd__o22ai_1       40
+     sky130_fd_sc_hd__o2bb2a_1       1
+     sky130_fd_sc_hd__o2bb2ai_1      1
+     sky130_fd_sc_hd__o311a_1        1
+     sky130_fd_sc_hd__o311ai_0       7
+     sky130_fd_sc_hd__o31a_1         8
+     sky130_fd_sc_hd__o31ai_1       14
+     sky130_fd_sc_hd__o32a_1         1
+     sky130_fd_sc_hd__o32ai_1        2
+     sky130_fd_sc_hd__o41a_1         2
+     sky130_fd_sc_hd__or3_1         16
+     sky130_fd_sc_hd__xnor2_1      413
+     sky130_fd_sc_hd__xnor3_1       27
+     sky130_fd_sc_hd__xor2_1       172
+     sky130_fd_sc_hd__xor3_1        21
+
+   Area for cell type $_DFF_P_ is unknown!
+
+   Chip area for module '\lite_core_n4_m2_area_top': 19478.681600
+
+15. Executing JSON backend.
+
+End of script. Logfile hash: ae7f04dade
+CPU: user 3.22s system 0.05s, MEM: 111.15 MB total, 102.54 MB resident
+Yosys 0.9 (git sha1 1979e0b)
+Time spent: 40% 20x opt_merge (1 sec), 16% 22x opt_expr (0 sec), ...

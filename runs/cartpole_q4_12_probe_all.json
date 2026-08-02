@@ -1,0 +1,43 @@
+{
+  "status": "pass",
+  "artifact": "runs/cartpole_online_ops/cartpole_online_ops.npz",
+  "kernels": [
+    "value",
+    "policy"
+  ],
+  "op_count": 40,
+  "tolerance": 0.05,
+  "numeric": "q4_12",
+  "fp32": {
+    "max_abs_vs_artifact": 1.5421071197785352e-07,
+    "max_abs_by_kernel": {
+      "value": 1.257803912135813e-07,
+      "policy": 1.5421071197785352e-07
+    },
+    "final_weight_checksums": {
+      "value": 19.068052114816965,
+      "policy": 17.374403063655336
+    }
+  },
+  "q4_12": {
+    "max_abs_vs_artifact": 0.0008084294095633826,
+    "max_abs_by_kernel": {
+      "value": 0.0005580252554888698,
+      "policy": 0.0008084294095633826
+    },
+    "final_weight_checksums": {
+      "value": 19.067138671875,
+      "policy": 17.372802734375
+    }
+  },
+  "q4_12_vs_fp32": {
+    "max_abs": 0.0008084774017333984,
+    "max_abs_by_kernel": {
+      "policy": 0.0008084774017333984,
+      "value": 0.0005578994750976562
+    }
+  },
+  "rows_csv": "runs/cartpole_q4_12_probe_all_rows.csv",
+  "json": "runs/cartpole_q4_12_probe_all.json",
+  "markdown": "runs/cartpole_q4_12_probe_all.md"
+}

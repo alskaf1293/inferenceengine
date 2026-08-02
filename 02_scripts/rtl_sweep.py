@@ -79,6 +79,21 @@ def write_summary(path: Path, rows: list[dict[str, object]]) -> None:
     print(f'Saved summary: {rel(path)}')
 
 
+def write_two_lane_value_rows(path: Path, rows: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["op_index", "out_0", "out_1"])
+        writer.writeheader()
+        for row in rows:
+            if str(row.get("kernel")) != "value":
+                continue
+            writer.writerow({
+                "op_index": int(row["op_index"]),
+                "out_0": float(row["out_0"]),
+                "out_1": float(row["out_1"]),
+            })
+
+
 # Type 3: Theta / weight-format helper function
 def kernel_bridge_f32_hex(value: float) -> str:
     bits = struct.unpack(">I", struct.pack(">f", np.float32(value)))[0]
@@ -1274,6 +1289,8 @@ def aif_learning_audit_rtl_main() -> None:
 
     theta_path = ROOT / "03_rtl" / "includes" / "theta_init_pkg.sv"
     original_theta = theta_path.read_text(encoding="utf-8")
+
+    # run RTL, check it, then restore the original weight file
     try:
         cartpole_online_write_mixed_theta(arrays)
         env = os.environ.copy()
@@ -1314,6 +1331,12 @@ def aif_learning_audit_rtl_main() -> None:
 
 
 # Type 6: RTL suite runner function
+"""
+for each seed, generate a Python CartPole Algorithm-1 run,
+run RTL against it, check RTL matches Python, 
+check RTL learning actually changes all five kernels,
+then write a summary.
+"""
 def aif_long_replay_rtl_main() -> None:
     parser = argparse.ArgumentParser(
         description="Run longer seeded Algorithm-1 replays through env-loop RTL and five-kernel learning audit."
@@ -1890,7 +1913,6 @@ def cartpole_chip_value_trace_main() -> None:
 
     print(f"Saved CartPole chip value trace: {rel(chip_csv)}")
     print(f"Saved CartPole chip compare: {rel(compare_md)}")
-
 
 
 SWEEPS = {

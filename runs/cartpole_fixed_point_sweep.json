@@ -1,0 +1,118 @@
+{
+  "artifact": "/home/gregoryv/Documents/inferenceengine/runs/cartpole_online_ops/cartpole_online_ops.npz",
+  "kernels": [
+    "value",
+    "policy"
+  ],
+  "tolerance": 0.05,
+  "fp32_max_abs_vs_artifact": 1.5421071197785352e-07,
+  "rows": [
+    {
+      "numeric": "q4_12",
+      "status": "pass",
+      "total_bits": 16,
+      "integer_bits": 4,
+      "frac_bits": 12,
+      "max_abs_vs_artifact": 0.0008084294095633826,
+      "max_abs_vs_fp32": 0.0008084774017333984,
+      "value_max_abs_vs_artifact": 0.0005580252554888698,
+      "policy_max_abs_vs_artifact": 0.0008084294095633826,
+      "value_weight_checksum": 19.067138671875,
+      "policy_weight_checksum": 17.372802734375
+    },
+    {
+      "numeric": "q3_10",
+      "status": "pass",
+      "total_bits": 13,
+      "integer_bits": 3,
+      "frac_bits": 10,
+      "max_abs_vs_artifact": 0.0044780522952809765,
+      "max_abs_vs_fp32": 0.004477977752685547,
+      "value_max_abs_vs_artifact": 0.0018549442053721332,
+      "policy_max_abs_vs_artifact": 0.0044780522952809765,
+      "value_weight_checksum": 19.0595703125,
+      "policy_weight_checksum": 17.373046875
+    },
+    {
+      "numeric": "q3_9",
+      "status": "pass",
+      "total_bits": 12,
+      "integer_bits": 3,
+      "frac_bits": 9,
+      "max_abs_vs_artifact": 0.008384302295280976,
+      "max_abs_vs_fp32": 0.008384227752685547,
+      "value_max_abs_vs_artifact": 0.004076101191153647,
+      "policy_max_abs_vs_artifact": 0.008384302295280976,
+      "value_weight_checksum": 19.07421875,
+      "policy_weight_checksum": 17.390625
+    },
+    {
+      "numeric": "q3_8",
+      "status": "pass",
+      "total_bits": 11,
+      "integer_bits": 3,
+      "frac_bits": 8,
+      "max_abs_vs_artifact": 0.0195662491980243,
+      "max_abs_vs_fp32": 0.01956629753112793,
+      "value_max_abs_vs_artifact": 0.01056779088048887,
+      "policy_max_abs_vs_artifact": 0.0195662491980243,
+      "value_weight_checksum": 19.0546875,
+      "policy_weight_checksum": 17.36328125
+    },
+    {
+      "numeric": "q2_8",
+      "status": "pass",
+      "total_bits": 10,
+      "integer_bits": 2,
+      "frac_bits": 8,
+      "max_abs_vs_artifact": 0.0195662491980243,
+      "max_abs_vs_fp32": 0.01956629753112793,
+      "value_max_abs_vs_artifact": 0.01056779088048887,
+      "policy_max_abs_vs_artifact": 0.0195662491980243,
+      "value_weight_checksum": 19.0546875,
+      "policy_weight_checksum": 17.36328125
+    },
+    {
+      "numeric": "q2_6",
+      "status": "fail",
+      "total_bits": 8,
+      "integer_bits": 2,
+      "frac_bits": 6,
+      "max_abs_vs_artifact": 0.05475619955220368,
+      "max_abs_vs_fp32": 0.0547560453414917,
+      "value_max_abs_vs_artifact": 0.04481049347750457,
+      "policy_max_abs_vs_artifact": 0.05475619955220368,
+      "value_weight_checksum": 19.046875,
+      "policy_weight_checksum": 17.359375
+    },
+    {
+      "numeric": "q1_7",
+      "status": "fail",
+      "total_bits": 8,
+      "integer_bits": 1,
+      "frac_bits": 7,
+      "max_abs_vs_artifact": 0.9537226490553132,
+      "max_abs_vs_fp32": 0.9537225961685181,
+      "value_max_abs_vs_artifact": 0.9212856205715307,
+      "policy_max_abs_vs_artifact": 0.9537226490553132,
+      "value_weight_checksum": 19.0625,
+      "policy_weight_checksum": 17.3671875
+    },
+    {
+      "numeric": "q1_6",
+      "status": "fail",
+      "total_bits": 7,
+      "integer_bits": 1,
+      "frac_bits": 6,
+      "max_abs_vs_artifact": 0.9615351490553132,
+      "max_abs_vs_fp32": 0.9615350961685181,
+      "value_max_abs_vs_artifact": 0.9290981205715307,
+      "policy_max_abs_vs_artifact": 0.9615351490553132,
+      "value_weight_checksum": 19.046875,
+      "policy_weight_checksum": 17.359375
+    }
+  ],
+  "csv": "/home/gregoryv/Documents/inferenceengine/runs/cartpole_fixed_point_sweep.csv",
+  "json": "/home/gregoryv/Documents/inferenceengine/runs/cartpole_fixed_point_sweep.json",
+  "markdown": "/home/gregoryv/Documents/inferenceengine/runs/cartpole_fixed_point_sweep.md"
+}

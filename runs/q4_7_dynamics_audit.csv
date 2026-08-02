@@ -1,0 +1,10 @@
+artifact,hidden,ops,kernels,numeric,status,tolerance,max_abs_vs_artifact,max_abs_vs_fp32,fp32_max_abs_vs_artifact,qmin,qmax,quantized_values,clipped_values,clip_rate,max_abs_preclip,max_overflow
+runs/cartpole_online_ops/cartpole_online_ops.npz,8,40,"value,policy",q4_7,pass,0.05,0.0195662491980243,0.01956629753112793,1.5421071197785352e-07,-8,7.9921875,66188,0,0.0,2.328125,0.0
+runs/full_aif_algorithm1_ops/full_aif_ops.npz,4,50,"value,policy,transition,encoder,decoder",q4_7,pass,0.05,0.013596372406409873,0.013596415519714355,1.2793008652423055e-07,-8,7.9921875,37070,0,0.0,2.6015625,0.0
+runs/full_aif_five_ops/full_aif_ops.npz,4,50,"value,policy,transition,encoder,decoder",q4_7,pass,0.05,0.013596372406409873,0.013596415519714355,1.2793008652423055e-07,-8,7.9921875,37070,0,0.0,2.6015625,0.0
+runs/full_aif_long_replay/seed_42/full_aif_ops.npz,4,50,"value,policy,transition,encoder,decoder",q4_7,pass,0.05,0.013596372406409873,0.013596415519714355,1.2793008652423055e-07,-8,7.9921875,37070,0,0.0,2.6015625,0.0
+runs/full_aif_long_replay/seed_43/full_aif_ops.npz,4,150,"value,policy,transition,encoder,decoder",q4_7,pass,0.05,0.029123367386198862,0.029123365879058838,1.3873126314400963e-07,-8,7.9921875,110138,0,0.0,4.875,0.0
+runs/full_aif_mixed_ops/full_aif_ops.npz,4,50,"value,policy,transition,encoder,decoder",q4_7,pass,0.05,0.013596372406409873,0.013596415519714355,1.2793008652423055e-07,-8,7.9921875,37070,0,0.0,2.6015625,0.0
+runs/full_aif_ops/full_aif_ops.npz,4,26,"value,policy,transition",q4_7,pass,0.05,0.012907311757919704,0.01290738582611084,1.1993137905008666e-07,-8,7.9921875,19198,0,0.0,2.609375,0.0
+runs/full_aif_ops_reset/full_aif_ops.npz,4,26,"value,policy,transition",q4_7,pass,0.05,0.004356560724109854,0.00435656076297164,5.6477187371228865e-08,-8,7.9921875,20526,0,0.0,2.6171875,0.0
+runs/machine_trace_smoke/full_aif_ops.npz,4,50,"value,policy,transition,encoder,decoder",q4_7,pass,0.05,0.013596372406409873,0.013596415519714355,1.2793008652423055e-07,-8,7.9921875,37070,0,0.0,2.6015625,0.0

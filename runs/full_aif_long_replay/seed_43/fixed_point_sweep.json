@@ -1,0 +1,82 @@
+{
+  "artifact": "runs/full_aif_long_replay/seed_43/full_aif_ops.npz",
+  "kernels": [
+    "value",
+    "policy",
+    "transition",
+    "encoder",
+    "decoder"
+  ],
+  "tolerance": 0.05,
+  "fp32_max_abs_vs_artifact": 1.3873126314400963e-07,
+  "rows": [
+    {
+      "numeric": "q4_12",
+      "status": "pass",
+      "total_bits": 16,
+      "integer_bits": 4,
+      "frac_bits": 12,
+      "max_abs_vs_artifact": 0.0011632695309819648,
+      "max_abs_vs_fp32": 0.0011632703244686127,
+      "value_max_abs_vs_artifact": 0.000683306589171595,
+      "policy_max_abs_vs_artifact": 0.0007870845752320221,
+      "value_weight_checksum": 10.63818359375,
+      "policy_weight_checksum": 11.044921875
+    },
+    {
+      "numeric": "q3_8",
+      "status": "pass",
+      "total_bits": 11,
+      "integer_bits": 3,
+      "frac_bits": 8,
+      "max_abs_vs_artifact": 0.032335412678508146,
+      "max_abs_vs_fp32": 0.03233540058135986,
+      "value_max_abs_vs_artifact": 0.007826630282906644,
+      "policy_max_abs_vs_artifact": 0.018419764995317056,
+      "value_weight_checksum": 10.6328125,
+      "policy_weight_checksum": 11.02734375
+    },
+    {
+      "numeric": "q2_8",
+      "status": "fail",
+      "total_bits": 10,
+      "integer_bits": 2,
+      "frac_bits": 8,
+      "max_abs_vs_artifact": 0.11985903194426872,
+      "max_abs_vs_fp32": 0.11985909938812256,
+      "value_max_abs_vs_artifact": 0.007826630282906644,
+      "policy_max_abs_vs_artifact": 0.11985903194426872,
+      "value_weight_checksum": 10.6328125,
+      "policy_weight_checksum": 11.02734375
+    },
+    {
+      "numeric": "q2_7",
+      "status": "fail",
+      "total_bits": 9,
+      "integer_bits": 2,
+      "frac_bits": 7,
+      "max_abs_vs_artifact": 0.12376528194426872,
+      "max_abs_vs_fp32": 0.12376534938812256,
+      "value_max_abs_vs_artifact": 0.012220516015460925,
+      "policy_max_abs_vs_artifact": 0.12376528194426872,
+      "value_weight_checksum": 10.609375,
+      "policy_weight_checksum": 11.0078125
+    },
+    {
+      "numeric": "q2_6",
+      "status": "fail",
+      "total_bits": 8,
+      "integer_bits": 2,
+      "frac_bits": 6,
+      "max_abs_vs_artifact": 0.09251528194426872,
+      "max_abs_vs_fp32": 0.09251534938812256,
+      "value_max_abs_vs_artifact": 0.029183965299670378,
+      "policy_max_abs_vs_artifact": 0.09251528194426872,
+      "value_weight_checksum": 10.640625,
+      "policy_weight_checksum": 11.03125
+    }
+  ],
+  "csv": "runs/full_aif_long_replay/seed_43/fixed_point_sweep.csv",
+  "json": "runs/full_aif_long_replay/seed_43/fixed_point_sweep.json",
+  "markdown": "runs/full_aif_long_replay/seed_43/fixed_point_sweep.md"
+}

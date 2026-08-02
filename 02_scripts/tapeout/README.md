@@ -29,3 +29,10 @@ runtime, but it is not the architecture being pursued for this tapeout path.
 - `lower_behavior_cartpole.py`: lowers that work directory with `sv2v`.
 - `sv2v_yosys.py`: patches assignment-pattern syntax that Yosys cannot read.
 - `signoff.py`: summarizes OpenLane route, antenna, LVS, DRC, and view status.
+
+## Removed BF16 Backend
+
+The abandoned parallel BF16 RTL/backend was removed from `03_rtl`, the
+top-level behavior tapeout runner, and the run artifacts. The current product
+direction is the Q4.10 fixed-point PC path documented under
+`physical/experimental/openlane/pc_neuron_q4_10/`.

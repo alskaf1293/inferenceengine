@@ -1,0 +1,422 @@
+# Q4.10 PC Neuron Tile Hardening
+
+This directory contains the Q4.10 fixed-point version of the compact PC neuron
+tile flow. Q4.10 is the current safe compact baseline from the fresh hidden=8
+full-AIF validation:
+
+```text
+runs/qformat_validation/README.md
+Q4.10: pass on seed_101 and seed_202 hidden=8 full-AIF artifacts
+zero clipping
+```
+
+Q4.10 keeps the same one-multiplier PC neuron FSM as Q4.12, but narrows the
+datapath from 16 bits to 14 bits:
+
+```text
+Q4.12: signed 16-bit, 12 fractional bits
+Q4.10: signed 14-bit, 10 fractional bits
+```
+
+## N=8,M=1 ReLU Neuron
+
+Command:
+
+```sh
+N=8 M=1 ACT_KIND=1 \
+  WORK_DIR=/tmp/ol_neuron_core_single_back_q4_10_n8_m1_relu_compact_700x550 \
+  RUN_TAG=neuron_core_single_back_q4_10_n8_m1_relu_compact_700x550_drt16 \
+  CPUS=2 MEMORY=8g \
+  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+```
+
+Run directory:
+
+```text
+/tmp/ol_neuron_core_single_back_q4_10_n8_m1_relu_compact_700x550/runs/neuron_core_single_back_q4_10_n8_m1_relu_compact_700x550_drt16
+```
+
+Final GDS:
+
+```text
+/tmp/ol_neuron_core_single_back_q4_10_n8_m1_relu_compact_700x550/runs/neuron_core_single_back_q4_10_n8_m1_relu_compact_700x550_drt16/results/final/gds/neuron_core_single_back_q4_10_n8_m1_relu.gds
+```
+
+OpenLane status:
+
+```text
+[SUCCESS]: Flow complete.
+```
+
+Key metrics:
+
+| Metric | Q4.10 N8/M1 ReLU |
+| --- | ---: |
+| Die area | `0.385 mm^2` |
+| Die dimensions | `700 x 550 um` |
+| Runtime | `0h5m26s` |
+| Routed runtime | `0h3m33s` |
+| Synthesis cells | `6249` |
+| Synthesis area | `54215.747200 um^2` |
+| TritonRoute violations | `0` |
+| Wire length | `234977 um` |
+| Vias | `41366` |
+| Critical path | `1.45 ns` |
+| Magic DRC metrics violations | `3007` |
+| Magic DRC manufacturability total | `12027` |
+| Antenna pins/nets | `41 / 38` |
+| Typical setup/hold | clean |
+| LEF LVS log | clean |
+
+Comparison:
+
+| Metric | Compact Q4.12 | Q4.10 | Q3.7 |
+| --- | ---: | ---: | ---: |
+| Dynamics status | reference | safe compact baseline | failed fresh hidden=8 full-AIF |
+| Datapath bits | `16` | `14` | `10` |
+| Synthesis cells | `7533` | `6249` | `4028` |
+| Synthesis area | `64421.785600 um^2` | `54215.747200 um^2` | `36014.540800 um^2` |
+| Wire length | `287261 um` | `234977 um` | `164113 um` |
+| Vias | `50573` | `41366` | `27517` |
+| Critical path | `1.31 ns` | `1.45 ns` | `1.82 ns` |
+| Antenna pins/nets | `49 / 46` | `41 / 38` | `31 / 30` |
+
+Measured Q4.10 reduction versus compact Q4.12:
+
+```text
+Synthesis cells: 7533 -> 6249 = 17.0% fewer
+Synthesis area:  64421.785600 -> 54215.747200 um^2 = 15.8% smaller
+Wire length:     287261 -> 234977 um = 18.2% shorter
+Vias:            50573 -> 41366 = 18.2% fewer
+```
+
+Interpretation:
+
+- Q4.10 does not buy the huge compaction of Q3.7/Q2.7, but it is the first
+  compact format that survived the stronger hidden=8 full-AIF validation.
+- Larger network and CartPole layer work should continue from Q4.10 first.
+- Further compaction below Q4.10 needs a broader dynamics study before it
+  should be trusted as a product path.
+
+## N=4,M=2 Linear Lite Lane Variants
+
+The runner supports compact core variants through `CORE_VARIANT`:
+
+```text
+original    Original Q4.10 one-multiplier FSM.
+lite        Behavior-preserving saturated compact FSM.
+lite_nosat  Non-saturating physical density probe; not the safe dynamics path.
+fixed_n4_m2 Explicit fixed-shape N=4,M=2 linear probe.
+```
+
+Behavior-preserving saturated lite command:
+
+```sh
+N=4 M=2 ACT_KIND=0 CORE_VARIANT=lite \
+  WORK_DIR=/tmp/ol_neuron_q4_10_n4_m2_linear_lite_700x550 \
+  RUN_TAG=neuron_core_single_back_q4_10_n4_m2_linear_lite_700x550_drt16 \
+  CPUS=2 MEMORY=8g \
+  DIE_AREA='0 0 700 550' CORE_AREA='45 45 655 505' \
+  PL_TARGET_DENSITY=0.28 GRT_ADJUSTMENT=0.25 DRT_OPT_ITERS=16 \
+  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+```
+
+OpenLane status:
+
+```text
+[SUCCESS]: Flow complete.
+```
+
+Final macro artifacts:
+
+```text
+/tmp/ol_neuron_q4_10_n4_m2_linear_lite_700x550/runs/neuron_core_single_back_q4_10_n4_m2_linear_lite_700x550_drt16/results/final/gds/neuron_core_single_back_q4_10_n4_m2_linear_lite.gds
+/tmp/ol_neuron_q4_10_n4_m2_linear_lite_700x550/runs/neuron_core_single_back_q4_10_n4_m2_linear_lite_700x550_drt16/results/final/lef/neuron_core_single_back_q4_10_n4_m2_linear_lite.lef
+/tmp/ol_neuron_q4_10_n4_m2_linear_lite_700x550/runs/neuron_core_single_back_q4_10_n4_m2_linear_lite_700x550_drt16/results/final/def/neuron_core_single_back_q4_10_n4_m2_linear_lite.def
+/tmp/ol_neuron_q4_10_n4_m2_linear_lite_700x550/runs/neuron_core_single_back_q4_10_n4_m2_linear_lite_700x550_drt16/results/final/lib/neuron_core_single_back_q4_10_n4_m2_linear_lite.lib
+```
+
+Key metrics:
+
+| Metric | Q4.10 N4/M2 linear lite |
+| --- | ---: |
+| Die area | `0.385 mm^2` |
+| Die dimensions | `700 x 550 um` |
+| Runtime | `0h5m40s` |
+| Routed runtime | `0h2m58s` |
+| Synthesis cells | `5284` |
+| TritonRoute violations | `0` |
+| Wire length | `200278 um` |
+| Vias | `34466` |
+| Critical path | `1.40 ns` |
+| Antenna pins/nets | `48 / 43` |
+| Typical setup/hold | clean |
+| LEF LVS | mismatch in OpenLane LEF-LVS path |
+
+### Targeted antenna-zero replay
+
+The broad antenna-repair run leaves one marginal ARC violation:
+
+```text
+Net: back_vec_q_flat[44]
+Pin: _09688_/A0
+Layer: met1
+```
+
+The replay script inserts one targeted diode into the pre-route
+`15-diodes_legalized.odb`, reroutes, checks ARC, and streams the exact repaired
+DEF to GDS:
+
+```sh
+physical/experimental/openlane/pc_neuron_q4_10/scripts/repair_lite_n4_m2_antenna_zero.sh
+```
+
+Zero-antenna repaired artifacts:
+
+```text
+/tmp/q4_10_lite_lane_ant_targets/lite_preroute_targetdiode1_route.odb
+/tmp/q4_10_lite_lane_ant_targets/lite_preroute_targetdiode1_route.def
+/tmp/q4_10_lite_lane_ant_targets/lite_preroute_targetdiode1_route.lef
+/tmp/q4_10_lite_lane_ant_targets/lite_preroute_targetdiode1_route.nl.v
+/tmp/q4_10_lite_lane_ant_targets/lite_preroute_targetdiode1_route.klayout.gds
+```
+
+Replay signoff checks:
+
+| Check | Result |
+| --- | ---: |
+| TritonRoute DRC report | `0 bytes` |
+| OpenROAD ARC antenna pins/nets | `0 / 0` |
+| Routed wire length | `203816 um` |
+| Routed vias | `38542` |
+
+DEF-derived LVS confidence was also run against the zero-antenna routed
+netlist:
+
+```text
+/tmp/q4_10_lite_lane_ant_targets/lite_preroute_targetdiode1_route.def_lvs.spice
+/tmp/q4_10_lite_lane_ant_targets/lite_preroute_targetdiode1_route.def_lvs.log
+```
+
+Result:
+
+```text
+Circuit 1 contains 5819 devices, Circuit 2 contains 5819 devices.
+Device classes are equivalent.
+Cell pin lists are equivalent.
+Netlists do not match: schematic has two extra _noconnect_* nets.
+```
+
+Interpretation: the physical connectivity now matches at the device-class and
+pin-list level, with the remaining formal LVS delta isolated to schematic-only
+unconnected nets. This is not a formal clean LVS signoff yet, but it is no
+longer a large connectivity unknown.
+
+### Fixed-shape non-shared lane
+
+`CORE_VARIANT=fixed_n4_m2` is the valid fixed-shape area-cut path for the
+current `N=4,M=2,linear` lane:
+
+```text
+Q4.10 stays unchanged.
+N=4,M=2 stays unchanged.
+PC update equations stay unchanged.
+The lane remains one independent logical PC neuron/lane.
+No arithmetic is shared or serialized across multiple logical neurons.
+```
+
+RTL equivalence:
+
+```sh
+VERILATOR_MDIR=obj_dir \
+./02_scripts/run_test.sh \
+  03_rtl/tb/neuralcomputer/tb_q4_10_fixed_n4_m2_equiv.sv \
+  tb_q4_10_fixed_n4_m2_equiv \
+  03_rtl/nc_neuralcomputer_q4_10.sv \
+  03_rtl/nc_neuralcomputer_q4_10_fixed_n4_m2.sv
+```
+
+Result:
+
+```text
+PASS tb_q4_10_fixed_n4_m2_equiv x=23 back0=-7
+```
+
+Shrunk fixed-shape run:
+
+```sh
+N=4 M=2 ACT_KIND=0 CORE_VARIANT=fixed_n4_m2 \
+  WORK_DIR=/tmp/ol_neuron_q4_10_n4_m2_linear_fixed_n4_m2_620x500 \
+  RUN_TAG=neuron_core_q4_10_fixed_n4_m2_linear_620x500_drt20 \
+  CPUS=2 MEMORY=8g \
+  DIE_AREA='0 0 620 500' CORE_AREA='40 40 580 460' \
+  PL_TARGET_DENSITY=0.30 GRT_ADJUSTMENT=0.25 DRT_OPT_ITERS=20 \
+  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+```
+
+Tighter fixed-shape run:
+
+```sh
+N=4 M=2 ACT_KIND=0 CORE_VARIANT=fixed_n4_m2 \
+  WORK_DIR=/tmp/ol_neuron_q4_10_n4_m2_linear_fixed_n4_m2_580x470 \
+  RUN_TAG=neuron_core_q4_10_fixed_n4_m2_linear_580x470_drt24 \
+  CPUS=2 MEMORY=8g \
+  DIE_AREA='0 0 580 470' CORE_AREA='38 38 542 432' \
+  PL_TARGET_DENSITY=0.31 GRT_ADJUSTMENT=0.23 DRT_OPT_ITERS=24 \
+  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+```
+
+Current best tighter fixed-shape run:
+
+```sh
+N=4 M=2 ACT_KIND=0 CORE_VARIANT=fixed_n4_m2 \
+  WORK_DIR=/tmp/ol_neuron_q4_10_n4_m2_linear_fixed_n4_m2_480x390 \
+  RUN_TAG=neuron_core_q4_10_fixed_n4_m2_linear_480x390_drt40 \
+  CPUS=2 MEMORY=8g \
+  DIE_AREA='0 0 480 390' CORE_AREA='32 32 448 358' \
+  PL_TARGET_DENSITY=0.37 GRT_ADJUSTMENT=0.16 DRT_OPT_ITERS=40 \
+  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+```
+
+Key metrics for the current best valid macro:
+
+| Metric | Q4.10 fixed_n4_m2 480x390 |
+| --- | ---: |
+| OpenLane flow | `SUCCESS` |
+| Die area | `0.1872 mm^2` |
+| Die dimensions | `480 x 390 um` |
+| Runtime | `0h5m20s` |
+| Routed runtime | `0h2m48s` |
+| Synthesis cells | `5345` |
+| TritonRoute violations | `0` |
+| Wire length | `162062 um` |
+| Vias | `33112` |
+| Critical path | `1.07 ns` |
+| Antenna pins/nets | `11 / 11` |
+| Typical setup/hold | clean |
+| LEF LVS | mismatch in OpenLane LEF-LVS path |
+
+Final macro artifacts:
+
+```text
+/tmp/ol_neuron_q4_10_n4_m2_linear_fixed_n4_m2_480x390/runs/neuron_core_q4_10_fixed_n4_m2_linear_480x390_drt40/results/final/gds/neuron_core_single_back_q4_10_n4_m2_linear_fixed_n4_m2.gds
+/tmp/ol_neuron_q4_10_n4_m2_linear_fixed_n4_m2_480x390/runs/neuron_core_q4_10_fixed_n4_m2_linear_480x390_drt40/results/final/lef/neuron_core_single_back_q4_10_n4_m2_linear_fixed_n4_m2.lef
+/tmp/ol_neuron_q4_10_n4_m2_linear_fixed_n4_m2_480x390/runs/neuron_core_q4_10_fixed_n4_m2_linear_480x390_drt40/results/final/def/neuron_core_single_back_q4_10_n4_m2_linear_fixed_n4_m2.def
+/tmp/ol_neuron_q4_10_n4_m2_linear_fixed_n4_m2_480x390/runs/neuron_core_q4_10_fixed_n4_m2_linear_480x390_drt40/results/final/lib/neuron_core_single_back_q4_10_n4_m2_linear_fixed_n4_m2.lib
+```
+
+Area comparison against the previous valid `lite` lane:
+
+```text
+Die area:    0.385 -> 0.1872 mm^2 = 51.4% smaller
+Wire length: 200278 -> 162062 um = 19.1% shorter
+Vias:        34466 -> 33112 = 3.9% fewer
+Antenna:     48 / 43 -> 11 / 11
+Cells:       5284 -> 5345 = 1.2% more
+```
+
+Interpretation:
+
+- Fixed-shape non-shared RTL did not reduce mapped cell count; it slightly
+  increased it.
+- It did improve routability enough to shrink the physical macro from
+  `0.385 mm^2` to `0.1872 mm^2` while keeping DRT at `0`.
+- This is the first real area cut under the locked product constraints.
+- Remaining cleanup is antenna and LVS, not PC semantics or precision.
+
+## N=8,M=8 Linear Lite Fan-In/Fan-Out Probe
+
+This run tests a wider local lane: `N=8` forward inputs and `M=8` backward
+inputs. It is the first Q4.10 lane in this flow with larger local fan-in and
+larger local back-vector fan-out than the clean `N=4,M=2` baseline.
+
+Command:
+
+```sh
+N=8 M=8 ACT_KIND=0 CORE_VARIANT=lite \
+  WORK_DIR=/tmp/ol_neuron_q4_10_n8_m8_linear_lite_1200x900 \
+  RUN_TAG=neuron_core_single_back_q4_10_n8_m8_linear_lite_1200x900_drt24 \
+  CPUS=2 MEMORY=8g \
+  DIE_AREA='0 0 1200 900' CORE_AREA='60 60 1140 840' \
+  PL_TARGET_DENSITY=0.22 GRT_ADJUSTMENT=0.22 DRT_OPT_ITERS=24 \
+  GRT_REPAIR_ANTENNAS=1 GRT_MAX_DIODE_INS_ITERS=8 \
+  RUN_HEURISTIC_DIODE_INSERTION=1 DIODE_ON_PORTS=in DIODE_PADDING=4 \
+  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+```
+
+Run directory:
+
+```text
+/tmp/ol_neuron_q4_10_n8_m8_linear_lite_1200x900/runs/neuron_core_single_back_q4_10_n8_m8_linear_lite_1200x900_drt24
+```
+
+Final GDS:
+
+```text
+/tmp/ol_neuron_q4_10_n8_m8_linear_lite_1200x900/runs/neuron_core_single_back_q4_10_n8_m8_linear_lite_1200x900_drt24/results/final/gds/neuron_core_single_back_q4_10_n8_m8_linear_lite.gds
+```
+
+Measured status:
+
+| Check | Result |
+| --- | ---: |
+| OpenLane flow | `SUCCESS` |
+| Runtime | `0h10m12s` |
+| Routed runtime | `0h4m28s` |
+| Die area | `1.08 mm^2` |
+| Synthesis cells | `7477` |
+| TritonRoute DRC | `0` |
+| Antenna | `2 pins / 2 nets` |
+| LEF LVS | not clean, `6599` total errors |
+| Wire length | `416819 um` |
+| Vias | `60418` |
+| Critical path | `1.95 ns` |
+| Setup/hold | clean |
+
+Interpretation:
+
+- Larger local fan-in/fan-out can route in Q4.10 without DRT collapse.
+- The immediate cleanup is small antenna repair plus the LEF-LVS mismatch,
+  which appears to be a pin/net extraction issue on the widened macro boundary.
+- This run is not yet a frozen reusable hard macro, but it is a positive
+  physical result for increasing `N`/`M`.
+
+Non-saturating density-probe command:
+
+```sh
+N=4 M=2 ACT_KIND=0 CORE_VARIANT=lite_nosat \
+  WORK_DIR=/tmp/ol_neuron_q4_10_n4_m2_linear_lite_nosat_700x550 \
+  RUN_TAG=neuron_core_single_back_q4_10_n4_m2_linear_lite_nosat_700x550_drt16 \
+  CPUS=2 MEMORY=8g \
+  DIE_AREA='0 0 700 550' CORE_AREA='45 45 655 505' \
+  PL_TARGET_DENSITY=0.28 GRT_ADJUSTMENT=0.25 DRT_OPT_ITERS=16 \
+  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+```
+
+Key metrics:
+
+| Metric | Q4.10 N4/M2 linear lite_nosat |
+| --- | ---: |
+| Die area | `0.385 mm^2` |
+| Die dimensions | `700 x 550 um` |
+| Runtime | `0h5m15s` |
+| Routed runtime | `0h2m50s` |
+| Synthesis cells | `5026` |
+| TritonRoute violations | `0` |
+| Wire length | `199451 um` |
+| Vias | `33217` |
+| Critical path | `1.44 ns` |
+| Antenna pins/nets | `33 / 27` |
+| Typical setup/hold | clean |
+| LEF LVS | mismatch in OpenLane LEF-LVS path |
+
+Interpretation:
+
+- The behavior-preserving `lite` lane routes. This is the current honest lane
+  macro baseline for hierarchical GPU-like placement.
+- The `lite_nosat` lane is smaller and has fewer antenna violations, but it is
+  only a physical density probe until full PC dynamics equivalence is proven.
+- These runs prove that the next scaling step should harden lanes as real
+  reusable macros, then compose parent tiles from LEF/GDS/lib views. They do
+  not yet prove a signoff-clean repeated fabric because antenna and LVS still
+  need the same targeted treatment used on the earlier clean tile work.

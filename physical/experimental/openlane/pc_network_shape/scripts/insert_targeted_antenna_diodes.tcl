@@ -134,7 +134,9 @@ if {[info exists ::env(RUN_DETAILED_PLACEMENT)] && $::env(RUN_DETAILED_PLACEMENT
     check_placement
 }
 
-check_antennas -report_violating_nets -report_file $::env(OUT_PREFIX).antenna.openroad.log
+if {![info exists ::env(SKIP_ANTENNA_CHECK)] || !$::env(SKIP_ANTENNA_CHECK)} {
+    check_antennas -report_violating_nets -report_file $::env(OUT_PREFIX).antenna.openroad.log
+}
 write_db $::env(OUT_PREFIX).odb
 write_def $::env(OUT_PREFIX).def
 write_verilog $::env(OUT_PREFIX).nl.v

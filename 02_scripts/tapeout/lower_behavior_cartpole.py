@@ -12,8 +12,17 @@ from pathlib import Path
 from .sv2v_yosys import rewrite
 
 
-def run_sv2v(sv2v_bin: Path, top: str, include_dirs: list[str], verilog_files: list[str], out_path: Path) -> None:
+def run_sv2v(
+    sv2v_bin: Path,
+    top: str,
+    include_dirs: list[str],
+    verilog_files: list[str],
+    out_path: Path,
+    defines: list[str] | None = None,
+) -> None:
     cmd = [str(sv2v_bin), f"--top={top}"]
+    for define in defines or []:
+        cmd.append(f"-D{define}")
     for include_dir in include_dirs:
         cmd.append(f"-I{include_dir}")
     cmd.extend(verilog_files)
@@ -44,6 +53,7 @@ def main() -> int:
         [str(path) for path in config.get("VERILOG_INCLUDE_DIRS", [])],
         [str(path) for path in config["VERILOG_FILES"]],
         raw_lowered,
+        [str(item) for item in config.get("SYNTH_DEFINES", [])],
     )
     patched, rewrites = rewrite(raw_lowered.read_text(encoding="utf-8"))
     yosys_lowered.write_text(patched, encoding="utf-8")

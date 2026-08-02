@@ -89,6 +89,8 @@ def prepare(args: argparse.Namespace, work_dir: Path) -> None:
         str(PYTHON),
         "02_scripts/run_cartpole_behavior_tapeout_flow.py",
         "prepare",
+        "--numeric",
+        args.numeric,
         "--artifact",
         str(args.artifact),
         "--work-dir",
@@ -103,7 +105,17 @@ def prepare(args: argparse.Namespace, work_dir: Path) -> None:
         str(args.resolved_grt_adjustment),
         "--routing-cores",
         str(args.routing_cores),
+        "--gpl-cell-padding",
+        str(args.resolved_gpl_cell_padding),
+        "--dpl-cell-padding",
+        str(args.resolved_dpl_cell_padding),
+        "--drt-opt-iters",
+        str(args.resolved_drt_opt_iters),
+        "--diode-padding",
+        str(args.resolved_diode_padding),
     ]
+    if not args.resolved_grt_repair_antennas:
+        cmd.append("--no-grt-repair-antennas")
     if args.skip_strategy_abc:
         cmd.append("--skip-strategy-abc")
     run(cmd)
@@ -243,6 +255,11 @@ def write_markdown(path: Path, summary: dict[str, object]) -> None:
         f"- core_area: `{summary['core_area']}`",
         f"- pl_target_density: `{summary['pl_target_density']}`",
         f"- grt_adjustment: `{summary['grt_adjustment']}`",
+        f"- gpl_cell_padding: `{summary.get('gpl_cell_padding', 'not_recorded')}`",
+        f"- dpl_cell_padding: `{summary.get('dpl_cell_padding', 'not_recorded')}`",
+        f"- drt_opt_iters: `{summary.get('drt_opt_iters', 'not_recorded')}`",
+        f"- diode_padding: `{summary.get('diode_padding', 'not_recorded')}`",
+        f"- grt_repair_antennas: `{summary.get('grt_repair_antennas', 'not_recorded')}`",
         f"- routing_cores: `{summary['routing_cores']}`",
         f"- openlane_timeout_minutes: `{summary['openlane_timeout_minutes']}`",
     ]
@@ -307,6 +324,7 @@ def main() -> int:
     parser.add_argument("--artifact", type=Path, default=ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz")
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp/ol_cartpole_behavior_value"))
     parser.add_argument("--lowered-work-dir", type=Path, default=Path("/tmp/ol_cartpole_behavior_value_lowered"))
+    parser.add_argument("--numeric", choices=("float32",), default="float32")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--lower", action="store_true")
     parser.add_argument("--sv2v-bin", default="sv2v")
@@ -315,6 +333,13 @@ def main() -> int:
     parser.add_argument("--core-area")
     parser.add_argument("--pl-target-density", type=float)
     parser.add_argument("--grt-adjustment", type=float)
+    parser.add_argument("--gpl-cell-padding", type=int)
+    parser.add_argument("--dpl-cell-padding", type=int)
+    parser.add_argument("--drt-opt-iters", type=int)
+    parser.add_argument("--diode-padding", type=int)
+    parser.add_argument("--grt-repair-antennas", action="store_true", dest="grt_repair_antennas")
+    parser.add_argument("--no-grt-repair-antennas", action="store_false", dest="grt_repair_antennas")
+    parser.set_defaults(grt_repair_antennas=None)
     parser.add_argument("--skip-strategy-abc", action="store_true")
     parser.add_argument("--cpus", type=int, default=4)
     parser.add_argument("--memory", default="12g")
@@ -345,9 +370,16 @@ def main() -> int:
     args.resolved_grt_adjustment = (
         args.grt_adjustment if args.grt_adjustment is not None else profile["grt_adjustment"]
     )
-
+    args.resolved_gpl_cell_padding = args.gpl_cell_padding if args.gpl_cell_padding is not None else profile.get("gpl_cell_padding", 0)
+    args.resolved_dpl_cell_padding = args.dpl_cell_padding if args.dpl_cell_padding is not None else profile.get("dpl_cell_padding", 0)
+    args.resolved_drt_opt_iters = args.drt_opt_iters if args.drt_opt_iters is not None else profile.get("drt_opt_iters", 64)
+    args.resolved_diode_padding = args.diode_padding if args.diode_padding is not None else profile.get("diode_padding", 4)
+    args.resolved_grt_repair_antennas = (
+        args.grt_repair_antennas if args.grt_repair_antennas is not None else profile.get("grt_repair_antennas", True)
+    )
     summary: dict[str, object] = {
-        "product": "cartpole_behavior_value_pc",
+        "product": f"cartpole_behavior_value_pc_{args.numeric}",
+        "numeric": args.numeric,
         "status": "fail",
         "artifact": str(args.artifact),
         "work_dir": str(args.work_dir),
@@ -358,6 +390,11 @@ def main() -> int:
         "core_area": args.resolved_core_area,
         "pl_target_density": args.resolved_pl_target_density,
         "grt_adjustment": args.resolved_grt_adjustment,
+        "gpl_cell_padding": args.resolved_gpl_cell_padding,
+        "dpl_cell_padding": args.resolved_dpl_cell_padding,
+        "drt_opt_iters": args.resolved_drt_opt_iters,
+        "diode_padding": args.resolved_diode_padding,
+        "grt_repair_antennas": args.resolved_grt_repair_antennas,
         "routing_cores": args.routing_cores,
         "openlane_timeout_minutes": args.openlane_timeout_minutes,
         "rtl_trace": "not_run",

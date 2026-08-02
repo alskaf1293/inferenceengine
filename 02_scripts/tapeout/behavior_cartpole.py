@@ -96,7 +96,7 @@ def scalar_concat(prefix: str, width: int) -> str:
     return "{" + ", ".join(reversed(scalar_bits(prefix, width))) + "}"
 
 
-def write_scalar_top(path: Path, hidden: int) -> None:
+def write_scalar_top(path: Path, hidden: int, chip_module: str = "cartpole_pc_chip_top") -> None:
     tick_w = 16
     obs_w = 4 * 32
     bottom_w = 2 * 32
@@ -132,7 +132,7 @@ def write_scalar_top(path: Path, hidden: int) -> None:
             f"    wire [{bottom_w - 1}:0] bottom_obs_flat_i = {scalar_concat('bottom_obs_flat_i', bottom_w)};",
             f"    wire [{bottom_w - 1}:0] action_bottom_flat_o_bus;",
             "",
-            "    cartpole_pc_chip_top #(",
+            f"    {chip_module} #(",
             f"        .HIDDEN({hidden}),",
             f"        .TICK_COUNT_W({tick_w})",
             "    ) u_chip (",
@@ -278,6 +278,12 @@ def write_config(
     pl_target_density: float,
     grt_adjustment: float,
     routing_cores: int,
+    gpl_cell_padding: int = 0,
+    dpl_cell_padding: int = 0,
+    drt_opt_iters: int = 64,
+    diode_padding: int = 4,
+    grt_repair_antennas: bool = True,
+    synth_defines: list[str] | None = None,
     synth_script: Path | None = None,
     skip_strategy_abc: bool = False,
 ) -> None:
@@ -312,6 +318,7 @@ def write_config(
         "RT_MIN_LAYER": "li1",
         "DRT_MAX_LAYER": "met5",
         "DRT_MIN_LAYER": "li1",
+        "DRT_OPT_ITERS": drt_opt_iters,
         "GRT_ALLOW_CONGESTION": True,
         "GRT_OVERFLOW_ITERS": 80,
         "GRT_ADJUSTMENT": grt_adjustment,
@@ -320,16 +327,20 @@ def write_config(
         "PL_RESIZER_TIMING_OPTIMIZATIONS": False,
         "GLB_RESIZER_DESIGN_OPTIMIZATIONS": False,
         "GLB_RESIZER_TIMING_OPTIMIZATIONS": False,
+        "GPL_CELL_PADDING": gpl_cell_padding,
+        "DPL_CELL_PADDING": dpl_cell_padding,
         "MAX_FANOUT_CONSTRAINT": 4,
-        "GRT_REPAIR_ANTENNAS": True,
+        "GRT_REPAIR_ANTENNAS": grt_repair_antennas,
         "GRT_ANT_ITERS": 3,
         "GRT_MAX_DIODE_INS_ITERS": 3,
         "RUN_HEURISTIC_DIODE_INSERTION": False,
         "DIODE_ON_PORTS": "none",
-        "DIODE_PADDING": 4,
+        "DIODE_PADDING": diode_padding,
         "RUN_FILL_INSERTION": False,
         "ROUTING_CORES": routing_cores,
     }
+    if synth_defines:
+        config["SYNTH_DEFINES"] = synth_defines
     if synth_script is not None:
         config["SYNTH_SCRIPT"] = str(synth_script)
     path.write_text(json.dumps(config, indent=2) + "\n", encoding="ascii")
@@ -337,7 +348,8 @@ def write_config(
 
 def copy_sources(src_dir: Path) -> list[str]:
     copied = []
-    for rel in HARDFLOAT_FILES + CORE_FILES:
+    rels = HARDFLOAT_FILES + CORE_FILES
+    for rel in rels:
         src = ROOT / rel
         dst = src_dir / src.name
         text = src.read_text(encoding="utf-8") if src.suffix in {".sv", ".v", ".vi"} else None
@@ -367,6 +379,7 @@ def main() -> int:
         default=ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz",
     )
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp/ol_cartpole_pc_chip_value"))
+    parser.add_argument("--numeric", choices=("float32",), default="float32")
     parser.add_argument(
         "--die-area",
         default="0 0 10000 10000",
@@ -395,6 +408,17 @@ def main() -> int:
         default=1,
         help="Detailed-router worker count. Keep this low for the float32 CartPole block to bound memory.",
     )
+    parser.add_argument("--gpl-cell-padding", type=int, default=0)
+    parser.add_argument("--dpl-cell-padding", type=int, default=0)
+    parser.add_argument("--drt-opt-iters", type=int, default=64)
+    parser.add_argument("--diode-padding", type=int, default=4)
+    parser.add_argument(
+        "--no-grt-repair-antennas",
+        action="store_false",
+        dest="grt_repair_antennas",
+        help="Disable OpenROAD global-route antenna diode repair before detailed route.",
+    )
+    parser.set_defaults(grt_repair_antennas=True)
     parser.add_argument(
         "--skip-strategy-abc",
         action="store_true",
@@ -421,7 +445,7 @@ def main() -> int:
     synth_script = args.work_dir / "synth_no_share.tcl"
     routing_patch_script = args.work_dir / "routing_cartpole_patch.tcl"
     write_theta_pkg(theta, args.artifact, {"value_W0": data["value_W0"], "value_W1": data["value_W1"]})
-    write_scalar_top(scalar_top, hidden)
+    write_scalar_top(scalar_top, hidden, chip_module="cartpole_pc_chip_top")
     write_no_share_synth_script(synth_script, args.openlane_root)
     write_routing_patch_script(routing_patch_script, args.openlane_root)
     verilog_files.append(str(scalar_top))
@@ -437,12 +461,19 @@ def main() -> int:
         args.pl_target_density,
         args.grt_adjustment,
         args.routing_cores,
+        args.gpl_cell_padding,
+        args.dpl_cell_padding,
+        args.drt_opt_iters,
+        args.diode_padding,
+        args.grt_repair_antennas,
+        [],
         synth_script,
         args.skip_strategy_abc,
     )
 
     manifest = {
         "mode": "cartpole_chip_behavior_rtl",
+        "numeric": args.numeric,
         "artifact": str(args.artifact),
         "hidden": hidden,
         "design_name": "cartpole_pc_chip_scalar_top",
@@ -456,6 +487,12 @@ def main() -> int:
         "pl_target_density": args.pl_target_density,
         "grt_adjustment": args.grt_adjustment,
         "routing_cores": args.routing_cores,
+        "gpl_cell_padding": args.gpl_cell_padding,
+        "dpl_cell_padding": args.dpl_cell_padding,
+        "drt_opt_iters": args.drt_opt_iters,
+        "diode_padding": args.diode_padding,
+        "grt_repair_antennas": args.grt_repair_antennas,
+        "synth_defines": synth_defines,
         "status": "prepared",
     }
     (args.work_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")

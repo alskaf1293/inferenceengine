@@ -1,0 +1,83 @@
+{
+  "numeric": "q4_10",
+  "tolerance": 0.05,
+  "rows": [
+    {
+      "artifact": "runs/qformat_validation/seed_101/full_aif_ops.npz",
+      "hidden": 8,
+      "ops": 400,
+      "kernels": "value,policy,transition,encoder,decoder",
+      "numeric": "q4_10",
+      "status": "pass",
+      "tolerance": 0.05,
+      "max_abs_vs_artifact": 0.004607066235174262,
+      "max_abs_vs_fp32": 0.004607081413269043,
+      "max_abs_by_kernel": {
+        "value": 0.004349859753650653,
+        "policy": 0.004202944797334407,
+        "transition": 0.001993185064492753,
+        "encoder": 0.0019064783272960961,
+        "decoder": 0.004607066235174262
+      },
+      "max_abs_vs_fp32_by_kernel": {
+        "encoder": 0.0019064918160438538,
+        "decoder": 0.004607081413269043,
+        "policy": 0.0042029619216918945,
+        "transition": 0.0019931867718696594,
+        "value": 0.004349946975708008
+      },
+      "fp32_max_abs_vs_artifact": 1.880436508727712e-07,
+      "integer_bits": 4,
+      "frac_bits": 10,
+      "total_bits": 14,
+      "qmin": -8,
+      "qmax": 7.9990234375,
+      "quantize_calls": 49364,
+      "quantized_values": 496130,
+      "clipped_values": 0,
+      "clip_rate": 0.0,
+      "max_abs_preclip": 3.9130859375,
+      "max_overflow": 0.0
+    },
+    {
+      "artifact": "runs/qformat_validation/seed_202/full_aif_ops.npz",
+      "hidden": 8,
+      "ops": 400,
+      "kernels": "value,policy,transition,encoder,decoder",
+      "numeric": "q4_10",
+      "status": "pass",
+      "tolerance": 0.05,
+      "max_abs_vs_artifact": 0.007384480814917271,
+      "max_abs_vs_fp32": 0.007384300231933594,
+      "max_abs_by_kernel": {
+        "value": 0.007384480814917271,
+        "policy": 0.0041888346883836025,
+        "transition": 0.0017593745841013586,
+        "encoder": 0.007326949032727903,
+        "decoder": 0.0036822710112299206
+      },
+      "max_abs_vs_fp32_by_kernel": {
+        "encoder": 0.007326960563659668,
+        "decoder": 0.0036822855472564697,
+        "policy": 0.004188895225524902,
+        "transition": 0.0017592906951904297,
+        "value": 0.007384300231933594
+      },
+      "fp32_max_abs_vs_artifact": 2.280771329576936e-07,
+      "integer_bits": 4,
+      "frac_bits": 10,
+      "total_bits": 14,
+      "qmin": -8,
+      "qmax": 7.9990234375,
+      "quantize_calls": 49364,
+      "quantized_values": 496130,
+      "clipped_values": 0,
+      "clip_rate": 0.0,
+      "max_abs_preclip": 3.5517578125,
+      "max_overflow": 0.0
+    }
+  ],
+  "csv": "runs/qformat_validation/q4_10_hidden8_audit.csv",
+  "json": "runs/qformat_validation/q4_10_hidden8_audit.json",
+  "markdown": "runs/qformat_validation/q4_10_hidden8_audit.md"
+}
