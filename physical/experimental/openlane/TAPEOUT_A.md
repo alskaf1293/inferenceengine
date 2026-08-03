@@ -86,14 +86,13 @@ The mortality path removes `theta_preset_ieee[*]`, `alpha_ieee`, and
 
 ## Verification Before Treating A Run As Useful
 
-For RTL sanity:
+This note describes the retired float/HardFloat Tapeout A path. The old
+contract benches were removed from the active RTL tree during the Q4.10
+fixed-point cleanup.
 
-```sh
-physical/experimental/openlane/check_tapeout_a_contract.sh
-./02_scripts/run_test.sh 03_rtl/tb/neuralcomputer/tb_neuron_contract_trace.sv tb_neuron_contract_trace -GN=3 -GM=3 -GACT_ID=0
-./02_scripts/run_test.sh 03_rtl/tb/neuralcomputer/tb_layer_contract_trace.sv tb_layer_contract_trace -GK=3 -GN=3 -GM=3 -GACT_ID=0
-./02_scripts/run_test.sh 03_rtl/tb/neuralcomputer/tb_neuron_fixed_equiv.sv tb_neuron_fixed_equiv
-```
+For current RTL sanity, use the Q4.10 benches documented in `03_rtl/README.md`.
+
+Historical RTL sanity commands referenced the removed float32 contract benches.
 
 For physical usefulness, check the layer run reports and artifacts under:
 

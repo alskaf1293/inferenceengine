@@ -581,18 +581,16 @@ policy
 `03_rtl/tb/` is source, not result output.  Keep it separate from `runs/` and
 `python_runs/`.
 
-Do not delete these without a deliberate RTL refactor:
+Active benches after the fixed-point cleanup:
 
 ```text
-tb_final_function.sv
-tb_pc3_tanh_reg.sv
-tb_scale_function.sv
-tb_kernel_query_trace3.sv
-tb_kernel_query_trace4.sv
-tb_network_tick_trace.sv
-tb_layer_contract_trace.sv
-tb_neuron_*
-tb_supervised_*
+tb_pc_tile_q4_10_smoke.sv
+tb_pc_tile_q4_10_dynamics.sv
+tb_cartpole_value_l0_tile_q4_10.sv
+tb_cartpole_value_l1_generic_tile_q4_10_trace.sv
+tb_cartpole_value_l1_clustered_q4_10.sv
+tb_q4_10_lite_equiv.sv
+tb_q4_10_fixed_n4_m2_equiv.sv
 ```
 
 ## Cleanup Rule

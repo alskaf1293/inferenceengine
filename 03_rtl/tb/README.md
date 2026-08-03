@@ -4,8 +4,7 @@
 
 - `aif/`: retired float32 Algorithm-1 benches removed from the active tree.
 - `online/`: retired float32 online-engine benches removed from the active tree.
-- `neuralcomputer/`: active Q4.10 tile benches plus older substrate,
-  supervised, and trace benches kept for reference.
+- `neuralcomputer/`: active Q4.10 fixed-point tile benches.
 - `common/`: shared Verilator/DPI helpers.
 
 Run benches with `02_scripts/run_test.sh` and pass the full testbench path, for example:

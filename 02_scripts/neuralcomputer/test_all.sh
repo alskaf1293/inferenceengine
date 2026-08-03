@@ -4,41 +4,21 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # ----------------------------------------------------------------------
-# Reference tests
+# Q4.10 fixed-point tile tests
 # ----------------------------------------------------------------------
-"$ROOT/02_scripts/run_test.sh" 03_rtl/tb/neuralcomputer/tb_final_function.sv tb_final_function
-"$ROOT/02_scripts/run_test.sh" 03_rtl/tb/neuralcomputer/tb_pc3_tanh_reg.sv tb_pc3_tanh_reg
+"$ROOT/02_scripts/run_test.sh" \
+  03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_smoke.sv \
+  tb_pc_tile_q4_10_smoke \
+  03_rtl/nc_neuralcomputer_q4_10.sv \
+  03_rtl/nc_neuralcomputer_q4_10_lite.sv \
+  03_rtl/pc_tile_q4_10.sv
 
-# ----------------------------------------------------------------------
-# Scaling tests using the same tb_scale_function.sv
-# ----------------------------------------------------------------------
-
-# 2 -> 4 -> 3
-"$ROOT/02_scripts/run_test.sh" 03_rtl/tb/neuralcomputer/tb_scale_function.sv tb_scale_function \
-  -GK0=3 -GK1=4 -GK2=2 -GMAX_K=8 \
-  -- \
-  +CSV=runs/scale_2_4_3.csv \
-  +N_SAMPLES=256 +SEED=0 \
-  +ALPHA=0.01 +GAMMA=0.04 \
-  +INFER_TICKS=200 +LEARN_TICKS=20 +EVAL_TICKS=300 +EPOCHS=25 \
-
-# 4 -> 8 -> 4
-"$ROOT/02_scripts/run_test.sh" 03_rtl/tb/neuralcomputer/tb_scale_function.sv tb_scale_function \
-  -GK0=4 -GK1=8 -GK2=4 -GMAX_K=8 \
-  -- \
-  +CSV=runs/scale_4_8_4.csv \
-  +N_SAMPLES=256 +SEED=0 \
-  +ALPHA=0.01 +GAMMA=0.04 \
-  +INFER_TICKS=200 +LEARN_TICKS=20 +EVAL_TICKS=300 +EPOCHS=25 \
-
-# 8 -> 16 -> 8
-"$ROOT/02_scripts/run_test.sh" 03_rtl/tb/neuralcomputer/tb_scale_function.sv tb_scale_function \
-  -GK0=8 -GK1=16 -GK2=8 -GMAX_K=16 \
-  -- \
-  +CSV=runs/scale_8_16_8.csv \
-  +N_SAMPLES=256 +SEED=0 \
-  +ALPHA=0.01 +GAMMA=0.04 \
-  +INFER_TICKS=200 +LEARN_TICKS=20 +EVAL_TICKS=300 +EPOCHS=25 \
+"$ROOT/02_scripts/run_test.sh" \
+  03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_dynamics.sv \
+  tb_pc_tile_q4_10_dynamics \
+  03_rtl/nc_neuralcomputer_q4_10.sv \
+  03_rtl/nc_neuralcomputer_q4_10_lite.sv \
+  03_rtl/pc_tile_q4_10.sv
 
 echo
-echo "All reference and scaling tests passed."
+echo "All Q4.10 fixed-point tile tests passed."
