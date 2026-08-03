@@ -1,3 +1,0 @@
-episode,step,reset_before_step,done,action,reward,efe_target,transition_error,decoder_recon_error,encoder_checksum,decoder_checksum,transition_checksum,value_checksum,policy_checksum
-1,1,0,0,0,1.0,1.0002492885192515,0.0012941024647029138,0.0319326906606139,0f4cdd391a63e341,b8437785922d7b91,9f30272d44875ca8,d1dfc100361043e0,411f6f6bd7e6cfbd
-1,2,0,1,0,1.0,0.9998195789225185,0.024538075077227755,0.0425801828253807,d4d538587b253cdd,28215977c90f8a44,2c913c088f4ee117,e6ace0d67c1284e7,d52aee57d393134b

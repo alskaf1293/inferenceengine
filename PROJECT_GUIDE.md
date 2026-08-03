@@ -63,8 +63,8 @@ unless the project itself is deliberately abandoned or renamed.
 03_rtl/             SystemVerilog RTL, testbenches, generated RTL packages
 DeepActiveInference/
                     Upstream/reference Julia Deep Active Inference code
-runs/               RTL and bridge sweep outputs
-python_runs/        Curated Python experiment outputs, when present locally
+runs/               Small checked-in fixtures/evidence; bulk output is ignored
+python_runs/        Ignored local Python experiment outputs
 ```
 
 Important current files:
@@ -243,20 +243,18 @@ path can run the observe/infer/act/update cycle through RTL.
 The current proof stack covers:
 
 ```text
-PC op replay against Python OnlinePCEngine
-Algorithm-1 scalar term formula
-machine trace completeness
-environment-facing RTL loop
-autonomous Algorithm-1 step-controller RTL replay
-five-kernel PC learning audit with post-learn probes
+Q4.10 tile smoke
+Q4.10 tile dynamics
+generated CartPole value-l0 tile trace
+fixed-point q-format validation
+Q4.10 area attribution summaries
 ```
 
 Latest compact proof commands:
 
 ```sh
-python3 02_scripts/rtl_sweep.py --suite aif-algorithm1-step --artifact runs/full_aif_algorithm1_ops/full_aif_ops.npz --out-dir runs/full_aif_algorithm1_ops --tol 0.003
-python3 02_scripts/rtl_sweep.py --suite aif-environment-loop --artifact runs/full_aif_algorithm1_ops/full_aif_ops.npz --out-dir runs/full_aif_algorithm1_ops --tol 0.005
-python3 02_scripts/rtl_sweep.py --suite aif-long-replay --seeds 42 --episodes 1 --steps 2
+./02_scripts/neuralcomputer/test_all.sh
+python3 02_scripts/rtl_sweep.py --suite synth-sanity
 ```
 
 Latest compact result categories:
@@ -534,16 +532,11 @@ local CSV as permanent evidence.
 Retained / important result families:
 
 ```text
-runs/pc_kernel_bridge/
-runs/rtl_primitive_sweep*
-runs/rtl_layer_contract_sweep*
-runs/rtl_network_trace_sweep*
-runs/rtl_supervised_*
-runs/rtl_runner_*
-runs/rtl_four_layer_sequence*
-runs/full_aif_algorithm1_ops/
-runs/full_aif_long_replay/
-runs/synth*
+runs/cartpole_online_ops/cartpole_online_ops.{npz,csv}
+runs/cartpole_online_ops/cartpole_online_trace.csv
+runs/cartpole_tile_q4_10_trace/value_l0_trace.json
+runs/qformat_validation/
+runs/synth/q4_10_area_attribution/summary.{json,md}
 ```
 
 Machine trace artifact format:

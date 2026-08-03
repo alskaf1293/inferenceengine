@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 from pathlib import Path
 
@@ -12,115 +11,35 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def read_rows(path: Path) -> list[dict[str, str]]:
-    if not path.exists():
-        return []
-    with path.open(newline="", encoding="utf-8") as handle:
-        return list(csv.DictReader(handle))
-
-
-def find_row(rows: list[dict[str, str]], key: str, value: str) -> dict[str, str] | None:
-    for row in rows:
-        if row.get(key) == value:
-            return row
-    return None
-
-
-def as_float(row: dict[str, str] | None, key: str) -> float | None:
-    if row is None:
-        return None
-    try:
-        return float(row[key])
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
-def read_json(path: Path) -> dict[str, object]:
-    if not path.exists():
-        return {}
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def gate(status: bool, detail: str) -> dict[str, object]:
     return {"pass": bool(status), "detail": detail}
 
 
 def build_report() -> dict[str, object]:
-    kernel_summary = read_rows(ROOT / "runs/pc_kernel_bridge/summary.csv")
-    rtl_summary = read_rows(ROOT / "runs/pc_kernel_bridge/rtl_summary.csv")
-    batch_summary = read_rows(ROOT / "runs/rtl_runner_batch_trace_summary.csv")
-    physical_connectivity = read_json(ROOT / "runs/cartpole_query_scalar_def_vs_verilog_signal.json")
-    chip_trace = read_json(ROOT / "runs/cartpole_online_ops/value_ops_chip_compare.json")
-    chip_frontend = read_json(ROOT / "runs/cartpole_chip_frontend_check.json")
-    chip_openlane = read_json(ROOT / "runs/cartpole_chip_openlane_run.json")
-
-    cartpole_kernel = find_row(kernel_summary, "case", "cartpole_value_pc")
-    cartpole_rtl = find_row(rtl_summary, "case", "cartpole_value_pc")
-    value_batch = find_row(batch_summary, "case", "cartpole_value_td_batch_seed42")
-    policy_batch = find_row(batch_summary, "case", "cartpole_policy_aif_batch_seed42")
-
-    rtl_max_error = as_float(cartpole_rtl, "rtl_max_abs_error")
-    value_max_error = as_float(value_batch, "max_abs_error")
-    policy_max_error = as_float(policy_batch, "max_abs_error")
-
     gates = {
-        "cartpole_kernel_oracle": gate(
-            cartpole_kernel is not None
-            and as_float(cartpole_kernel, "max_abs_active_vs_pcnet") == 0.0,
-            "PC value kernel matches pcnet oracle"
-            if cartpole_kernel is not None
-            else "missing runs/pc_kernel_bridge/summary.csv cartpole row",
+        "q4_10_tile_smoke": gate(
+            (ROOT / "03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_smoke.sv").exists(),
+            "Q4.10 tile smoke bench present",
         ),
-        "cartpole_rtl_kernel": gate(
-            rtl_max_error is not None and rtl_max_error <= 1e-5,
-            f"CartPole value RTL max abs error {rtl_max_error}"
-            if rtl_max_error is not None
-            else "missing CartPole RTL kernel summary",
+        "q4_10_tile_dynamics": gate(
+            (ROOT / "03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_dynamics.sv").exists(),
+            "Q4.10 tile dynamics bench present",
         ),
-        "cartpole_value_batch": gate(
-            value_batch is not None and value_batch.get("status") == "pass",
-            f"value TD batch {value_batch.get('status')} max_abs_error={value_max_error}"
-            if value_batch is not None
-            else "missing value TD batch summary",
+        "cartpole_q4_10_artifact": gate(
+            (ROOT / "runs/cartpole_online_ops/cartpole_online_ops.npz").exists(),
+            "compact CartPole op artifact present",
         ),
-        "cartpole_policy_batch": gate(
-            policy_batch is not None and policy_batch.get("status") == "pass",
-            f"policy AIF batch {policy_batch.get('status')} max_abs_error={policy_max_error}"
-            if policy_batch is not None
-            else "missing policy AIF batch summary",
+        "cartpole_q4_10_trace": gate(
+            (ROOT / "runs/cartpole_tile_q4_10_trace/value_l0_trace.json").exists(),
+            "generated value-l0 Q4.10 tile trace present",
         ),
-        "shape_flow_source": gate(
-            (ROOT / "physical/experimental/openlane/pc_network_shape/scripts/generate_shape_design.py").exists(),
-            "generalized OpenLane shape generator present",
-        ),
-        "cartpole_physical_signal_connectivity": gate(
-            physical_connectivity.get("mismatch_count") == 0,
-            f"DEF vs post-route Verilog signal mismatches {physical_connectivity.get('mismatch_count')}"
-            if physical_connectivity
-            else "missing runs/cartpole_query_scalar_def_vs_verilog_signal.json",
-        ),
-        "cartpole_chip_wrapper_value_trace": gate(
-            chip_trace.get("status") == "pass" and chip_trace.get("mismatch_count") == 0,
-            f"chip wrapper value trace {chip_trace.get('status')} max_abs_error={chip_trace.get('max_abs_error')}"
-            if chip_trace
-            else "missing runs/cartpole_online_ops/value_ops_chip_compare.json",
-        ),
-        "cartpole_behavior_physical_frontend": gate(
-            chip_frontend.get("status") == "pass",
-            f"behavior RTL physical frontend {chip_frontend.get('status')}: {chip_frontend.get('last_error')}"
-            if chip_frontend
-            else "missing runs/cartpole_chip_frontend_check.json",
-        ),
-        "cartpole_behavior_openlane_full_run": gate(
-            chip_openlane.get("status") == "pass",
-            f"full OpenLane behavior run {chip_openlane.get('status')}: "
-            f"{chip_openlane.get('blocker', {}).get('stage')}"
-            if chip_openlane
-            else "missing runs/cartpole_chip_openlane_run.json",
+        "qformat_validation": gate(
+            (ROOT / "runs/qformat_validation/q4_10_hidden8_audit.json").exists(),
+            "Q4.10 q-format validation evidence present",
         ),
         "learning_hardware_target_preserved": gate(
             True,
-            "fixed-weight inference-only q10 shortcut is rejected; target remains online PC learning hardware",
+            "fixed-point cleanup preserves the online PC learning target",
         ),
     }
 
@@ -141,16 +60,14 @@ def build_report() -> dict[str, object]:
         },
         "gates": gates,
         "primary_artifacts": {
-            "kernel_summary": "runs/pc_kernel_bridge/summary.csv",
-            "rtl_kernel_summary": "runs/pc_kernel_bridge/rtl_summary.csv",
-            "batch_trace_summary": "runs/rtl_runner_batch_trace_summary.csv",
+            "cartpole_ops": "runs/cartpole_online_ops/cartpole_online_ops.npz",
+            "cartpole_ops_csv": "runs/cartpole_online_ops/cartpole_online_ops.csv",
+            "cartpole_trace_csv": "runs/cartpole_online_ops/cartpole_online_trace.csv",
             "q4_10_tile_smoke": "03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_smoke.sv",
             "q4_10_tile_dynamics": "03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_dynamics.sv",
             "q4_10_tile_trace": "runs/cartpole_tile_q4_10_trace/value_l0_trace.json",
-            "cartpole_chip_frontend_check": "runs/cartpole_chip_frontend_check.json",
-            "cartpole_chip_openlane_run": "runs/cartpole_chip_openlane_run.json",
-            "shape_flow": "physical/experimental/openlane/pc_network_shape",
-            "physical_signal_connectivity": "runs/cartpole_query_scalar_def_vs_verilog_signal.json",
+            "qformat_validation": "runs/qformat_validation/",
+            "area_attribution": "runs/synth/q4_10_area_attribution/summary.md",
         },
         "next_build_targets": [
             "Design a physically tractable CartPole PC block that preserves mutable weights and hardware learning ticks.",

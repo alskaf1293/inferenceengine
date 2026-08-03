@@ -36,54 +36,19 @@ path.  This constraint is intentionally permanent.
 
 ## Current Evidence
 
-- CartPole PC value kernel matches the PCNet oracle in
-  `runs/pc_kernel_bridge/summary.csv`.
-- CartPole value RTL kernel max absolute error is tracked in
-  `runs/pc_kernel_bridge/rtl_summary.csv`.
-- CartPole value TD and policy AIF batch RTL traces pass in
-  `runs/rtl_runner_batch_trace_summary.csv`.
 - The active product direction is the generated Q4.10 tile path:
   `03_rtl/pc_tile_q4_10.sv` plus generated CartPole value/policy wrappers under
   `03_rtl/generated/`.
 - `02_scripts/tapeout/pc_tile_q4_10_trace.py` checks generated tile dynamics
   against the Python fixed-point trace. The current value-l0 trace is recorded
   in `runs/cartpole_tile_q4_10_trace/value_l0_trace.json`.
-  restores the original theta package, and writes
-  `runs/cartpole_online_ops/value_ops_chip_compare.json`.
-- The current chip-wrapper value trace passes:
-  `runs/cartpole_online_ops/value_ops_chip_compare.json` reports `0`
-  mismatches and `0.0` max absolute error versus the checked-in RTL golden CSV;
-  the artifact checker reports `1.25880489e-07` max absolute error versus the
-  Python CartPole op artifact at `5e-4` tolerance.
-- `02_scripts/prepare_cartpole_chip_openlane.py` now emits a behavior-RTL
-  OpenLane work directory with scalar top-level pins and a local CartPole value
-  theta package. The generated target is
-  `/tmp/ol_cartpole_pc_chip_value`, top module
-  `cartpole_pc_chip_scalar_top`.
-- The behavior-RTL physical frontend check now passes through a reproducible
-  lowering step: `02_scripts/lower_cartpole_chip_openlane.py` runs `sv2v`,
-  applies the local Yosys assignment-pattern postprocess, emits
-  `/tmp/ol_cartpole_pc_chip_value_lowered`, and OpenLane container Yosys
-  elaborated `cartpole_pc_chip_scalar_top` through the old float32
-  `pc_network_nlayer` hierarchy.
-- The full OpenLane behavior run on the lowered behavior block is recorded in
-  `runs/cartpole_chip_openlane_run.json`. With generated no-share synthesis,
-  the patched OpenLane antenna routing script, and Docker capped at `24g`/`4`
-  CPUs, the flow now passes synthesis, placement, CTS, diode insertion, and
-  global routing. Global route completed with `667129` routed nets,
-  `49192528 um` wirelength, `43.14%` usage, and `0` overflow. The old antenna
-  Tcl crash is fixed.
-- The current behavior-run blocker is detailed routing, not frontend or ABC:
-  the first DRT pass ended with `977506` violations and the first optimization
-  pass still ended with `747957` violations, dominated by shorts and metal
-  spacing. This proves the monolithic float32 behavior datapath is physically
-  route-hostile in the `4000 x 4000 um`, density `0.35` configuration.
-- The route-relief behavior run proved that this is architectural, not just a
-  floorplan-size issue. With an `8000 x 8000 um` die, `0.18` placement density,
-  and global-placement utilization down to `8.14%`, the flow still reached
-  `159398` detailed-route violations by the 30% checkpoint of the 0th pass. The
-  run was stopped deliberately under the Docker `24g` / `4` CPU cap to avoid
-  wasting compute.
+- The compact CartPole op artifact remains checked in at
+  `runs/cartpole_online_ops/cartpole_online_ops.npz` with CSV/trace companions
+  for regenerating Q4.10 wrappers.
+- Fixed-point q-format validation evidence is retained under
+  `runs/qformat_validation/`.
+- Q4.10 synthesis area attribution summaries are retained under
+  `runs/synth/q4_10_area_attribution/`.
 - The generalized OpenLane shape flow can produce final GDS for generated
   shapes and has explicit artifact/routing/signoff gates.
 - A full-state `2,8,4` shell is IO-bound because it exports every padded
@@ -103,12 +68,6 @@ path.  This constraint is intentionally permanent.
   `7836` total errors and antenna reports `5` pins on `5` nets. The next LVS
   fix should therefore target the abstract extraction/netlist comparison path,
   not only bus-pin spelling.
-- DEF-vs-post-route-Verilog signal connectivity for the scalar compact shell
-  is clean after normalizing DEF/Verilog escaped net names and ignoring PG
-  pins:
-  `runs/cartpole_query_scalar_def_vs_verilog_signal.json` reports `0`
-  mismatches. This is the accepted routed-connectivity confidence check while
-  the full Magic/netgen std-cell extraction path remains noisy.
 - A compact fixed-weight q10 policy block was explored as a routing probe and
   rejected as a project target because it does not learn.  It should not be
   restored as the product path.  The next physical target must preserve

@@ -1,6 +1,0 @@
-phase,out_0,out_1
-birth_query,0.002456550,-0.010423818
-learn,0.600000024,-0.349999994
-learned_query_after_state_reset,0.161974818,-0.091371946
-second_state_reset_query,0.161974818,-0.091371946
-reborn_query,0.002456550,-0.010423818
