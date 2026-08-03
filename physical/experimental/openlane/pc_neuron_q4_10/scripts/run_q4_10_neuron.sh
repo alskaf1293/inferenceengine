@@ -32,12 +32,18 @@ MEMORY="${MEMORY:-8g}"
   ${CORE_AREA:+--core-area "$CORE_AREA"} \
   ${PL_TARGET_DENSITY:+--pl-target-density "$PL_TARGET_DENSITY"} \
   ${GRT_ADJUSTMENT:+--grt-adjustment "$GRT_ADJUSTMENT"} \
+  ${GRT_OVERFLOW_ITERS:+--grt-overflow-iters "$GRT_OVERFLOW_ITERS"} \
+  ${GRT_ALLOW_CONGESTION:+--grt-allow-congestion "$GRT_ALLOW_CONGESTION"} \
   ${DRT_OPT_ITERS:+--drt-opt-iters "$DRT_OPT_ITERS"} \
+  ${ROUTING_CORES:+--routing-cores "$ROUTING_CORES"} \
   ${GRT_REPAIR_ANTENNAS:+--grt-repair-antennas} \
   ${GRT_MAX_DIODE_INS_ITERS:+--grt-max-diode-ins-iters "$GRT_MAX_DIODE_INS_ITERS"} \
   ${RUN_HEURISTIC_DIODE_INSERTION:+--heuristic-diodes} \
   ${DIODE_ON_PORTS:+--diode-on-ports "$DIODE_ON_PORTS"} \
-  ${DIODE_PADDING:+--diode-padding "$DIODE_PADDING"}
+  ${DIODE_PADDING:+--diode-padding "$DIODE_PADDING"} \
+  ${CTS_REPORT_TIMING:+--cts-report-timing "$CTS_REPORT_TIMING"} \
+  ${FP_TAPCELL_DIST:+--fp-tapcell-dist "$FP_TAPCELL_DIST"} \
+  ${FP_PDN_CHECK_NODES:+--fp-pdn-check-nodes "$FP_PDN_CHECK_NODES"}
 
 docker run --rm \
   --name "ol_${RUN_TAG}_$$" \
@@ -47,6 +53,7 @@ docker run --rm \
   -v "$REPO_ROOT:$REPO_ROOT" \
   -v "$PDK_ROOT:$PDK_ROOT" \
   -v "$OPENLANE_ROOT:/openlane" \
+  -e PWD="$REPO_ROOT" \
   -e PDK_ROOT="$PDK_ROOT" \
   -e PDK="$PDK" \
   "$OPENLANE_IMAGE" \

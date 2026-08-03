@@ -35,6 +35,16 @@ PLACEMENT_STYLE="${PLACEMENT_STYLE:-column}"
   --macro-gds "$MACRO_GDS" \
   --macro-lib "$MACRO_LIB" \
   --placement-style "$PLACEMENT_STYLE" \
+  ${CONTROL_SIDE:+--control-side "$CONTROL_SIDE"} \
+  ${MARGIN_X:+--margin-x "$MARGIN_X"} \
+  ${MARGIN_Y:+--margin-y "$MARGIN_Y"} \
+  ${SPACING_X:+--spacing-x "$SPACING_X"} \
+  ${SPACING_Y:+--spacing-y "$SPACING_Y"} \
+  ${PLACEMENT_COLS:+--placement-cols "$PLACEMENT_COLS"} \
+  ${BOUNDARY:+--boundary "$BOUNDARY"} \
+  ${GRT_REPAIR_ANTENNAS:+--grt-repair-antennas "$GRT_REPAIR_ANTENNAS"} \
+  ${GLB_RESIZER_DESIGN:+--glb-resizer-design "$GLB_RESIZER_DESIGN"} \
+  ${GLB_RESIZER_TIMING:+--glb-resizer-timing "$GLB_RESIZER_TIMING"} \
   ${DIE_AREA:+--die-area "$DIE_AREA"} \
   ${CORE_AREA:+--core-area "$CORE_AREA"} \
   ${PL_TARGET_DENSITY:+--pl-target-density "$PL_TARGET_DENSITY"} \
@@ -48,6 +58,7 @@ docker run --rm \
   -v "$REPO_ROOT:$REPO_ROOT" \
   -v "$PDK_ROOT:$PDK_ROOT" \
   -v "$OPENLANE_ROOT:/openlane" \
+  -e PWD="$REPO_ROOT" \
   -e PDK_ROOT="$PDK_ROOT" \
   -e PDK="$PDK" \
   "$OPENLANE_IMAGE" \

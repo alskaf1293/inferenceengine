@@ -1,5 +1,0 @@
-read_verilog runs/synth/aif_environment_loop_sv2v.v
-hierarchy -check -top aif_environment_loop_top
-proc
-check
-stat -top aif_environment_loop_top

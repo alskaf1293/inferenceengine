@@ -42,14 +42,12 @@ path.  This constraint is intentionally permanent.
   `runs/pc_kernel_bridge/rtl_summary.csv`.
 - CartPole value TD and policy AIF batch RTL traces pass in
   `runs/rtl_runner_batch_trace_summary.csv`.
-- The product-style chip-facing value wrapper
-  `03_rtl/cartpole_pc_chip_top.sv` now drives the real
-  `pc_network_nlayer` datapath through top-level chip pins:
-  `observation[4]`, optional bottom clamp, start/tick controls, and
-  `action_logits[2]` output.
-- `02_scripts/rtl_sweep.py --suite cartpole-chip-value-trace` temporarily installs the
-  CartPole value theta from `runs/cartpole_online_ops/cartpole_online_ops.npz`,
-  runs the chip wrapper in Verilator, compares against the Python artifact,
+- The active product direction is the generated Q4.10 tile path:
+  `03_rtl/pc_tile_q4_10.sv` plus generated CartPole value/policy wrappers under
+  `03_rtl/generated/`.
+- `02_scripts/tapeout/pc_tile_q4_10_trace.py` checks generated tile dynamics
+  against the Python fixed-point trace. The current value-l0 trace is recorded
+  in `runs/cartpole_tile_q4_10_trace/value_l0_trace.json`.
   restores the original theta package, and writes
   `runs/cartpole_online_ops/value_ops_chip_compare.json`.
 - The current chip-wrapper value trace passes:
@@ -66,8 +64,8 @@ path.  This constraint is intentionally permanent.
   lowering step: `02_scripts/lower_cartpole_chip_openlane.py` runs `sv2v`,
   applies the local Yosys assignment-pattern postprocess, emits
   `/tmp/ol_cartpole_pc_chip_value_lowered`, and OpenLane container Yosys
-  elaborates `cartpole_pc_chip_scalar_top` through the real `pc_network_nlayer`
-  and HardFloat hierarchy.
+  elaborated `cartpole_pc_chip_scalar_top` through the old float32
+  `pc_network_nlayer` hierarchy.
 - The full OpenLane behavior run on the lowered behavior block is recorded in
   `runs/cartpole_chip_openlane_run.json`. With generated no-share synthesis,
   the patched OpenLane antenna routing script, and Docker capped at `24g`/`4`
@@ -133,22 +131,19 @@ Regenerate the scoreboard:
    value/policy traces: state input, action logits, chosen action, and
    tolerance.
 
-3. Generate physical-ready behavior RTL.
-   Convert or elaborate `cartpole_pc_chip_top.sv` plus the CartPole theta into
-   synthesis/OpenLane-compatible Verilog for the exact `2,8,4` product target.
-   The generated lowering path now proves packaging, pin scalarizing, and
-   OpenLane/Yosys frontend compatibility.
+3. Generate physical-ready fixed-point RTL.
+   Emit synthesis/OpenLane-compatible Q4.10 value/policy tile wrappers for the
+   exact `2,8,4` product target. The generated path should preserve mutable
+   tile state, local prediction errors, and explicit learning ticks.
 
 4. Run equivalence.
    Check Python model vs simulator-facing RTL vs flattened generated RTL on the
    same vectors. Gate on action agreement and bounded numeric error.
 
 5. Harden the CartPole block.
-   Harden a learning-capable PC block, not a fixed inference shortcut.  Do not
-   make the product path tractable by sharing/serializing arithmetic or swapping
-   the expanded behavior for compact neuron/MAC-block inference tiles.  Next
-   hardening work should reduce the route-hostile float32/HardFloat geometry
-   without deleting learning semantics or changing that architectural decision.
+   Harden a learning-capable fixed-point PC block, not a fixed inference
+   shortcut. The active route is Q4.10-style local PC hardware with mutable
+   state/weights and explicit learning ticks.
 
 6. Build the demo harness.
    A host loop sends CartPole state to the block, reads action logits, steps the

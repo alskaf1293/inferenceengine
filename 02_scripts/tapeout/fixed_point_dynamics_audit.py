@@ -166,7 +166,7 @@ def write_markdown(path: Path, summary: dict[str, object]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--numeric", default="q3_7")
+    parser.add_argument("--numeric", default="q4_10")
     parser.add_argument("--tolerance", type=float, default=5e-2)
     parser.add_argument("--artifacts", nargs="+", type=Path, required=True)
     parser.add_argument("--out-json", type=Path, default=ROOT / "runs" / "fixed_point_dynamics_audit.json")

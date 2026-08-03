@@ -61,7 +61,6 @@ unless the project itself is deliberately abandoned or renamed.
 01_python_rtl/      Python reference dynamics and experiment runners
 02_scripts/         Bridge scripts, sweep harnesses, RTL/Python checkers
 03_rtl/             SystemVerilog RTL, testbenches, generated RTL packages
-HardFloat/          Berkeley HardFloat dependency used by RTL
 DeepActiveInference/
                     Upstream/reference Julia Deep Active Inference code
 runs/               RTL and bridge sweep outputs
@@ -76,15 +75,15 @@ Important current files:
 01_python_rtl/run_cartpole_millidge.py
 02_scripts/rtl_sweep.py
 02_scripts/check_rtl_trace.py
-03_rtl/nc_neuralcomputer.sv
-03_rtl/online_pc_engine_top.sv
-03_rtl/aif_engine_top.sv
-03_rtl/aif_environment_loop_top.sv
+03_rtl/nc_neuralcomputer_q4_10.sv
+03_rtl/nc_neuralcomputer_q4_10_lite.sv
+03_rtl/pc_tile_q4_10.sv
+03_rtl/generated/*_q4_10.sv
 03_rtl/tb/
 ```
 
-The RTL uses Berkeley HardFloat from `HardFloat/source/`; no separate
-HardFloat download is needed.
+The active RTL direction is Q4.10 fixed-point. The old Berkeley HardFloat
+float32 dependency has been removed from the active tree.
 
 ## Core Software And RTL Contract
 
@@ -119,28 +118,28 @@ The active bridge is:
 OnlinePCOp stream
   -> OnlinePCEngine / PCNetNLayer
   -> golden software traces
-  -> online_pc_engine_top.sv
-  -> pc_network_nlayer RTL
-  -> RTL trace comparison
+  -> fixed-point replay/audit scripts
+  -> generated Q4.10 tile wrappers
+  -> Q4.10 RTL trace comparison
 ```
 
 The current RTL substrate is:
 
 ```text
-03_rtl/nc_neuralcomputer.sv
-  pc_network_nlayer
-  pc_layer
-  neuron_core_single_back
+03_rtl/pc_tile_q4_10.sv
+  neuron_core_single_back_q4_10
+  neuron_core_single_back_q4_10_lite
+  generated CartPole Q4.10 tile wrappers
 ```
 
 The current command wrapper is:
 
 ```text
-03_rtl/online_pc_engine_top.sv
+03_rtl/pc_tile_q4_10.sv
 ```
 
-It is intentionally simple: one command, stable vectors/rates/clamps,
-`tick_count` internal network ticks, `busy/done`, and bottom-state readback.
+It is intentionally local: tile-held state/backflow memories, fixed Q4.10
+rates/clamps, autonomous neuron sweeps, and debug readback for trace checks.
 
 ## CartPole Online Path
 
@@ -333,13 +332,12 @@ engine transient activity:
   may be reset between ops/episodes while weights persist
 ```
 
-`online_pc_engine_top.sv` has state-only reset:
+The Q4.10 tile path keeps state reset local to tile/neuron state:
 
 ```text
-online_pc_engine_top.reset_state_i
-  -> pc_network_nlayer.state_reset_i
-  -> pc_layer.state_reset_i
-  -> neuron_core_single_back.state_reset_i
+pc_tile_q4_10.state_reset_i
+  -> neuron_core_single_back_q4_10.state_reset_i
+  -> tile-local x/back/back_vec state
 ```
 
 The reset clears transient neuron state/scratch and returns neurons to idle,
@@ -477,28 +475,36 @@ updates destabilize, or if the wrong active module is engaged.
 
 ## Canonical Commands
 
-Current Algorithm-1 long replay:
+Current fixed-point tile smoke:
 
 ```sh
-python3 02_scripts/rtl_sweep.py --suite aif-long-replay --seeds 42 --episodes 1 --steps 2
+./02_scripts/run_test.sh \
+  03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_smoke.sv \
+  tb_pc_tile_q4_10_smoke \
+  03_rtl/nc_neuralcomputer_q4_10.sv \
+  03_rtl/nc_neuralcomputer_q4_10_lite.sv \
+  03_rtl/pc_tile_q4_10.sv
 ```
 
-Current environment-loop proof:
+Current fixed-point tile dynamics:
 
 ```sh
-python3 02_scripts/rtl_sweep.py --suite aif-environment-loop --artifact runs/full_aif_algorithm1_ops/full_aif_ops.npz --out-dir runs/full_aif_algorithm1_ops --tol 0.005
+./02_scripts/run_test.sh \
+  03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_dynamics.sv \
+  tb_pc_tile_q4_10_dynamics \
+  03_rtl/nc_neuralcomputer_q4_10.sv \
+  03_rtl/nc_neuralcomputer_q4_10_lite.sv \
+  03_rtl/pc_tile_q4_10.sv
 ```
 
-Current Algorithm-1 step-controller proof:
+Current generated CartPole tile trace:
 
 ```sh
-python3 02_scripts/rtl_sweep.py --suite aif-algorithm1-step --artifact runs/full_aif_algorithm1_ops/full_aif_ops.npz --out-dir runs/full_aif_algorithm1_ops --tol 0.003
-```
-
-Machine-trace validation:
-
-```sh
-python3 02_scripts/check_rtl_trace.py --kind cartpole-machine-trace --artifact runs/full_aif_long_replay/seed_42/full_aif_ops.npz --json runs/full_aif_long_replay/seed_42/full_aif_machine_trace.json
+02_scripts/tapeout/pc_tile_q4_10_trace.py \
+  --kernel value \
+  --layer 0 \
+  --ticks 5 \
+  --out-json runs/cartpole_tile_q4_10_trace/value_l0_trace.json
 ```
 
 Synthesis sanity:
@@ -604,9 +610,9 @@ Everything else should stay ignored local output or move to `archive/`.
 The next meaningful work should strengthen the current substrate rather than
 restart from old replay/history machinery:
 
-1. Keep wrapper-level golden checking strong for `online_pc_engine_top.sv`.
-2. Keep the Algorithm-1 step/environment-loop proof green.
-3. Push synthesis/OpenROAD/OpenLane evidence from sanity to real PPA.
+1. Keep Q4.10 tile golden checking strong against Python fixed-point traces.
+2. Extend generated value/policy tile traces into a complete CartPole demo vector set.
+3. Push synthesis/OpenROAD/OpenLane evidence from Q4.10 sanity to real PPA.
 4. Use the efficiency model to compare post-layout tick time and energy/tick
    against the pre-layout estimates.
 5. Preserve the local-weight/mortal-computation story: weights are local

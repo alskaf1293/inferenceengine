@@ -354,8 +354,8 @@ def main() -> int:
     parser.add_argument("--tolerance", type=float, default=5e-2)
     parser.add_argument(
         "--numeric",
-        default="q4_12",
-        help="Numeric mode to compare against fp32. Example: q4_12.",
+        default="q4_10",
+        help="Numeric mode to compare against fp32. Example: q4_10.",
     )
     parser.add_argument("--out-json", type=Path, default=ROOT / "runs" / "cartpole_artifact_replay.json")
     parser.add_argument("--out-md", type=Path, default=ROOT / "runs" / "cartpole_artifact_replay.md")
@@ -369,8 +369,8 @@ def main() -> int:
         raise SystemExit(f"artifact does not contain kernels: {', '.join(unknown)}")
 
     numeric_name = args.numeric.lower().replace(".", "_").replace("-", "_")
-    if numeric_name == "q04_12":
-        numeric_name = "q4_12"
+    if numeric_name.startswith("q0"):
+        numeric_name = "q" + numeric_name[2:]
     quantize = quantizer_by_name(numeric_name)
 
     fp32 = replay(meta, arrays, kernels, q_float32, "fp32_probe")

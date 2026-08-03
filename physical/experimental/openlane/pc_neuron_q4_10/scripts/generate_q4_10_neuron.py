@@ -174,12 +174,18 @@ def main() -> int:
     parser.add_argument("--core-area")
     parser.add_argument("--pl-target-density", type=float)
     parser.add_argument("--grt-adjustment", type=float, default=0.30)
+    parser.add_argument("--grt-overflow-iters", type=int)
+    parser.add_argument("--grt-allow-congestion", type=int, choices=[0, 1])
     parser.add_argument("--drt-opt-iters", type=int, default=16)
+    parser.add_argument("--routing-cores", type=int)
     parser.add_argument("--grt-repair-antennas", action="store_true")
     parser.add_argument("--grt-max-diode-ins-iters", type=int, default=3)
     parser.add_argument("--heuristic-diodes", action="store_true")
     parser.add_argument("--diode-on-ports", default="none")
     parser.add_argument("--diode-padding", type=int)
+    parser.add_argument("--cts-report-timing", type=int, choices=[0, 1])
+    parser.add_argument("--fp-tapcell-dist", type=int)
+    parser.add_argument("--fp-pdn-check-nodes", type=int, choices=[0, 1])
     parser.add_argument("--no-clamp-hard", action="store_true")
     parser.add_argument("--core-variant", choices=["original", "lite", "lite_nosat", "fixed_n4_m2"], default="original")
     args = parser.parse_args()
@@ -262,6 +268,18 @@ def main() -> int:
         "RUN_FILL_INSERTION": False,
         "ROUTING_CORES": 1,
     }
+    if args.grt_overflow_iters is not None:
+        config["GRT_OVERFLOW_ITERS"] = args.grt_overflow_iters
+    if args.grt_allow_congestion is not None:
+        config["GRT_ALLOW_CONGESTION"] = bool(args.grt_allow_congestion)
+    if args.routing_cores is not None:
+        config["ROUTING_CORES"] = args.routing_cores
+    if args.cts_report_timing is not None:
+        config["CTS_REPORT_TIMING"] = bool(args.cts_report_timing)
+    if args.fp_tapcell_dist is not None:
+        config["FP_TAPCELL_DIST"] = args.fp_tapcell_dist
+    if args.fp_pdn_check_nodes is not None:
+        config["FP_PDN_CHECK_NODES"] = bool(args.fp_pdn_check_nodes)
     if args.diode_padding is not None:
         config["DIODE_PADDING"] = args.diode_padding
     (args.work_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="ascii")

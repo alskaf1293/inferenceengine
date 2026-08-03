@@ -15,33 +15,6 @@ REPO_ROOT = Path(__file__).resolve().parents[5]
 DEFAULT_CLOCK_PERIOD = 100
 DEFAULT_PDK = "sky130A"
 
-HARDFLOAT_FILES = [
-    "HardFloat/source/HardFloat_primitives.v",
-    "HardFloat/source/HardFloat_consts.vi",
-    "HardFloat/source/HardFloat_localFuncs.vi",
-    "HardFloat/source/HardFloat_rawFN.v",
-    "HardFloat/source/addRecFN.v",
-    "HardFloat/source/compareRecFN.v",
-    "HardFloat/source/divSqrtRecFN_small.v",
-    "HardFloat/source/fNToRecFN.v",
-    "HardFloat/source/iNToRecFN.v",
-    "HardFloat/source/isSigNaNRecFN.v",
-    "HardFloat/source/mulAddRecFN.v",
-    "HardFloat/source/mulRecFN.v",
-    "HardFloat/source/recFNToFN.v",
-    "HardFloat/source/recFNToIN.v",
-    "HardFloat/source/recFNToRecFN.v",
-    "HardFloat/source/8086-SSE/HardFloat_specialize.v",
-    "HardFloat/source/8086-SSE/HardFloat_specialize.vi",
-]
-
-PC_CORE_FILES = [
-    "03_rtl/hf_mac32.sv",
-    "03_rtl/activation_relu32.sv",
-    "03_rtl/nc_neuralcomputer.sv",
-]
-
-
 def parse_shape(text: str | None) -> list[int] | None:
     if text is None:
         return None
@@ -73,70 +46,6 @@ def sanitize_module(name: str) -> str:
     if not re.match(r"[A-Za-z_]", cleaned):
         cleaned = "top_" + cleaned
     return cleaned
-
-
-def write_pc_network_sv_wrapper(path: Path, module: str, shape: list[int]) -> None:
-    max_k = max(shape)
-    num_layers = len(shape)
-    k_lut = "'{" + ",".join(str(item) for item in shape) + "}"
-    lines = [
-        "`default_nettype none",
-        "",
-        f"module {module} (",
-        "    input  logic clk,",
-        "    input  logic rst_n,",
-        "    input  logic start_tick,",
-        "    input  logic state_reset_i,",
-        "    input  logic [31:0] alpha_ieee,",
-        "    input  logic [31:0] gamma_ieee,",
-        f"    input  logic [{num_layers * max_k - 1}:0] x_set_en_flat,",
-        f"    input  logic [{num_layers * max_k * 32 - 1}:0] x_obs_flat,",
-        "    output logic busy_o,",
-        "    output logic done_o,",
-        f"    output logic [{num_layers * max_k * 32 - 1}:0] x_state_flat",
-        ");",
-        f"    localparam int NUM_LAYERS_C = {num_layers};",
-        f"    localparam int MAX_K_C = {max_k};",
-        f"    localparam int K_LUT_C [NUM_LAYERS_C] = {k_lut};",
-        "",
-        "    logic [NUM_LAYERS_C-1:0][MAX_K_C-1:0] x_set_en_all;",
-        "    logic [NUM_LAYERS_C-1:0][32*MAX_K_C-1:0] x_obs_flat_all;",
-        "    logic [NUM_LAYERS_C-1:0][32*MAX_K_C-1:0] x_state_flat_all;",
-        "",
-        "    genvar gl, gk;",
-        "    generate",
-        "      for (gl = 0; gl < NUM_LAYERS_C; gl++) begin : G_FLAT_LAYER",
-        "        for (gk = 0; gk < MAX_K_C; gk++) begin : G_FLAT_NEURON",
-        "          assign x_set_en_all[gl][gk] = x_set_en_flat[gl*MAX_K_C + gk];",
-        "          assign x_obs_flat_all[gl][32*gk +: 32] = x_obs_flat[(gl*MAX_K_C + gk)*32 +: 32];",
-        "          assign x_state_flat[(gl*MAX_K_C + gk)*32 +: 32] = x_state_flat_all[gl][32*gk +: 32];",
-        "        end",
-        "      end",
-        "    endgenerate",
-        "",
-        "    pc_network_nlayer #(",
-        "        .NUM_LAYERS(NUM_LAYERS_C),",
-        "        .MAX_K(MAX_K_C),",
-        "        .K_LUT(K_LUT_C),",
-        "        .M0(0)",
-        "    ) u_pc_network (",
-        "        .clk(clk),",
-        "        .rst_n(rst_n),",
-        "        .start_tick(start_tick),",
-        "        .state_reset_i(state_reset_i),",
-        "        .alpha_ieee(alpha_ieee),",
-        "        .gamma_ieee(gamma_ieee),",
-        "        .x_set_en_all(x_set_en_all),",
-        "        .x_obs_flat_all(x_obs_flat_all),",
-        "        .busy_o(busy_o),",
-        "        .done_o(done_o),",
-        "        .x_state_flat_all(x_state_flat_all)",
-        "    );",
-        "endmodule",
-        "",
-        "`default_nettype wire",
-    ]
-    path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
 def flat_index(layer: int, neuron: int, max_k: int) -> int:
@@ -711,7 +620,7 @@ def main() -> int:
     parser.add_argument("--clock-period", type=int, default=DEFAULT_CLOCK_PERIOD)
     parser.add_argument(
         "--backend",
-        choices=("flat-synth", "pc-network-sv"),
+        choices=("flat-synth",),
         default="flat-synth",
         help="shape-mode RTL backend",
     )
@@ -735,21 +644,14 @@ def main() -> int:
 
     if shape is not None:
         design_name = sanitize_module(args.top_module or shape_name(shape))
-        if args.backend == "pc-network-sv":
-            wrapper = src_dir / f"{design_name}.sv"
-            write_pc_network_sv_wrapper(wrapper, design_name, shape)
-            source_files = [REPO_ROOT / item for item in HARDFLOAT_FILES + PC_CORE_FILES]
-            copied = copy_sources(source_files, src_dir)
-            verilog_files = copied + [str(wrapper)]
+        wrapper = src_dir / f"{design_name}.v"
+        if args.io_profile == "query-scalar":
+            write_flat_query_scalar_backend(wrapper, design_name, shape)
+        elif args.io_profile == "query":
+            write_flat_query_backend(wrapper, design_name, shape)
         else:
-            wrapper = src_dir / f"{design_name}.v"
-            if args.io_profile == "query-scalar":
-                write_flat_query_scalar_backend(wrapper, design_name, shape)
-            elif args.io_profile == "query":
-                write_flat_query_backend(wrapper, design_name, shape)
-            else:
-                write_flat_synth_backend(wrapper, design_name, shape)
-            verilog_files = [str(wrapper)]
+            write_flat_synth_backend(wrapper, design_name, shape)
+        verilog_files = [str(wrapper)]
         est_w, est_h = estimate_die(shape)
     else:
         design_name = sanitize_module(args.top_module or "")

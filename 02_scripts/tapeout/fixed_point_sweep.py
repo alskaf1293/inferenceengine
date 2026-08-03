@@ -19,6 +19,7 @@ else:
 
 
 DEFAULT_FORMATS = (
+    "q4_10",
     "q4_12",
     "q3_10",
     "q3_9",

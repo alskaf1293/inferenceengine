@@ -2,9 +2,9 @@
 
 ## Q4.10 Autonomous PC Tile
 
-`pc_tile_q4_10.sv` is the first separate RTL path for the scalable/local PC tile
-architecture. It does not replace `nc_neuralcomputer.sv`,
-`nc_neuralcomputer_q4_10.sv`, or the existing hard-macro experiments.
+`pc_tile_q4_10.sv` is the active RTL path for the scalable/local PC tile
+architecture. The old float32/HardFloat RTL path has been retired; the
+remaining active neural core is the Q4.10 fixed-point family.
 
 The point of this module is to move the physical boundary up from one exposed
 neuron to one local tile:

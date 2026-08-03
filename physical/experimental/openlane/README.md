@@ -32,32 +32,11 @@ detailed-route pin-access scaling around large full-interface layer macros. Do
 not work around that by pruning `back_matrix_kn_flat[*]` or
 `back_matrix_nk_flat[*]`.
 
-The next BF16 CartPole direction is a bounded-stream layer contract rather than
-another full-interface top-level bus. See
-`pc_layer_bf16/SCALABLE_LAYER_CONTRACT.md`. That contract keeps the PC tick
-equations, mutable weights, and online learning target, but moves full internal
-state/matrix ownership inside each layer macro so parent-level routing scales
-with lane count instead of flattened matrix size.
-
-Current RTL status for that direction: `pc_layer_bf16_stream_adapter` passes
-toy query/learn equivalence and all three real CartPole layer shapes
-`K,N,M = 2,8,1`, `8,4,2`, and `4,8,8`. The first three-layer parent scheduler,
-`cartpole_bf16_stream_network`, passes query, nonzero-alpha learn, and
-query-after-learn equivalence against the flat BF16 reference. The next gate is
-physical lowering/OpenLane for the stream parent and/or stream layer macros.
-The first stream-layer physical probe is documented in
-`pc_layer_bf16/STREAM_LAYER_K2_N8_M1_COMPARE.md`: it cuts the `K=2,N=8,M=1`
-macro boundary from roughly `1547` bits to `203` bits, but the standalone
-stream macro synthesized larger and was stopped during detailed-route pin
-access. That means the stream contract helps parent composition, while the BF16
-layer internals still need physical compaction.
-
-The BF16 neuron-tile correction has started under `pc_neuron_bf16/`. The first
-fixed-shape tile, `neuron_core_single_back_bf16_n8_m1_relu`, completed OpenLane,
-generated final `GDS/LEF/LIB/DEF/SPEF`, and reached `0` TritonRoute violations.
-It is not signoff-clean yet: Magic DRC, antenna, timing electrical checks, and
-explicit LVS audit remain. This is now the right base for a BF16 stream layer
-built from hard neuron tiles instead of a flat BF16 arithmetic blob.
+The current compact digital direction is Q4.10 fixed point. Keep the
+reproducible flow under `pc_neuron_q4_10/`; the best non-shared
+`N=4,M=2,linear` lane currently route-closes at `480 x 390 um` with `0`
+TritonRoute violations. The deleted BF16, Q2.7/Q3.7, and rejected shared-tile
+physical flows are intentionally no longer runnable here.
 
 See `TAPEOUT_A.md` for the frozen contract, run recipe, and verification gates.
 See `TAPEOUT_A_ARTIFACTS.md` for current run artifacts, checksums, and signoff
@@ -934,35 +913,9 @@ Next physical-debug target:
 
 Do not commit generated `runs/`, GDS, LEF, LIB, SPEF, DEF, or OpenLane output directories from these experiments. Keep generated artifacts in `/tmp` or another external run area.
 
-## BF16 CartPole layer macro bring-up
+## Removed experimental flows
 
-- Added a generated BF16 standalone layer-macro flow under
-  `pc_layer_bf16/scripts/`.
-- The first CartPole layer shape, `pc_layer_bf16_k2_n8_m1`, now generates a
-  tapeout-style fixed-theta BF16 PC layer wrapper. The macro boundary preserves
-  `x_obs_flat`, `x_up_flat`, `back_from_down_flat`, `x_state_flat`,
-  `back_matrix_kn_flat`, and `back_matrix_nk_flat`; it does not expose the huge
-  runtime theta preset bus by default.
-- A runtime-theta experiment reached DRT but was physically the wrong target:
-  the dynamic theta boundary inflated the layer to roughly `497k` detailed-route
-  components for only two neurons.
-- Fixed-theta run:
-  `/tmp/ol_pc_layer_bf16_k2_n8_m1_fixed/runs/pc_layer_bf16_k2_n8_m1_fixed_drt16`.
-  It completed OpenLane and generated final `GDS`, `LEF`, `LIB`, `DEF`, `SDF`,
-  `SPEF`, and gate-level Verilog views.
-- Useful metrics from that run:
-  - synthesis cells: `27181`
-  - synthesis area: `222046.710400 um^2`
-  - TritonRoute violations: `0`
-  - final GDS: `results/final/gds/pc_layer_bf16_k2_n8_m1.gds`
-  - final LEF: `results/final/lef/pc_layer_bf16_k2_n8_m1.lef`
-- This is not signoff clean yet:
-  - Magic DRC reports `85866`
-  - OpenROAD antenna reports `673` net violations / `1005` pin violations
-  - LEF LVS does not match yet
-  - post-route STA has setup/hold and electrical violations
-- Current conclusion: the BF16 layer-macro direction is real enough to continue,
-  because the smallest CartPole BF16 layer route-closed. The next useful work is
-  BF16 layer-macro signoff cleanup and then the harder CartPole shapes
-  `k8_n4_m2` and `k4_n8_m8`; do not return to flat monolithic BF16 CartPole
-  routing as the primary tapeout path.
+The BF16 physical flows, Q2.7/Q3.7 physical flows, and rejected shared Q4.10
+tile flow were removed to keep this directory focused on runnable candidates.
+Keep numeric evidence in `runs/qformat_validation/`; keep the current compact
+physical path in `pc_neuron_q4_10/`.
