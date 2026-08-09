@@ -43,6 +43,16 @@ def driver_iterm(net):
     return None
 
 
+def safe_odb_name(name):
+    return (
+        name.replace("[", "_")
+        .replace("]", "_")
+        .replace("/", "_")
+        .replace(".", "_")
+        .replace("\\", "_")
+    )
+
+
 def read_targets(path):
     targets = []
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -77,7 +87,12 @@ def place(reader, targets, diode_cell, diode_pin, prefix, skip_existing_net_diod
     inserted = 0
     skipped = 0
     missing = []
+    occurrences = {}
     for inst_name, pin_name in read_targets(targets):
+        target_key = (inst_name, pin_name)
+        target_count = occurrences.get(target_key, 0)
+        occurrences[target_key] = target_count + 1
+
         inst = block.findInst(inst_name)
         if inst is None:
             missing.append(f"{inst_name}/{pin_name}: missing inst")
@@ -94,7 +109,8 @@ def place(reader, targets, diode_cell, diode_pin, prefix, skip_existing_net_diod
             skipped += 1
             continue
 
-        diode_name = f"{prefix}_{inst_name}_{pin_name}".replace("[", "_").replace("]", "_").replace("/", "_")
+        diode_suffix = "" if target_count == 0 else f"_DUP{target_count}"
+        diode_name = f"{prefix}_{inst_name}_{pin_name}{diode_suffix}".replace("[", "_").replace("]", "_").replace("/", "_")
         if block.findInst(diode_name) is not None:
             skipped += 1
             continue
@@ -190,7 +206,100 @@ def clone_drivers(reader, targets, prefix):
             print(f"  {item}", file=sys.stderr)
 
 
+@click.command("split-nets")
+@click.option("--targets", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
+@click.option("--buffer-cell", default="sky130_fd_sc_hd__buf_4")
+@click.option("--buffer-a-pin", default="A")
+@click.option("--buffer-x-pin", default="X")
+@click.option("--prefix", default="TARGETSPLIT")
+@click.option("--fraction-pct", default=10, type=int)
+@click.option("--max-targets", default=0, type=int)
+@click_odb
+def split_nets(reader, targets, buffer_cell, buffer_a_pin, buffer_x_pin, prefix, fraction_pct, max_targets):
+    block = reader.block
+    buffer_master = block.getDataBase().findMaster(buffer_cell)
+    if buffer_master is None:
+        raise click.ClickException(f"missing buffer master {buffer_cell}")
+
+    inserted = 0
+    skipped = 0
+    missing = []
+    seen_nets = set()
+
+    for inst_name, pin_name in read_targets(targets):
+        if max_targets > 0 and inserted >= max_targets:
+            break
+
+        sink_inst = block.findInst(inst_name)
+        if sink_inst is None:
+            missing.append(f"{inst_name}/{pin_name}: missing inst")
+            continue
+        sink_iterm = sink_inst.findITerm(pin_name)
+        if sink_iterm is None:
+            missing.append(f"{inst_name}/{pin_name}: missing pin")
+            continue
+        old_net = sink_iterm.getNet()
+        if old_net is None:
+            missing.append(f"{inst_name}/{pin_name}: no net")
+            continue
+        old_net_name = old_net.getConstName()
+        if old_net_name in seen_nets:
+            skipped += 1
+            continue
+
+        src_iterm = driver_iterm(old_net)
+        if src_iterm is None:
+            missing.append(f"{inst_name}/{pin_name}: expected exactly one driver on {old_net_name}")
+            continue
+        src_inst = src_iterm.getInst()
+        if src_inst is None:
+            missing.append(f"{inst_name}/{pin_name}: driver is not an instance pin on {old_net_name}")
+            continue
+
+        driver_x, driver_y = pin_xy(src_iterm)
+        sink_x, sink_y = pin_xy(sink_iterm)
+        buffer_x = driver_x + ((sink_x - driver_x) * fraction_pct) // 100
+        buffer_y = driver_y + ((sink_y - driver_y) * fraction_pct) // 100
+        if buffer_x == driver_x and buffer_y == driver_y:
+            buffer_x += 920
+
+        base = safe_odb_name(f"{prefix}_{inst_name}_{pin_name}")
+        split_inst_name = base
+        while block.findInst(split_inst_name) is not None:
+            split_inst_name = f"{split_inst_name}_x"
+        split_net_name = f"{base}_NET"
+        while block.findNet(split_net_name) is not None:
+            split_net_name = f"{split_net_name}_x"
+
+        split_inst = odb.dbInst_create(block, buffer_master, split_inst_name)
+        a_iterm = split_inst.findITerm(buffer_a_pin)
+        x_iterm = split_inst.findITerm(buffer_x_pin)
+        if a_iterm is None or x_iterm is None:
+            raise click.ClickException(f"{buffer_cell} missing {buffer_a_pin}/{buffer_x_pin}")
+
+        split_net = odb.dbNet_create(block, split_net_name)
+        split_net.setSigType(old_net.getSigType())
+        a_iterm.connect(old_net)
+        x_iterm.connect(split_net)
+        sink_iterm.disconnect()
+        sink_iterm.connect(split_net)
+
+        split_inst.setLocation(buffer_x, buffer_y)
+        split_inst.setOrient(src_inst.getOrient())
+        split_inst.setPlacementStatus("PLACED")
+        inserted += 1
+        seen_nets.add(old_net_name)
+        print(f"Split {old_net_name} for {inst_name}/{pin_name} with {split_inst_name}.")
+
+    print(f"Inserted {inserted} net split buffers; skipped {skipped}.")
+    if missing:
+        print("Missing targets:", file=sys.stderr)
+        for item in missing:
+            print(f"  {item}", file=sys.stderr)
+
+
 if __name__ == "__main__":
     cli.add_command(place)
     cli.add_command(clone_drivers)
+    cli.add_command(split_nets)
     cli()

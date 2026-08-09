@@ -194,6 +194,46 @@ def pc_adam_buffers(hidden: int) -> tuple[dict[str, np.ndarray], dict[str, np.nd
 def pc_params(net: PCNet3Layer) -> dict[str, np.ndarray]:
     return {'W0': net.layer0.W, 'b0': net.layer0.bias, 'W1': net.layer1.W, 'b1': net.layer1.bias}
 
+def _centered_window(width: int, center_num: int, center_den: int, count: int) -> list[int]:
+    if width <= 0 or count <= 0:
+        return []
+    count = min(count, width)
+    center = (2 * center_num + center_den) // (2 * center_den)
+    start = max(0, min(center - count // 2, width - count))
+    return list(range(start, start + count))
+
+def adjacent_weight_mask(lower_width: int, upper_width: int, lower_to_upper: int, upper_to_lower: int) -> np.ndarray:
+    mask = np.zeros((lower_width, upper_width), dtype=np.float64)
+    for lower_idx in range(lower_width):
+        center_num = lower_idx * max(upper_width - 1, 0)
+        center_den = max(lower_width - 1, 1)
+        for upper_idx in _centered_window(upper_width, center_num, center_den, lower_to_upper):
+            mask[lower_idx, upper_idx] = 1.0
+    for upper_idx in range(upper_width):
+        center_num = upper_idx * max(lower_width - 1, 0)
+        center_den = max(upper_width - 1, 1)
+        for lower_idx in _centered_window(lower_width, center_num, center_den, upper_to_lower):
+            mask[lower_idx, upper_idx] = 1.0
+    return mask
+
+def pc3_adjacent_masks(net: PCNet3Layer, lower_to_upper: Optional[int], upper_to_lower: Optional[int]) -> dict[str, np.ndarray]:
+    if lower_to_upper is None and upper_to_lower is None:
+        return {}
+    if lower_to_upper is None or upper_to_lower is None:
+        raise ValueError("sparse PC masks require both lower_to_upper and upper_to_lower")
+    return {
+        'W0': adjacent_weight_mask(net.layer0.k, net.layer1.k, lower_to_upper, upper_to_lower),
+        'W1': adjacent_weight_mask(net.layer1.k, net.layer2.k, lower_to_upper, upper_to_lower),
+    }
+
+def pc_apply_masks(net: PCNet3Layer, masks: dict[str, np.ndarray]) -> None:
+    if not masks:
+        return
+    net.layer0.W *= masks['W0']
+    net.layer0.back_kn *= masks['W0']
+    net.layer1.W *= masks['W1']
+    net.layer1.back_kn *= masks['W1']
+
 def zero_pc_grads(net: PCNet3Layer) -> dict[str, np.ndarray]:
     return {key: np.zeros_like(value) for key, value in pc_params(net).items()}
 
@@ -723,7 +763,7 @@ class PCTransitionModel:
 
 class PCValueModel:
 
-    def __init__(self, hidden: int, lr: float, discount: float, seed: int, gamma_pc: float, n_infer: int, n_learn: int, n_query: int, adaptive_inference: bool, settle_tol: float, max_infer_ticks: int, max_query_ticks: int, value_scale: float=100.0, value_clip: Optional[float]=None, hidden_clip: Optional[float]=None, eps_clip: Optional[float]=None, init: str='from_bp', device: Optional[torch.device]=None, optimizer: str='adam', trace_scale: float=1.0, gradient_mode: str='pc', nudge_beta: float=0.001, tick_grad_scale: float=1.0, tick_td_mode: str='forward', query_substrate: str='pcnet'):
+    def __init__(self, hidden: int, lr: float, discount: float, seed: int, gamma_pc: float, n_infer: int, n_learn: int, n_query: int, adaptive_inference: bool, settle_tol: float, max_infer_ticks: int, max_query_ticks: int, value_scale: float=100.0, value_clip: Optional[float]=None, hidden_clip: Optional[float]=None, eps_clip: Optional[float]=None, init: str='from_bp', device: Optional[torch.device]=None, optimizer: str='adam', trace_scale: float=1.0, gradient_mode: str='pc', nudge_beta: float=0.001, tick_grad_scale: float=1.0, tick_td_mode: str='forward', query_substrate: str='pcnet', sparse_lower_to_upper: Optional[int]=None, sparse_upper_to_lower: Optional[int]=None):
         set_seed(seed)
         self.discount = discount
         self.lr = lr
@@ -750,6 +790,10 @@ class PCValueModel:
         self.device = device if device is not None else torch.device('cpu')
         self.net = PCNet3Layer(k_lut=[ACTION_SIZE, hidden, STATE_SIZE], act_lut=['relu', 'linear', 'linear'], wclip=20.0, xclip_lut=[value_clip, hidden_clip, None], eps_clip_lut=[eps_clip, eps_clip, eps_clip], gamma=gamma_pc, alpha=lr, seed=seed, rtl_init=False, gen_k_lut=None)
         self._init_weights(init, seed, hidden, device)
+        self.sparse_masks = pc3_adjacent_masks(self.net, sparse_lower_to_upper, sparse_upper_to_lower)
+        if self.sparse_masks and (self.torch_fast or self.torch_tick):
+            raise ValueError("sparse PC masks are currently supported on NumPy/PC paths, not Torch fast/tick modes")
+        self._apply_sparse_masks()
         self._target_W0 = self.net.layer0.W.copy()
         self._target_b0 = self.net.layer0.bias.copy()
         self._target_W1 = self.net.layer1.W.copy()
@@ -763,6 +807,9 @@ class PCValueModel:
         self._adam_m, self._adam_v = pc_adam_buffers(hidden)
         if self.torch_fast or self.torch_tick:
             self._init_torch_fast_state()
+
+    def _apply_sparse_masks(self) -> None:
+        pc_apply_masks(self.net, self.sparse_masks)
 
     def _init_weights(self, init: str, seed: int, hidden: int, device: Optional[torch.device]) -> None:
         init_pc3_from_bp_or_xavier(self.net, init, seed, hidden, device)
@@ -938,6 +985,7 @@ class PCValueModel:
         if self.torch_fast or self.torch_tick:
             self._sync_torch_target()
             return
+        self._apply_sparse_masks()
         self._target_W0 = self.net.layer0.W.copy()
         self._target_b0 = self.net.layer0.bias.copy()
         self._target_W1 = self.net.layer1.W.copy()
@@ -954,6 +1002,7 @@ class PCValueModel:
         self.net.set_rates(alpha=self.lr, gamma=0.0)
         for _ in range(self.n_learn):
             self.net.tick(np.asarray(state, dtype=np.float64), target_norm, clamp_top=True, clamp_bottom=True)
+        self._apply_sparse_masks()
 
     def _learn_single_online(self, state: np.ndarray, target_vec_raw: np.ndarray) -> None:
         state64 = np.asarray(state, dtype=np.float64)
@@ -980,6 +1029,7 @@ class PCValueModel:
             clamp_bottom=True,
         ))
         self._copy_online_weights_to_live(engine)
+        self._apply_sparse_masks()
 
     # does almost the same "clamp and settle" setup as _learn_single()
     # but instead of directly updating the weights,
@@ -1049,6 +1099,7 @@ class PCValueModel:
             grads[key] *= scale
         self._adam_t += 1
         pc_apply_adam(self.net, grads, self._adam_m, self._adam_v, self._adam_t, self.lr)
+        self._apply_sparse_masks()
 
     def replay_update(self, memory: list[tuple[np.ndarray, int, float, np.ndarray, bool]], policy_model: 'PolicyModel') -> float:
         if not memory:
@@ -1077,8 +1128,10 @@ class PCValueModel:
                 self._learn_single_online(state, current)
             elif self.optimizer == 'trace':
                 pc_apply_trace(self.net, self._pc_gradient_single(state, current), self._adam_m, self._adam_v, self.lr, self.trace_scale)
+                self._apply_sparse_masks()
         if self.optimizer == 'adam' and states:
             self._learn_batch_adam(np.stack(states), np.stack(targets_raw))
+        self._apply_sparse_masks()
         self.last_loss = float(np.mean(losses)) if losses else 0.0
         return self.last_loss
 
@@ -1258,7 +1311,7 @@ class BPPolicyModel:
 
 class PCPolicyModel:
 
-    def __init__(self, hidden: int, lr: float, seed: int, gamma_pc: float, n_infer: int, n_learn: int, n_query: int, adaptive_inference: bool, settle_tol: float, max_infer_ticks: int, max_query_ticks: int, policy_clip: float=5.0, hidden_clip: Optional[float]=None, smoothing: float=0.02, eps_clip: Optional[float]=None, init: str='from_bp', device: Optional[torch.device]=None, optimizer: str='adam', trace_scale: float=1.0, gradient_mode: str='pc', tick_grad_scale: float=1.0, batch_histories: bool=False, query_substrate: str='pc3'):
+    def __init__(self, hidden: int, lr: float, seed: int, gamma_pc: float, n_infer: int, n_learn: int, n_query: int, adaptive_inference: bool, settle_tol: float, max_infer_ticks: int, max_query_ticks: int, policy_clip: float=5.0, hidden_clip: Optional[float]=None, smoothing: float=0.02, eps_clip: Optional[float]=None, init: str='from_bp', device: Optional[torch.device]=None, optimizer: str='adam', trace_scale: float=1.0, gradient_mode: str='pc', tick_grad_scale: float=1.0, batch_histories: bool=False, query_substrate: str='pc3', sparse_lower_to_upper: Optional[int]=None, sparse_upper_to_lower: Optional[int]=None):
         set_seed(seed)
         self.lr = lr
         self.gamma_pc = gamma_pc
@@ -1283,6 +1336,10 @@ class PCPolicyModel:
         self.device = device if device is not None else torch.device('cpu')
         self.net = PCNet3Layer(k_lut=[ACTION_SIZE, hidden, STATE_SIZE], act_lut=['relu', 'linear', 'linear'], wclip=20.0, xclip_lut=[policy_clip, hidden_clip, None], eps_clip_lut=[eps_clip, eps_clip, eps_clip], gamma=gamma_pc, alpha=lr, seed=seed, rtl_init=False, gen_k_lut=None)
         self._init_weights(init, seed, hidden, device)
+        self.sparse_masks = pc3_adjacent_masks(self.net, sparse_lower_to_upper, sparse_upper_to_lower)
+        if self.sparse_masks and (self.torch_fast or self.torch_tick):
+            raise ValueError("sparse PC masks are currently supported on NumPy/PC paths, not Torch fast/tick modes")
+        self._apply_sparse_masks()
         self.last_loss = 0.0
         self.settle_calls = 0
         self.settle_ticks = 0
@@ -1292,6 +1349,9 @@ class PCPolicyModel:
         self._adam_m, self._adam_v = pc_adam_buffers(hidden)
         if self.torch_fast or self.torch_tick:
             self._init_torch_fast_state()
+
+    def _apply_sparse_masks(self) -> None:
+        pc_apply_masks(self.net, self.sparse_masks)
 
     def _init_weights(self, init: str, seed: int, hidden: int, device: Optional[torch.device]) -> None:
         init_pc3_from_bp_or_xavier(self.net, init, seed, hidden, device)
@@ -1457,6 +1517,7 @@ class PCPolicyModel:
         self.net.set_rates(alpha=self.lr, gamma=0.0)
         for _ in range(self.n_learn):
             self.net.tick(np.asarray(state, dtype=np.float64), target, clamp_top=True, clamp_bottom=True)
+        self._apply_sparse_masks()
 
     def _learn_single_online(self, state: np.ndarray, target_logits: np.ndarray) -> None:
         state64 = np.asarray(state, dtype=np.float64)
@@ -1483,6 +1544,7 @@ class PCPolicyModel:
             clamp_bottom=True,
         ))
         self._copy_online_weights_to_live(engine)
+        self._apply_sparse_masks()
 
     def _policy_loss_grad(self, logits: np.ndarray, values: np.ndarray) -> tuple[float, np.ndarray]:
         probs = softmax_np(logits)
@@ -1527,6 +1589,7 @@ class PCPolicyModel:
                 grads[key] *= scale
             self._adam_t += 1
             pc_apply_adam(self.net, grads, self._adam_m, self._adam_v, self._adam_t, self.lr)
+            self._apply_sparse_masks()
         return float(np.mean(losses)) if losses else 0.0
 
     def _update_histories_trace(self, histories: list[History], value_model: object) -> float:
@@ -1540,6 +1603,7 @@ class PCPolicyModel:
                 loss, sample_grads = self._pc_gradient_single(state, values)
                 losses.append(loss)
                 pc_apply_trace(self.net, sample_grads, self._adam_m, self._adam_v, self.lr, self.trace_scale)
+                self._apply_sparse_masks()
         return float(np.mean(losses)) if losses else 0.0
 
     def update_histories(self, histories: list[History], value_model: object) -> float:
@@ -1681,11 +1745,11 @@ def make_models(args: argparse.Namespace, device: torch.device):
     if args.value_backend == 'bp':
         value_model = BPValueModel(args.hidden, args.lr_value, args.discount, args.seed, device)
     else:
-        value_model = PCValueModel(hidden=args.hidden, lr=args.lr_value, discount=args.discount, seed=args.seed, gamma_pc=args.gamma_pc, n_infer=args.pc_infer, n_learn=args.pc_learn, n_query=args.pc_value_query if args.pc_value_query is not None else args.pc_query, adaptive_inference=not args.no_adaptive_inference, settle_tol=args.settle_tol, max_infer_ticks=args.max_infer_ticks, max_query_ticks=args.max_query_ticks, value_scale=args.pc_value_scale, value_clip=args.pc_value_clip, hidden_clip=args.pc_hidden_clip, eps_clip=args.pc_eps_clip, init=args.pc_init, device=device, optimizer=args.pc_optimizer, trace_scale=args.pc_trace_scale, gradient_mode=args.pc_gradient_mode, nudge_beta=args.pc_nudge_beta, tick_grad_scale=args.pc_value_tick_grad_scale, tick_td_mode=args.pc_tick_td_mode, query_substrate=args.pc_value_substrate)
+        value_model = PCValueModel(hidden=args.hidden, lr=args.lr_value, discount=args.discount, seed=args.seed, gamma_pc=args.gamma_pc, n_infer=args.pc_infer, n_learn=args.pc_learn, n_query=args.pc_value_query if args.pc_value_query is not None else args.pc_query, adaptive_inference=not args.no_adaptive_inference, settle_tol=args.settle_tol, max_infer_ticks=args.max_infer_ticks, max_query_ticks=args.max_query_ticks, value_scale=args.pc_value_scale, value_clip=args.pc_value_clip, hidden_clip=args.pc_hidden_clip, eps_clip=args.pc_eps_clip, init=args.pc_init, device=device, optimizer=args.pc_optimizer, trace_scale=args.pc_trace_scale, gradient_mode=args.pc_gradient_mode, nudge_beta=args.pc_nudge_beta, tick_grad_scale=args.pc_value_tick_grad_scale, tick_td_mode=args.pc_tick_td_mode, query_substrate=args.pc_value_substrate, sparse_lower_to_upper=args.pc_sparse_lower_to_upper, sparse_upper_to_lower=args.pc_sparse_upper_to_lower)
     if args.policy_backend == 'bp':
         policy_model = BPPolicyModel(args.hidden, args.lr_policy, args.seed + 1, device)
     else:
-        policy_model = PCPolicyModel(hidden=args.hidden, lr=args.lr_policy, seed=args.seed + 1, gamma_pc=args.gamma_pc, n_infer=args.pc_infer, n_learn=args.pc_learn, n_query=args.pc_policy_query if args.pc_policy_query is not None else args.pc_query, adaptive_inference=not args.no_adaptive_inference, settle_tol=args.settle_tol, max_infer_ticks=args.max_infer_ticks, max_query_ticks=args.max_query_ticks, policy_clip=args.pc_policy_clip, hidden_clip=args.pc_hidden_clip, smoothing=args.pc_policy_smoothing, eps_clip=args.pc_eps_clip, init=args.pc_init, device=device, optimizer=args.pc_optimizer, trace_scale=args.pc_trace_scale, gradient_mode=args.pc_policy_gradient_mode, tick_grad_scale=args.pc_policy_tick_grad_scale, batch_histories=args.pc_policy_batch_histories, query_substrate=args.pc_policy_substrate)
+        policy_model = PCPolicyModel(hidden=args.hidden, lr=args.lr_policy, seed=args.seed + 1, gamma_pc=args.gamma_pc, n_infer=args.pc_infer, n_learn=args.pc_learn, n_query=args.pc_policy_query if args.pc_policy_query is not None else args.pc_query, adaptive_inference=not args.no_adaptive_inference, settle_tol=args.settle_tol, max_infer_ticks=args.max_infer_ticks, max_query_ticks=args.max_query_ticks, policy_clip=args.pc_policy_clip, hidden_clip=args.pc_hidden_clip, smoothing=args.pc_policy_smoothing, eps_clip=args.pc_eps_clip, init=args.pc_init, device=device, optimizer=args.pc_optimizer, trace_scale=args.pc_trace_scale, gradient_mode=args.pc_policy_gradient_mode, tick_grad_scale=args.pc_policy_tick_grad_scale, batch_histories=args.pc_policy_batch_histories, query_substrate=args.pc_policy_substrate, sparse_lower_to_upper=args.pc_sparse_lower_to_upper, sparse_upper_to_lower=args.pc_sparse_upper_to_lower)
     return (value_model, policy_model)
 
 
@@ -2931,6 +2995,8 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
     ap.add_argument('--pc-policy-substrate', choices=['pc3', 'pcnet', 'online'], default='pc3')
     ap.add_argument('--pc-transition-substrate', choices=['pcnet', 'online'], default='online')
     ap.add_argument('--pc-observation-substrate', choices=['pcnet', 'online'], default='online')
+    ap.add_argument('--pc-sparse-lower-to-upper', type=int, default=None, help='mask PC value/policy weights to closest local neighbors from each lower-layer neuron to the layer above')
+    ap.add_argument('--pc-sparse-upper-to-lower', type=int, default=None, help='mask PC value/policy weights to closest local neighbors from each upper-layer neuron to the layer below')
     ap.add_argument('--pc-value-scale', type=float, default=1.0)
     ap.add_argument('--pc-value-clip', type=float, default=None)
     ap.add_argument('--pc-hidden-clip', type=float, default=None)

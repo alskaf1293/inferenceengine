@@ -51,7 +51,11 @@ docker run --rm \
   -e OUT_PREFIX="$OUT_PREFIX" \
   -e TARGET_DIODE_COUNT="${TARGET_DIODE_COUNT:-1}" \
   -e TARGET_DIODE_STEP_X="${TARGET_DIODE_STEP_X:-920}" \
+  -e TARGET_DIODE_OFFSET_X="${TARGET_DIODE_OFFSET_X:-0}" \
+  -e TARGET_DIODE_OFFSET_Y="${TARGET_DIODE_OFFSET_Y:-0}" \
   -e RUN_DETAILED_PLACEMENT="${RUN_DETAILED_PLACEMENT:-1}" \
+  -e REMOVE_FILLERS_BEFORE_DPL="${REMOVE_FILLERS_BEFORE_DPL:-0}" \
+  -e SKIP_ANTENNA_CHECK="${SKIP_ANTENNA_CHECK:-0}" \
   "$OPENLANE_IMAGE" \
   openroad -exit "$REPO_ROOT/physical/experimental/openlane/pc_network_shape/scripts/insert_targeted_antenna_diodes.tcl"
 

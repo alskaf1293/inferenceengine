@@ -41,6 +41,12 @@ if {![info exists ::env(TARGET_DIODE_COUNT)] || $::env(TARGET_DIODE_COUNT) eq ""
 if {![info exists ::env(TARGET_DIODE_STEP_X)] || $::env(TARGET_DIODE_STEP_X) eq ""} {
     set ::env(TARGET_DIODE_STEP_X) 920
 }
+if {![info exists ::env(TARGET_DIODE_OFFSET_X)] || $::env(TARGET_DIODE_OFFSET_X) eq ""} {
+    set ::env(TARGET_DIODE_OFFSET_X) 0
+}
+if {![info exists ::env(TARGET_DIODE_OFFSET_Y)] || $::env(TARGET_DIODE_OFFSET_Y) eq ""} {
+    set ::env(TARGET_DIODE_OFFSET_Y) 0
+}
 
 set block [[[::ord::get_db] getChip] getBlock]
 set diode_master [[::ord::get_db] findMaster $::env(DIODE_CELL)]
@@ -104,7 +110,9 @@ foreach raw_line [split $pin_text "\n"] {
             exit 2
         }
 
-        $diode_inst setLocation [expr {$x + $idx * $::env(TARGET_DIODE_STEP_X)}] $y
+        $diode_inst setLocation \
+            [expr {$x + $::env(TARGET_DIODE_OFFSET_X) + $idx * $::env(TARGET_DIODE_STEP_X)}] \
+            [expr {$y + $::env(TARGET_DIODE_OFFSET_Y)}]
         $diode_inst setOrient $orient
         $diode_inst setPlacementStatus PLACED
         $diode_iterm connect $net
@@ -114,6 +122,11 @@ foreach raw_line [split $pin_text "\n"] {
             if {$rail_net == "NULL"} {
                 puts stderr "Missing rail net $rail_net_name"
                 exit 2
+            }
+            if {$rail_net_name eq "VPWR"} {
+                $rail_net setSigType POWER
+            } elseif {$rail_net_name eq "VGND"} {
+                $rail_net setSigType GROUND
             }
             foreach rail_pin [dict get $power_nets $rail_net_name] {
                 set rail_iterm [$diode_inst findITerm $rail_pin]
@@ -130,6 +143,9 @@ foreach raw_line [split $pin_text "\n"] {
 puts "Inserted $count targeted antenna diodes."
 
 if {[info exists ::env(RUN_DETAILED_PLACEMENT)] && $::env(RUN_DETAILED_PLACEMENT)} {
+    if {[info exists ::env(REMOVE_FILLERS_BEFORE_DPL)] && $::env(REMOVE_FILLERS_BEFORE_DPL)} {
+        remove_fillers
+    }
     detailed_placement -max_displacement {200 200}
     check_placement
 }

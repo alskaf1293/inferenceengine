@@ -44,9 +44,21 @@ runs/serial_pc_tapeout_flow/
 
 python_runs/
 01_python_rtl/python_runs/
+tmp/
+artifacts/
 
 amortizedEFE.pdf
 backpropequivalence.pdf
 mypaper.pdf
 platonicrepresentation.pdf
 schmidtproposal.pdf
+
+_papers/**/build/
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz

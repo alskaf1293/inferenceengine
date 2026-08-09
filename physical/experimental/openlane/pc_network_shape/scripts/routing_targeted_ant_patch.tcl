@@ -41,12 +41,12 @@ proc targeted_diode_insertion {args} {
 }
 
 proc targeted_driver_clone {args} {
-    if { ! [info exists ::env(TARGET_DIODE_PINS_FILE)] } {
-        puts_info "Skipping targeted driver cloning: TARGET_DIODE_PINS_FILE is not set."
+    if { ! [info exists ::env(TARGET_DRIVER_CLONE_PINS_FILE)] } {
+        puts_info "Skipping targeted driver cloning: TARGET_DRIVER_CLONE_PINS_FILE is not set."
         return
     }
-    if { ! [file exists $::env(TARGET_DIODE_PINS_FILE)] } {
-        puts_info "Skipping targeted driver cloning: $::env(TARGET_DIODE_PINS_FILE) does not exist."
+    if { ! [file exists $::env(TARGET_DRIVER_CLONE_PINS_FILE)] } {
+        puts_info "Skipping targeted driver cloning: $::env(TARGET_DRIVER_CLONE_PINS_FILE) does not exist."
         return
     }
 
@@ -62,7 +62,7 @@ proc targeted_driver_clone {args} {
         -indexed_log $log\
         -output $save_odb\
         -output_def $save_def\
-        --targets $::env(TARGET_DIODE_PINS_FILE)\
+        --targets $::env(TARGET_DRIVER_CLONE_PINS_FILE)\
         --prefix TARGETCLONE
 
     set_def $save_def
@@ -75,6 +75,52 @@ proc targeted_driver_clone {args} {
 
     TIMER::timer_stop
     exec echo "[TIMER::get_runtime]" | python3 $::env(SCRIPTS_DIR)/write_runtime.py "targeted driver cloning - openlane"
+}
+
+proc targeted_net_split {args} {
+    if { ! [info exists ::env(TARGET_SPLIT_PINS_FILE)] } {
+        puts_info "Skipping targeted net split: TARGET_SPLIT_PINS_FILE is not set."
+        return
+    }
+    if { ! [file exists $::env(TARGET_SPLIT_PINS_FILE)] } {
+        puts_info "Skipping targeted net split: $::env(TARGET_SPLIT_PINS_FILE) does not exist."
+        return
+    }
+
+    increment_index
+    TIMER::timer_start
+    set log [index_file $::env(routing_logs)/targeted_net_split.log]
+    puts_info "Running targeted net splitting (log: [relpath . $log])..."
+
+    set save_def [index_file $::env(routing_tmpfiles)/targeted_net_split.def]
+    set save_odb [index_file $::env(routing_tmpfiles)/targeted_net_split.odb]
+
+    set split_args [list]
+    if { [info exists ::env(TARGET_SPLIT_MAX_TARGETS)] && ($::env(TARGET_SPLIT_MAX_TARGETS) ne "") } {
+        lappend split_args --max-targets $::env(TARGET_SPLIT_MAX_TARGETS)
+    }
+    if { [info exists ::env(TARGET_SPLIT_FRACTION_PCT)] && ($::env(TARGET_SPLIT_FRACTION_PCT) ne "") } {
+        lappend split_args --fraction-pct $::env(TARGET_SPLIT_FRACTION_PCT)
+    }
+
+    manipulate_layout $::env(PWD)/physical/experimental/openlane/pc_network_shape/scripts/targeted_diodes.py split-nets\
+        -indexed_log $log\
+        -output $save_odb\
+        -output_def $save_def\
+        --targets $::env(TARGET_SPLIT_PINS_FILE)\
+        --prefix TARGETSPLIT\
+        {*}$split_args
+
+    set_def $save_def
+    set_odb $save_odb
+
+    detailed_placement_or\
+        -outdir $::env(routing_tmpfiles)\
+        -log $::env(routing_logs)/targeted_net_split_legalization.log\
+        -name [index_file targeted_net_split_legalized]
+
+    TIMER::timer_stop
+    exec echo "[TIMER::get_runtime]" | python3 $::env(SCRIPTS_DIR)/write_runtime.py "targeted net splitting - openlane"
 }
 
 proc run_routing {args} {
@@ -92,6 +138,7 @@ proc run_routing {args} {
         }
         targeted_driver_clone
         targeted_diode_insertion
+        targeted_net_split
     }
 
     add_route_obs

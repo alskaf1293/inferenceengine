@@ -275,6 +275,17 @@ Interpretation:
 - The run was intentionally stopped during signoff extraction/STA after routed
   DEF/ODB/netlist artifacts were written.
 
+Architecture direction from this result:
+
+- Use `N=64,M=64` as the current bounded-degree physical target for the
+  inference engine.
+- Do not treat success as dense all-to-all connectivity. The intended graph is
+  adjacent-layer local connectivity: each neuron in layer `l` connects to its
+  closest `N` neurons in layer `l-1` and closest `M` neurons in layer `l+1`.
+- This keeps PC dynamics and independent Q4.10 neuron lanes, while avoiding the
+  dense boundary/routing model that made larger all-to-all layers physically
+  hostile.
+
 ### N=128,M=128 Linear Lite Checkpoint
 
 Command:
