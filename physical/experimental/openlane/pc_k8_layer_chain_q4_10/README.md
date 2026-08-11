@@ -3,6 +3,21 @@
 Canonical arbitrary-depth parent flow for the frozen packet16 K8 Q4.10 PC layer
 macro.
 
+## Baseline Preservation Rule
+
+Do not delete, rewrite, or silently mutate this working K8 chain flow when
+exploring local-neighbor wiring. This directory is the current routed baseline:
+
+- arbitrary layer count is generated with `LAYERS=N`;
+- the repeated K8 packet layer macro is treated as a frozen hard block;
+- DRT, antenna, Magic DRC, and parent-signal LVS have clean checkpoints for the
+  accepted layer-chain contract;
+- the five-network inference-engine body reuses this chain macro.
+
+Local-neighbor PC wiring is a new architecture branch. It should be generated
+beside this baseline, compared against it, and only promoted after Python
+dynamics, RTL behavior, and physical routing evidence agree.
+
 This replaces the one-off pair/three/four-layer hardening path with one repeated
 contract:
 
@@ -137,3 +152,44 @@ LAYERS=5
 ```
 
 without manual per-layer special casing.
+
+## Local-Neighbor Reform Branch
+
+The next density/scaling branch is a geometric local-neighbor PC graph. The
+PC equations are unchanged, but the edge set is constrained so neuron `i` in one
+layer connects only to a centered local window in the adjacent layers.
+
+Current Python evidence from `02_scripts/tapeout/artifact_replay.py`:
+
+| Local degree | CartPole value/policy Q4.10 artifact replay |
+| ---: | --- |
+| 1 | fail |
+| 2 | fail |
+| 4 | pass |
+| 8 | pass |
+
+So the first local-neighbor physical target should use `LOCAL_DEGREE=4`, not a
+narrower window.
+
+The local-neighbor branch must preserve:
+
+- Q4.10 arithmetic;
+- independent parallel PC neuron/layer updates;
+- mutable local state and parameter update paths;
+- no shared arithmetic/MAC serialization;
+- geometric placement where graph-near neurons are physically near neurons.
+
+The branch starts by generating an explicit topology manifest:
+
+```sh
+physical/experimental/openlane/pc_k8_layer_chain_q4_10/scripts/generate_local_neighbor_topology.py \
+  --widths 8,8,8,8 \
+  --degree 4 \
+  --networks 5 \
+  --out-json runs/local_neighbor_k8_chain4_degree4_topology.json \
+  --out-md runs/local_neighbor_k8_chain4_degree4_topology.md
+```
+
+That manifest is the contract for the later local-neighbor RTL and GDS flow.
+The existing K8 chain GDS remains the baseline proof-of-existence while this
+new branch is developed.

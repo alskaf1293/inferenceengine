@@ -25,10 +25,21 @@ sys.path.insert(0, str(ROOT / "01_python_rtl"))
 from online_pc_engine import OnlinePCEngine, OnlinePCOp  # noqa: E402
 from pc_network import Layer  # noqa: E402
 
-from adjacent_sparse_topology import centered_window  # noqa: E402
-
 
 Quantizer = Callable[[np.ndarray | float], np.ndarray]
+
+
+def centered_window(length: int, center_num: int, center_den: int, count: int) -> range:
+    """Return a contiguous clipped index window centered on a rational point."""
+    if length <= 0 or count <= 0:
+        return range(0, 0)
+    if count >= length:
+        return range(0, length)
+
+    center = int(round(center_num / max(center_den, 1)))
+    start = center - (count // 2)
+    start = max(0, min(start, length - count))
+    return range(start, start + count)
 
 
 def q_float32(value: np.ndarray | float) -> np.ndarray:

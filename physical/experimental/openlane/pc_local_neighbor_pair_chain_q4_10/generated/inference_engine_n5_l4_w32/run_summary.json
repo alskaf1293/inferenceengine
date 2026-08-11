@@ -1,0 +1,21 @@
+{
+  "target": "inference-engine",
+  "networks": 5,
+  "layers_per_network": 4,
+  "width": 32,
+  "k8_width_groups": 4,
+  "total_layer_rows": 4,
+  "network_banks_side_by_side": 5,
+  "total_physical_cols": 20,
+  "internal_frozen_pair_stages": 80,
+  "mode": "route",
+  "top_module": "pc_ie_local_neighbor_n5_l4_w32_smoke",
+  "source_files": {
+    "top": "src/top.v",
+    "named_top": "src/pc_ie_local_neighbor_n5_l4_w32_smoke.v",
+    "config": "config.json",
+    "pin_order": "pin_order.cfg",
+    "macro_placement": "macro_placement.cfg"
+  },
+  "scope": "route-smoke IE composition: five network banks generated from the same local-neighbor primitive; not full GDS/DRC/LVS signoff"
+}
