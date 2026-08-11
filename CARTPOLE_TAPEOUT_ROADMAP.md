@@ -76,7 +76,7 @@ path.  This constraint is intentionally permanent.
 Regenerate the scoreboard:
 
 ```sh
-02_scripts/cartpole_demo_readiness.py
+02_scripts/rtl_sweep.py --suite cartpole-demo-readiness
 ```
 
 ## Roadmap
