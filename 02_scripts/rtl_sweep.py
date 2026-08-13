@@ -691,9 +691,9 @@ def synth_sanity_main() -> None:
     env.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 
     rtl_sources = [
-        "03_rtl/nc_neuralcomputer_q4_10.sv",
-        "03_rtl/nc_neuralcomputer_q4_10_lite.sv",
-        "03_rtl/pc_tile_q4_10.sv",
+        "03_rtl/core/nc_neuralcomputer_q4_10.sv",
+        "03_rtl/core/nc_neuralcomputer_q4_10_lite.sv",
+        "03_rtl/core/pc_tile_q4_10.sv",
     ]
     verilator_log = args.out_dir / "pc_tile_q4_10_verilator_lint.log"
     sv2v_log = args.out_dir / "pc_tile_q4_10_sv2v.log"

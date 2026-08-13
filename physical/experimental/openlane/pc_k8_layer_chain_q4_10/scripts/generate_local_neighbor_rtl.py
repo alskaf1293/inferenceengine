@@ -386,7 +386,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--topology-json", type=Path, required=True)
     parser.add_argument("--module", required=True)
-    parser.add_argument("--out-dir", type=Path, default=Path("03_rtl/generated"))
+    parser.add_argument("--out-dir", type=Path, default=Path("03_rtl/generated_local_neighbor"))
     args = parser.parse_args()
 
     module = sv_ident(args.module)

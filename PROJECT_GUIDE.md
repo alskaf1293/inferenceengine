@@ -75,10 +75,10 @@ Important current files:
 01_python_rtl/run_cartpole_millidge.py
 02_scripts/rtl_sweep.py
 02_scripts/check_rtl_trace.py
-03_rtl/nc_neuralcomputer_q4_10.sv
-03_rtl/nc_neuralcomputer_q4_10_lite.sv
-03_rtl/pc_tile_q4_10.sv
-03_rtl/generated/*_q4_10.sv
+03_rtl/core/nc_neuralcomputer_q4_10.sv
+03_rtl/core/nc_neuralcomputer_q4_10_lite.sv
+03_rtl/core/pc_tile_q4_10.sv
+03_rtl/generated_cartpole/*_q4_10.sv and 03_rtl/generated_local_neighbor/*_q4_10.sv
 03_rtl/tb/
 ```
 
@@ -126,7 +126,7 @@ OnlinePCOp stream
 The current RTL substrate is:
 
 ```text
-03_rtl/pc_tile_q4_10.sv
+03_rtl/core/pc_tile_q4_10.sv
   neuron_core_single_back_q4_10
   neuron_core_single_back_q4_10_lite
   generated CartPole Q4.10 tile wrappers
@@ -135,7 +135,7 @@ The current RTL substrate is:
 The current command wrapper is:
 
 ```text
-03_rtl/pc_tile_q4_10.sv
+03_rtl/core/pc_tile_q4_10.sv
 ```
 
 It is intentionally local: tile-held state/backflow memories, fixed Q4.10
@@ -479,9 +479,9 @@ Current fixed-point tile smoke:
 ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_smoke.sv \
   tb_pc_tile_q4_10_smoke \
-  03_rtl/nc_neuralcomputer_q4_10.sv \
-  03_rtl/nc_neuralcomputer_q4_10_lite.sv \
-  03_rtl/pc_tile_q4_10.sv
+  03_rtl/core/nc_neuralcomputer_q4_10.sv \
+  03_rtl/core/nc_neuralcomputer_q4_10_lite.sv \
+  03_rtl/core/pc_tile_q4_10.sv
 ```
 
 Current fixed-point tile dynamics:
@@ -490,9 +490,9 @@ Current fixed-point tile dynamics:
 ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_dynamics.sv \
   tb_pc_tile_q4_10_dynamics \
-  03_rtl/nc_neuralcomputer_q4_10.sv \
-  03_rtl/nc_neuralcomputer_q4_10_lite.sv \
-  03_rtl/pc_tile_q4_10.sv
+  03_rtl/core/nc_neuralcomputer_q4_10.sv \
+  03_rtl/core/nc_neuralcomputer_q4_10_lite.sv \
+  03_rtl/core/pc_tile_q4_10.sv
 ```
 
 Current generated CartPole tile trace:

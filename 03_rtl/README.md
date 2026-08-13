@@ -13,8 +13,8 @@ runs/local_neighbor_k8_chain4_degree4_topology.json
 Generated RTL:
 
 ```text
-03_rtl/generated/local_neighbor_k8_chain4_degree4_q4_10_pkg.sv
-03_rtl/generated/local_neighbor_k8_chain4_degree4_q4_10.sv
+03_rtl/generated_local_neighbor/local_neighbor_k8_chain4_degree4_q4_10_pkg.sv
+03_rtl/generated_local_neighbor/local_neighbor_k8_chain4_degree4_q4_10.sv
 ```
 
 Current generated contract:
@@ -30,8 +30,8 @@ Current generated contract:
 Lint gate:
 
 ```sh
-verilator --lint-only -I03_rtl/generated \
-  03_rtl/generated/local_neighbor_k8_chain4_degree4_q4_10.sv \
+verilator --lint-only -I03_rtl/generated_local_neighbor \
+  03_rtl/generated_local_neighbor/local_neighbor_k8_chain4_degree4_q4_10.sv \
   --top-module local_neighbor_k8_chain4_degree4_q4_10
 ```
 
@@ -51,8 +51,8 @@ Smoke gate:
 VERILATOR_MDIR=obj_dir ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_local_neighbor_k8_chain4_degree4_q4_10.sv \
   tb_local_neighbor_k8_chain4_degree4_q4_10 \
-  -I03_rtl/generated \
-  03_rtl/generated/local_neighbor_k8_chain4_degree4_q4_10.sv
+  -I03_rtl/generated_local_neighbor \
+  03_rtl/generated_local_neighbor/local_neighbor_k8_chain4_degree4_q4_10.sv
 ```
 
 Expected result:
@@ -73,8 +73,8 @@ physical/experimental/openlane/pc_k8_layer_chain_q4_10/scripts/generate_local_ne
 VERILATOR_MDIR=obj_dir ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_local_neighbor_k8_chain4_degree4_q4_10_equiv.sv \
   tb_local_neighbor_k8_chain4_degree4_q4_10_equiv \
-  -I03_rtl/generated \
-  03_rtl/generated/local_neighbor_k8_chain4_degree4_q4_10.sv
+  -I03_rtl/generated_local_neighbor \
+  03_rtl/generated_local_neighbor/local_neighbor_k8_chain4_degree4_q4_10.sv
 ```
 
 Expected result:
@@ -96,8 +96,8 @@ physical/experimental/openlane/pc_k8_layer_chain_q4_10/scripts/generate_local_ne
 VERILATOR_MDIR=obj_dir ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv.sv \
   tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv \
-  -I03_rtl/generated \
-  03_rtl/generated/local_neighbor_k8_chain4_degree4_q4_10.sv
+  -I03_rtl/generated_local_neighbor \
+  03_rtl/generated_local_neighbor/local_neighbor_k8_chain4_degree4_q4_10.sv
 ```
 
 Expected result:
@@ -147,8 +147,8 @@ Current smoke test:
 ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_smoke.sv \
   tb_pc_tile_q4_10_smoke \
-  03_rtl/nc_neuralcomputer_q4_10.sv \
-  03_rtl/pc_tile_q4_10.sv
+  03_rtl/core/nc_neuralcomputer_q4_10.sv \
+  03_rtl/core/pc_tile_q4_10.sv
 ```
 
 Expected result:
@@ -163,8 +163,8 @@ Current autonomous dynamics test:
 ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_dynamics.sv \
   tb_pc_tile_q4_10_dynamics \
-  03_rtl/nc_neuralcomputer_q4_10.sv \
-  03_rtl/pc_tile_q4_10.sv
+  03_rtl/core/nc_neuralcomputer_q4_10.sv \
+  03_rtl/core/pc_tile_q4_10.sv
 ```
 
 Expected result includes evolving state/action and nonzero internal
@@ -196,7 +196,7 @@ Validation:
 ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_cartpole_sparse_topology_pkg.sv \
   tb_cartpole_sparse_topology_pkg \
-  03_rtl/generated/cartpole_sparse_4_100_100_10_q4_10_pkg.sv
+  03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10_pkg.sv
 ```
 
 Expected result:
@@ -210,8 +210,8 @@ Structural sparse RTL generated from that package:
 ```sh
 /home/gregoryv/miniconda3/envs/dsl2/bin/python \
   02_scripts/tapeout/generate_sparse_pc_structural_q4_10.py \
-  --topology-json 03_rtl/generated/cartpole_sparse_4_100_100_10_q4_10_topology.json \
-  --out-sv 03_rtl/generated/cartpole_sparse_4_100_100_10_q4_10.sv
+  --topology-json 03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10_topology.json \
+  --out-sv 03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10.sv
 ```
 
 Current generated module:
@@ -226,9 +226,9 @@ Validation:
 verilator --lint-only \
   -Wno-WIDTHEXPAND \
   -Wno-WIDTHTRUNC \
-  03_rtl/nc_neuralcomputer_q4_10.sv \
-  03_rtl/nc_neuralcomputer_q4_10_lite.sv \
-  03_rtl/generated/cartpole_sparse_4_100_100_10_q4_10.sv \
+  03_rtl/core/nc_neuralcomputer_q4_10.sv \
+  03_rtl/core/nc_neuralcomputer_q4_10_lite.sv \
+  03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10.sv \
   --top-module cartpole_sparse_4_100_100_10_q4_10
 ```
 
@@ -269,9 +269,9 @@ Full trained RTL validation:
 ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_cartpole_sparse_trained_q4_10.sv \
   tb_cartpole_sparse_trained_q4_10 \
-  03_rtl/nc_neuralcomputer_q4_10.sv \
-  03_rtl/nc_neuralcomputer_q4_10_lite.sv \
-  03_rtl/generated/cartpole_sparse_4_100_100_10_trained_q4_10.sv
+  03_rtl/core/nc_neuralcomputer_q4_10.sv \
+  03_rtl/core/nc_neuralcomputer_q4_10_lite.sv \
+  03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_trained_q4_10.sv
 ```
 
 Expected result:
@@ -295,7 +295,7 @@ Current Python-vs-RTL visible trace check:
 ```sh
 /home/gregoryv/miniconda3/envs/dsl2/bin/python \
   02_scripts/tapeout/trace_sparse_pc_structural_q4_10.py \
-  --topology-json 03_rtl/generated/cartpole_sparse_4_100_100_10_q4_10_topology.json \
+  --topology-json 03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10_topology.json \
   --weights-npz runs/cartpole_sparse_4_100_100_10_q4_10_weights.npz \
   --ticks 2 \
   --alpha-q 10 \
@@ -432,10 +432,10 @@ packet boundary at the K8 layer top level. Current OpenLane result:
 
 Generated value/policy tile wrappers:
 
-- `03_rtl/generated/cartpole_value_l0_tile_q4_10.sv`: `K=2,N=8,M=1`
-- `03_rtl/generated/cartpole_value_l1_tile_q4_10.sv`: `K=8,N=4,M=2`
-- `03_rtl/generated/cartpole_policy_l0_tile_q4_10.sv`: `K=2,N=8,M=1`
-- `03_rtl/generated/cartpole_policy_l1_tile_q4_10.sv`: `K=8,N=4,M=2`
+- `03_rtl/generated_cartpole/cartpole_value_l0_tile_q4_10.sv`: `K=2,N=8,M=1`
+- `03_rtl/generated_cartpole/cartpole_value_l1_tile_q4_10.sv`: `K=8,N=4,M=2`
+- `03_rtl/generated_cartpole/cartpole_policy_l0_tile_q4_10.sv`: `K=2,N=8,M=1`
+- `03_rtl/generated_cartpole/cartpole_policy_l1_tile_q4_10.sv`: `K=8,N=4,M=2`
 
 These wrappers bake Q4.10 quantized weights and per-neuron biases into tile
 parameters. Runtime ports carry sensory/boundary/clamp lanes and debug taps;
@@ -447,9 +447,9 @@ Current generated-tile dynamics test:
 ./02_scripts/run_test.sh \
   03_rtl/tb/neuralcomputer/tb_cartpole_value_l0_tile_q4_10.sv \
   tb_cartpole_value_l0_tile_q4_10 \
-  03_rtl/nc_neuralcomputer_q4_10.sv \
-  03_rtl/pc_tile_q4_10.sv \
-  03_rtl/generated/cartpole_value_l0_tile_q4_10.sv
+  03_rtl/core/nc_neuralcomputer_q4_10.sv \
+  03_rtl/core/pc_tile_q4_10.sv \
+  03_rtl/generated_cartpole/cartpole_value_l0_tile_q4_10.sv
 ```
 
 Expected result:

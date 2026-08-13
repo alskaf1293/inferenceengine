@@ -92,8 +92,8 @@ def main() -> int:
         args.sv2v_bin,
         module,
         [
-            ROOT / "03_rtl/nc_neuralcomputer_q4_10.sv",
-            ROOT / "03_rtl/pc_tile_q4_10.sv",
+            ROOT / "03_rtl/core/nc_neuralcomputer_q4_10.sv",
+            ROOT / "03_rtl/core/pc_tile_q4_10.sv",
             wrapper_sv,
         ],
         raw_v,
