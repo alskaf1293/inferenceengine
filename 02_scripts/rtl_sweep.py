@@ -811,11 +811,11 @@ def cartpole_readiness_gate(status: bool, detail: str) -> dict[str, object]:
 def cartpole_demo_readiness_report() -> dict[str, object]:
     gates = {
         "q4_10_tile_smoke": cartpole_readiness_gate(
-            (ROOT / "03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_smoke.sv").exists(),
+            (ROOT / "03_rtl/tb/tb_pc_tile_q4_10_smoke.sv").exists(),
             "Q4.10 tile smoke bench present",
         ),
         "q4_10_tile_dynamics": cartpole_readiness_gate(
-            (ROOT / "03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_dynamics.sv").exists(),
+            (ROOT / "03_rtl/tb/tb_pc_tile_q4_10_dynamics.sv").exists(),
             "Q4.10 tile dynamics bench present",
         ),
         "cartpole_q4_10_artifact": cartpole_readiness_gate(
@@ -855,8 +855,8 @@ def cartpole_demo_readiness_report() -> dict[str, object]:
             "cartpole_ops": "runs/cartpole_online_ops/cartpole_online_ops.npz",
             "cartpole_ops_csv": "runs/cartpole_online_ops/cartpole_online_ops.csv",
             "cartpole_trace_csv": "runs/cartpole_online_ops/cartpole_online_trace.csv",
-            "q4_10_tile_smoke": "03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_smoke.sv",
-            "q4_10_tile_dynamics": "03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_dynamics.sv",
+            "q4_10_tile_smoke": "03_rtl/tb/tb_pc_tile_q4_10_smoke.sv",
+            "q4_10_tile_dynamics": "03_rtl/tb/tb_pc_tile_q4_10_dynamics.sv",
             "q4_10_tile_trace": "runs/cartpole_tile_q4_10_trace/value_l0_trace.json",
             "qformat_validation": "runs/qformat_validation/",
             "area_attribution": "runs/synth/q4_10_area_attribution/summary.md",

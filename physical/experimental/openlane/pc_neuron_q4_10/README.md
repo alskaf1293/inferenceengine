@@ -583,7 +583,7 @@ RTL equivalence:
 ```sh
 VERILATOR_MDIR=obj_dir \
 ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_q4_10_fixed_n4_m2_equiv.sv \
+  03_rtl/tb/tb_q4_10_fixed_n4_m2_equiv.sv \
   tb_q4_10_fixed_n4_m2_equiv \
   03_rtl/core/nc_neuralcomputer_q4_10.sv \
   03_rtl/core/nc_neuralcomputer_q4_10_fixed_n4_m2.sv

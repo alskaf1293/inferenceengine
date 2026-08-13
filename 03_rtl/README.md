@@ -49,7 +49,7 @@ Smoke gate:
 
 ```sh
 VERILATOR_MDIR=obj_dir ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_local_neighbor_k8_chain4_degree4_q4_10.sv \
+  03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10.sv \
   tb_local_neighbor_k8_chain4_degree4_q4_10 \
   -I03_rtl/generated_local_neighbor \
   03_rtl/generated_local_neighbor/local_neighbor_k8_chain4_degree4_q4_10.sv
@@ -67,11 +67,11 @@ Python-vs-RTL equivalence gate:
 physical/experimental/openlane/pc_k8_layer_chain_q4_10/scripts/generate_local_neighbor_equiv_tb.py \
   --topology-json runs/local_neighbor_k8_chain4_degree4_topology.json \
   --module local_neighbor_k8_chain4_degree4_q4_10 \
-  --out-sv 03_rtl/tb/neuralcomputer/tb_local_neighbor_k8_chain4_degree4_q4_10_equiv.sv \
+  --out-sv 03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_equiv.sv \
   --ticks 3
 
 VERILATOR_MDIR=obj_dir ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_local_neighbor_k8_chain4_degree4_q4_10_equiv.sv \
+  03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_equiv.sv \
   tb_local_neighbor_k8_chain4_degree4_q4_10_equiv \
   -I03_rtl/generated_local_neighbor \
   03_rtl/generated_local_neighbor/local_neighbor_k8_chain4_degree4_q4_10.sv
@@ -89,12 +89,12 @@ Learning-enabled Python-vs-RTL equivalence gate:
 physical/experimental/openlane/pc_k8_layer_chain_q4_10/scripts/generate_local_neighbor_equiv_tb.py \
   --topology-json runs/local_neighbor_k8_chain4_degree4_topology.json \
   --module local_neighbor_k8_chain4_degree4_q4_10 \
-  --out-sv 03_rtl/tb/neuralcomputer/tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv.sv \
+  --out-sv 03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv.sv \
   --ticks 3 \
   --learn
 
 VERILATOR_MDIR=obj_dir ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv.sv \
+  03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv.sv \
   tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv \
   -I03_rtl/generated_local_neighbor \
   03_rtl/generated_local_neighbor/local_neighbor_k8_chain4_degree4_q4_10.sv
@@ -145,7 +145,7 @@ Current smoke test:
 
 ```sh
 ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_smoke.sv \
+  03_rtl/tb/tb_pc_tile_q4_10_smoke.sv \
   tb_pc_tile_q4_10_smoke \
   03_rtl/core/nc_neuralcomputer_q4_10.sv \
   03_rtl/core/pc_tile_q4_10.sv
@@ -161,7 +161,7 @@ Current autonomous dynamics test:
 
 ```sh
 ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_pc_tile_q4_10_dynamics.sv \
+  03_rtl/tb/tb_pc_tile_q4_10_dynamics.sv \
   tb_pc_tile_q4_10_dynamics \
   03_rtl/core/nc_neuralcomputer_q4_10.sv \
   03_rtl/core/pc_tile_q4_10.sv
@@ -194,7 +194,7 @@ Validation:
 
 ```sh
 ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_cartpole_sparse_topology_pkg.sv \
+  03_rtl/tb/tb_cartpole_sparse_topology_pkg.sv \
   tb_cartpole_sparse_topology_pkg \
   03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10_pkg.sv
 ```
@@ -267,7 +267,7 @@ Full trained RTL validation:
 
 ```sh
 ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_cartpole_sparse_trained_q4_10.sv \
+  03_rtl/tb/tb_cartpole_sparse_trained_q4_10.sv \
   tb_cartpole_sparse_trained_q4_10 \
   03_rtl/core/nc_neuralcomputer_q4_10.sv \
   03_rtl/core/nc_neuralcomputer_q4_10_lite.sv \
@@ -342,7 +342,7 @@ Current wrapper smoke:
 
 ```sh
 VERILATOR_MDIR=obj_dir ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_pc_k8_packet_wrapper_q4_10.sv \
+  03_rtl/tb/tb_pc_k8_packet_wrapper_q4_10.sv \
   tb_pc_k8_packet_wrapper_q4_10 \
   03_rtl/pc_k8_packet_wrapper_q4_10.sv
 ```
@@ -357,7 +357,7 @@ Current tiny packet-parent smoke:
 
 ```sh
 VERILATOR_MDIR=obj_dir ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_pc_packet_k8_smoke_4_8_8_2_q4_10.sv \
+  03_rtl/tb/tb_pc_packet_k8_smoke_4_8_8_2_q4_10.sv \
   tb_pc_packet_k8_smoke_4_8_8_2_q4_10 \
   03_rtl/pc_k8_packet_wrapper_q4_10.sv \
   03_rtl/pc_packet_k8_smoke_4_8_8_2_q4_10.sv
@@ -445,7 +445,7 @@ Current generated-tile dynamics test:
 
 ```sh
 ./02_scripts/run_test.sh \
-  03_rtl/tb/neuralcomputer/tb_cartpole_value_l0_tile_q4_10.sv \
+  03_rtl/tb/tb_cartpole_value_l0_tile_q4_10.sv \
   tb_cartpole_value_l0_tile_q4_10 \
   03_rtl/core/nc_neuralcomputer_q4_10.sv \
   03_rtl/core/pc_tile_q4_10.sv \
