@@ -35,8 +35,8 @@
 
 \begin{abstract}
 Deep active inference is a framework that unifies perception, action, and learning under the principle of free energy minimization \cite{friston2010free,millidge2020deep}.
-Previous work showed that predictive coding as an algorithm could be instantiated in hardware \cite{rao1999predictive}, similarly to how Turing machines instantiated in hardware
-leads to the von Neumann architecture. This work asks whether predictive-coding hardware can instead be organized around the decomposition used in deep active inference, where perception, prediction, policy, and value are separate learned roles.
+Predictive coding was introduced as a local error-minimization account of cortical inference \cite{rao1999predictive}, and recent work showed that the corresponding update rules can be instantiated as synthesizable RTL hardware \cite{oh2026synthesizable}, similarly to how Turing machines instantiated in hardware
+lead to the von Neumann architecture. This work asks whether predictive-coding hardware can instead be organized around the decomposition used in deep active inference, where perception, prediction, policy, and value are separate learned roles.
 In this organization, network boundaries are supplied by observations, actions, and latent-state interfaces while activity and weight updates remain local to the predictive-coding fabric. The machine does not require a central von Neumann controller to compute each activity or weight update; once boundary values and tick controls are supplied, the local circuit state evolves according to the predictive-coding equations. We call this system an inference engine: a hardware organization that reduces dependence on a centralized software training loop by coupling memory, computation, inference, and learning inside the same circuit fabric.
 The hypothesis is that this architecture is best suited to the class of embodied sensorimotor workloads highlighted by Moravec's paradox: tasks where low-level perception, action, and online adaptation dominate the compute budget.
 \end{abstract}

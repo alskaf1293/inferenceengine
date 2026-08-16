@@ -35,4 +35,8 @@ R.~P.~N. Rao and D.~H. Ballard, ``Predictive coding in the visual cortex: a
   functional interpretation of some extra-classical receptive-field effects,''
   \emph{Nature Neuroscience}, vol.~2, no.~1, pp. 79--87, 1999.
 
+\bibitem{oh2026synthesizable}
+T.~Oh, ``A synthesizable rtl implementation of predictive coding networks,''
+  \emph{arXiv preprint arXiv:2603.18066}, 2026.
+
 \end{thebibliography}
