@@ -1,0 +1,15 @@
+Title:
+The Inference Engine: Predictive-Coding Hardware for Deep Active Inference
+
+Primary category:
+cs.NE (Neural and Evolutionary Computing)
+
+Cross-lists:
+cs.AR (Computer Architecture)
+cs.AI (Artificial Intelligence)
+
+Comments:
+3 pages, 4 figures, 3 tables
+
+Source package:
+arxiv_source.tar.gz
