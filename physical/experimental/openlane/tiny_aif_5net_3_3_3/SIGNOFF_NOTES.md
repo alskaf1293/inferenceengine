@@ -25,7 +25,7 @@ OUT_PREFIX=/tmp/tiny_aif_5net_3_3_3_macro_array_route_latest_cts \
 ROUTING_CORES_OVERRIDE=4 \
 ROUTING_MAX_LAYER_OVERRIDE=met4 \
 DRT_OPT_ITERS_OVERRIDE=32 \
-physical/experimental/openlane/tiny_aif_5net_3_3_3/scripts/route_from_latest.sh
+02_scripts/physical/openlane/tiny_aif_5net_3_3_3/route_from_latest.sh
 ```
 
 Important artifact prefix:
@@ -294,8 +294,8 @@ progress. A split extract-only / `ext2spice` retry was added for future
 checkpointed debugging:
 
 ```text
-physical/experimental/openlane/tiny_aif_5net_3_3_3/scripts/magic_extract_def_ext_only.tcl
-physical/experimental/openlane/tiny_aif_5net_3_3_3/scripts/ext2spice_from_ext.tcl
+02_scripts/physical/openlane/tiny_aif_5net_3_3_3/magic_extract_def_ext_only.tcl
+02_scripts/physical/openlane/tiny_aif_5net_3_3_3/ext2spice_from_ext.tcl
 ```
 
 Do not treat the partial Magic SPICE generated from that truncated `.ext` as an
@@ -470,7 +470,7 @@ The successful lightweight closure path patches the routed DEF directly:
 Patch script:
 
 ```text
-physical/experimental/openlane/tiny_aif_5net_3_3_3/scripts/patch_def_targeted_antenna_diodes.py
+02_scripts/physical/openlane/tiny_aif_5net_3_3_3/patch_def_targeted_antenna_diodes.py
 ```
 
 The patch adds 24 `sky130_fd_sc_hd__diode_2` instances on the seven violating
@@ -569,7 +569,7 @@ pin membership, expanding bus concatenations and ignoring only:
 Script:
 
 ```text
-physical/experimental/openlane/tiny_aif_5net_3_3_3/scripts/compare_def_verilog_connectivity.py
+02_scripts/physical/openlane/tiny_aif_5net_3_3_3/compare_def_verilog_connectivity.py
 ```
 
 DEF vs post-route schematic Verilog:
@@ -608,7 +608,7 @@ membership while preserving all placed hard macro and standard-cell instances.
 Generator:
 
 ```text
-physical/experimental/openlane/tiny_aif_5net_3_3_3/scripts/def_to_lvs_spice.py
+02_scripts/physical/openlane/tiny_aif_5net_3_3_3/def_to_lvs_spice.py
 ```
 
 Generated layout SPICE:

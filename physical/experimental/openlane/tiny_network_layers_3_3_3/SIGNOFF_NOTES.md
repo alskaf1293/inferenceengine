@@ -13,7 +13,7 @@ DRT_REPAIR_REGEN_GUIDES=1 \
 DRT_PREINSERT_SINK_DIODES=1 \
 DRT_ANTENNA_REPAIR_ITERS=6 \
 DRT_ALLOW_REPAIR_ANTENNA_ERROR=1 \
-physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/replay_parent_drt_latest.sh
+02_scripts/physical/openlane/tiny_network_layers_3_3_3/replay_parent_drt_latest.sh
 ```
 
 Important artifact prefix:
@@ -56,10 +56,10 @@ docker run --rm \
   efabless/openlane:latest \
   magic -dnull -noconsole \
     -T /home/gregoryv/.ciel/sky130A/libs.tech/magic/sky130A.tech \
-    "$PWD/physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/magic_extract_def_spice.tcl"
+    "$PWD/02_scripts/physical/openlane/tiny_network_layers_3_3_3/magic_extract_def_spice.tcl"
 
 python3 \
-  physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/normalize_magic_def_spice_pg.py \
+  02_scripts/physical/openlane/tiny_network_layers_3_3_3/normalize_magic_def_spice_pg.py \
   /tmp/tiny333_signoff/tiny333_parent.pre_sink_ant.def.label.extracted.spice \
   /tmp/tiny333_signoff/tiny333_parent.pre_sink_ant.def.label.pgfix.spice
 
@@ -71,10 +71,10 @@ docker run --rm \
   -e SCHEMATIC_VERILOG=/tmp/tiny333_parent_powerlean_maxmet4_latest_minap1_pre_sink_ant.pnl.v \
   -e TOP_CELL=tiny_network_layers_3_3_3_mortality_serial32_parent_clean \
   -e SETUP_BASE_FILE=/home/gregoryv/.ciel/sky130A/libs.tech/netgen/sky130A_setup.tcl \
-  -e SETUP_FILE="$PWD/physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/netgen_sky130_ignore_antdiode_setup.tcl" \
+  -e SETUP_FILE="$PWD/02_scripts/physical/openlane/tiny_network_layers_3_3_3/netgen_sky130_ignore_antdiode_setup.tcl" \
   -e OUTPUT_LOG=/tmp/tiny333_signoff/tiny333_parent.pre_sink_ant.def_label_pgfix.ignore_antdiode.lvs.log \
   efabless/openlane:latest \
-  netgen -batch source "$PWD/physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/netgen_lvs_parent.tcl"
+  netgen -batch source "$PWD/02_scripts/physical/openlane/tiny_network_layers_3_3_3/netgen_lvs_parent.tcl"
 ```
 
 The PG normalizer is only for Magic DEF/LEF abstract extraction, where Magic emits local abstract-cell power/body tokens such as `wire7/VGND`. It leaves signal nets untouched. The LVS setup wrapper ignores only `sky130_fd_sc_hd__diode_2`, because antenna diodes are physical-only protection cells and are verified separately by OpenROAD antenna checking.

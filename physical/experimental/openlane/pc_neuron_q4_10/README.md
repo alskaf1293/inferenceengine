@@ -27,7 +27,7 @@ N=8 M=1 ACT_KIND=1 \
   WORK_DIR=/tmp/ol_neuron_core_single_back_q4_10_n8_m1_relu_compact_700x550 \
   RUN_TAG=neuron_core_single_back_q4_10_n8_m1_relu_compact_700x550_drt16 \
   CPUS=2 MEMORY=8g \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Run directory:
@@ -114,7 +114,7 @@ N=16 M=16 ACT_KIND=0 CORE_VARIANT=lite \
   WORK_DIR=/tmp/ol_neuron_q4_10_n16_m16_linear_lite \
   RUN_TAG=neuron_core_single_back_q4_10_n16_m16_linear_lite_drt16 \
   CPUS=2 MEMORY=8g DRT_OPT_ITERS=16 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Run directory:
@@ -171,7 +171,7 @@ N=32 M=32 ACT_KIND=0 CORE_VARIANT=lite \
   WORK_DIR=/tmp/ol_neuron_q4_10_n32_m32_linear_lite \
   RUN_TAG=neuron_core_single_back_q4_10_n32_m32_linear_lite_drt16 \
   CPUS=2 MEMORY=8g DRT_OPT_ITERS=16 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Run directory:
@@ -228,7 +228,7 @@ N=64 M=64 ACT_KIND=0 CORE_VARIANT=lite \
   WORK_DIR=/tmp/ol_neuron_q4_10_n64_m64_linear_lite \
   RUN_TAG=neuron_core_single_back_q4_10_n64_m64_linear_lite_drt16 \
   CPUS=2 MEMORY=8g DRT_OPT_ITERS=16 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Run directory:
@@ -295,7 +295,7 @@ N=128 M=128 ACT_KIND=0 CORE_VARIANT=lite \
   WORK_DIR=/tmp/ol_neuron_q4_10_n128_m128_linear_lite \
   RUN_TAG=neuron_core_single_back_q4_10_n128_m128_linear_lite_drt16 \
   CPUS=2 MEMORY=8g DRT_OPT_ITERS=16 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Run directory:
@@ -365,7 +365,7 @@ N=128 M=128 ACT_KIND=0 CORE_VARIANT=lite \
   WORK_DIR=/tmp/ol_neuron_q4_10_n128_m128_linear_lite_routeprobe \
   RUN_TAG=neuron_core_single_back_q4_10_n128_m128_linear_lite_routeprobe_drt16 \
   CPUS=2 MEMORY=8g DRT_OPT_ITERS=16 CTS_REPORT_TIMING=0 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 This routing-focused replay disables `CTS_REPORT_TIMING`, which skips the
@@ -423,7 +423,7 @@ N=128 M=128 ACT_KIND=0 CORE_VARIANT=lite \
   FP_TAPCELL_DIST=100 FP_PDN_CHECK_NODES=0 \
   GRT_ADJUSTMENT=0.2 GRT_OVERFLOW_ITERS=120 GRT_ALLOW_CONGESTION=0 \
   DRT_OPT_ITERS=24 ROUTING_CORES=2 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Tap100 route-probe metrics:
@@ -471,7 +471,7 @@ N=4 M=2 ACT_KIND=0 CORE_VARIANT=lite \
   CPUS=2 MEMORY=8g \
   DIE_AREA='0 0 700 550' CORE_AREA='45 45 655 505' \
   PL_TARGET_DENSITY=0.28 GRT_ADJUSTMENT=0.25 DRT_OPT_ITERS=16 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 OpenLane status:
@@ -521,7 +521,7 @@ The replay script inserts one targeted diode into the pre-route
 DEF to GDS:
 
 ```sh
-physical/experimental/openlane/pc_neuron_q4_10/scripts/repair_lite_n4_m2_antenna_zero.sh
+02_scripts/physical/openlane/pc_neuron_q4_10/repair_lite_n4_m2_antenna_zero.sh
 ```
 
 Zero-antenna repaired artifacts:
@@ -604,7 +604,7 @@ N=4 M=2 ACT_KIND=0 CORE_VARIANT=fixed_n4_m2 \
   CPUS=2 MEMORY=8g \
   DIE_AREA='0 0 620 500' CORE_AREA='40 40 580 460' \
   PL_TARGET_DENSITY=0.30 GRT_ADJUSTMENT=0.25 DRT_OPT_ITERS=20 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Tighter fixed-shape run:
@@ -616,7 +616,7 @@ N=4 M=2 ACT_KIND=0 CORE_VARIANT=fixed_n4_m2 \
   CPUS=2 MEMORY=8g \
   DIE_AREA='0 0 580 470' CORE_AREA='38 38 542 432' \
   PL_TARGET_DENSITY=0.31 GRT_ADJUSTMENT=0.23 DRT_OPT_ITERS=24 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Current best tighter fixed-shape run:
@@ -628,7 +628,7 @@ N=4 M=2 ACT_KIND=0 CORE_VARIANT=fixed_n4_m2 \
   CPUS=2 MEMORY=8g \
   DIE_AREA='0 0 480 390' CORE_AREA='32 32 448 358' \
   PL_TARGET_DENSITY=0.37 GRT_ADJUSTMENT=0.16 DRT_OPT_ITERS=40 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Key metrics for the current best valid macro:
@@ -694,7 +694,7 @@ N=8 M=8 ACT_KIND=0 CORE_VARIANT=lite \
   PL_TARGET_DENSITY=0.22 GRT_ADJUSTMENT=0.22 DRT_OPT_ITERS=24 \
   GRT_REPAIR_ANTENNAS=1 GRT_MAX_DIODE_INS_ITERS=8 \
   RUN_HEURISTIC_DIODE_INSERTION=1 DIODE_ON_PORTS=in DIODE_PADDING=4 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Run directory:
@@ -743,7 +743,7 @@ N=4 M=2 ACT_KIND=0 CORE_VARIANT=lite_nosat \
   CPUS=2 MEMORY=8g \
   DIE_AREA='0 0 700 550' CORE_AREA='45 45 655 505' \
   PL_TARGET_DENSITY=0.28 GRT_ADJUSTMENT=0.25 DRT_OPT_ITERS=16 \
-  physical/experimental/openlane/pc_neuron_q4_10/scripts/run_q4_10_neuron.sh
+  02_scripts/physical/openlane/pc_neuron_q4_10/run_q4_10_neuron.sh
 ```
 
 Key metrics:

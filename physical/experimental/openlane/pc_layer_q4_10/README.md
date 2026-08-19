@@ -45,7 +45,7 @@ K=2 N=4 M=2 ACT_KIND=0 \
   WORK_DIR=/tmp/ol_pc_layer_q4_10_hardlane_k2_n4_m2_linear \
   RUN_TAG=pc_layer_q4_10_hardlane_k2_n4_m2_linear_drt16 \
   CPUS=2 MEMORY=8g \
-  physical/experimental/openlane/pc_layer_q4_10/scripts/run_q4_10_hard_lane_layer.sh
+  02_scripts/physical/openlane/pc_layer_q4_10/run_q4_10_hard_lane_layer.sh
 ```
 
 Default macro inputs:
@@ -163,7 +163,7 @@ K=8 N=8 M=8 ACT_KIND=0 PLACEMENT_STYLE=column BOUNDARY=compact \
   WORK_DIR=/tmp/ol_pc_layer_q4_10_hardlane_k8_n8_m8_linear_compact_widech \
   RUN_TAG=pc_layer_q4_10_hardlane_k8_n8_m8_linear_compact_widech_drt24 \
   CPUS=2 MEMORY=8g DRT_OPT_ITERS=24 \
-  physical/experimental/openlane/pc_layer_q4_10/scripts/run_q4_10_hard_lane_layer.sh
+  02_scripts/physical/openlane/pc_layer_q4_10/run_q4_10_hard_lane_layer.sh
 ```
 
 Measured result before stopping the slow Magic DRC step:
@@ -251,7 +251,7 @@ K=8 N=8 M=8 ACT_KIND=0 PLACEMENT_STYLE=column BOUNDARY=compact \
   GRT_REPAIR_ANTENNAS=0 DRT_OPT_ITERS=64 \
   WORK_DIR=/tmp/ol_pc_layer_q4_10_hardlane_k8_n8_m8_linear_compactio_noant \
   RUN_TAG=pc_layer_q4_10_hardlane_k8_n8_m8_linear_compactio_noant_drt64 \
-  physical/experimental/openlane/pc_layer_q4_10/scripts/run_q4_10_hard_lane_layer.sh
+  02_scripts/physical/openlane/pc_layer_q4_10/run_q4_10_hard_lane_layer.sh
 ```
 
 Current local gate:
@@ -310,7 +310,7 @@ K=8 N=8 M=8 ACT_KIND=0 PACKET_IO=1 HARDCODE_PARAMS=1 \
   GRT_REPAIR_ANTENNAS=0 DRT_OPT_ITERS=24 \
   WORK_DIR=/tmp/ol_pc_layer_q4_10_hardlane_k8_n8_m8_linear_packetio \
   RUN_TAG=pc_layer_q4_10_hardlane_k8_n8_m8_linear_packetio_drt24 \
-  physical/experimental/openlane/pc_layer_q4_10/scripts/run_q4_10_hard_lane_layer.sh
+  02_scripts/physical/openlane/pc_layer_q4_10/run_q4_10_hard_lane_layer.sh
 ```
 
 Current result:
@@ -358,7 +358,7 @@ K=8 N=8 M=8 ACT_KIND=0 PACKET_IO=1 HARDCODE_PARAMS=1 \
   WORK_DIR=/tmp/ol_pc_layer_q4_10_hardlane_k8_n8_m8_linear_packetio_grid4_mem16 \
   RUN_TAG=pc_layer_q4_10_hardlane_k8_n8_m8_linear_packetio_grid4_mem16_drt24 \
   CPUS=2 MEMORY=16g \
-  physical/experimental/openlane/pc_layer_q4_10/scripts/run_q4_10_hard_lane_layer.sh
+  02_scripts/physical/openlane/pc_layer_q4_10/run_q4_10_hard_lane_layer.sh
 ```
 
 Measured result:
@@ -432,7 +432,7 @@ K=8 N=8 M=8 ACT_KIND=0 PLACEMENT_STYLE=column BOUNDARY=compact \
   WORK_DIR=/tmp/ol_pc_layer_q4_10_hardlane_k8_n8_m8_linear_compact_hardparams \
   RUN_TAG=pc_layer_q4_10_hardlane_k8_n8_m8_linear_compact_hardparams_drt24 \
   CPUS=2 MEMORY=8g DRT_OPT_ITERS=24 \
-  physical/experimental/openlane/pc_layer_q4_10/scripts/run_q4_10_hard_lane_layer.sh
+  02_scripts/physical/openlane/pc_layer_q4_10/run_q4_10_hard_lane_layer.sh
 ```
 
 Measured result:
@@ -493,7 +493,7 @@ K=16 N=8 M=8 ACT_KIND=0 PLACEMENT_STYLE=grid PLACEMENT_COLS=2 BOUNDARY=compact \
   WORK_DIR=/tmp/ol_pc_layer_q4_10_hardlane_k16_n8_m8_linear_compact_hardparams_2band_routefirst_24g \
   RUN_TAG=pc_layer_q4_10_hardlane_k16_n8_m8_linear_compact_hardparams_2band_routefirst_24g_drt24 \
   CPUS=2 MEMORY=24g \
-  physical/experimental/openlane/pc_layer_q4_10/scripts/run_q4_10_hard_lane_layer.sh
+  02_scripts/physical/openlane/pc_layer_q4_10/run_q4_10_hard_lane_layer.sh
 ```
 
 Measured result:
@@ -555,7 +555,7 @@ K=8 N=8 M=8 ACT_KIND=0 PACKET_IO=1 PACKET_DATA_BITS=16 \
   WORK_DIR=/tmp/ol_pc_layer_q4_10_hardlane_k8_n8_m8_linear_packetio16_grid4_realn8m8 \
   RUN_TAG=pc_layer_q4_10_hardlane_k8_n8_m8_linear_packetio16_grid4_realn8m8_drt24 \
   CPUS=2 MEMORY=16g \
-  physical/experimental/openlane/pc_layer_q4_10/scripts/run_q4_10_hard_lane_layer.sh
+  02_scripts/physical/openlane/pc_layer_q4_10/run_q4_10_hard_lane_layer.sh
 ```
 
 Measured result:

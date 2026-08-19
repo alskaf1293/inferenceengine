@@ -15,7 +15,7 @@ Run:
 Recipe:
 
 ```sh
-physical/experimental/openlane/run_tapeout_a.sh
+02_scripts/physical/openlane/run_tapeout_a.sh
 ```
 
 Status:
@@ -42,7 +42,7 @@ Run:
 Recipe:
 
 ```sh
-physical/experimental/openlane/run_tapeout_a_antrepair.sh
+02_scripts/physical/openlane/run_tapeout_a_antrepair.sh
 ```
 
 Differences from the baseline:
@@ -105,7 +105,7 @@ Recipe:
 WORK_DIR=/tmp/ol_neuron_core_single_back_mortality_drt16_fixed \
 RUN_TAG=n3m3_mortality_macro_roomy_drt16_fixed \
 DRT_OPT_ITERS=16 \
-physical/experimental/openlane/neuron_core_single_back_n3m3/scripts/run_mortality.sh
+02_scripts/physical/openlane/neuron_core_single_back_n3m3/run_mortality.sh
 ```
 
 Status:
@@ -213,7 +213,7 @@ parent-LEF reducer:
 INPUT_ODB=/tmp/ol_pc_layer_k3_n3_m3_mortality_antrepair_magic_lef/runs/pc_layer_k3_n3_m3_mortality_antrepair_magic_lef_drt16/results/routing/pc_layer_k3_n3_m3_mortality.odb \
 RAW_LEF=/tmp/pc_layer_k3_n3_m3_mortality.openroad.lef \
 OUT_LEF=/tmp/pc_layer_k3_n3_m3_mortality.parent.lef \
-physical/experimental/openlane/pc_layer_k3_n3_m3/scripts/generate_parent_lef.sh
+02_scripts/physical/openlane/pc_layer_k3_n3_m3/generate_parent_lef.sh
 ```
 
 Validated generated LEF:
@@ -244,5 +244,5 @@ docker run --rm \
   -e TECH_LEF \
   -e INPUT_LEF \
   ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d5336495ab1718987ff69-amd64 \
-  openroad -exit "$PWD/physical/experimental/openlane/pc_layer_k3_n3_m3/scripts/check_lef_parse.tcl"
+  openroad -exit "$PWD/02_scripts/physical/openlane/pc_layer_k3_n3_m3/check_lef_parse.tcl"
 ```

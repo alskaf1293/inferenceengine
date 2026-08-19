@@ -37,20 +37,20 @@ Valid mortality/minimal reductions are limited to neuron-wrapper boundaries:
 Run from the repo root:
 
 ```sh
-physical/experimental/openlane/run_tapeout_a.sh
+02_scripts/physical/openlane/run_tapeout_a.sh
 ```
 
 For the antenna-repair route-clean candidate:
 
 ```sh
-physical/experimental/openlane/run_tapeout_a_antrepair.sh
+02_scripts/physical/openlane/run_tapeout_a_antrepair.sh
 ```
 
 For the neuron-boundary mortality experiment:
 
 ```sh
-physical/experimental/openlane/neuron_core_single_back_n3m3/scripts/run_mortality.sh
-physical/experimental/openlane/pc_layer_k3_n3_m3/scripts/run_mortality_wide_targetblock_pinorder_allow_congestion.sh
+02_scripts/physical/openlane/neuron_core_single_back_n3m3/run_mortality.sh
+02_scripts/physical/openlane/pc_layer_k3_n3_m3/run_mortality_wide_targetblock_pinorder_allow_congestion.sh
 ```
 
 This runs:
@@ -108,8 +108,8 @@ abstract and the detailed-route, LVS, DRC, and antenna status are recorded.
 Standalone signoff audits for an existing layer run:
 
 ```sh
-SIGNOFF_AUDIT_MODE=antenna physical/experimental/openlane/pc_layer_k3_n3_m3/scripts/run_signoff_audit.sh
-SIGNOFF_AUDIT_MODE=magic_drc_def physical/experimental/openlane/pc_layer_k3_n3_m3/scripts/run_signoff_audit.sh
+SIGNOFF_AUDIT_MODE=antenna 02_scripts/physical/openlane/pc_layer_k3_n3_m3/run_signoff_audit.sh
+SIGNOFF_AUDIT_MODE=magic_drc_def 02_scripts/physical/openlane/pc_layer_k3_n3_m3/run_signoff_audit.sh
 ```
 
 `magic_drc_def` runs Magic DRC against the routed DEF/LEF view. Use

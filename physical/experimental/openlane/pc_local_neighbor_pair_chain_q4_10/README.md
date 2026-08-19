@@ -24,7 +24,7 @@ GRT antenna repair on
 Run:
 
 ```text
-RUN_TAG=pc_local_neighbor_pair_chain2_route physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/run_openlane.sh
+RUN_TAG=pc_local_neighbor_pair_chain2_route 02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/run_openlane.sh
 ```
 
 ## Chain2 Route Result
@@ -109,7 +109,7 @@ LVS-clean checks above are the current usable modularity evidence.
 Generated target:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/generate_pair_chain.py --blocks 3 --mode route
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/generate_pair_chain.py --blocks 3 --mode route
 ```
 
 This creates `pc_local_neighbor_pair_chain3_smoke` with three frozen
@@ -292,7 +292,7 @@ signal fanout, or the frozen-pair macro interface.
 Command:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/run_pair_chain_regression.py --blocks 2 3 4
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/run_pair_chain_regression.py --blocks 2 3 4
 ```
 
 This command regenerates the route macro abstract, generates each
@@ -345,13 +345,13 @@ Use this command when the desired knob is "number of repeated PC layer stages",
 not the lower-level frozen pair-block implementation detail:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/generate_pc_layer_chain.py --layers 4 --mode route
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/generate_pc_layer_chain.py --layers 4 --mode route
 ```
 
 Width can also be set in K8 increments:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/generate_pc_layer_chain.py --layers 3 --width 16 --mode route
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/generate_pc_layer_chain.py --layers 3 --width 16 --mode route
 ```
 
 What it does:
@@ -392,7 +392,7 @@ arbitrary-width route-smoke path; it does not yet claim full hierarchy signoff.
 To generate and immediately run the proven route-smoke flow:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/generate_pc_layer_chain.py --layers 4 --mode route --run-openlane
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/generate_pc_layer_chain.py --layers 4 --mode route --run-openlane
 ```
 
 Current generator-run route-smoke results:
@@ -462,13 +462,13 @@ the frozen child macro package itself.
 Regression entry point:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/run_layer_chain_regression.py --layers 2 3 4 5 --width 8
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/run_layer_chain_regression.py --layers 2 3 4 5 --width 8
 ```
 
 Mixed width/depth regression:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/run_layer_chain_regression.py --case 4x8 --case 2x16 --case 3x16 --case 4x16
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/run_layer_chain_regression.py --case 4x8 --case 2x16 --case 3x16 --case 4x16
 ```
 
 Generated topology bundles:
@@ -486,13 +486,13 @@ generated/local_neighbor_l4_w16/
 Layer hardener:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden_pc_stack.py --target layer --width 32 --mode route
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/harden_pc_stack.py --target layer --width 32 --mode route
 ```
 
 Generated-only packaging, without an OpenLane run:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden_pc_stack.py --target layer --width 32 --mode route --skip-openlane
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/harden_pc_stack.py --target layer --width 32 --mode route --skip-openlane
 ```
 
 Layer artifact output:
@@ -530,7 +530,7 @@ vias: 675
 Network hardener:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden_pc_stack.py --target network --layers 4 --width 32 --mode route
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/harden_pc_stack.py --target network --layers 4 --width 32 --mode route
 ```
 
 By default, the network artifact records this dependency:
@@ -542,7 +542,7 @@ artifacts/layers/local_neighbor_w32_route/
 To name a specific layer artifact explicitly:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden_pc_stack.py \
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/harden_pc_stack.py \
   --target network \
   --layers 4 \
   --width 32 \
@@ -568,7 +568,7 @@ Inference-engine hardener:
 
 ```text
 MEMORY=48g CPUS=8 \
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden_pc_stack.py \
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/harden_pc_stack.py \
   --target inference-engine \
   --networks 5 \
   --layers 4 \
@@ -587,7 +587,7 @@ To name a specific network artifact explicitly:
 
 ```text
 MEMORY=48g CPUS=8 \
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden_pc_stack.py \
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/harden_pc_stack.py \
   --target inference-engine \
   --networks 5 \
   --layers 4 \
@@ -600,7 +600,7 @@ physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden
 To package the current routed run without rerouting:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden_pc_stack.py \
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/harden_pc_stack.py \
   --target inference-engine \
   --networks 5 \
   --layers 4 \
@@ -659,7 +659,7 @@ Stack hardener:
 
 ```text
 MEMORY=48g CPUS=8 \
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden_pc_stack.py \
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/harden_pc_stack.py \
   --target stack \
   --networks 5 \
   --layers 4 \
@@ -671,7 +671,7 @@ physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/harden
 Stack regression against the current routed artifacts:
 
 ```text
-physical/experimental/openlane/pc_local_neighbor_pair_chain_q4_10/scripts/run_stack_regression.py \
+02_scripts/physical/openlane/pc_local_neighbor_pair_chain_q4_10/run_stack_regression.py \
   --networks 5 \
   --layers 4 \
   --width 32

@@ -1,5 +1,9 @@
 # Experimental OpenLane hardening flows
 
+This directory holds OpenLane design collateral: configs, source wrappers,
+macro placement files, pin-order files, and signoff notes. The scripts that run
+or generate these physical flows live under `02_scripts/physical/openlane/`.
+
 This directory captures the scratch flow used to harden:
 
 - `neuron_core_single_back_n3m3`: a `neuron_core_single_back` wrapper with `N=3`, `M=3`
@@ -17,13 +21,13 @@ The minimal predictive-coding tapeout target is **one**
 preserved. Treat this as Tapeout A:
 
 ```sh
-physical/experimental/openlane/run_tapeout_a.sh
+02_scripts/physical/openlane/run_tapeout_a.sh
 ```
 
 The current antenna-repair route-clean candidate is reproducible with:
 
 ```sh
-physical/experimental/openlane/run_tapeout_a_antrepair.sh
+02_scripts/physical/openlane/run_tapeout_a_antrepair.sh
 ```
 
 The full layer-hierarchical `{3,3,3}` parent remains a useful scalability probe,
@@ -72,7 +76,7 @@ export OPENLANE_IMAGE=ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d
 From the repo root:
 
 ```sh
-physical/experimental/openlane/run_all.sh
+02_scripts/physical/openlane/run_all.sh
 ```
 
 This runs the neuron macro first, then prepares and runs the three-macro `pc_layer_grid_k3` wrapper against the generated neuron macro views.
@@ -81,7 +85,7 @@ To rebuild the full layer-hierarchical `{3,3,3}` stack after `/tmp` cleanup or a
 crashed OpenLane session, for parent-level scalability debugging only:
 
 ```sh
-physical/experimental/openlane/run_layers_3_3_3.sh
+02_scripts/physical/openlane/run_layers_3_3_3.sh
 ```
 
 This runs the dependency chain used by the latest parent-level probe:
@@ -95,25 +99,25 @@ This runs the dependency chain used by the latest parent-level probe:
 Neuron macro:
 
 ```sh
-physical/experimental/openlane/neuron_core_single_back_n3m3/scripts/run.sh
+02_scripts/physical/openlane/neuron_core_single_back_n3m3/run.sh
 ```
 
 PC layer grid:
 
 ```sh
-physical/experimental/openlane/pc_layer_grid_k3/scripts/run.sh
+02_scripts/physical/openlane/pc_layer_grid_k3/run.sh
 ```
 
 Real `pc_layer K=3,N=3,M=3` wrapper:
 
 ```sh
-physical/experimental/openlane/pc_layer_k3_n3_m3/scripts/run.sh
+02_scripts/physical/openlane/pc_layer_k3_n3_m3/run.sh
 ```
 
 Wide-channel PC layer grid routing probe:
 
 ```sh
-physical/experimental/openlane/pc_layer_grid_k3/scripts/run_wide_route.sh
+02_scripts/physical/openlane/pc_layer_grid_k3/run_wide_route.sh
 ```
 
 This variant keeps the same three neuron macros, widens the row to a `10400um x 3400um`
@@ -129,13 +133,13 @@ It disables IR reporting by default so it can be used as a faster route-cleanlin
 experiment. Override route repair depth with:
 
 ```sh
-DRT_OPT_ITERS=12 physical/experimental/openlane/pc_layer_grid_k3/scripts/run_wide_route.sh
+DRT_OPT_ITERS=12 02_scripts/physical/openlane/pc_layer_grid_k3/run_wide_route.sh
 ```
 
 Track-phase shifted wide-channel probe:
 
 ```sh
-physical/experimental/openlane/pc_layer_grid_k3/scripts/run_wide_shift4p6.sh
+02_scripts/physical/openlane/pc_layer_grid_k3/run_wide_shift4p6.sh
 ```
 
 This keeps the wide spacing but shifts all three macro origins by `4.6um` in X:
@@ -149,7 +153,7 @@ u_core2 7204.36 132.22 N
 Banded macro-edge abstract probe:
 
 ```sh
-physical/experimental/openlane/pc_layer_grid_k3/scripts/run_wide_edgebands.sh
+02_scripts/physical/openlane/pc_layer_grid_k3/run_wide_edgebands.sh
 ```
 
 This adds narrow left-edge `met4` obstructions only around the observed failing
@@ -169,26 +173,26 @@ To run the same recipe through signoff and default-source IR:
 
 ```sh
 RUN_TAG=grid_k3_wide_edgebands_signoff_ir_drt16 RUN_IRDROP_REPORT=true \
-  physical/experimental/openlane/pc_layer_grid_k3/scripts/run_wide_edgebands.sh
+  02_scripts/physical/openlane/pc_layer_grid_k3/run_wide_edgebands.sh
 ```
 
 Real `pc_layer K=3,N=3,M=3` with the same wide/banded recipe:
 
 ```sh
-physical/experimental/openlane/pc_layer_k3_n3_m3/scripts/run_wide_edgebands.sh
+02_scripts/physical/openlane/pc_layer_k3_n3_m3/run_wide_edgebands.sh
 ```
 
 Real `pc_layer K=3,N=3,M=3` with the targeted met4 blockage that closes the
 remaining route short:
 
 ```sh
-physical/experimental/openlane/pc_layer_k3_n3_m3/scripts/run_wide_targetblock.sh
+02_scripts/physical/openlane/pc_layer_k3_n3_m3/run_wide_targetblock.sh
 ```
 
 Real `pc_layer K=3,N=3,M=3` with explicit full-interface pin ordering:
 
 ```sh
-physical/experimental/openlane/pc_layer_k3_n3_m3/scripts/run_wide_targetblock_pinorder_allow_congestion.sh
+02_scripts/physical/openlane/pc_layer_k3_n3_m3/run_wide_targetblock_pinorder_allow_congestion.sh
 ```
 
 This keeps the full PC layer interface, including `back_from_down_flat`,
@@ -199,7 +203,7 @@ macro instead of solving top-level routing by deleting backward/update signals.
 Tiny `{2,3,2}` multi-layer network demonstrator:
 
 ```sh
-physical/experimental/openlane/tiny_network_2_3_2/scripts/run_grid_targetblock.sh
+02_scripts/physical/openlane/tiny_network_2_3_2/run_grid_targetblock.sh
 ```
 
 This places seven `neuron_core_single_back_n3m3` macros in three physical
@@ -219,15 +223,15 @@ The stricter global router stops on small capacity-zero macro-edge congestion in
 this target. To allow route guides through to detailed routing:
 
 ```sh
-physical/experimental/openlane/tiny_network_2_3_2/scripts/run_grid_allow_congestion.sh
+02_scripts/physical/openlane/tiny_network_2_3_2/run_grid_allow_congestion.sh
 ```
 
 Collapsed parent-abstract and final-GDS probes:
 
 ```sh
-physical/experimental/openlane/tiny_network_2_3_2/scripts/run_grid_collapsed_obs.sh
-physical/experimental/openlane/tiny_network_2_3_2/scripts/run_grid_final_gds.sh
-physical/experimental/openlane/tiny_network_2_3_2/scripts/run_grid_final_gds_met2.sh
+02_scripts/physical/openlane/tiny_network_2_3_2/run_grid_collapsed_obs.sh
+02_scripts/physical/openlane/tiny_network_2_3_2/run_grid_final_gds.sh
+02_scripts/physical/openlane/tiny_network_2_3_2/run_grid_final_gds_met2.sh
 ```
 
 These keep the same RTL and macro grid. The collapsed-OBS variants replace dense
@@ -239,14 +243,14 @@ uses `ROUTING_CORES=8`; the `final_gds_met2` variant additionally tries
 Layer-macro `{3,3,3}` network probes:
 
 ```sh
-physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/run_grid_layer_macro.sh
-physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/run_wide_layer_macro.sh
-physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/run_wide_layer_macro_pins_only.sh
-physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/run_wide_layer_macro_upper_over.sh
-physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/run_wide_layer_macro_channelized.sh
-physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/run_wide_layer_macro_channelized_pinordered.sh
-physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/run_wide_layer_macro_boundary_pins.sh
-physical/experimental/openlane/tiny_network_layers_3_3_3/scripts/run_wide_layer_macro_channelized_pruned.sh
+02_scripts/physical/openlane/tiny_network_layers_3_3_3/run_grid_layer_macro.sh
+02_scripts/physical/openlane/tiny_network_layers_3_3_3/run_wide_layer_macro.sh
+02_scripts/physical/openlane/tiny_network_layers_3_3_3/run_wide_layer_macro_pins_only.sh
+02_scripts/physical/openlane/tiny_network_layers_3_3_3/run_wide_layer_macro_upper_over.sh
+02_scripts/physical/openlane/tiny_network_layers_3_3_3/run_wide_layer_macro_channelized.sh
+02_scripts/physical/openlane/tiny_network_layers_3_3_3/run_wide_layer_macro_channelized_pinordered.sh
+02_scripts/physical/openlane/tiny_network_layers_3_3_3/run_wide_layer_macro_boundary_pins.sh
+02_scripts/physical/openlane/tiny_network_layers_3_3_3/run_wide_layer_macro_channelized_pruned.sh
 ```
 
 These use the `pc_layer_k3_n3_m3` signoff GDS/LEF/LIB from:

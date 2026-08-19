@@ -64,7 +64,7 @@ PASS tb_local_neighbor_k8_chain4_degree4_q4_10
 Python-vs-RTL equivalence gate:
 
 ```sh
-physical/experimental/openlane/pc_k8_layer_chain_q4_10/scripts/generate_local_neighbor_equiv_tb.py \
+02_scripts/rtl_generation/generate_local_neighbor_equiv_tb.py \
   --topology-json runs/local_neighbor_k8_chain4_degree4_topology.json \
   --module local_neighbor_k8_chain4_degree4_q4_10 \
   --out-sv 03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_equiv.sv \
@@ -86,7 +86,7 @@ PASS tb_local_neighbor_k8_chain4_degree4_q4_10_equiv
 Learning-enabled Python-vs-RTL equivalence gate:
 
 ```sh
-physical/experimental/openlane/pc_k8_layer_chain_q4_10/scripts/generate_local_neighbor_equiv_tb.py \
+02_scripts/rtl_generation/generate_local_neighbor_equiv_tb.py \
   --topology-json runs/local_neighbor_k8_chain4_degree4_topology.json \
   --module local_neighbor_k8_chain4_degree4_q4_10 \
   --out-sv 03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv.sv \
@@ -482,5 +482,5 @@ Current `value_l0` physical result:
 ```
 
 The OpenLane run completed with `0` TritonRoute violations. See
-`physical/experimental/openlane/pc_tile_q4_10/README.md` for metrics and
+`02_scripts/physical/openlane/pc_tile_q4_10/README.md` for metrics and
 remaining antenna/electrical cleanup.
