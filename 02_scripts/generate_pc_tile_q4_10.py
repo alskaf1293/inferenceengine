@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 Q_BITS = 14
 FRAC_BITS = 10
 Q_MIN = -(1 << (Q_BITS - 1))

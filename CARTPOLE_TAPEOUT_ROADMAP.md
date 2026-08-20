@@ -39,7 +39,7 @@ path.  This constraint is intentionally permanent.
 - The active product direction is the generated Q4.10 tile path:
   `03_rtl/core/pc_tile_q4_10.sv` plus generated CartPole value/policy wrappers under
   `03_rtl/generated_cartpole/`.
-- `02_scripts/tapeout/pc_tile_q4_10_trace.py` checks generated tile dynamics
+- `02_scripts/pc_tile_q4_10_trace.py` checks generated tile dynamics
   against the Python fixed-point trace. The current value-l0 trace is recorded
   in `runs/cartpole_tile_q4_10_trace/value_l0_trace.json`.
 - The compact CartPole op artifact remains checked in at

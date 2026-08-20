@@ -25,7 +25,7 @@ def emit_2d_array(name: str, a: np.ndarray) -> str:
 
 def main() -> None:
     # ---- set your network here (bottom -> top) ----
-    # Matches the 4-layer package shape checked by check_rtl_trace.py:
+    # Matches the 4-layer package shape used by the Q4.10 network package:
     # THETA_L0=(8,256), THETA_L1=(256,256), THETA_L2=(256,32).
     K_LUT: List[int] = [8, 256, 256, 32]
     # ----------------------------------------------

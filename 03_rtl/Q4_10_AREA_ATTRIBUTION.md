@@ -3,7 +3,7 @@
 Focused Yosys synthesis was run with:
 
 ```sh
-python3 02_scripts/tapeout/q4_10_area_attribution.py
+python3 02_scripts/q4_10_area_attribution.py
 ```
 
 Output:

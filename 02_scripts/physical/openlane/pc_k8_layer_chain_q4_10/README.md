@@ -159,7 +159,7 @@ The next density/scaling branch is a geometric local-neighbor PC graph. The
 PC equations are unchanged, but the edge set is constrained so neuron `i` in one
 layer connects only to a centered local window in the adjacent layers.
 
-Current Python evidence from `02_scripts/tapeout/artifact_replay.py`:
+Current Python evidence from `02_scripts/cartpole_fixed_point_check.py replay`:
 
 | Local degree | CartPole value/policy Q4.10 artifact replay |
 | ---: | --- |
@@ -182,7 +182,7 @@ The local-neighbor branch must preserve:
 The branch starts by generating an explicit topology manifest:
 
 ```sh
-02_scripts/rtl_generation/generate_local_neighbor_topology.py \
+02_scripts/local_neighbor_rtl.py topology \
   --widths 8,8,8,8 \
   --degree 4 \
   --networks 5 \

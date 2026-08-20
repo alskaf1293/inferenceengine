@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
-"""Current RTL proof runner for the Algorithm-1 active-inference path.
-
-Older substrate/research sweeps were split to 02_scripts/legacy/rtl_sweep_legacy.py so
-this file stays focused on the current CartPole Algorithm-1 RTL evidence stack.
-"""
+"""Current RTL proof runner for the Algorithm-1 active-inference path."""
 
 from __future__ import annotations
 
 import argparse
 import csv
-import importlib.util
 import json
 import os
 import shutil
@@ -59,17 +54,6 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.Com
             print(result.stdout, end='')
         raise subprocess.CalledProcessError(result.returncode, cmd, output=result.stdout)
     return result
-
-
-def load_legacy_rtl_sweep():
-    path = ROOT / "02_scripts" / "legacy" / "rtl_sweep_legacy.py"
-    spec = importlib.util.spec_from_file_location("rtl_sweep_legacy", path)
-    if spec is None or spec.loader is None:
-        raise SystemExit(f"could not load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 # Type 1: General helper function
@@ -971,7 +955,6 @@ def main() -> None:
     parser.add_argument("--suite", required=True, choices=sorted(SWEEPS))
     if len(sys.argv) == 1 or sys.argv[1:] in (["-h"], ["--help"]):
         parser.print_help()
-        print("\nRetired float32/Algorithm-1 sweeps live in 02_scripts/legacy/rtl_sweep_legacy.py.")
         return
     args, rest = parser.parse_known_args()
     old_argv = sys.argv[:]

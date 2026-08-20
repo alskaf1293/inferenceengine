@@ -8,7 +8,7 @@ TOP="${2:?usage: ./02_scripts/run_test.sh 03_rtl/tb/<test>.sv <top_module> [veri
 shift 2
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-"$ROOT/02_scripts/neuralcomputer/check_env.sh"
+"$ROOT/02_scripts/check_env.sh"
 cd "$ROOT"
 
 MDIR="${VERILATOR_MDIR:-obj_dir}"

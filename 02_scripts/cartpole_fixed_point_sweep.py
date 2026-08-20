@@ -10,12 +10,9 @@ import sys
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[2]
-if __package__:
-    from . import artifact_replay
-else:
-    sys.path.insert(0, str(ROOT / "02_scripts" / "tapeout"))
-    import artifact_replay  # type: ignore[no-redef]
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cartpole_artifact_replay as artifact_replay  # noqa: E402
 
 
 DEFAULT_FORMATS = (

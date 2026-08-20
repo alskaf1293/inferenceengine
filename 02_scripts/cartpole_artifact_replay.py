@@ -19,7 +19,7 @@ from typing import Callable
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "01_python_rtl"))
 
 from online_pc_engine import OnlinePCEngine, OnlinePCOp  # noqa: E402
@@ -224,9 +224,22 @@ def sparse_mask_summary(kernels: list[str], hidden: int, lower_to_upper: int | N
     kernel_out: dict[str, object] = {}
     for kernel in kernels:
         k_lut, _ = kernel_shape(kernel, hidden)
+        # k_lut = [3,4,2]
+        """
+            masks[0].shape == (2, 64)
+            masks[1].shape == (64, 4)
+            masks[2] == None
+        """
         masks = make_weight_masks(k_lut, lower_to_upper, upper_to_lower)
         layer_rows = []
         for idx, mask in enumerate(masks[:-1]):
+            """
+            mask = np.array([
+                [1, 0, 1],
+                [0, 1, 0],
+            ])
+            mask.size == 6
+            """
             assert mask is not None
             possible = int(mask.size)
             active = int(np.count_nonzero(mask))
@@ -295,10 +308,16 @@ class ReplayResult:
     max_abs_by_kernel: dict[str, float]
     final_weight_checksums: dict[str, float]
 
-
+"""
+engines = {
+    "value": value_engine,
+    "policy": policy_engine,
+    "encoder": encoder_engine,
+}
+"""
 def replay(
     meta: dict[str, object],
-    arrays: dict[str, np.ndarray],
+    arrays: dict[str, np.ndarray], # initial artifact weights and biases
     kernels: list[str],
     quantize: Quantizer,
     numeric_name: str,
@@ -376,6 +395,7 @@ def replay(
         final_weight_checksums=final_weight_checksums,
     )
 
+# main writing functions
 
 def compare_rows(
     left: ReplayResult,

@@ -64,7 +64,7 @@ PASS tb_local_neighbor_k8_chain4_degree4_q4_10
 Python-vs-RTL equivalence gate:
 
 ```sh
-02_scripts/rtl_generation/generate_local_neighbor_equiv_tb.py \
+02_scripts/local_neighbor_verify.py equiv-tb \
   --topology-json runs/local_neighbor_k8_chain4_degree4_topology.json \
   --module local_neighbor_k8_chain4_degree4_q4_10 \
   --out-sv 03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_equiv.sv \
@@ -86,7 +86,7 @@ PASS tb_local_neighbor_k8_chain4_degree4_q4_10_equiv
 Learning-enabled Python-vs-RTL equivalence gate:
 
 ```sh
-02_scripts/rtl_generation/generate_local_neighbor_equiv_tb.py \
+02_scripts/local_neighbor_verify.py equiv-tb \
   --topology-json runs/local_neighbor_k8_chain4_degree4_topology.json \
   --module local_neighbor_k8_chain4_degree4_q4_10 \
   --out-sv 03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv.sv \
@@ -174,148 +174,26 @@ Expected result includes evolving state/action and nonzero internal
 PASS tb_pc_tile_q4_10_dynamics
 ```
 
-Current sparse-network generation gate:
-
-```sh
-/home/gregoryv/miniconda3/envs/dsl2/bin/python \
-  02_scripts/tapeout/generate_sparse_pc_network_q4_10.py \
-  --widths 4,100,100,10 \
-  --max-fanin 64 \
-  --max-fanout 64 \
-  --module cartpole_sparse_4_100_100_10_q4_10
-```
-
-Generated topology outputs:
-
-- `generated/cartpole_sparse_4_100_100_10_q4_10_pkg.sv`
-- `generated/cartpole_sparse_4_100_100_10_q4_10_topology.json`
-
-Validation:
-
-```sh
-./02_scripts/run_test.sh \
-  03_rtl/tb/tb_cartpole_sparse_topology_pkg.sv \
-  tb_cartpole_sparse_topology_pkg \
-  03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10_pkg.sv
-```
-
-Expected result:
+Current generated local-neighbor RTL lives in:
 
 ```text
-PASS tb_cartpole_sparse_topology_pkg
+03_rtl/generated_local_neighbor/
 ```
 
-Structural sparse RTL generated from that package:
+Generate/check it with the flattened scripts:
 
 ```sh
-/home/gregoryv/miniconda3/envs/dsl2/bin/python \
-  02_scripts/tapeout/generate_sparse_pc_structural_q4_10.py \
-  --topology-json 03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10_topology.json \
-  --out-sv 03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10.sv
+python3 02_scripts/local_neighbor_rtl.py topology
+python3 02_scripts/local_neighbor_rtl.py generic
+python3 02_scripts/local_neighbor_verify.py equiv-tb
 ```
 
-Current generated module:
-
-- `generated/cartpole_sparse_4_100_100_10_q4_10.sv`
-- `214` independent Q4.10 neuron lanes
-- `6268 / 11400` active sparse edges
-
-Validation:
-
-```sh
-verilator --lint-only \
-  -Wno-WIDTHEXPAND \
-  -Wno-WIDTHTRUNC \
-  03_rtl/core/nc_neuralcomputer_q4_10.sv \
-  03_rtl/core/nc_neuralcomputer_q4_10_lite.sv \
-  03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10.sv \
-  --top-module cartpole_sparse_4_100_100_10_q4_10
-```
-
-Result: lint clean.
-
-The generator also emits a small `4->8->8->2`, degree-4 smoke RTL target that
-passes `tb_pc_sparse_smoke_q4_10`. The trained `4->100->100->10` sparse module
-now bakes exported Q4.10 PC weights into the independent lane initializers, and
-the full trained RTL bench checks the exact ten-output visible vector.
-
-Trained sparse RTL is now generated as:
-
-- `generated/cartpole_sparse_4_100_100_10_trained_q4_10.sv`
-- `214` independent Q4.10 neuron lanes
-- `6268 / 11400` active sparse edges
-
-The weights come from:
-
-```sh
-/home/gregoryv/miniconda3/envs/dsl2/bin/python \
-  02_scripts/tapeout/export_sparse_pc_weights_q4_10.py \
-  --widths 4,100,100,10 \
-  --degree 64 \
-  --epochs 3 \
-  --train-samples 128 \
-  --test-samples 64 \
-  --infer-ticks 20 \
-  --learn-ticks 5 \
-  --query-ticks 40 \
-  --out-npz runs/cartpole_sparse_4_100_100_10_q4_10_weights.npz
-```
-
-Current trained export final sparse MSE: `0.02529482759173019`.
-
-Full trained RTL validation:
-
-```sh
-./02_scripts/run_test.sh \
-  03_rtl/tb/tb_cartpole_sparse_trained_q4_10.sv \
-  tb_cartpole_sparse_trained_q4_10 \
-  03_rtl/core/nc_neuralcomputer_q4_10.sv \
-  03_rtl/core/nc_neuralcomputer_q4_10_lite.sv \
-  03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_trained_q4_10.sv
-```
-
-Expected result:
+The current executable RTL checks are:
 
 ```text
-PASS tb_cartpole_sparse_trained_q4_10
+03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_equiv.sv
+03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv.sv
 ```
-
-The bench checks this two-tick output vector:
-
-```text
-[4, 15, 17, -19, 6, 6, 2, -5, -15, -13]
-```
-
-The full Verilator smoke build is large; the observed build time was about
-`233s`. Use lint for frequent structural checks and reserve the full smoke for
-meaningful RTL changes.
-
-Current Python-vs-RTL visible trace check:
-
-```sh
-/home/gregoryv/miniconda3/envs/dsl2/bin/python \
-  02_scripts/tapeout/trace_sparse_pc_structural_q4_10.py \
-  --topology-json 03_rtl/generated_cartpole/cartpole_sparse_4_100_100_10_q4_10_topology.json \
-  --weights-npz runs/cartpole_sparse_4_100_100_10_q4_10_weights.npz \
-  --ticks 2 \
-  --alpha-q 10 \
-  --gamma-q 64 \
-  --input-q 256,-128,96,48 \
-  --expect-output-prefix 4,15,17 \
-  --out-json runs/cartpole_sparse_4_100_100_10_q4_10_trace.json
-```
-
-Result:
-
-```text
-tick 2 output_state_q=[4, 15, 17, -18, 6, 6, 2, -5, -15, -13]
-PASS output prefix [4, 15, 17]
-```
-
-This matches the visible prefix printed by `tb_cartpole_sparse_trained_q4_10`.
-The standalone Python structural trace still differs by one Q4.10 count on
-output index `3` (`-18` Python vs `-19` RTL), so the RTL bench is the current
-executable truth for exact generated-lane semantics.
 
 ## Packetized K8 Boundary Prototype
 
@@ -427,7 +305,7 @@ packet boundary at the K8 layer top level. Current OpenLane result:
 
 ## Generated CartPole Q4.10 Tiles
 
-`02_scripts/tapeout/generate_pc_tile_q4_10.py` emits baked-weight wrappers from
+`02_scripts/generate_pc_tile_q4_10.py` emits baked-weight wrappers from
 `runs/cartpole_online_ops/cartpole_online_ops.npz`.
 
 Generated value/policy tile wrappers:
@@ -465,7 +343,7 @@ for the generated tile schedule.
 Current `value_l0` Python-vs-RTL trace:
 
 ```sh
-02_scripts/tapeout/pc_tile_q4_10_trace.py \
+02_scripts/pc_tile_q4_10_trace.py \
   --kernel value \
   --layer 0 \
   --ticks 5 \

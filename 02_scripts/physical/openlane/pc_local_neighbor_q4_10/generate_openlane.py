@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_SV2V = ROOT / "tools" / "sv2v-v0.0.13" / "sv2v-Linux" / "sv2v"
 sys.path.insert(0, str(ROOT / "02_scripts"))
 
-from tapeout.sv2v_yosys import rewrite  # noqa: E402
+from sv2v_yosys import rewrite  # noqa: E402
 
 
 def parse_widths(value: str) -> list[int]:
@@ -134,10 +134,11 @@ def main() -> int:
 
     topology_json = work / f"{module}_topology.json"
     topology_md = work / f"{module}_topology.md"
-    gen_topology = ROOT / "02_scripts/rtl_generation/generate_local_neighbor_topology.py"
+    gen_topology = ROOT / "02_scripts/local_neighbor_rtl.py"
     subprocess.run(
         [
             str(gen_topology),
+            "topology",
             "--widths",
             ",".join(str(width) for width in args.widths),
             "--degree",
@@ -152,15 +153,11 @@ def main() -> int:
         check=True,
     )
 
-    if args.rtl_style == "sequential":
-        gen_rtl = ROOT / "02_scripts/rtl_generation/generate_local_neighbor_sequential_rtl.py"
-    elif args.rtl_style == "structural":
-        gen_rtl = ROOT / "02_scripts/rtl_generation/generate_local_neighbor_structural_rtl.py"
-    else:
-        gen_rtl = ROOT / "02_scripts/rtl_generation/generate_local_neighbor_rtl.py"
+    gen_rtl = ROOT / "02_scripts/local_neighbor_rtl.py"
     subprocess.run(
         [
             str(gen_rtl),
+            args.rtl_style,
             "--topology-json",
             str(topology_json),
             "--module",

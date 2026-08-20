@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_SV2V = ROOT / "tools" / "sv2v-v0.0.13" / "sv2v-Linux" / "sv2v"
 sys.path.insert(0, str(ROOT / "02_scripts"))
 
-from tapeout.sv2v_yosys import rewrite  # noqa: E402
+from sv2v_yosys import rewrite  # noqa: E402
 
 
 def write_pin_order(path: Path) -> None:
@@ -69,7 +69,7 @@ def main() -> int:
     subprocess.run(
         [
             sys.executable,
-            str(ROOT / "02_scripts/tapeout/generate_pc_layer_clustered_q4_10.py"),
+            str(ROOT / "02_scripts/generate_pc_tile_q4_10.py"),
             "--artifact",
             str(args.artifact),
             "--kernel",

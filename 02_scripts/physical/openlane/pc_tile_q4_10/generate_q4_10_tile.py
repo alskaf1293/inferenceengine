@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_SV2V = ROOT / "tools" / "sv2v-v0.0.13" / "sv2v-Linux" / "sv2v"
 sys.path.insert(0, str(ROOT / "02_scripts"))
 
-from tapeout.sv2v_yosys import rewrite  # noqa: E402
+from sv2v_yosys import rewrite  # noqa: E402
 
 
 def layer_shapes(kernel: str, hidden: int) -> list[tuple[int, int, int]]:
@@ -104,7 +104,7 @@ def main() -> int:
 
     gen_cmd = [
         sys.executable,
-        str(ROOT / "02_scripts/tapeout/generate_pc_tile_q4_10.py"),
+        str(ROOT / "02_scripts/generate_pc_tile_q4_10.py"),
         "--artifact",
         str(args.artifact),
         "--kernel",

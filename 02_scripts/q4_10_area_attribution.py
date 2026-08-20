@@ -11,7 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 SV2V = ROOT / "tools/sv2v-v0.0.13/sv2v-Linux/sv2v"
 LIBERTY = Path("/home/gregoryv/.ciel/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib")
 

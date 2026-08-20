@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_SV2V = ROOT / "tools" / "sv2v-v0.0.13" / "sv2v-Linux" / "sv2v"
 sys.path.insert(0, str(ROOT / "02_scripts"))
 
-from tapeout.sv2v_yosys import rewrite  # noqa: E402
+from sv2v_yosys import rewrite  # noqa: E402
 
 
 Q_BITS = 14

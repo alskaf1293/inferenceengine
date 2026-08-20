@@ -74,7 +74,6 @@ Important current files:
 01_python_rtl/pc_network.py
 01_python_rtl/run_cartpole_millidge.py
 02_scripts/rtl_sweep.py
-02_scripts/check_rtl_trace.py
 03_rtl/core/nc_neuralcomputer_q4_10.sv
 03_rtl/core/nc_neuralcomputer_q4_10_lite.sv
 03_rtl/core/pc_tile_q4_10.sv
@@ -162,9 +161,10 @@ learn policy PC ticks
 repeat
 ```
 
-This is Millidge-derived, but it deliberately avoids replay memory, history
-batches, target networks, and episode-end learning so the outer loop matches
-the intended streaming hardware control pattern.
+This is based on the referenced deep active-inference loop, but it deliberately
+avoids replay memory, history batches, target networks, and episode-end
+learning so the outer loop matches the intended streaming hardware control
+pattern.
 
 `CartPoleOnlineTrace` records the loop as hardware-shaped ops, such as:
 
@@ -185,7 +185,7 @@ point.
 
 ## Algorithm-1 RTL Story
 
-The target RTL story follows the shape of Millidge Algorithm 1, with every
+The target RTL story follows the shape of the referenced Algorithm 1, with every
 learned network represented as an online predictive-coding subnetwork:
 
 ```text
@@ -235,7 +235,7 @@ including encoder/decoder/transition/policy/G, with mortality-style local
 learning and reset semantics, and we can show it running in RTL on CartPole.
 ```
 
-This does not mean every mathematical term in the Millidge paper is implemented
+This does not mean every mathematical term in the reference paper is implemented
 exactly.  It means the learned network roles in the Algorithm-1 loop are
 represented by local predictive-coding subnetworks, and the CartPole hardware
 path can run the observe/infer/act/update cycle through RTL.
@@ -253,7 +253,7 @@ Q4.10 area attribution summaries
 Latest compact proof commands:
 
 ```sh
-./02_scripts/neuralcomputer/test_all.sh
+python3 02_scripts/rtl_sweep.py --suite cartpole-demo-readiness
 python3 02_scripts/rtl_sweep.py --suite synth-sanity
 ```
 
@@ -283,7 +283,7 @@ value/G
 
 ## What Is Not Yet Proven
 
-This is not yet a fully paper-faithful Millidge implementation.
+This is not yet a fully paper-faithful implementation of the reference algorithm.
 
 The current Algorithm-1 target is intentionally practical and hardware-shaped:
 
@@ -498,7 +498,7 @@ Current fixed-point tile dynamics:
 Current generated CartPole tile trace:
 
 ```sh
-02_scripts/tapeout/pc_tile_q4_10_trace.py \
+02_scripts/pc_tile_q4_10_trace.py \
   --kernel value \
   --layer 0 \
   --ticks 5 \
@@ -521,7 +521,7 @@ Lightweight Python syntax checks:
 
 ```sh
 PYTHONPYCACHEPREFIX=/private/tmp/inferenceengine_pycache \
-python3 -m py_compile 01_python_rtl/*.py 02_scripts/*.py 02_scripts/neuralcomputer/*.py 03_rtl/gen_theta_init_pkg.py
+python3 -m py_compile 01_python_rtl/*.py 02_scripts/*.py 03_rtl/gen_theta_init_pkg.py
 ```
 
 ## Canonical Result Artifacts
