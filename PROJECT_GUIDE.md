@@ -32,7 +32,6 @@ python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-o
 02_scripts/tb_gen.py           Python expected behavior -> SystemVerilog testbench
 02_scripts/run_test.sh         Verilator compile/run wrapper
 02_scripts/dpi_casts.cc        tiny DPI helper used by Verilator tests
-02_scripts/sv2v_yosys.py       sv2v cleanup before OpenLane
 ```
 
 The active RTL is generated into `runs/<flow>/generated/`.

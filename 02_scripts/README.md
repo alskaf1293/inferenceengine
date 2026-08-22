@@ -39,7 +39,6 @@ rtl_gen.py                      local manifest -> sequential local RTL
 tb_gen.py                       local manifest -> Python-equivalence testbench
 run_test.sh                     compile/run the generated RTL testbench
 dpi_casts.cc                    tiny DPI helper used by Verilator tests
-sv2v_yosys.py                   sv2v output cleanup before OpenLane
 ```
 
 OpenLane/GDS for the current engine flow is driven directly by

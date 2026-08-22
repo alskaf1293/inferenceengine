@@ -17,6 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ARTIFACT = ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz"
 DEFAULT_SV2V = ROOT / "tools" / "sv2v"
 ENGINE_KERNELS = ["encoder", "transition", "decoder", "policy", "value"]
+SV2V_ASSIGN_PATTERN = re.compile(
+    r"(localparam\s+\[[^\n]+?\]\s+\w+\s*=\s*)'\{\n(.*?)\n\s*\};",
+    re.S,
+)
 
 
 def sv_ident(value: str) -> str:
@@ -29,6 +33,20 @@ def sv_ident(value: str) -> str:
 def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
     print("+ " + " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+
+
+def rewrite_sv2v_for_yosys(text: str) -> tuple[str, int]:
+    count = 0
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal count
+        values = re.findall(r"\d+:\s*([^,\n]+)", match.group(2))
+        if not values:
+            return match.group(0)
+        count += 1
+        return match.group(1) + "{" + ", ".join(reversed(values)) + "};"
+
+    return SV2V_ASSIGN_PATTERN.sub(repl, text), count
 
 
 def rel(path: Path) -> str:
@@ -301,8 +319,6 @@ def prepare_engine_openlane(
     clock_period: float,
     rtl_style: str,
 ) -> None:
-    from sv2v_yosys import rewrite
-
     src_dir = work_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
     sv_sources = [engine_sv] + [rtl_dir / f"{block}.sv" for block in block_modules]
@@ -320,7 +336,7 @@ def prepare_engine_openlane(
     cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", *[str(src) for src in copied_sources]]
     with raw_v.open("w", encoding="utf-8") as handle:
         subprocess.run(cmd, check=True, stdout=handle)
-    lowered, rewrites = rewrite(raw_v.read_text(encoding="utf-8"))
+    lowered, rewrites = rewrite_sv2v_for_yosys(raw_v.read_text(encoding="utf-8"))
     lowered_v.write_text(lowered, encoding="utf-8")
 
     pin_order = work_dir / "pin_order.cfg"
