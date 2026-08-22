@@ -25,14 +25,9 @@ python3 02_scripts/run_local_flow.py
 
 ```text
 run_local_flow.py               artifact -> manifest -> RTL -> testbench -> Verilator
-local_neighbor_rtl.py topology  widths/degree or .npz artifact -> local manifest
-local_neighbor_rtl.py generic   local manifest -> local RTL
-local_neighbor_verify.py        local manifest -> Python-equivalence testbench
-topology.py                     implementation for local topology manifests
-generic_rtl.py                  implementation for generated local RTL
-equiv_tb.py                     implementation for Python-equivalence testbenches
-structural_rtl.py               older structural local RTL generator
-sequential_rtl.py               older sequential local RTL generator
+topology.py                     widths/degree or .npz artifact -> local manifest
+generic_rtl.py                  local manifest -> local RTL
+equiv_tb.py                     local manifest -> Python-equivalence testbench
 run_test.sh                     compile/run the generated RTL testbench
 ```
 

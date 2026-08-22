@@ -64,7 +64,7 @@ PASS tb_local_neighbor_k8_chain4_degree4_q4_10
 Python-vs-RTL equivalence gate:
 
 ```sh
-02_scripts/local_neighbor_verify.py equiv-tb \
+python3 02_scripts/equiv_tb.py \
   --topology-json runs/local_neighbor_k8_chain4_degree4_topology.json \
   --module local_neighbor_k8_chain4_degree4_q4_10 \
   --out-sv 03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_equiv.sv \
@@ -86,7 +86,7 @@ PASS tb_local_neighbor_k8_chain4_degree4_q4_10_equiv
 Learning-enabled Python-vs-RTL equivalence gate:
 
 ```sh
-02_scripts/local_neighbor_verify.py equiv-tb \
+python3 02_scripts/equiv_tb.py \
   --topology-json runs/local_neighbor_k8_chain4_degree4_topology.json \
   --module local_neighbor_k8_chain4_degree4_q4_10 \
   --out-sv 03_rtl/tb/tb_local_neighbor_k8_chain4_degree4_q4_10_learn_equiv.sv \
@@ -183,9 +183,9 @@ Current generated local-neighbor RTL lives in:
 Generate/check it with the flattened scripts:
 
 ```sh
-python3 02_scripts/local_neighbor_rtl.py topology
-python3 02_scripts/local_neighbor_rtl.py generic
-python3 02_scripts/local_neighbor_verify.py equiv-tb
+python3 02_scripts/topology.py
+python3 02_scripts/generic_rtl.py
+python3 02_scripts/equiv_tb.py
 ```
 
 The current executable RTL checks are:

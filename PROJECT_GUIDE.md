@@ -81,11 +81,13 @@ Main flow files:
 01_python_rtl/cartpole_trace.py
   writes CartPole .npz artifacts with weights, ops, and local masks
 
-02_scripts/local_neighbor_rtl.py
+02_scripts/topology.py
   turns widths/degree or a .npz artifact into a local topology manifest
+
+02_scripts/generic_rtl.py
   turns that manifest into generated local-neighbor RTL
 
-02_scripts/local_neighbor_verify.py
+02_scripts/equiv_tb.py
   generates RTL testbenches from the same manifest
 
 02_scripts/run_test.sh
@@ -266,13 +268,13 @@ Fast path:
   python3 02_scripts/run_local_flow.py
 
 The artifact becomes a local-neighbor manifest:
-  02_scripts/local_neighbor_rtl.py topology --artifact ... --kernel policy
+  02_scripts/topology.py --artifact ... --kernel policy
 
 The manifest becomes RTL:
-  02_scripts/local_neighbor_rtl.py generic --topology-json ...
+  02_scripts/generic_rtl.py --topology-json ...
 
 The same manifest becomes the expected testbench:
-  02_scripts/local_neighbor_verify.py equiv-tb --topology-json ...
+  02_scripts/equiv_tb.py --topology-json ...
 
 Verilator checks RTL against the Python reference:
   02_scripts/run_test.sh ...

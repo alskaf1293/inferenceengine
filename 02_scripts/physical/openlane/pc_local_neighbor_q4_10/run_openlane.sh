@@ -12,12 +12,9 @@ LOCAL_DEGREE="${LOCAL_DEGREE:-4}"
 NETWORKS="${NETWORKS:-1}"
 TOPOLOGY_JSON="${TOPOLOGY_JSON:-}"
 ACT_KIND="${ACT_KIND:-1}"
-RTL_STYLE="${RTL_STYLE:-generic}"
-LEARN_MODE="${LEARN_MODE:-full}"
 DESIGN_SHAPE="${WIDTHS//,/_}"
-LEARN_SUFFIX="${LEARN_MODE//-/_}"
-WORK_DIR="${WORK_DIR:-/tmp/ol_pc_local_neighbor_${DESIGN_SHAPE}_degree${LOCAL_DEGREE}_n${NETWORKS}_${RTL_STYLE}_${LEARN_SUFFIX}_q4_10}"
-RUN_TAG="${RUN_TAG:-pc_local_neighbor_${DESIGN_SHAPE}_degree${LOCAL_DEGREE}_n${NETWORKS}_${RTL_STYLE}_${LEARN_SUFFIX}_q4_10_route}"
+WORK_DIR="${WORK_DIR:-/tmp/ol_pc_local_neighbor_${DESIGN_SHAPE}_degree${LOCAL_DEGREE}_n${NETWORKS}_q4_10}"
+RUN_TAG="${RUN_TAG:-pc_local_neighbor_${DESIGN_SHAPE}_degree${LOCAL_DEGREE}_n${NETWORKS}_q4_10_route}"
 CPUS="${CPUS:-4}"
 MEMORY="${MEMORY:-16g}"
 DRY_RUN="${DRY_RUN:-0}"
@@ -25,8 +22,6 @@ DRY_RUN="${DRY_RUN:-0}"
 GEN_ARGS=(
   --work-dir "$WORK_DIR"
   --act-kind "$ACT_KIND"
-  --rtl-style "$RTL_STYLE"
-  --learn-mode "$LEARN_MODE"
 )
 
 if [ -n "$TOPOLOGY_JSON" ]; then

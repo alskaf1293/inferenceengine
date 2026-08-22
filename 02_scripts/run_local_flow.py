@@ -70,8 +70,7 @@ def main() -> int:
     run(
         [
             sys.executable,
-            "02_scripts/local_neighbor_rtl.py",
-            "topology",
+            "02_scripts/topology.py",
             "--artifact",
             str(artifact),
             "--kernel",
@@ -89,8 +88,7 @@ def main() -> int:
     run(
         [
             sys.executable,
-            "02_scripts/local_neighbor_rtl.py",
-            "generic",
+            "02_scripts/generic_rtl.py",
             "--topology-json",
             str(topology_json),
             "--module",
@@ -108,8 +106,7 @@ def main() -> int:
         tb_sv = tb_dir / f"{tb_module}.sv"
         cmd = [
             sys.executable,
-            "02_scripts/local_neighbor_verify.py",
-            "equiv-tb",
+            "02_scripts/equiv_tb.py",
             "--topology-json",
             str(topology_json),
             "--module",

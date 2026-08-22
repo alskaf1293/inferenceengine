@@ -26,17 +26,9 @@ def parse_widths(value: str) -> list[int]:
     return widths
 
 
-def module_name(widths: list[int], degree: int, networks: int, rtl_style: str, learn_mode: str) -> str:
+def module_name(widths: list[int], degree: int, networks: int) -> str:
     shape = "x".join(str(width) for width in widths)
-    if rtl_style == "sequential":
-        suffix = "seq_q4_10"
-    elif rtl_style == "structural":
-        suffix = "struct_q4_10"
-    else:
-        suffix = "q4_10"
-    if learn_mode != "full":
-        suffix = f"{learn_mode.replace('-', '_')}_{suffix}"
-    return f"local_neighbor_{shape}_degree{degree}_n{networks}_{suffix}"
+    return f"local_neighbor_{shape}_degree{degree}_n{networks}_q4_10"
 
 
 def write_pin_order(path: Path, *, networks: int, layers: int, max_width: int) -> None:
@@ -110,8 +102,6 @@ def main() -> int:
     parser.add_argument("--topology-json", type=Path)
     parser.add_argument("--module")
     parser.add_argument("--act-kind", type=int, default=1)
-    parser.add_argument("--rtl-style", choices=["generic", "structural", "sequential"], default="generic")
-    parser.add_argument("--learn-mode", choices=["full", "bias-only", "none"], default="full")
     parser.add_argument("--sv2v-bin", type=Path, default=DEFAULT_SV2V)
     parser.add_argument("--clock-period", type=float, default=100.0)
     parser.add_argument("--die-area")
@@ -149,14 +139,14 @@ def main() -> int:
         widths = args.widths
         degree = args.degree
         networks = args.networks
-        module = args.module or module_name(widths, degree, networks, args.rtl_style, args.learn_mode)
+        module = args.module or module_name(widths, degree, networks)
         topology_json = work / f"{module}_topology.json"
         topology_md = work / f"{module}_topology.md"
-        gen_topology = ROOT / "02_scripts/local_neighbor_rtl.py"
+        gen_topology = ROOT / "02_scripts/topology.py"
         subprocess.run(
             [
+                sys.executable,
                 str(gen_topology),
-                "topology",
                 "--widths",
                 ",".join(str(width) for width in widths),
                 "--degree",
@@ -171,19 +161,18 @@ def main() -> int:
             check=True,
         )
 
-    gen_rtl = ROOT / "02_scripts/local_neighbor_rtl.py"
+    gen_rtl = ROOT / "02_scripts/generic_rtl.py"
     subprocess.run(
         [
+            sys.executable,
             str(gen_rtl),
-            args.rtl_style,
             "--topology-json",
             str(topology_json),
             "--module",
             module,
             "--out-dir",
             str(src_dir),
-        ]
-        + (["--learn-mode", args.learn_mode] if args.rtl_style in ("structural", "sequential") else []),
+        ],
         check=True,
     )
 
@@ -257,8 +246,8 @@ def main() -> int:
                 "networks": networks,
                 "source_topology_json": str(args.topology_json) if args.topology_json is not None else None,
                 "act_kind": args.act_kind,
-                "rtl_style": args.rtl_style,
-                "learn_mode": args.learn_mode,
+                "rtl_style": "generic",
+                "learn_mode": "full",
                 "logical_neurons_total": logical_neurons,
                 "active_edges_per_network": active_edges,
                 "topology_json": str(topology_json),
