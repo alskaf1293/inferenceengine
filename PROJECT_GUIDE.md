@@ -287,14 +287,30 @@ Recent end-to-end local proof:
 Python .npz -> local manifest -> local RTL -> Verilator PASS -> OpenLane SUCCESS
 ```
 
-The generated GDS from that proof was:
+The generated GDS from the wrapper-produced proof was:
 
 ```text
-/tmp/ol_cartpole_locality_verify/runs/cartpole_policy_local_route/results/signoff/cartpole_policy_local.klayout.gds
+/tmp/ol_cartpole_policy_local_q4_10_flow/runs/cartpole_policy_local_flow_route/results/signoff/cartpole_policy_local_q4_10.klayout.gds
 ```
 
-That run completed routing with 0 TritonRoute violations. DRC/LVS/antenna
-signoff are later gates for that candidate.
+That run completed OpenLane successfully:
+
+```text
+flow_status: flow completed
+tritonRoute_violations: 0
+synth_cell_count: 362959
+total_runtime: 0h57m19s0ms
+Peak_Memory_Usage_MB: 11382.18
+```
+
+Remaining physical caveats:
+
+```text
+max slew violations remain
+pin_antenna_violations: 9108
+net_antenna_violations: 6079
+DRC/LVS were not the acceptance gate for this route-first proof
+```
 
 ## Older Dense CartPole Baseline
 
@@ -561,8 +577,10 @@ python3 02_scripts/run_local_flow.py
 OpenLane local-neighbor flow:
 
 ```sh
-TOPOLOGY_JSON=runs/cartpole_policy_local_q4_10_flow/cartpole_policy_local_q4_10_topology.json \
-02_scripts/physical/openlane/pc_local_neighbor_q4_10/run_openlane.sh
+python3 02_scripts/run_local_flow.py \
+  --run-openlane \
+  --openlane-work-dir /tmp/ol_cartpole_policy_local_q4_10_flow \
+  --openlane-run-tag cartpole_policy_local_flow_route
 ```
 
 Older dense CartPole tile trace:

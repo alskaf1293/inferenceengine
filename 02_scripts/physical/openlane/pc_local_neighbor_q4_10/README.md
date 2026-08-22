@@ -72,6 +72,41 @@ TOPOLOGY_JSON=runs/cartpole_online_ops/cartpole_policy_local_topology.json \
 02_scripts/physical/openlane/pc_local_neighbor_q4_10/run_openlane.sh
 ```
 
+## Current Wrapper-Proven Result
+
+Run:
+
+```sh
+python3 02_scripts/run_local_flow.py \
+  --run-openlane \
+  --openlane-work-dir /tmp/ol_cartpole_policy_local_q4_10_flow \
+  --openlane-run-tag cartpole_policy_local_flow_route
+```
+
+Result:
+
+```text
+flow_status: flow completed
+tritonRoute_violations: 0
+synth_cell_count: 362959
+total_runtime: 0h57m19s0ms
+Peak_Memory_Usage_MB: 11382.18
+```
+
+GDS:
+
+```text
+/tmp/ol_cartpole_policy_local_q4_10_flow/runs/cartpole_policy_local_flow_route/results/signoff/cartpole_policy_local_q4_10.klayout.gds
+```
+
+Known caveats:
+
+```text
+max slew violations remain
+pin_antenna_violations: 9108
+net_antenna_violations: 6079
+```
+
 ## First Route Probe
 
 ```sh

@@ -47,6 +47,11 @@ def main() -> int:
     parser.add_argument("--ticks", type=int, default=3)
     parser.add_argument("--skip-learn", action="store_true")
     parser.add_argument("--skip-verilator", action="store_true")
+    parser.add_argument("--run-openlane", action="store_true")
+    parser.add_argument("--openlane-work-dir", type=Path, default=None)
+    parser.add_argument("--openlane-run-tag", default=None)
+    parser.add_argument("--openlane-cpus", type=int, default=4)
+    parser.add_argument("--openlane-memory", default="16g")
     args = parser.parse_args()
 
     artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
@@ -139,11 +144,35 @@ def main() -> int:
     print(f"Tests:    {tb_dir}")
     print()
     print("OpenLane command:")
+    openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
+    openlane_run_tag = args.openlane_run_tag or f"{module}_route"
+    openlane_env = os.environ.copy()
+    openlane_env.update(
+        {
+            "TOPOLOGY_JSON": str(topology_json),
+            "WORK_DIR": str(openlane_work_dir),
+            "RUN_TAG": openlane_run_tag,
+            "CPUS": str(args.openlane_cpus),
+            "MEMORY": args.openlane_memory,
+        }
+    )
+    openlane_cmd = ["02_scripts/physical/openlane/pc_local_neighbor_q4_10/run_openlane.sh"]
     print(
         "TOPOLOGY_JSON="
         + str(topology_json)
-        + " 02_scripts/physical/openlane/pc_local_neighbor_q4_10/run_openlane.sh"
+        + " WORK_DIR="
+        + str(openlane_work_dir)
+        + " RUN_TAG="
+        + openlane_run_tag
+        + " CPUS="
+        + str(args.openlane_cpus)
+        + " MEMORY="
+        + args.openlane_memory
+        + " "
+        + openlane_cmd[0]
     )
+    if args.run_openlane:
+        run(openlane_cmd, env=openlane_env)
     return 0
 
 
