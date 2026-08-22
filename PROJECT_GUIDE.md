@@ -262,6 +262,9 @@ For the current local-neighbor path, the shortest correct story is:
 Python produces the artifact:
   runs/cartpole_online_ops/cartpole_online_ops.npz
 
+Fast path:
+  python3 02_scripts/run_local_flow.py
+
 The artifact becomes a local-neighbor manifest:
   02_scripts/local_neighbor_rtl.py topology --artifact ... --kernel policy
 
@@ -552,29 +555,13 @@ updates destabilize, or if the wrong active module is engaged.
 Main local-neighbor artifact flow:
 
 ```sh
-python3 02_scripts/local_neighbor_rtl.py topology \
-  --artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
-  --kernel policy \
-  --degree 4 \
-  --out-json runs/cartpole_online_ops/cartpole_policy_local_topology.json
-```
-
-```sh
-python3 02_scripts/local_neighbor_rtl.py generic \
-  --topology-json runs/cartpole_online_ops/cartpole_policy_local_topology.json \
-  --module cartpole_policy_local_q4_10
-```
-
-```sh
-python3 02_scripts/local_neighbor_verify.py equiv-tb \
-  --topology-json runs/cartpole_online_ops/cartpole_policy_local_topology.json \
-  --module cartpole_policy_local_q4_10
+python3 02_scripts/run_local_flow.py
 ```
 
 OpenLane local-neighbor flow:
 
 ```sh
-TOPOLOGY_JSON=runs/cartpole_online_ops/cartpole_policy_local_topology.json \
+TOPOLOGY_JSON=runs/cartpole_policy_local_q4_10_flow/cartpole_policy_local_q4_10_topology.json \
 02_scripts/physical/openlane/pc_local_neighbor_q4_10/run_openlane.sh
 ```
 

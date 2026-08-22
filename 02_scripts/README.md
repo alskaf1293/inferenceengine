@@ -7,10 +7,7 @@ RTL verification, and physical flow.
 
 ```text
 Python .npz artifact
-  -> local_neighbor_rtl.py topology
-  -> local_neighbor_rtl.py generic
-  -> local_neighbor_verify.py equiv-tb
-  -> run_test.sh
+  -> run_local_flow.py
   -> physical/openlane/pc_local_neighbor_q4_10/
 ```
 
@@ -18,9 +15,16 @@ This is the flow to study first. It keeps locality in the network description
 and uses the same manifest for RTL generation, testbench generation, and the
 OpenLane target.
 
+Fast verification command:
+
+```sh
+python3 02_scripts/run_local_flow.py
+```
+
 ## Local-Neighbor / Inference-Engine Scripts
 
 ```text
+run_local_flow.py               artifact -> manifest -> RTL -> testbench -> Verilator
 local_neighbor_rtl.py topology  widths/degree or .npz artifact -> local manifest
 local_neighbor_rtl.py generic   local manifest -> local RTL
 local_neighbor_verify.py        local manifest -> Python-equivalence testbench
