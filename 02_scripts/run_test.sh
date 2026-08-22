@@ -3,12 +3,36 @@ set -euo pipefail
 export LC_ALL=C
 export LANG=C
 
-TB="${1:?usage: ./02_scripts/run_test.sh 03_rtl/tb/<test>.sv <top_module> [verilator args...] -- [sim args...]}"
-TOP="${2:?usage: ./02_scripts/run_test.sh 03_rtl/tb/<test>.sv <top_module> [verilator args...] -- [sim args...]}"
+TB="${1:?usage: ./02_scripts/run_test.sh <testbench.sv> <top_module> [verilator args...] -- [sim args...]}"
+TOP="${2:?usage: ./02_scripts/run_test.sh <testbench.sv> <top_module> [verilator args...] -- [sim args...]}"
 shift 2
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-"$ROOT/02_scripts/check_env.sh"
+
+need_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "ERROR: required command '$1' not found."
+    return 1
+  fi
+}
+
+missing=0
+need_cmd bash || missing=1
+need_cmd verilator || missing=1
+need_cmd g++ || missing=1
+
+if [[ "$missing" -ne 0 ]]; then
+  echo
+  echo "Install requirements:"
+  echo "  Ubuntu/Debian: sudo apt update && sudo apt install -y verilator g++ make bash"
+  echo "  macOS: brew install verilator"
+  exit 1
+fi
+
+echo "Environment OK"
+verilator --version
+g++ --version | head -n 1
+
 cd "$ROOT"
 
 MDIR="${VERILATOR_MDIR:-obj_dir}"
@@ -19,15 +43,6 @@ else
 fi
 mkdir -p "$MDIR_PATH"
 BIN="$MDIR_PATH/V${TOP}"
-TOP_MK="$MDIR_PATH/V${TOP}.mk"
-OLD_DPI="$ROOT/03_rtl/tb/common/dpi_casts.cc"
-
-if [[ -f "$TOP_MK" ]] && grep -q "$OLD_DPI" "$TOP_MK"; then
-  rm -f "$MDIR_PATH"/V"${TOP}"*
-fi
-if [[ -f "$MDIR_PATH/dpi_casts.d" ]] && grep -q "$OLD_DPI" "$MDIR_PATH/dpi_casts.d"; then
-  rm -f "$MDIR_PATH/dpi_casts.o" "$MDIR_PATH/dpi_casts.d"
-fi
 
 VERILATOR_EXTRA=()
 SIM_EXTRA=()
@@ -75,7 +90,7 @@ if [[ -n "${VERILATOR_OUTPUT_SPLIT_CFUNCS:-}" ]]; then
   COMMON_FLAGS+=(--output-split-cfuncs "$VERILATOR_OUTPUT_SPLIT_CFUNCS")
 fi
 
-DPI="$ROOT/03_rtl/tb/dpi_casts.cc"
+DPI="$ROOT/02_scripts/dpi_casts.cc"
 
 if [[ "${VERILATOR_REUSE_BINARY:-0}" != "1" || ! -x "$BIN" ]]; then
   verilator "${COMMON_FLAGS[@]}" \

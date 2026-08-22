@@ -1,3 +1,0 @@
-artifact,hidden,ops,kernels,numeric,status,tolerance,max_abs_vs_artifact,max_abs_vs_fp32,fp32_max_abs_vs_artifact,qmin,qmax,quantized_values,clipped_values,clip_rate,max_abs_preclip,max_overflow
-runs/qformat_validation/seed_101/full_aif_ops.npz,8,400,"value,policy,transition,encoder,decoder",q4_12,pass,0.05,0.0016447862465129859,0.001644730567932129,1.880436508727712e-07,-8,7.999755859375,496130,0,0.0,3.887451171875,0.0
-runs/qformat_validation/seed_202/full_aif_ops.npz,8,400,"value,policy,transition,encoder,decoder",q4_12,pass,0.05,0.0035268765446674274,0.003526899963617325,2.280771329576936e-07,-8,7.999755859375,496130,0,0.0,3.5129714751122245,0.0

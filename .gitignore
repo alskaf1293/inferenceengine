@@ -5,24 +5,12 @@ archive/
 obj_dir/
 __pycache__/
 *.pyc
-03_rtl/includes/theta_init_pkg.sv
 runs/*
 !runs/cartpole_online_ops/
 runs/cartpole_online_ops/*
 !runs/cartpole_online_ops/cartpole_online_ops.csv
 !runs/cartpole_online_ops/cartpole_online_ops.npz
 !runs/cartpole_online_ops/cartpole_online_trace.csv
-!runs/cartpole_tile_q4_10_trace/
-runs/cartpole_tile_q4_10_trace/*
-!runs/cartpole_tile_q4_10_trace/value_l0_trace.json
-!runs/qformat_validation/
-!runs/qformat_validation/**
-!runs/synth/
-runs/synth/*
-!runs/synth/q4_10_area_attribution/
-runs/synth/q4_10_area_attribution/*
-!runs/synth/q4_10_area_attribution/summary.json
-!runs/synth/q4_10_area_attribution/summary.md
 
 # Generated tapeout run evidence. Keep curated summaries in docs instead.
 runs/cartpole_chip_*_check.*
@@ -35,12 +23,6 @@ runs/cartpole_policy_tapeout_flow_*.json
 runs/cartpole_policy_tapeout_flow_*.md
 runs/serial_pc_product_*/
 runs/serial_pc_tapeout_flow/
-03_rtl/generated/pc_serial_shape_*_q10_top.sv
-03_rtl/generated/cartpole_policy_fixed_q10_top.sv
-03_rtl/generated/cartpole_policy_fixed_q20_top.sv
-03_rtl/tb/online/tb_pc_serial_shape_*_q10_top.sv
-03_rtl/tb/online/tb_cartpole_policy_fixed_q10.sv
-03_rtl/tb/online/tb_cartpole_policy_fixed_q20.sv
 
 python_runs/
 01_python_rtl/python_runs/
