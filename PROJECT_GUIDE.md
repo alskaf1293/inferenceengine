@@ -597,7 +597,7 @@ Lightweight Python syntax checks:
 
 ```sh
 PYTHONPYCACHEPREFIX=/private/tmp/inferenceengine_pycache \
-python3 -m py_compile 01_python_rtl/*.py 02_scripts/*.py 03_rtl/gen_theta_init_pkg.py
+python3 -m py_compile 01_python_rtl/*.py 02_scripts/*.py
 ```
 
 ## Canonical Result Artifacts
@@ -612,7 +612,6 @@ runs/cartpole_online_ops/cartpole_online_ops.{npz,csv}
 runs/cartpole_online_ops/cartpole_online_trace.csv
 runs/cartpole_tile_q4_10_trace/value_l0_trace.json
 runs/qformat_validation/
-runs/synth/q4_10_area_attribution/summary.{json,md}
 ```
 
 Machine trace artifact format:
@@ -658,8 +657,6 @@ tb_pc_tile_q4_10_dynamics.sv
 tb_cartpole_value_l0_tile_q4_10.sv
 tb_cartpole_value_l1_generic_tile_q4_10_trace.sv
 tb_cartpole_value_l1_clustered_q4_10.sv
-tb_q4_10_lite_equiv.sv
-tb_q4_10_fixed_n4_m2_equiv.sv
 ```
 
 ## Cleanup Rule

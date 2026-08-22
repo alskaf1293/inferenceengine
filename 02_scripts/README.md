@@ -39,14 +39,12 @@ not the main flow to study first.
 ```text
 generate_pc_tile_q4_10.py       .npz weights -> generated CartPole RTL wrappers
 pc_tile_q4_10_trace.py          .npz weights -> expected Q4.10 tile trace
-cartpole_fixed_point_check.py   optional fixed-point artifact checks
 ```
 
 Physical helpers:
 
 ```text
 sv2v_yosys.py
-q4_10_area_attribution.py
 ```
 
 OpenLane design flows stay nested under:

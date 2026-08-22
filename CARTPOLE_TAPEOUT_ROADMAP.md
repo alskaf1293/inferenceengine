@@ -47,10 +47,6 @@ path.  This constraint is intentionally permanent.
   for regenerating Q4.10 wrappers.
 - Fixed-point q-format validation evidence is retained under
   `runs/qformat_validation/`.
-- Q4.10 synthesis area attribution summaries are retained under
-  `runs/synth/q4_10_area_attribution/`.
-- The generalized OpenLane shape flow can produce final GDS for generated
-  shapes and has explicit artifact/routing/signoff gates.
 - A full-state `2,8,4` shell is IO-bound because it exports every padded
   internal state bit. The product-demo path should use the compact `query`
   shell instead.

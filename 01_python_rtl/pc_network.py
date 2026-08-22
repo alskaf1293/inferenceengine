@@ -15,7 +15,8 @@ Key design notes:
     (presynaptic inputs from the layer above).  Matches RTL ACT_LUT[l].
   • Back contribution from layer l to position i in layer l+1:
       back_nk[i, :] (row i)  →  sum gives (W^T · ε)[i].
-  • Weight init: Gaussian(0, 0.1) per layer, matching theta_init_pkg.sv.
+  • Weight init: Gaussian(0, 0.1) per layer, with optional generated-shape
+    RNG ordering for legacy RTL comparisons.
   • bias_lr_scale=1.0 matches RTL BIAS_LR_SCALE default.
   • Layer.tick() is fully vectorised (numpy matrix ops) for performance.
   • PCNet3Layer.tick_parallel() snapshots inter-layer state/backflow before
@@ -275,13 +276,10 @@ class PCNet3Layer:
         """
         Parameters
         ----------
-        rtl_init  : use float32-cast Gaussian weights matching 03_rtl/gen_theta_init_pkg.py.
+        rtl_init  : use float32-cast Gaussian weights for RTL-shaped comparisons.
         gen_k_lut : generation K_LUT used to draw the full weight block before
-                    slicing to k_lut. 03_rtl/gen_theta_init_pkg.py now defaults to the
-                    deeper [8,256,256,32] package; 3-layer RTL checks use the
-                    matching prefix [8,64,64] so L0/L1 consume the same RNG stream.
-                    Set this to the package prefix for the topology under test to
-                    reproduce RTL weight values exactly.
+                    slicing to k_lut. Set this to the package prefix for the
+                    topology under test to reproduce legacy RTL weight ordering.
                     If None, draws exactly (k0,k1) and (k1,k2) — different RNG
                     samples, different dynamics.
         """
