@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ARTIFACT = ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz"
-DEFAULT_SV2V = ROOT / "tools" / "sv2v-v0.0.13" / "sv2v-Linux" / "sv2v"
+DEFAULT_SV2V = ROOT / "tools" / "sv2v"
 ENGINE_KERNELS = ["encoder", "transition", "decoder", "policy", "value"]
 
 
