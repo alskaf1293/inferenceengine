@@ -31,7 +31,7 @@ def main() -> int:
     if script is None:
         raise SystemExit(f"unknown command: {command}\n{usage()}")
 
-    target = Path(__file__).resolve().parent / "_local_neighbor_impl" / script
+    target = Path(__file__).resolve().parent / script
     sys.argv = [str(target), *sys.argv[2:]]
     runpy.run_path(str(target), run_name="__main__")
     return 0
