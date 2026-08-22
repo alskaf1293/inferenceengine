@@ -312,7 +312,7 @@ net_antenna_violations: 6079
 DRC/LVS were not the acceptance gate for this route-first proof
 ```
 
-## Older Dense CartPole Baseline
+## Legacy Dense CartPole Baseline
 
 The older dense/tile CartPole flow is still useful as a reference, but it is not
 the main path for locality:

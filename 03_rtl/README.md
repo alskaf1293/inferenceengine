@@ -303,7 +303,14 @@ packet boundary at the K8 layer top level. Current OpenLane result:
 - final GDS/LEF/lib/SPICE views generated
 - full Magic DRC was stopped during the slow DRC tail
 
-## Generated CartPole Q4.10 Tiles
+## Legacy Generated CartPole Q4.10 Tiles
+
+This is the older dense/tile CartPole baseline. The main flow is now the
+local-neighbor path driven by:
+
+```sh
+python3 02_scripts/run_local_flow.py
+```
 
 `02_scripts/generate_pc_tile_q4_10.py` emits baked-weight wrappers from
 `runs/cartpole_online_ops/cartpole_online_ops.npz`.
