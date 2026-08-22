@@ -217,6 +217,7 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
         tick_wire = f"{role}_tick_o"
         tick_in_wire = f"{role}_tick_i"
         done_wire = f"{role}_done_q"
+        started_wire = f"{role}_started_q"
         load_wire = f"{role}_load_x"
         load_layer_wire = f"{role}_load_layer"
         load_value_wire = f"{role}_load_value_q"
@@ -229,6 +230,7 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
                 f"  logic {tick_in_wire};",
                 f"  logic {tick_wire};",
                 f"  logic {done_wire};",
+                f"  logic {started_wire};",
                 f"  logic {load_wire};",
                 f"  logic [{load_layer_width - 1}:0] {load_layer_wire};",
                 f"  logic signed [13:0] {load_value_wire};",
@@ -293,7 +295,7 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
             f"        transition_load_value_q = {q_slice('transition_context_q_i')};",
             "      end",
             "      E_TICK_ENCODER: begin",
-            "        encoder_tick_i = !encoder_done_q;",
+            "        encoder_tick_i = !encoder_done_q && !encoder_started_q;",
             "      end",
             "      E_LOAD_LATENT: begin",
             f"        policy_load_x = (load_idx_q < {int(policy['top'])});",
@@ -307,10 +309,10 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
             f"        decoder_load_value_q = {encoder_top_slice};",
             "      end",
             "      E_TICK_ROLES: begin",
-            "        transition_tick_i = !transition_done_q;",
-            "        decoder_tick_i = !decoder_done_q;",
-            "        policy_tick_i = !policy_done_q;",
-            "        value_tick_i = !value_done_q;",
+            "        transition_tick_i = !transition_done_q && !transition_started_q;",
+            "        decoder_tick_i = !decoder_done_q && !decoder_started_q;",
+            "        policy_tick_i = !policy_done_q && !policy_started_q;",
+            "        value_tick_i = !value_done_q && !value_started_q;",
             "      end",
             "      default: begin",
             "      end",
@@ -326,6 +328,7 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
     )
     for role, _block_module, _manifest in blocks:
         lines.append(f"      {role}_done_q <= 1'b0;")
+        lines.append(f"      {role}_started_q <= 1'b0;")
     lines.extend(
         [
             "    end else begin",
@@ -335,16 +338,26 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
             "      if (decoder_tick_o) decoder_done_q <= 1'b1;",
             "      if (policy_tick_o) policy_done_q <= 1'b1;",
             "      if (value_tick_o) value_done_q <= 1'b1;",
+            "      if (encoder_tick_i) encoder_started_q <= 1'b1;",
+            "      if (transition_tick_i) transition_started_q <= 1'b1;",
+            "      if (decoder_tick_i) decoder_started_q <= 1'b1;",
+            "      if (policy_tick_i) policy_started_q <= 1'b1;",
+            "      if (value_tick_i) value_started_q <= 1'b1;",
             "",
             "      unique case (engine_st_q)",
             "        E_IDLE: begin",
             "          if (tick_i) begin",
             "            load_idx_q <= '0;",
             "            encoder_done_q <= 1'b0;",
+            "            encoder_started_q <= 1'b0;",
             "            transition_done_q <= 1'b0;",
+            "            transition_started_q <= 1'b0;",
             "            decoder_done_q <= 1'b0;",
+            "            decoder_started_q <= 1'b0;",
             "            policy_done_q <= 1'b0;",
+            "            policy_started_q <= 1'b0;",
             "            value_done_q <= 1'b0;",
+            "            value_started_q <= 1'b0;",
             "            engine_st_q <= E_LOAD_OBS;",
             "          end",
             "        end",
@@ -366,9 +379,13 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
             f"          if (load_idx_q == {load_idx_w}'d{latent_load_count - 1}) begin",
             "            load_idx_q <= '0;",
             "            transition_done_q <= 1'b0;",
+            "            transition_started_q <= 1'b0;",
             "            decoder_done_q <= 1'b0;",
+            "            decoder_started_q <= 1'b0;",
             "            policy_done_q <= 1'b0;",
+            "            policy_started_q <= 1'b0;",
             "            value_done_q <= 1'b0;",
+            "            value_started_q <= 1'b0;",
             "            engine_st_q <= E_TICK_ROLES;",
             "          end else begin",
             "            load_idx_q <= load_idx_q + 1'b1;",
@@ -486,6 +503,182 @@ def write_engine_smoke_tb(
         "",
         "`default_nettype wire",
     ]
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+    return tb_module
+
+
+def write_engine_equiv_tb(
+    path: Path,
+    *,
+    module: str,
+    blocks: list[tuple[str, str, dict[str, object]]],
+    total_edges: int,
+    total_neurons: int,
+) -> str:
+    from tb_gen import simulate, sv_q
+
+    manifests = {role: manifest for role, _block_module, manifest in blocks}
+    role_widths = {
+        role: [int(v) for v in manifest["widths"]]  # type: ignore[index]
+        for role, manifest in manifests.items()
+    }
+    obs_count = max(role_widths["encoder"][0], role_widths["transition"][0])
+    latent_count = role_widths["encoder"][-1]
+    action_count = role_widths["policy"][0]
+    value_count = role_widths["value"][0]
+    decoder_count = role_widths["decoder"][-1]
+    transition_count = role_widths["transition"][-1]
+    obs_q = [128 + 64 * idx for idx in range(obs_count)]
+    transition_context_q = [64 + 32 * idx for idx in range(obs_count)]
+
+    encoder_x, *_ = simulate(
+        manifests["encoder"],
+        ticks=1,
+        act_kind=1,
+        gamma_q=102,
+        alpha_q=102,
+        learn=False,
+        initial_x_q={0: obs_q[: role_widths["encoder"][0]]},
+    )
+    latent_q = encoder_x[0][-1][:latent_count]
+
+    transition_x, *_ = simulate(
+        manifests["transition"],
+        ticks=1,
+        act_kind=1,
+        gamma_q=102,
+        alpha_q=102,
+        learn=False,
+        initial_x_q={0: transition_context_q[: role_widths["transition"][0]]},
+    )
+    decoder_x, *_ = simulate(
+        manifests["decoder"],
+        ticks=1,
+        act_kind=1,
+        gamma_q=102,
+        alpha_q=102,
+        learn=False,
+        initial_x_q={len(role_widths["decoder"]) - 1: latent_q[: role_widths["decoder"][-1]]},
+    )
+    policy_x, *_ = simulate(
+        manifests["policy"],
+        ticks=1,
+        act_kind=1,
+        gamma_q=102,
+        alpha_q=102,
+        learn=False,
+        initial_x_q={len(role_widths["policy"]) - 1: latent_q[: role_widths["policy"][-1]]},
+    )
+    value_x, *_ = simulate(
+        manifests["value"],
+        ticks=1,
+        act_kind=1,
+        gamma_q=102,
+        alpha_q=102,
+        learn=False,
+        initial_x_q={len(role_widths["value"]) - 1: latent_q[: role_widths["value"][-1]]},
+    )
+
+    expected = {
+        "latent_state_q_o": latent_q,
+        "action_q_o": policy_x[0][0][:action_count],
+        "value_q_o": value_x[0][0][:value_count],
+        "decoder_recon_q_o": decoder_x[0][-1][:decoder_count],
+        "transition_prediction_q_o": transition_x[0][-1][:transition_count],
+    }
+    tb_module = f"tb_{module}_engine_equiv"
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        f"module {tb_module};",
+        "  logic clk = 1'b0;",
+        "  logic rst_n = 1'b0;",
+        "  logic state_reset_i = 1'b0;",
+        "  logic tick_i = 1'b0;",
+        "  logic learn_enable_i = 1'b0;",
+        "  logic signed [13:0] alpha_q_i = 14'sd102;",
+        "  logic signed [13:0] gamma_q_i = 14'sd102;",
+        f"  logic signed {q_bus_decl(obs_count)} observation_q_i = '0;",
+        f"  logic signed {q_bus_decl(obs_count)} transition_context_q_i = '0;",
+        "  logic tick_o;",
+        f"  logic signed {q_bus_decl(action_count)} action_q_o;",
+        f"  logic signed {q_bus_decl(value_count)} value_q_o;",
+        f"  logic signed {q_bus_decl(latent_count)} latent_state_q_o;",
+        f"  logic signed {q_bus_decl(decoder_count)} decoder_recon_q_o;",
+        f"  logic signed {q_bus_decl(transition_count)} transition_prediction_q_o;",
+        "  logic [31:0] active_edges_per_engine_o;",
+        "  logic [31:0] logical_neurons_total_o;",
+        "  logic seen_tick;",
+        "",
+        "  always #5 clk = ~clk;",
+        "",
+        f"  {module} dut (",
+        "    .clk(clk),",
+        "    .rst_n(rst_n),",
+        "    .state_reset_i(state_reset_i),",
+        "    .tick_i(tick_i),",
+        "    .learn_enable_i(learn_enable_i),",
+        "    .alpha_q_i(alpha_q_i),",
+        "    .gamma_q_i(gamma_q_i),",
+        "    .observation_q_i(observation_q_i),",
+        "    .transition_context_q_i(transition_context_q_i),",
+        "    .tick_o(tick_o),",
+        "    .action_q_o(action_q_o),",
+        "    .value_q_o(value_q_o),",
+        "    .latent_state_q_o(latent_state_q_o),",
+        "    .decoder_recon_q_o(decoder_recon_q_o),",
+        "    .transition_prediction_q_o(transition_prediction_q_o),",
+        "    .active_edges_per_engine_o(active_edges_per_engine_o),",
+        "    .logical_neurons_total_o(logical_neurons_total_o)",
+        "  );",
+        "",
+        "  initial begin",
+    ]
+    for idx, value in enumerate(obs_q):
+        lines.append(f"    observation_q_i[({idx}*14) +: 14] = {sv_q(value)};")
+        lines.append(f"    transition_context_q_i[({idx}*14) +: 14] = {sv_q(transition_context_q[idx])};")
+    lines.extend(
+        [
+            "    repeat (2) @(posedge clk);",
+            "    rst_n = 1'b1;",
+            "    repeat (1) @(posedge clk);",
+            f"    if (active_edges_per_engine_o !== 32'd{total_edges}) $fatal(1, \"engine edge count mismatch\");",
+            f"    if (logical_neurons_total_o !== 32'd{total_neurons}) $fatal(1, \"engine neuron count mismatch\");",
+            "    @(negedge clk);",
+            "    tick_i = 1'b1;",
+            "    @(posedge clk);",
+            "    @(negedge clk);",
+            "    tick_i = 1'b0;",
+            "    seen_tick = 1'b0;",
+            "    for (int wait_cycle = 0; wait_cycle < 100000; wait_cycle++) begin",
+            "      @(posedge clk);",
+            "      if (tick_o) begin",
+            "        seen_tick = 1'b1;",
+            "        @(negedge clk);",
+            "        #1;",
+            "        break;",
+            "      end",
+            "    end",
+            "    if (!seen_tick) $fatal(1, \"engine tick_o did not rise\");",
+        ]
+    )
+    for signal, values in expected.items():
+        for idx, value in enumerate(values):
+            lines.append(
+                f"    if ({signal}[({idx}*14) +: 14] !== {sv_q(value)}) "
+                f"$fatal(1, \"{signal} idx {idx} mismatch: got %0d\", {signal}[({idx}*14) +: 14]);"
+            )
+    lines.extend(
+        [
+            f"    $display(\"PASS {tb_module}\");",
+            "    $finish;",
+            "  end",
+            "endmodule",
+            "",
+            "`default_nettype wire",
+        ]
+    )
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
     return tb_module
 
@@ -799,8 +992,8 @@ def main() -> int:
         write_engine_top(engine_sv, module=module, blocks=blocks)
         total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
         total_edges = sum(int(block[2]["active_edges_per_network"]) * int(block[2]["networks"]) for block in blocks)
-        tb_sv = tb_dir / f"tb_{module}_smoke.sv"
-        tb_module = write_engine_smoke_tb(
+        tb_sv = tb_dir / f"tb_{module}_engine_equiv.sv"
+        tb_module = write_engine_equiv_tb(
             tb_sv,
             module=module,
             blocks=blocks,

@@ -82,6 +82,7 @@ Current locked milestone:
 Six lightweight task artifacts
 -> Python solve/fitting checks pass
 -> generated local Q4.10 RTL checks pass
+-> five-role engine wrapper equivalence checks pass
 -> non-CartPole OpenLane/GDS flows complete
 -> TritonRoute DRC = 0
 -> typical setup/hold timing violations = 0

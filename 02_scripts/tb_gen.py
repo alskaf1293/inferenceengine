@@ -65,6 +65,7 @@ def simulate(
     gamma_q: int,
     alpha_q: int,
     learn: bool,
+    initial_x_q: dict[int, list[int]] | None = None,
 ) -> tuple[
     list[list[list[int]]],
     list[list[list[int]]],
@@ -102,7 +103,7 @@ def simulate(
         for edges in [pair["edges"] for pair in pairs]  # type: ignore[index]
     ]
 
-    init = [
+    default_init = [
         q_from_float(1.0),
         q_from_float(-0.5),
         q_from_float(0.25),
@@ -112,8 +113,19 @@ def simulate(
         q_from_float(0.125),
         q_from_float(0.5),
     ]
-    for idx, value in enumerate(init[: widths[0]]):
-        x[0][idx] = value
+    init = default_init[: widths[0]]
+    if initial_x_q is None:
+        for idx, value in enumerate(init):
+            x[0][idx] = value
+    else:
+        init = []
+        for layer_idx, values in initial_x_q.items():
+            if layer_idx < 0 or layer_idx >= layers:
+                raise ValueError(f"initial layer {layer_idx} outside layer range")
+            if len(values) > widths[layer_idx]:
+                raise ValueError(f"too many initial values for layer {layer_idx}")
+            for idx, value in enumerate(values):
+                x[layer_idx][idx] = q_sat(value)
 
     x_trace: list[list[list[int]]] = []
     eps_trace: list[list[list[int]]] = []
