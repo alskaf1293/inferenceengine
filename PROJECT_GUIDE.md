@@ -41,3 +41,130 @@ The active RTL is generated into `runs/<flow>/generated/`.
 The generated cores implement local-neighbor predictive-coding inference and
 learning in Q4.10 fixed point. With fixed local degree, active edges scale with
 the local graph rather than with dense all-to-all layer products.
+
+## Current Inference Engine
+
+The implemented hardware unit is a generated local-neighbor PC network block.
+Each block contains layers of neurons, local adjacent-layer edges, Q4.10
+activity state, predictions, errors, weights, and biases.
+
+The CartPole engine wrapper composes five such blocks:
+
+```text
+encoder
+transition
+decoder
+policy
+value
+```
+
+These are the intended deep active-inference roles. The wrapper currently
+loads observation/context boundary values, runs the encoder, moves the encoder
+latent state into the policy/value/decoder networks, then runs the remaining
+roles and exposes action, value, latent, decoder, and transition outputs.
+
+This is now a connected five-network timestep shell. It is still not a full
+autonomous CartPole controller with environment I/O and task policy wrapped
+around it.
+
+## Full Engine Target
+
+The next engine milestone is to connect the five PC networks as one timestep
+machine:
+
+```text
+observation/state boundary
+  -> encoder PC network
+  -> latent/state interface
+  -> policy PC network -> action/output boundary
+  -> value PC network  -> value/EFE boundary
+  -> transition PC network -> next-state prediction
+  -> decoder PC network -> reconstruction/prediction boundary
+```
+
+The important point is that each role should still be a generated local PC
+network. Do not replace the PC blocks with a central software controller or a
+normal dense MLP datapath. The wrapper may sequence ticks and move boundary
+values, but activity/error/weight/bias updates belong inside the local PC
+networks.
+
+## Past Working Lessons
+
+Older commits proved a useful physical hierarchy:
+
+```text
+K8 PC layer macro
+  -> four-layer K8 chain macro
+  -> five-chain inference-engine parent
+  -> OpenLane routing
+```
+
+What worked there:
+
+```text
+2/3/4/5-layer K8 chain macros routed cleanly
+five-network parent route reached DRT 0
+each network stayed independent: no shared state, weights, or arithmetic
+the parent wrapper only stitched network boundaries together
+hard-macro parent routing worked best with simple per-network control pins
+```
+
+What to carry forward:
+
+```text
+prove one generated PC network first
+then compose five proven networks
+keep network internals local
+keep parent-level wiring boring and explicit
+avoid reviving old hard-macro folders unless needed for comparison
+```
+
+Current connected local-engine route evidence:
+
+```text
+command:
+python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-openlane
+
+observed:
+Verilator child equivalence tests pass
+Verilator engine smoke test passes
+OpenLane flow completes
+KLayout GDS is produced
+detailed routing violations = 0
+
+caveat:
+final reports still show antenna warnings and max-slew warnings, so this is
+route-clean GDS evidence, not final signoff-clean silicon evidence.
+```
+
+## Preserve During Cleanup
+
+Do not delete or break this main flow:
+
+```text
+02_scripts/main_flow.py
+  -> 02_scripts/manifest.py
+  -> 02_scripts/rtl_gen.py
+  -> 02_scripts/tb_gen.py
+  -> 02_scripts/run_test.sh
+  -> optional OpenLane/GDS prep/run inside main_flow.py
+```
+
+Preserve these properties:
+
+```text
+local-neighbor topology
+arbitrary generation-time width/depth
+Q4.10 fixed-point arithmetic
+mutable x/mu/eps/weights/biases
+Verilator equivalence check against generated Python behavior
+five-block CartPole inference-engine wrapper
+optional RTL-to-GDS path
+```
+
+Safe cleanup rule: remove surrounding files only if the command below still
+passes:
+
+```bash
+python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential
+```

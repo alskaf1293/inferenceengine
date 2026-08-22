@@ -193,6 +193,7 @@ def write_flat_top(path: Path, *, module: str, manifest: dict[str, object]) -> N
     max_width = max(widths)
     total_neurons = int(manifest["logical_neurons_total"])
     final_flat_bits = networks * max_width * 14
+    all_flat_bits = networks * layers * max_width * 14
     net_addr_w = clog2_width(networks)
     layer_addr_w = clog2_width(layers)
     idx_addr_w = clog2_width(max_width)
@@ -220,6 +221,7 @@ def write_flat_top(path: Path, *, module: str, manifest: dict[str, object]) -> N
         "    input  logic signed [13:0] load_value_q_i,",
         "    output logic tick_o,",
         f"    output logic signed [{final_flat_bits - 1}:0] final_x_flat_q_o,",
+        f"    output logic signed [{all_flat_bits - 1}:0] all_x_flat_q_o,",
         "    output logic [31:0] active_edges_per_network_o,",
         "    output logic [31:0] logical_neurons_total_o",
         ");",
@@ -239,6 +241,17 @@ def write_flat_top(path: Path, *, module: str, manifest: dict[str, object]) -> N
         f"  assign logical_neurons_total_o = 32'd{total_neurons};",
         "",
         "  generate",
+        "    for (genvar all_n = 0; all_n < NETWORKS; all_n++) begin : G_ALL_OUT_N",
+        "      for (genvar all_l = 0; all_l < LAYERS; all_l++) begin : G_ALL_OUT_L",
+        "        for (genvar all_i = 0; all_i < MAX_WIDTH; all_i++) begin : G_ALL_OUT_I",
+        "          if (all_i < WIDTHS[all_l]) begin : G_ACTIVE_ALL_OUT",
+        "            assign all_x_flat_q_o[((all_n*LAYERS*MAX_WIDTH + all_l*MAX_WIDTH + all_i)*14) +: 14] = x_state_q[all_n][all_l][all_i];",
+        "          end else begin : G_UNUSED_ALL_OUT",
+        "            assign all_x_flat_q_o[((all_n*LAYERS*MAX_WIDTH + all_l*MAX_WIDTH + all_i)*14) +: 14] = Q_ZERO;",
+        "          end",
+        "        end",
+        "      end",
+        "    end",
         "    for (genvar out_n = 0; out_n < NETWORKS; out_n++) begin : G_FINAL_OUT_N",
         "      for (genvar out_i = 0; out_i < MAX_WIDTH; out_i++) begin : G_FINAL_OUT_I",
         "        if (out_i < WIDTHS[LAYERS-1]) begin : G_ACTIVE_FINAL_OUT",
@@ -421,6 +434,7 @@ def write_flat_readme(path: Path, *, module: str, manifest_path: Path, manifest:
                 "- no shared arithmetic/MAC serialization",
                 "- no exported debug/trace ports; testbenches use hierarchical reads",
                 "- final-layer `x_state` exposed as `final_x_flat_q_o` for the physical boundary",
+                "- all-layer `x_state` exposed as `all_x_flat_q_o` for engine composition",
             ]
         )
         + "\n",
@@ -439,6 +453,7 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
     assert isinstance(pairs, list)
     max_edges = max((int(pair["active_edges"]) for pair in pairs), default=1)  # type: ignore[index]
     final_flat_bits = networks * max_width * 14
+    all_flat_bits = networks * layers * max_width * 14
     net_addr_w = clog2_width(networks)
     layer_addr_w = clog2_width(layers)
     idx_addr_w = clog2_width(max_width)
@@ -470,6 +485,7 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
         "    input  logic signed [13:0] load_value_q_i,",
         "    output logic tick_o,",
         f"    output logic signed [{final_flat_bits - 1}:0] final_x_flat_q_o,",
+        f"    output logic signed [{all_flat_bits - 1}:0] all_x_flat_q_o,",
         "    output logic [31:0] active_edges_per_network_o,",
         "    output logic [31:0] logical_neurons_total_o",
         ");",
@@ -517,6 +533,17 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
         f"  assign logical_neurons_total_o = 32'd{total_neurons};",
         "",
         "  generate",
+        "    for (genvar all_n = 0; all_n < NETWORKS; all_n++) begin : G_ALL_OUT_N",
+        "      for (genvar all_l = 0; all_l < LAYERS; all_l++) begin : G_ALL_OUT_L",
+        "        for (genvar all_i = 0; all_i < MAX_WIDTH; all_i++) begin : G_ALL_OUT_I",
+        "          if (all_i < WIDTHS[all_l]) begin : G_ACTIVE_ALL_OUT",
+        "            assign all_x_flat_q_o[((all_n*LAYERS*MAX_WIDTH + all_l*MAX_WIDTH + all_i)*14) +: 14] = x_state_q[all_n][all_l][all_i];",
+        "          end else begin : G_UNUSED_ALL_OUT",
+        "            assign all_x_flat_q_o[((all_n*LAYERS*MAX_WIDTH + all_l*MAX_WIDTH + all_i)*14) +: 14] = Q_ZERO;",
+        "          end",
+        "        end",
+        "      end",
+        "    end",
         "    for (genvar out_n = 0; out_n < NETWORKS; out_n++) begin : G_FINAL_OUT_N",
         "      for (genvar out_i = 0; out_i < MAX_WIDTH; out_i++) begin : G_FINAL_OUT_I",
         "        if (out_i < WIDTHS[LAYERS-1]) begin : G_ACTIVE_FINAL_OUT",
