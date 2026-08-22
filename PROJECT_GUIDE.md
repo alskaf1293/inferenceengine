@@ -24,6 +24,7 @@ Generate task artifacts:
 python3 01_python_rtl/task_artifact.py --task cartpole
 python3 01_python_rtl/task_artifact.py --task pendulum
 python3 01_python_rtl/task_artifact.py --task mountaincar_continuous
+python3 01_python_rtl/task_artifact.py --task all --solve
 python3 01_python_rtl/task_artifact.py --task all
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential
 ```
@@ -72,6 +73,14 @@ This is the rule to preserve:
 ```text
 task-specific: dynamics, controller, metric, tolerance
 shared: role schema, local masks, batch-size-1 online training, .npz format
+```
+
+Python order:
+
+```text
+first:  --solve    checks end-to-end task behavior in Python
+second: artifact   checks five-role batch-size-1 artifact fitting
+third:  main_flow  checks generated RTL against the artifact
 ```
 
 ## Current Claim

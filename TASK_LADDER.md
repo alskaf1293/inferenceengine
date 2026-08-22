@@ -43,6 +43,7 @@ For each new task, do this in order:
 Before pushing a task into RTL/GDS, run the software fit pass:
 
 ```bash
+python3 01_python_rtl/task_artifact.py --task all --solve
 python3 01_python_rtl/task_artifact.py --task all
 ```
 
@@ -57,8 +58,9 @@ lunarlander_continuous
 reacher
 ```
 
-This checks batch-size-1 online fitting for the five roles. It does not claim
-the full control task is solved.
+`--solve` checks end-to-end policy behavior in the Python task dynamics.
+The artifact command checks batch-size-1 online fitting for the five roles.
+Do both before pushing a task into RTL/GDS.
 
 ## Boundary Rule
 

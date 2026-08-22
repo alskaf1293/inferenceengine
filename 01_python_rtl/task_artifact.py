@@ -74,7 +74,8 @@ def pendulum_encode(state: object) -> np.ndarray:
 
 def pendulum_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
     theta, theta_dot = state  # type: ignore[misc]
-    action = -2.0 * angle_normalize(theta) - 0.5 * theta_dot + rng.normal(0.0, noise)
+    energy = 0.5 * theta_dot**2 + 9.8 * (1.0 - math.cos(theta))
+    action = -5.0 * theta_dot * math.cos(theta) * energy - 5.0 * angle_normalize(theta) + rng.normal(0.0, noise)
     return np.asarray([np.clip(action / 2.0, -1.0, 1.0)], dtype=np.float64)
 
 
@@ -223,8 +224,8 @@ def acrobot_encode(state: object) -> np.ndarray:
 
 
 def acrobot_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
-    theta1, theta2, dtheta1, dtheta2 = state  # type: ignore[misc]
-    score = theta1 + theta2 + 0.25 * dtheta1 + 0.15 * dtheta2 + rng.normal(0.0, noise)
+    _theta1, _theta2, dtheta1, dtheta2 = state  # type: ignore[misc]
+    score = dtheta1 + dtheta2 + rng.normal(0.0, noise)
     action_idx = 2 if score >= 0.15 else 0 if score <= -0.15 else 1
     action = np.zeros(3, dtype=np.float64)
     action[action_idx] = 1.0
@@ -577,6 +578,223 @@ def build_dataset(task: TaskSpec, episodes: int, steps: int, seed: int, discount
     }
 
 
+def action_from_policy_vector(task: TaskSpec, state: object, theta: np.ndarray) -> np.ndarray:
+    features = np.append(task.encode_state(state), 1.0)
+    weights = theta.reshape(task.action_size, task.state_size + 1)
+    raw = weights @ features
+    if task.name in {"cartpole", "acrobot"}:
+        action = np.zeros(task.action_size, dtype=np.float64)
+        action[int(np.argmax(raw))] = 1.0
+        return action
+    return np.tanh(raw)
+
+
+def policy_episode(task: TaskSpec, theta: np.ndarray, steps: int, seed: int) -> tuple[float, list[dict[str, float]]]:
+    rng = np.random.default_rng(seed)
+    state = task.initial_state(rng)
+    rows: list[dict[str, float]] = []
+    total_reward = 0.0
+    for step_idx in range(steps):
+        encoded = task.encode_state(state)
+        action = solve_action(task, state, theta)
+        next_state, reward, done = task.step(state, action)
+        total_reward += reward
+        row = {"step": float(step_idx), "reward": float(reward), "done": float(done)}
+        for idx, value in enumerate(encoded):
+            row[f"state_{idx}"] = float(value)
+        for idx, value in enumerate(action):
+            row[f"action_{idx}"] = float(value)
+        if task.name == "cartpole":
+            row["raw_x"] = float(next_state[0])  # type: ignore[index]
+            row["raw_theta"] = float(next_state[2])  # type: ignore[index]
+        if task.name == "mountaincar_continuous":
+            row["raw_position"] = float(next_state[0])  # type: ignore[index]
+        rows.append(row)
+        state = next_state
+        if done:
+            break
+    return float(total_reward), rows
+
+
+def evaluate_policy(task: TaskSpec, theta: np.ndarray, episodes: int, steps: int, seed: int) -> dict[str, object]:
+    rewards = []
+    all_rows: list[dict[str, float]] = []
+    for episode in range(episodes):
+        reward, rows = policy_episode(task, theta, steps, seed + episode)
+        rewards.append(reward)
+        all_rows.extend(rows)
+    return {
+        "mean_return": float(np.mean(rewards)),
+        "best_return": float(np.max(rewards)),
+        "worst_return": float(np.min(rewards)),
+        "task_metric": task.success_metric(all_rows),
+    }
+
+
+def seed_policy_from_controller(task: TaskSpec, samples: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    features = []
+    actions = []
+    for idx in range(samples):
+        state = task.initial_state(rng)
+        for _step in range(8):
+            features.append(np.append(task.encode_state(state), 1.0))
+            action = task.controller(state, rng, noise=0.0)
+            actions.append(action)
+            state, _reward, done = task.step(state, action)
+            if done:
+                state = task.initial_state(rng)
+    x = np.asarray(features, dtype=np.float64)
+    y = np.asarray(actions, dtype=np.float64)
+    weights, *_ = np.linalg.lstsq(x, y, rcond=None)
+    return weights.T.reshape(-1)
+
+
+SOLVE_THRESHOLDS = {
+    "cartpole": 0.95,
+    "pendulum": 0.35,
+    "mountaincar_continuous": 1.0,
+    "acrobot": 1.0,
+    "lunarlander_continuous": -0.75,
+    "reacher": 0.08,
+}
+
+
+def solve_policy_dim(task: TaskSpec) -> int:
+    if task.name == "pendulum":
+        return 3
+    if task.name == "lunarlander_continuous":
+        return 7
+    if task.name == "reacher":
+        return 4
+    if task.name == "mountaincar_continuous":
+        return 1
+    return task.action_size * (task.state_size + 1)
+
+
+def solve_seed_policy(task: TaskSpec, seed: int, population: int) -> np.ndarray:
+    if task.name == "pendulum":
+        return np.asarray([5.0, 5.0, 0.0], dtype=np.float64)
+    if task.name == "lunarlander_continuous":
+        return np.asarray([0.6, -0.5, 1.3, -0.9, -0.35, -0.55, -0.18], dtype=np.float64)
+    if task.name == "reacher":
+        return np.asarray([0.7, 0.45, 0.15, 0.12], dtype=np.float64)
+    if task.name == "mountaincar_continuous":
+        return np.asarray([0.0], dtype=np.float64)
+    return seed_policy_from_controller(task, samples=max(32, population), seed=seed)
+
+
+def solve_action(task: TaskSpec, state: object, theta: np.ndarray) -> np.ndarray:
+    if task.name == "pendulum":
+        angle, velocity = state  # type: ignore[misc]
+        k_energy, k_angle, k_vel = theta
+        energy = 0.5 * velocity**2 + 9.8 * (1.0 - math.cos(angle))
+        torque = -k_energy * velocity * math.cos(angle) * energy - k_angle * angle_normalize(angle) - k_vel * velocity
+        return np.asarray([np.clip(torque / 2.0, -1.0, 1.0)], dtype=np.float64)
+    if task.name == "lunarlander_continuous":
+        x, y, vx, vy, angle, angular_v, _left_contact, _right_contact = state  # type: ignore[misc]
+        base, ky, kvy, sx, svx, sangle, sav = theta
+        main = base + ky * y + kvy * (-vy)
+        side = sx * x + svx * vx + sangle * angle + sav * angular_v
+        return np.asarray([np.clip(main, -1.0, 1.0), np.clip(side, -1.0, 1.0)], dtype=np.float64)
+    if task.name == "reacher":
+        theta1, theta2, dtheta1, dtheta2, target_x, target_y = state  # type: ignore[misc]
+        k1, k2, d1, d2 = theta
+        tip_x, tip_y = reacher_tip(theta1, theta2)
+        error_angle = math.atan2(target_y - tip_y, target_x - tip_x)
+        return np.asarray(
+            [
+                np.clip(k1 * angle_normalize(error_angle - theta1) - d1 * dtheta1, -1.0, 1.0),
+                np.clip(k2 * angle_normalize(error_angle - theta1 - theta2) - d2 * dtheta2, -1.0, 1.0),
+            ],
+            dtype=np.float64,
+        )
+    if task.name == "mountaincar_continuous":
+        _position, velocity = state  # type: ignore[misc]
+        return np.asarray([1.0 if velocity >= float(theta[0]) else -1.0], dtype=np.float64)
+    return action_from_policy_vector(task, state, theta)
+
+
+def solve_status(task: TaskSpec, final: dict[str, object]) -> tuple[str, str, float, float]:
+    metric = final["task_metric"]
+    assert isinstance(metric, dict)
+    if task.name == "cartpole":
+        value = float(metric["mean_reward"])
+        return ("pass" if value >= SOLVE_THRESHOLDS[task.name] else "fail", "mean_return_per_step", value, SOLVE_THRESHOLDS[task.name])
+    if task.name == "pendulum":
+        value = float(metric["final_abs_angle"])
+        return ("pass" if value <= SOLVE_THRESHOLDS[task.name] else "fail", "final_abs_angle", value, SOLVE_THRESHOLDS[task.name])
+    if task.name == "mountaincar_continuous":
+        value = float(metric["reached_goal"])
+        return ("pass" if value >= SOLVE_THRESHOLDS[task.name] else "fail", "reached_goal", value, SOLVE_THRESHOLDS[task.name])
+    if task.name == "acrobot":
+        value = float(metric["reached_height"])
+        return ("pass" if value >= SOLVE_THRESHOLDS[task.name] else "fail", "reached_height", value, SOLVE_THRESHOLDS[task.name])
+    if task.name == "lunarlander_continuous":
+        value = float(metric["mean_reward"])
+        return ("pass" if value >= SOLVE_THRESHOLDS[task.name] else "fail", "mean_return_per_step", value, SOLVE_THRESHOLDS[task.name])
+    if task.name == "reacher":
+        value = float(metric["min_distance"])
+        return ("pass" if value <= SOLVE_THRESHOLDS[task.name] else "fail", "min_distance", value, SOLVE_THRESHOLDS[task.name])
+    raise ValueError(f"unknown solve task: {task.name}")
+
+
+def solve_task(task_name: str, args: argparse.Namespace) -> dict[str, object]:
+    task = TASKS[task_name]
+    rng = np.random.default_rng(args.seed)
+    dim = solve_policy_dim(task)
+    mean = solve_seed_policy(task, args.seed, args.solve_population)
+    sigma = np.full(dim, args.solve_sigma, dtype=np.float64)
+    baseline = evaluate_policy(task, mean, args.solve_eval_episodes, args.steps, args.seed)
+    history = []
+    best_theta = mean.copy()
+    best_score = float(baseline["mean_return"])
+    elite_count = max(2, int(args.solve_population * args.solve_elite_frac))
+
+    for iteration in range(args.solve_iters):
+        candidates = rng.normal(mean, sigma, size=(args.solve_population, dim))
+        candidates[0] = mean
+        scores = np.asarray(
+            [
+                float(evaluate_policy(task, candidate, args.solve_eval_episodes, args.steps, args.seed + 1000 * iteration)["mean_return"])
+                for candidate in candidates
+            ],
+            dtype=np.float64,
+        )
+        order = np.argsort(scores)[::-1]
+        elites = candidates[order[:elite_count]]
+        mean = np.mean(elites, axis=0)
+        sigma = np.maximum(np.std(elites, axis=0), 0.05)
+        if float(scores[order[0]]) > best_score:
+            best_score = float(scores[order[0]])
+            best_theta = candidates[order[0]].copy()
+        history.append({"iteration": iteration, "best_mean_return": float(scores[order[0]]), "elite_mean_return": float(np.mean(scores[order[:elite_count]]))})
+
+    final = evaluate_policy(task, best_theta, args.solve_eval_episodes, args.steps, args.seed + 9999)
+    mean_per_step = float(final["mean_return"]) / float(args.steps)
+    status, criterion, criterion_value, threshold = solve_status(task, final)
+    summary = {
+        "status": status,
+        "task": task.name,
+        "criterion": criterion,
+        "threshold": threshold,
+        "criterion_value": criterion_value,
+        "baseline_mean_return_per_step": float(baseline["mean_return"]) / float(args.steps),
+        "final_mean_return_per_step": mean_per_step,
+        "final": final,
+        "online_learning": {
+            "outer_loop": "cross_entropy_episode_return_search",
+            "policy": "task_parameterized_state_to_action",
+            "episodes_per_candidate": args.solve_eval_episodes,
+        },
+        "history": history,
+    }
+    out = ROOT / "runs" / f"{task.name}_online_ops" / f"{task.name}_solve.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
+    return summary
+
+
 def forward(inputs: np.ndarray, w0: np.ndarray, b0: np.ndarray, w1: np.ndarray, b1: np.ndarray) -> np.ndarray:
     hidden = np.maximum(inputs @ w0 + b0, 0.0)
     return hidden @ w1 + b1
@@ -768,6 +986,12 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--lr", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--solve", action="store_true", help="Optimize policies against episode return instead of emitting artifacts.")
+    parser.add_argument("--solve-iters", type=int, default=12)
+    parser.add_argument("--solve-population", type=int, default=24)
+    parser.add_argument("--solve-elite-frac", type=float, default=0.25)
+    parser.add_argument("--solve-sigma", type=float, default=0.6)
+    parser.add_argument("--solve-eval-episodes", type=int, default=4)
     args = parser.parse_args()
 
     if args.hidden <= 0:
@@ -778,9 +1002,13 @@ def main() -> int:
         raise SystemExit("--episodes and --steps must be positive")
     if args.task == "all" and (args.out is not None or args.verify_json is not None or args.verify_md is not None):
         raise SystemExit("--out/--verify-json/--verify-md can only be used with one --task")
+    if args.solve_population <= 0 or args.solve_iters <= 0 or args.solve_eval_episodes <= 0:
+        raise SystemExit("--solve-* counts must be positive")
+    if not (0.0 < args.solve_elite_frac <= 1.0):
+        raise SystemExit("--solve-elite-frac must be in (0, 1]")
 
     task_names = TASK_ORDER if args.task == "all" else [args.task]
-    summaries = [emit_task_artifact(task_name, args) for task_name in task_names]
+    summaries = [solve_task(task_name, args) for task_name in task_names] if args.solve else [emit_task_artifact(task_name, args) for task_name in task_names]
     result: object = summaries if args.task == "all" else summaries[0]
     print(json.dumps(result, indent=2))
     return 0 if all(summary["status"] == "pass" for summary in summaries) else 1
