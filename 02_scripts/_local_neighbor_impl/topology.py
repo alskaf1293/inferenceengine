@@ -12,6 +12,18 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
+
+
+Q_BITS = 14
+FRAC_BITS = 10
+Q_MIN = -(1 << (Q_BITS - 1))
+Q_MAX = (1 << (Q_BITS - 1)) - 1
+
+
+def q4_10_int(value: float) -> int:
+    return int(np.clip(np.rint(float(value) * (1 << FRAC_BITS)), Q_MIN, Q_MAX))
+
 
 def parse_widths(value: str) -> list[int]:
     widths = [int(part.strip()) for part in value.split(",") if part.strip()]
@@ -111,6 +123,83 @@ def build_manifest(widths: list[int], degree: int, networks: int) -> dict[str, o
     }
 
 
+def kernel_widths(kernel: str, hidden: int) -> list[int]:
+    if kernel in {"value", "policy"}:
+        return [2, hidden, 4]
+    if kernel in {"transition", "encoder", "decoder"}:
+        top_dim = 6 if kernel == "transition" else 4
+        return [4, hidden, top_dim]
+    raise ValueError(f"unsupported artifact kernel: {kernel}")
+
+
+def kernel_act_kinds(kernel: str, widths: list[int]) -> list[int]:
+    if kernel in {"value", "policy"}:
+        return [1, 0, 0]
+    if kernel in {"transition", "encoder", "decoder"}:
+        return [0, 1, 0]
+    return [1 for _ in widths]
+
+
+def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: int) -> dict[str, object]:
+    data = np.load(artifact, allow_pickle=False)
+    meta = json.loads(str(data["meta_json"]))
+    hidden = int(meta["hidden"])
+    widths = kernel_widths(kernel, hidden)
+    manifest = build_manifest(widths, degree, networks)
+
+    weight_arrays = [
+        np.asarray(data[f"{kernel}_W{idx}"], dtype=np.float64)
+        for idx in range(len(widths) - 1)
+    ]
+    bias_arrays = [
+        np.asarray(data[f"{kernel}_b{idx}"], dtype=np.float64)
+        for idx in range(len(widths) - 1)
+    ]
+    bias_arrays.append(np.zeros(widths[-1], dtype=np.float64))
+
+    pairs = manifest["layer_pairs"]
+    assert isinstance(pairs, list)
+    total_active = 0
+    total_possible = 0
+    for idx, pair in enumerate(pairs):
+        assert isinstance(pair, dict)
+        weights = weight_arrays[idx]
+        expected_shape = (widths[idx], widths[idx + 1])
+        if weights.shape != expected_shape:
+            raise ValueError(f"{kernel}_W{idx} shape {weights.shape} != {expected_shape}")
+        mask_name = f"{kernel}_mask{idx}"
+        if mask_name in data.files:
+            mask = np.asarray(data[mask_name], dtype=np.float64)
+            if mask.shape != expected_shape:
+                raise ValueError(f"{mask_name} shape {mask.shape} != {expected_shape}")
+            edges = [
+                {"lower": int(lower), "upper": int(upper)}
+                for lower, upper in zip(*np.nonzero(mask))
+            ]
+            pair["edges"] = edges
+            pair["active_edges"] = len(edges)
+            pair["density"] = len(edges) / int(pair["possible_edges"]) if int(pair["possible_edges"]) else 0.0
+        edges = pair["edges"]
+        assert isinstance(edges, list)
+        for edge in edges:
+            assert isinstance(edge, dict)
+            edge["weight_q"] = q4_10_int(weights[int(edge["lower"]), int(edge["upper"])])
+        total_active += int(pair["active_edges"])
+        total_possible += int(pair["possible_edges"])
+
+    manifest["source_artifact"] = str(artifact)
+    manifest["source_kernel"] = kernel
+    manifest["active_edges_per_network"] = total_active
+    manifest["possible_edges_per_network"] = total_possible
+    manifest["edge_density"] = total_active / total_possible if total_possible else 0.0
+    manifest["act_kinds"] = kernel_act_kinds(kernel, widths)
+    manifest["init_bias_q"] = [
+        [q4_10_int(value) for value in bias]
+        for bias in bias_arrays
+    ]
+    return manifest
+
+
 def write_markdown(path: Path, manifest: dict[str, object]) -> None:
     pairs = manifest["layer_pairs"]
     assert isinstance(pairs, list)
@@ -164,9 +253,11 @@ def write_markdown(path: Path, manifest: dict[str, object]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--widths", type=parse_widths, required=True)
+    parser.add_argument("--widths", type=parse_widths)
     parser.add_argument("--degree", type=int, required=True)
     parser.add_argument("--networks", type=int, default=1)
+    parser.add_argument("--artifact", type=Path)
+    parser.add_argument("--kernel")
     parser.add_argument("--out-json", type=Path, required=True)
     parser.add_argument("--out-md", type=Path, required=True)
     args = parser.parse_args()
@@ -175,8 +266,16 @@ def main() -> None:
         raise SystemExit("--degree must be positive")
     if args.networks <= 0:
         raise SystemExit("--networks must be positive")
+    if bool(args.artifact) != bool(args.kernel):
+        raise SystemExit("--artifact and --kernel must be provided together")
+    if args.artifact is None and args.widths is None:
+        raise SystemExit("provide either --widths or --artifact/--kernel")
 
-    manifest = build_manifest(args.widths, args.degree, args.networks)
+    if args.artifact is not None and args.kernel is not None:
+        manifest = build_artifact_manifest(args.artifact, args.kernel, args.degree, args.networks)
+    else:
+        assert args.widths is not None
+        manifest = build_manifest(args.widths, args.degree, args.networks)
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_md.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")

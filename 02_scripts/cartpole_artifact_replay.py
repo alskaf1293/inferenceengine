@@ -212,6 +212,19 @@ def make_weight_masks(k_lut: list[int], lower_to_upper: int | None, upper_to_low
     return masks
 
 
+def artifact_weight_masks(arrays: dict[str, np.ndarray], prefix: str, k_lut: list[int]) -> list[np.ndarray | None]:
+    masks: list[np.ndarray | None] = []
+    for idx in range(len(k_lut)):
+        if idx == len(k_lut) - 1:
+            masks.append(None)
+            continue
+        name = f"{prefix}_mask{idx}"
+        if name not in arrays:
+            return [None for _ in range(len(k_lut))]
+        masks.append(np.asarray(arrays[name], dtype=np.float64))
+    return masks
+
+
 def sparse_mask_summary(kernels: list[str], hidden: int, lower_to_upper: int | None, upper_to_lower: int | None) -> dict[str, object]:
     if lower_to_upper is None and upper_to_lower is None:
         return {"enabled": False, "lower_to_upper": None, "upper_to_lower": None, "kernels": {}}
@@ -265,6 +278,7 @@ def make_engine(
     *,
     sparse_lower_to_upper: int | None = None,
     sparse_upper_to_lower: int | None = None,
+    use_artifact_masks: bool = False,
 ) -> OnlinePCEngine:
     hidden = int(meta["hidden"])
     k_lut, act_lut = kernel_shape(prefix, hidden)
@@ -282,7 +296,10 @@ def make_engine(
     engine.net.layers[0].bias = np.asarray(arrays[f"{prefix}_b0"], dtype=np.float64).copy()
     engine.net.layers[1].W = np.asarray(arrays[f"{prefix}_W1"], dtype=np.float64).copy()
     engine.net.layers[1].bias = np.asarray(arrays[f"{prefix}_b1"], dtype=np.float64).copy()
-    masks = make_weight_masks(k_lut, sparse_lower_to_upper, sparse_upper_to_lower)
+    if use_artifact_masks:
+        masks = artifact_weight_masks(arrays, prefix, k_lut)
+    else:
+        masks = make_weight_masks(k_lut, sparse_lower_to_upper, sparse_upper_to_lower)
     engine.net.layers = [
         QuantizedLayer(layer, quantize, weight_mask=masks[idx])
         for idx, layer in enumerate(engine.net.layers)
@@ -324,6 +341,7 @@ def replay(
     *,
     sparse_lower_to_upper: int | None = None,
     sparse_upper_to_lower: int | None = None,
+    use_artifact_masks: bool = False,
 ) -> ReplayResult:
     engines = {
         kernel: make_engine(
@@ -333,6 +351,7 @@ def replay(
             quantize,
             sparse_lower_to_upper=sparse_lower_to_upper,
             sparse_upper_to_lower=sparse_upper_to_lower,
+            use_artifact_masks=use_artifact_masks,
         )
         for kernel in kernels
     }
@@ -496,6 +515,11 @@ def main() -> int:
         default=None,
         help="Enable adjacent sparse masks: max local connections from each upper-layer neuron to the layer below.",
     )
+    parser.add_argument(
+        "--use-artifact-masks",
+        action="store_true",
+        help="Use *_mask arrays stored in the .npz artifact when present.",
+    )
     args = parser.parse_args()
 
     meta, arrays = load_artifact(args.artifact)
@@ -518,6 +542,7 @@ def main() -> int:
         "fp32_probe",
         sparse_lower_to_upper=args.sparse_lower_to_upper,
         sparse_upper_to_lower=args.sparse_upper_to_lower,
+        use_artifact_masks=args.use_artifact_masks,
     )
     numeric = replay(
         meta,
@@ -527,6 +552,7 @@ def main() -> int:
         f"{numeric_name}_probe",
         sparse_lower_to_upper=args.sparse_lower_to_upper,
         sparse_upper_to_lower=args.sparse_upper_to_lower,
+        use_artifact_masks=args.use_artifact_masks,
     )
     numeric_vs_fp32, numeric_vs_fp32_by_kernel = compare_rows(numeric, fp32, numeric_name, "fp32")
     all_rows = fp32.rows + numeric.rows
@@ -546,6 +572,7 @@ def main() -> int:
             args.sparse_lower_to_upper,
             args.sparse_upper_to_lower,
         ),
+        "use_artifact_masks": args.use_artifact_masks,
         "fp32": {
             "max_abs_vs_artifact": fp32.max_abs_vs_artifact,
             "max_abs_by_kernel": fp32.max_abs_by_kernel,

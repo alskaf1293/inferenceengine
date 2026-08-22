@@ -14,10 +14,18 @@ checks, and what the efficiency claim actually is.
 
 ## Project Purpose
 
-This repository is organized around a Python-to-RTL inference-engine path:
-high-level active-inference and predictive-coding dynamics in Python, bridge
-scripts that turn those dynamics into deterministic traces, and SystemVerilog
-RTL that is checked against Python oracles.
+This repository is organized around one main verification path:
+
+```text
+Python task artifact
+  -> local-neighbor topology manifest
+  -> generated local-neighbor RTL
+  -> Verilator Python-equivalence testbench
+  -> OpenLane/GDS
+```
+
+The point is to keep the Python behavior, RTL behavior, and physical layout
+flow tied to the same predictive-coding network description.
 
 The active hardware direction is not a hardcoded CartPole learner and not a
 conventional host-programmed accelerator.  The target is an online
@@ -67,13 +75,34 @@ runs/               Small checked-in fixtures/evidence; bulk output is ignored
 python_runs/        Ignored local Python experiment outputs
 ```
 
-Important current files:
+Main flow files:
+
+```text
+01_python_rtl/cartpole_trace.py
+  writes CartPole .npz artifacts with weights, ops, and local masks
+
+02_scripts/local_neighbor_rtl.py
+  turns widths/degree or a .npz artifact into a local topology manifest
+  turns that manifest into generated local-neighbor RTL
+
+02_scripts/local_neighbor_verify.py
+  generates RTL testbenches from the same manifest
+
+02_scripts/run_test.sh
+  runs the Verilator checks
+
+02_scripts/physical/openlane/pc_local_neighbor_q4_10/
+  runs the local-neighbor RTL through OpenLane
+```
+
+Supporting / older baseline files:
 
 ```text
 01_python_rtl/online_pc_engine.py
 01_python_rtl/pc_network.py
 01_python_rtl/run_cartpole_millidge.py
-02_scripts/rtl_sweep.py
+02_scripts/generate_pc_tile_q4_10.py
+02_scripts/pc_tile_q4_10_trace.py
 03_rtl/core/nc_neuralcomputer_q4_10.sv
 03_rtl/core/nc_neuralcomputer_q4_10_lite.sv
 03_rtl/core/pc_tile_q4_10.sv
@@ -111,15 +140,15 @@ clamp_bottom
 reset_state
 ```
 
-The active bridge is:
+The active bridge is now:
 
 ```text
-OnlinePCOp stream
-  -> OnlinePCEngine / PCNetNLayer
-  -> golden software traces
-  -> fixed-point replay/audit scripts
-  -> generated Q4.10 tile wrappers
-  -> Q4.10 RTL trace comparison
+.npz artifact with weights + local masks
+  -> local-neighbor topology manifest
+  -> generated Q4.10 local RTL
+  -> generated Python-equivalence testbench
+  -> Verilator PASS
+  -> OpenLane/GDS
 ```
 
 The current RTL substrate is:
@@ -225,6 +254,60 @@ The current RTL story has all five Algorithm-1 network roles represented as
 online PC subnetworks.  It is still not the complete paper algorithm because
 the full EFE/VFE distributional term construction remains approximate.
 
+## Main Verification Flow
+
+For the current local-neighbor path, the shortest correct story is:
+
+```text
+Python produces the artifact:
+  runs/cartpole_online_ops/cartpole_online_ops.npz
+
+The artifact becomes a local-neighbor manifest:
+  02_scripts/local_neighbor_rtl.py topology --artifact ... --kernel policy
+
+The manifest becomes RTL:
+  02_scripts/local_neighbor_rtl.py generic --topology-json ...
+
+The same manifest becomes the expected testbench:
+  02_scripts/local_neighbor_verify.py equiv-tb --topology-json ...
+
+Verilator checks RTL against the Python reference:
+  02_scripts/run_test.sh ...
+
+OpenLane takes that same manifest/RTL shape to GDS:
+  02_scripts/physical/openlane/pc_local_neighbor_q4_10/run_openlane.sh
+```
+
+Recent end-to-end local proof:
+
+```text
+Python .npz -> local manifest -> local RTL -> Verilator PASS -> OpenLane SUCCESS
+```
+
+The generated GDS from that proof was:
+
+```text
+/tmp/ol_cartpole_locality_verify/runs/cartpole_policy_local_route/results/signoff/cartpole_policy_local.klayout.gds
+```
+
+That run completed routing with 0 TritonRoute violations. DRC/LVS/antenna
+signoff are later gates for that candidate.
+
+## Older Dense CartPole Baseline
+
+The older dense/tile CartPole flow is still useful as a reference, but it is not
+the main path for locality:
+
+```text
+runs/cartpole_online_ops/cartpole_online_ops.npz
+  -> 02_scripts/generate_pc_tile_q4_10.py
+  -> 03_rtl/generated_cartpole/
+  -> 02_scripts/pc_tile_q4_10_trace.py
+  -> 03_rtl/tb/tb_cartpole_*.sv
+  -> 02_scripts/run_test.sh
+  -> 02_scripts/physical/openlane/pc_tile_q4_10/
+```
+
 ## What Is Proven
 
 The clean engineering milestone is:
@@ -250,14 +333,7 @@ fixed-point q-format validation
 Q4.10 area attribution summaries
 ```
 
-Latest compact proof commands:
-
-```sh
-python3 02_scripts/rtl_sweep.py --suite cartpole-demo-readiness
-python3 02_scripts/rtl_sweep.py --suite synth-sanity
-```
-
-Latest compact result categories:
+Compact result categories:
 
 ```text
 PASS CartPole online op artifact replays through OnlinePCEngine
@@ -473,29 +549,36 @@ updates destabilize, or if the wrong active module is engaged.
 
 ## Canonical Commands
 
-Current fixed-point tile smoke:
+Main local-neighbor artifact flow:
 
 ```sh
-./02_scripts/run_test.sh \
-  03_rtl/tb/tb_pc_tile_q4_10_smoke.sv \
-  tb_pc_tile_q4_10_smoke \
-  03_rtl/core/nc_neuralcomputer_q4_10.sv \
-  03_rtl/core/nc_neuralcomputer_q4_10_lite.sv \
-  03_rtl/core/pc_tile_q4_10.sv
+python3 02_scripts/local_neighbor_rtl.py topology \
+  --artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
+  --kernel policy \
+  --degree 4 \
+  --out-json runs/cartpole_online_ops/cartpole_policy_local_topology.json
 ```
-
-Current fixed-point tile dynamics:
 
 ```sh
-./02_scripts/run_test.sh \
-  03_rtl/tb/tb_pc_tile_q4_10_dynamics.sv \
-  tb_pc_tile_q4_10_dynamics \
-  03_rtl/core/nc_neuralcomputer_q4_10.sv \
-  03_rtl/core/nc_neuralcomputer_q4_10_lite.sv \
-  03_rtl/core/pc_tile_q4_10.sv
+python3 02_scripts/local_neighbor_rtl.py generic \
+  --topology-json runs/cartpole_online_ops/cartpole_policy_local_topology.json \
+  --module cartpole_policy_local_q4_10
 ```
 
-Current generated CartPole tile trace:
+```sh
+python3 02_scripts/local_neighbor_verify.py equiv-tb \
+  --topology-json runs/cartpole_online_ops/cartpole_policy_local_topology.json \
+  --module cartpole_policy_local_q4_10
+```
+
+OpenLane local-neighbor flow:
+
+```sh
+TOPOLOGY_JSON=runs/cartpole_online_ops/cartpole_policy_local_topology.json \
+02_scripts/physical/openlane/pc_local_neighbor_q4_10/run_openlane.sh
+```
+
+Older dense CartPole tile trace:
 
 ```sh
 02_scripts/pc_tile_q4_10_trace.py \
@@ -503,18 +586,6 @@ Current generated CartPole tile trace:
   --layer 0 \
   --ticks 5 \
   --out-json runs/cartpole_tile_q4_10_trace/value_l0_trace.json
-```
-
-Synthesis sanity:
-
-```sh
-python3 02_scripts/rtl_sweep.py --suite synth-sanity
-```
-
-Optional full Yosys pass:
-
-```sh
-python3 02_scripts/rtl_sweep.py --suite synth-sanity --full-yosys
 ```
 
 Lightweight Python syntax checks:

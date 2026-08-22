@@ -34,6 +34,10 @@ def clog2_width(value: int) -> int:
     return width
 
 
+def sv_q(value: int) -> str:
+    return f"-14'sd{abs(int(value))}" if int(value) < 0 else f"14'sd{int(value)}"
+
+
 def write_pkg(path: Path, *, module: str, manifest: dict[str, object]) -> None:
     widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
     pairs = manifest["layer_pairs"]
@@ -43,6 +47,17 @@ def write_pkg(path: Path, *, module: str, manifest: dict[str, object]) -> None:
     layers = len(widths)
     max_width = max(widths)
     edge_addr_w = clog2_width(max_width)
+    act_kinds = [int(v) for v in manifest.get("act_kinds", [1 for _ in range(layers)])]  # type: ignore[arg-type]
+    if len(act_kinds) != layers:
+        raise ValueError("act_kinds must match layer count")
+    raw_bias = manifest.get("init_bias_q")
+    if raw_bias is None:
+        init_bias = [[0 for _ in range(max_width)] for _ in range(layers)]
+    else:
+        init_bias = [
+            [int(v) for v in row] + [0] * (max_width - len(row))  # type: ignore[arg-type]
+            for row in raw_bias  # type: ignore[union-attr]
+        ]
 
     lines = [
         "`timescale 1ns/1ps",
@@ -68,6 +83,7 @@ def write_pkg(path: Path, *, module: str, manifest: dict[str, object]) -> None:
         f"  localparam int MAX_EDGES = {max_edges};",
         "",
         f"  localparam int WIDTHS [0:{layers - 1}] = '{{{', '.join(str(v) for v in widths)}}};",
+        f"  localparam int ACT_KINDS [0:{layers - 1}] = '{{{', '.join(str(v) for v in act_kinds)}}};",
         f"  localparam int EDGE_COUNTS [0:{layers - 2}] = '{{{', '.join(str(v) for v in edge_counts)}}};",
         "",
         f"  localparam edge_t EDGES [0:{layers - 2}][0:{max_edges - 1}] = '{{",
@@ -84,6 +100,36 @@ def write_pkg(path: Path, *, module: str, manifest: dict[str, object]) -> None:
             edge_items.append(f"'{{{edge_addr_w}'d0, {edge_addr_w}'d0}}")
         suffix = "," if pair_idx != len(pairs) - 1 else ""
         lines.append(f"    '{{{', '.join(edge_items)}}}{suffix}")
+    lines.extend(
+        [
+            "  };",
+            "",
+            f"  localparam q_t INIT_WEIGHT_Q [0:{layers - 2}][0:{max_edges - 1}] = '{{",
+        ]
+    )
+    for pair_idx, pair in enumerate(pairs):
+        assert isinstance(pair, dict)
+        edges = pair["edges"]
+        assert isinstance(edges, list)
+        weight_items = []
+        for edge in edges:
+            assert isinstance(edge, dict)
+            weight_items.append(sv_q(int(edge.get("weight_q", 1024))))
+        while len(weight_items) < max_edges:
+            weight_items.append("14'sd0")
+        suffix = "," if pair_idx != len(pairs) - 1 else ""
+        lines.append(f"    '{{{', '.join(weight_items)}}}{suffix}")
+    lines.extend(
+        [
+            "  };",
+            "",
+            f"  localparam q_t INIT_BIAS_Q [0:{layers - 1}][0:{max_width - 1}] = '{{",
+        ]
+    )
+    for layer_idx, row in enumerate(init_bias):
+        items = [sv_q(value) for value in row[:max_width]]
+        suffix = "," if layer_idx != layers - 1 else ""
+        lines.append(f"    '{{{', '.join(items)}}}{suffix}")
     lines.extend(
         [
             "  };",
@@ -222,7 +268,7 @@ def write_top(path: Path, *, module: str, manifest: dict[str, object]) -> None:
         "              mu_next[n][lp + 1][EDGES[lp][e].upper],",
         "              q_mul(",
         "                weight_q[n][lp][e],",
-        "                q_phi(x_state_q[n][lp][EDGES[lp][e].lower], ACT_KIND)",
+        "                q_phi(x_state_q[n][lp][EDGES[lp][e].lower], ACT_KINDS[lp])",
         "              )",
         "            );",
         "          end",
@@ -255,7 +301,7 @@ def write_top(path: Path, *, module: str, manifest: dict[str, object]) -> None:
         "              q_mul(",
         "                gamma_q_i,",
         "                q_sub(",
-        "                  q_mul(q_phi_prime(x_state_q[n][l][i], ACT_KIND), back_next[n][l][i]),",
+        "                  q_mul(q_phi_prime(x_state_q[n][l][i], ACT_KINDS[l]), back_next[n][l][i]),",
         "                  eps_next[n][l][i]",
         "                )",
         "              )",
@@ -276,12 +322,12 @@ def write_top(path: Path, *, module: str, manifest: dict[str, object]) -> None:
         "          for (int i = 0; i < MAX_WIDTH; i++) begin",
         "            x_state_q[n][l][i] <= 14'sd0;",
         "            eps_q[n][l][i] <= 14'sd0;",
-        "            bias_q[n][l][i] <= 14'sd0;",
+        "            bias_q[n][l][i] <= INIT_BIAS_Q[l][i];",
         "          end",
         "        end",
         "        for (int lp = 0; lp < LAYERS - 1; lp++) begin",
         "          for (int e = 0; e < MAX_EDGES; e++) begin",
-        "            weight_q[n][lp][e] <= (e < EDGE_COUNTS[lp]) ? Q_ONE : Q_ZERO;",
+        "            weight_q[n][lp][e] <= INIT_WEIGHT_Q[lp][e];",
         "          end",
         "        end",
         "      end",
@@ -312,7 +358,7 @@ def write_top(path: Path, *, module: str, manifest: dict[str, object]) -> None:
         "                    weight_q[n][lp][e],",
         "                    q_mul(",
         "                      q_mul(alpha_q_i, eps_next[n][lp + 1][EDGES[lp][e].upper]),",
-        "                      q_phi(x_state_q[n][lp][EDGES[lp][e].lower], ACT_KIND)",
+        "                      q_phi(x_state_q[n][lp][EDGES[lp][e].lower], ACT_KINDS[lp])",
         "                    )",
         "                  );",
         "                end",

@@ -3,27 +3,36 @@
 This folder is the bridge layer between Python artifacts, RTL generation,
 RTL verification, and physical flow.
 
-CartPole:
+## Main Flow
+
+```text
+Python .npz artifact
+  -> local_neighbor_rtl.py topology
+  -> local_neighbor_rtl.py generic
+  -> local_neighbor_verify.py equiv-tb
+  -> run_test.sh
+  -> physical/openlane/pc_local_neighbor_q4_10/
+```
+
+This is the flow to study first. It keeps locality in the network description
+and uses the same manifest for RTL generation, testbench generation, and the
+OpenLane target.
+
+## Local-Neighbor / Inference-Engine Scripts
+
+```text
+local_neighbor_rtl.py topology  widths/degree or .npz artifact -> local manifest
+local_neighbor_rtl.py generic   local manifest -> local RTL
+local_neighbor_verify.py        local manifest -> Python-equivalence testbench
+run_test.sh                     compile/run the generated RTL testbench
+```
+
+## Older Dense CartPole Baseline
 
 ```text
 generate_pc_tile_q4_10.py       .npz weights -> generated CartPole RTL wrappers
 pc_tile_q4_10_trace.py          .npz weights -> expected Q4.10 tile trace
 cartpole_fixed_point_check.py   optional fixed-point artifact checks
-```
-
-Generic local-neighbor / inference-engine RTL:
-
-```text
-local_neighbor_rtl.py
-local_neighbor_verify.py
-```
-
-RTL test runner:
-
-```text
-run_test.sh
-check_env.sh
-rtl_sweep.py
 ```
 
 Physical helpers:

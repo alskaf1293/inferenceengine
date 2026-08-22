@@ -104,9 +104,11 @@ def run_sv2v(sv2v: Path, top: str, include_dir: Path, src: Path, out: Path) -> N
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--widths", type=parse_widths, required=True)
-    parser.add_argument("--degree", type=int, required=True)
-    parser.add_argument("--networks", type=int, required=True)
+    parser.add_argument("--widths", type=parse_widths)
+    parser.add_argument("--degree", type=int)
+    parser.add_argument("--networks", type=int, default=1)
+    parser.add_argument("--topology-json", type=Path)
+    parser.add_argument("--module")
     parser.add_argument("--act-kind", type=int, default=1)
     parser.add_argument("--rtl-style", choices=["generic", "structural", "sequential"], default="generic")
     parser.add_argument("--learn-mode", choices=["full", "bias-only", "none"], default="full")
@@ -122,36 +124,52 @@ def main() -> int:
     parser.add_argument("--run-lvs", action="store_true")
     args = parser.parse_args()
 
-    if args.degree <= 0:
+    if args.topology_json is None and (args.widths is None or args.degree is None):
+        raise SystemExit("provide either --topology-json or --widths/--degree")
+    if args.topology_json is None and args.degree is not None and args.degree <= 0:
         raise SystemExit("--degree must be positive")
     if args.networks <= 0:
         raise SystemExit("--networks must be positive")
 
-    module = module_name(args.widths, args.degree, args.networks, args.rtl_style, args.learn_mode)
     work = args.work_dir
     src_dir = work / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
 
-    topology_json = work / f"{module}_topology.json"
-    topology_md = work / f"{module}_topology.md"
-    gen_topology = ROOT / "02_scripts/local_neighbor_rtl.py"
-    subprocess.run(
-        [
-            str(gen_topology),
-            "topology",
-            "--widths",
-            ",".join(str(width) for width in args.widths),
-            "--degree",
-            str(args.degree),
-            "--networks",
-            str(args.networks),
-            "--out-json",
-            str(topology_json),
-            "--out-md",
-            str(topology_md),
-        ],
-        check=True,
-    )
+    if args.topology_json is not None:
+        source_manifest = json.loads(args.topology_json.read_text(encoding="ascii"))
+        widths = [int(v) for v in source_manifest["widths"]]  # type: ignore[index]
+        degree = int(source_manifest["degree"])
+        networks = int(source_manifest["networks"])
+        module = args.module or args.topology_json.stem.replace("_topology", "")
+        topology_json = work / f"{module}_topology.json"
+        topology_json.write_text(json.dumps(source_manifest, indent=2) + "\n", encoding="ascii")
+    else:
+        assert args.widths is not None
+        assert args.degree is not None
+        widths = args.widths
+        degree = args.degree
+        networks = args.networks
+        module = args.module or module_name(widths, degree, networks, args.rtl_style, args.learn_mode)
+        topology_json = work / f"{module}_topology.json"
+        topology_md = work / f"{module}_topology.md"
+        gen_topology = ROOT / "02_scripts/local_neighbor_rtl.py"
+        subprocess.run(
+            [
+                str(gen_topology),
+                "topology",
+                "--widths",
+                ",".join(str(width) for width in widths),
+                "--degree",
+                str(degree),
+                "--networks",
+                str(networks),
+                "--out-json",
+                str(topology_json),
+                "--out-md",
+                str(topology_md),
+            ],
+            check=True,
+        )
 
     gen_rtl = ROOT / "02_scripts/local_neighbor_rtl.py"
     subprocess.run(
@@ -181,7 +199,7 @@ def main() -> int:
     active_edges = int(manifest["active_edges_per_network"])
     die_area, core_area, density = estimate_floorplan(logical_neurons, active_edges)
     pin_order = work / "pin_order.cfg"
-    write_pin_order(pin_order, networks=args.networks, layers=len(args.widths), max_width=max(args.widths))
+    write_pin_order(pin_order, networks=networks, layers=len(widths), max_width=max(widths))
 
     config = {
         "DESIGN_NAME": module,
@@ -234,9 +252,10 @@ def main() -> int:
         json.dumps(
             {
                 "design_name": module,
-                "widths": args.widths,
-                "degree": args.degree,
-                "networks": args.networks,
+                "widths": widths,
+                "degree": degree,
+                "networks": networks,
+                "source_topology_json": str(args.topology_json) if args.topology_json is not None else None,
                 "act_kind": args.act_kind,
                 "rtl_style": args.rtl_style,
                 "learn_mode": args.learn_mode,

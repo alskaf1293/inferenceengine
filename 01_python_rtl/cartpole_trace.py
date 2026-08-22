@@ -44,6 +44,32 @@ def mse_np(a: np.ndarray, b: np.ndarray) -> float:
     delta = np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)
     return float(np.mean(delta ** 2))
 
+
+def centered_window(length: int, center_num: int, center_den: int, count: int) -> range:
+    if length <= 0 or count <= 0:
+        return range(0, 0)
+    if count >= length:
+        return range(0, length)
+    center = int(round(center_num / max(center_den, 1)))
+    start = center - (count // 2)
+    start = max(0, min(start, length - count))
+    return range(start, start + count)
+
+
+def adjacent_weight_mask(lower_width: int, upper_width: int, lower_to_upper: int, upper_to_lower: int) -> np.ndarray:
+    mask = np.zeros((lower_width, upper_width), dtype=np.float64)
+    for lower_idx in range(lower_width):
+        center_num = lower_idx * max(upper_width - 1, 0)
+        center_den = max(lower_width - 1, 1)
+        for upper_idx in centered_window(upper_width, center_num, center_den, lower_to_upper):
+            mask[lower_idx, upper_idx] = 1.0
+    for upper_idx in range(upper_width):
+        center_num = upper_idx * max(lower_width - 1, 0)
+        center_den = max(upper_width - 1, 1)
+        for lower_idx in centered_window(lower_width, center_num, center_den, upper_to_lower):
+            mask[lower_idx, upper_idx] = 1.0
+    return mask
+
 def build_aif_step_terms(
     *,
     reward: float,
@@ -150,6 +176,50 @@ class CartPoleOnlineTrace:
             out['encoder'] = self._weights(self.encoder_model.net)
         if self.decoder_model is not None:
             out['decoder'] = self._weights(self.decoder_model.net)
+        return out
+
+    @staticmethod
+    def _local_masks(weights: dict[str, np.ndarray], lower_to_upper: int = 4, upper_to_lower: int = 4) -> dict[str, np.ndarray]:
+        masks = {}
+        for key, values in weights.items():
+            if not key.startswith('W'):
+                continue
+            arr = np.asarray(values, dtype=np.float64)
+            masks[key.replace('W', 'mask')] = adjacent_weight_mask(arr.shape[0], arr.shape[1], lower_to_upper, upper_to_lower)
+        return masks
+
+    def _locality_summary(self) -> dict[str, object]:
+        kernels = {
+            'value': self.value_initial,
+            'policy': self.policy_initial,
+        }
+        if self.transition_initial is not None:
+            kernels['transition'] = self.transition_initial
+        if self.encoder_initial is not None:
+            kernels['encoder'] = self.encoder_initial
+        if self.decoder_initial is not None:
+            kernels['decoder'] = self.decoder_initial
+        out: dict[str, object] = {
+            'enabled': True,
+            'lower_to_upper': 4,
+            'upper_to_lower': 4,
+            'kernels': {},
+        }
+        kernel_rows: dict[str, object] = {}
+        for kernel, weights in kernels.items():
+            rows = []
+            for name, mask in self._local_masks(weights).items():
+                possible = int(mask.size)
+                active = int(np.count_nonzero(mask))
+                rows.append({
+                    'layer': int(name.replace('mask', '')),
+                    'shape': list(mask.shape),
+                    'active_edges': active,
+                    'possible_edges': possible,
+                    'density': active / possible if possible else 0.0,
+                })
+            kernel_rows[kernel] = rows
+        out['kernels'] = kernel_rows
         return out
 
     def _current_weight_checksums(self) -> dict[str, dict[str, object]]:
@@ -447,6 +517,7 @@ class CartPoleOnlineTrace:
             'has_transition': self.transition_model is not None,
             'has_encoder': self.encoder_model is not None,
             'has_decoder': self.decoder_model is not None,
+            'locality': self._locality_summary(),
             'ops': self.ops,
             'aif_terms': self.aif_terms,
             'machine_trace': machine_trace,
@@ -463,6 +534,9 @@ class CartPoleOnlineTrace:
             'policy_W1': self.policy_initial['W1'],
             'policy_b1': self.policy_initial['b1'],
         }
+        for kernel, weights in (('value', self.value_initial), ('policy', self.policy_initial)):
+            for name, mask in self._local_masks(weights).items():
+                payload[f'{kernel}_{name}'] = mask
         if self.transition_initial is not None:
             payload.update({
                 'transition_W0': self.transition_initial['W0'],
@@ -470,6 +544,8 @@ class CartPoleOnlineTrace:
                 'transition_W1': self.transition_initial['W1'],
                 'transition_b1': self.transition_initial['b1'],
             })
+            for name, mask in self._local_masks(self.transition_initial).items():
+                payload[f'transition_{name}'] = mask
         if self.encoder_initial is not None:
             payload.update({
                 'encoder_W0': self.encoder_initial['W0'],
@@ -477,6 +553,8 @@ class CartPoleOnlineTrace:
                 'encoder_W1': self.encoder_initial['W1'],
                 'encoder_b1': self.encoder_initial['b1'],
             })
+            for name, mask in self._local_masks(self.encoder_initial).items():
+                payload[f'encoder_{name}'] = mask
         if self.decoder_initial is not None:
             payload.update({
                 'decoder_W0': self.decoder_initial['W0'],
@@ -484,6 +562,8 @@ class CartPoleOnlineTrace:
                 'decoder_W1': self.decoder_initial['W1'],
                 'decoder_b1': self.decoder_initial['b1'],
             })
+            for name, mask in self._local_masks(self.decoder_initial).items():
+                payload[f'decoder_{name}'] = mask
         np.savez(artifact_path, **payload)
         if csv_path:
             os.makedirs(os.path.dirname(csv_path) or '.', exist_ok=True)

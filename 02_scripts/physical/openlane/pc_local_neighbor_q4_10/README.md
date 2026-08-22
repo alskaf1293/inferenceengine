@@ -1,13 +1,17 @@
 # PC Local-Neighbor Q4.10
 
-Route-first OpenLane flow for the local-neighbor predictive-coding RTL branch.
+Route-first OpenLane flow for the main local-neighbor predictive-coding RTL
+path.
 
-This is separate from the working K8-chain hard-macro baseline. Do not use this
-directory to mutate or replace:
+Shortest story:
 
 ```text
-02_scripts/physical/openlane/pc_k8_layer_chain_q4_10/
-02_scripts/physical/openlane/pc_k8_inference_engine_q4_10/
+.npz artifact
+  -> local topology manifest
+  -> generated local RTL
+  -> Verilator equivalence
+  -> this OpenLane flow
+  -> GDS
 ```
 
 ## First Physical Target
@@ -57,6 +61,14 @@ standard-cell PDN/tap behavior remains enabled for the first route probe.
 
 ```sh
 DRY_RUN=1 \
+02_scripts/physical/openlane/pc_local_neighbor_q4_10/run_openlane.sh
+```
+
+To use a manifest that was generated from a Python artifact:
+
+```sh
+DRY_RUN=1 \
+TOPOLOGY_JSON=runs/cartpole_online_ops/cartpole_policy_local_topology.json \
 02_scripts/physical/openlane/pc_local_neighbor_q4_10/run_openlane.sh
 ```
 

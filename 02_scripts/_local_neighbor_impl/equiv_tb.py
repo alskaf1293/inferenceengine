@@ -83,11 +83,24 @@ def simulate(
         edges = pair["edges"]
         assert isinstance(edges, list)
         edge_lists.append([(int(edge["lower"]), int(edge["upper"])) for edge in edges])  # type: ignore[index]
+    act_kinds = [int(v) for v in manifest.get("act_kinds", [act_kind for _ in range(layers)])]  # type: ignore[arg-type]
+    if len(act_kinds) != layers:
+        raise ValueError("act_kinds must match layer count")
 
     x = [[0 for _ in range(max_width)] for _ in range(layers)]
     eps = [[0 for _ in range(max_width)] for _ in range(layers)]
-    bias = [[0 for _ in range(max_width)] for _ in range(layers)]
-    weights = [[Q_ONE for _ in edges] for edges in edge_lists]
+    raw_bias = manifest.get("init_bias_q")
+    if raw_bias is None:
+        bias = [[0 for _ in range(max_width)] for _ in range(layers)]
+    else:
+        bias = [
+            [int(v) for v in row] + [0] * (max_width - len(row))  # type: ignore[arg-type]
+            for row in raw_bias  # type: ignore[union-attr]
+        ]
+    weights = [
+        [int(edge.get("weight_q", Q_ONE)) for edge in edges]  # type: ignore[union-attr]
+        for edges in [pair["edges"] for pair in pairs]  # type: ignore[index]
+    ]
 
     init = [
         q_from_float(1.0),
@@ -117,7 +130,7 @@ def simulate(
             for edge_idx, (lower, upper) in enumerate(edges):
                 mu[lp + 1][upper] = q_add(
                     mu[lp + 1][upper],
-                    q_mul(weights[lp][edge_idx], q_phi(x[lp][lower], act_kind)),
+                    q_mul(weights[lp][edge_idx], q_phi(x[lp][lower], act_kinds[lp])),
                 )
 
         for layer_idx, width in enumerate(widths):
@@ -134,7 +147,7 @@ def simulate(
                     x[layer_idx][idx],
                     q_mul(
                         gamma_q,
-                        q_sub(q_mul(q_phi_prime(x[layer_idx][idx], act_kind), back[layer_idx][idx]), next_eps[layer_idx][idx]),
+                        q_sub(q_mul(q_phi_prime(x[layer_idx][idx], act_kinds[layer_idx]), back[layer_idx][idx]), next_eps[layer_idx][idx]),
                     ),
                 )
 
@@ -146,7 +159,7 @@ def simulate(
                 for edge_idx, (lower, upper) in enumerate(edges):
                     weights[lp][edge_idx] = q_add(
                         weights[lp][edge_idx],
-                        q_mul(q_mul(alpha_q, next_eps[lp + 1][upper]), q_phi(x[lp][lower], act_kind)),
+                        q_mul(q_mul(alpha_q, next_eps[lp + 1][upper]), q_phi(x[lp][lower], act_kinds[lp])),
                     )
 
         x = next_x

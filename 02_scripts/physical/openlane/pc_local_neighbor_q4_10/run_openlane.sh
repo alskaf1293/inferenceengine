@@ -10,6 +10,7 @@ OPENLANE_IMAGE="${OPENLANE_IMAGE:-ghcr.io/the-openroad-project/openlane:ff5509f6
 WIDTHS="${WIDTHS:-8,8,8,8}"
 LOCAL_DEGREE="${LOCAL_DEGREE:-4}"
 NETWORKS="${NETWORKS:-1}"
+TOPOLOGY_JSON="${TOPOLOGY_JSON:-}"
 ACT_KIND="${ACT_KIND:-1}"
 RTL_STYLE="${RTL_STYLE:-generic}"
 LEARN_MODE="${LEARN_MODE:-full}"
@@ -23,13 +24,16 @@ DRY_RUN="${DRY_RUN:-0}"
 
 GEN_ARGS=(
   --work-dir "$WORK_DIR"
-  --widths "$WIDTHS"
-  --degree "$LOCAL_DEGREE"
-  --networks "$NETWORKS"
   --act-kind "$ACT_KIND"
   --rtl-style "$RTL_STYLE"
   --learn-mode "$LEARN_MODE"
 )
+
+if [ -n "$TOPOLOGY_JSON" ]; then
+  GEN_ARGS+=(--topology-json "$TOPOLOGY_JSON")
+else
+  GEN_ARGS+=(--widths "$WIDTHS" --degree "$LOCAL_DEGREE" --networks "$NETWORKS")
+fi
 
 if [ -n "${DIE_AREA+x}" ]; then
   GEN_ARGS+=(--die-area "$DIE_AREA")
