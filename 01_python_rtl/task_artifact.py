@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Emit task artifacts for the local PC Python->RTL->GDS flow.
+
+The shared contract is intentionally small:
+task dynamics -> online batch-size-1 role training -> .npz roles/weights/masks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    name: str
+    state_size: int
+    action_size: int
+    initial_state: Callable[[np.random.Generator], object]
+    encode_state: Callable[[object], np.ndarray]
+    controller: Callable[[object, np.random.Generator, float], np.ndarray]
+    step: Callable[[object, np.ndarray], tuple[object, float, bool]]
+    success_metric: Callable[[list[dict[str, float]]], dict[str, float]]
+    fit_tolerance: float
+
+
+def centered_window(length: int, center_num: int, center_den: int, count: int) -> range:
+    if length <= 0 or count <= 0:
+        return range(0, 0)
+    if count >= length:
+        return range(0, length)
+    center = int(round(center_num / max(center_den, 1)))
+    start = center - count // 2
+    start = max(0, min(start, length - count))
+    return range(start, start + count)
+
+
+def adjacent_weight_mask(lower_width: int, upper_width: int, degree: int) -> np.ndarray:
+    mask = np.zeros((lower_width, upper_width), dtype=np.float64)
+    for lower_idx in range(lower_width):
+        center_num = lower_idx * max(upper_width - 1, 0)
+        center_den = max(lower_width - 1, 1)
+        for upper_idx in centered_window(upper_width, center_num, center_den, degree):
+            mask[lower_idx, upper_idx] = 1.0
+    for upper_idx in range(upper_width):
+        center_num = upper_idx * max(lower_width - 1, 0)
+        center_den = max(upper_width - 1, 1)
+        for lower_idx in centered_window(lower_width, center_num, center_den, degree):
+            mask[lower_idx, upper_idx] = 1.0
+    return mask
+
+
+def angle_normalize(theta: float) -> float:
+    return ((theta + math.pi) % (2.0 * math.pi)) - math.pi
+
+
+def pendulum_initial(rng: np.random.Generator) -> tuple[float, float]:
+    return float(rng.uniform(-math.pi, math.pi)), float(rng.uniform(-1.0, 1.0))
+
+
+def pendulum_encode(state: object) -> np.ndarray:
+    theta, theta_dot = state  # type: ignore[misc]
+    return np.asarray([math.cos(theta), math.sin(theta), theta_dot / 8.0], dtype=np.float64)
+
+
+def pendulum_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
+    theta, theta_dot = state  # type: ignore[misc]
+    action = -2.0 * angle_normalize(theta) - 0.5 * theta_dot + rng.normal(0.0, noise)
+    return np.asarray([np.clip(action / 2.0, -1.0, 1.0)], dtype=np.float64)
+
+
+def pendulum_step(state: object, action_vec: np.ndarray) -> tuple[object, float, bool]:
+    theta, theta_dot = state  # type: ignore[misc]
+    action = float(np.clip(action_vec[0] * 2.0, -2.0, 2.0))
+    reward = -(angle_normalize(theta) ** 2 + 0.1 * theta_dot**2 + 0.001 * action**2)
+    theta_dot += 0.05 * (-3.0 * 9.8 / 2.0 * math.sin(theta + math.pi) + 3.0 * action)
+    theta_dot = float(np.clip(theta_dot, -8.0, 8.0))
+    theta += theta_dot * 0.05
+    return (theta, theta_dot), float(reward), False
+
+
+def pendulum_success(rows: list[dict[str, float]]) -> dict[str, float]:
+    last = rows[-1]
+    return {
+        "final_abs_angle": abs(angle_normalize(math.atan2(last["state_1"], last["state_0"]))),
+        "final_abs_velocity": abs(last["state_2"] * 8.0),
+        "mean_reward": float(np.mean([row["reward"] for row in rows])),
+    }
+
+
+def mountaincar_initial(rng: np.random.Generator) -> tuple[float, float]:
+    return float(rng.uniform(-0.6, -0.4)), 0.0
+
+
+def mountaincar_encode(state: object) -> np.ndarray:
+    position, velocity = state  # type: ignore[misc]
+    return np.asarray([position / 1.2, velocity / 0.07], dtype=np.float64)
+
+
+def mountaincar_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
+    _position, velocity = state  # type: ignore[misc]
+    action = (1.0 if velocity >= 0.0 else -1.0) + rng.normal(0.0, noise)
+    return np.asarray([np.clip(action, -1.0, 1.0)], dtype=np.float64)
+
+
+def mountaincar_step(state: object, action_vec: np.ndarray) -> tuple[object, float, bool]:
+    position, velocity = state  # type: ignore[misc]
+    action = float(np.clip(action_vec[0], -1.0, 1.0))
+    velocity += action * 0.0015 - 0.0025 * math.cos(3.0 * position)
+    velocity = float(np.clip(velocity, -0.07, 0.07))
+    position += velocity
+    position = float(np.clip(position, -1.2, 0.6))
+    if position <= -1.2 and velocity < 0.0:
+        velocity = 0.0
+    done = position >= 0.45
+    reward = (100.0 if done else 0.0) - 0.1 * action * action
+    return (position, velocity), float(reward), done
+
+
+def mountaincar_success(rows: list[dict[str, float]]) -> dict[str, float]:
+    return {
+        "final_position": rows[-1]["raw_position"],
+        "max_position": max(row["raw_position"] for row in rows),
+        "mean_reward": float(np.mean([row["reward"] for row in rows])),
+        "reached_goal": float(any(row["done"] > 0.5 for row in rows)),
+    }
+
+
+TASKS: dict[str, TaskSpec] = {
+    "pendulum": TaskSpec(
+        name="pendulum",
+        state_size=3,
+        action_size=1,
+        initial_state=pendulum_initial,
+        encode_state=pendulum_encode,
+        controller=pendulum_controller,
+        step=pendulum_step,
+        success_metric=pendulum_success,
+        fit_tolerance=0.75,
+    ),
+    "mountaincar_continuous": TaskSpec(
+        name="mountaincar_continuous",
+        state_size=2,
+        action_size=1,
+        initial_state=mountaincar_initial,
+        encode_state=mountaincar_encode,
+        controller=mountaincar_controller,
+        step=mountaincar_step,
+        success_metric=mountaincar_success,
+        fit_tolerance=0.45,
+    ),
+}
+
+
+def role_specs(task: TaskSpec, hidden: int) -> dict[str, dict[str, list[int]]]:
+    transition_input = task.state_size + task.action_size
+    return {
+        "encoder": {"widths": [task.state_size, hidden, task.state_size], "act_kinds": [0, 1, 0]},
+        "decoder": {"widths": [task.state_size, hidden, task.state_size], "act_kinds": [0, 1, 0]},
+        "transition": {"widths": [transition_input, hidden, task.state_size], "act_kinds": [0, 1, 0]},
+        "policy": {"widths": [task.action_size, hidden, task.state_size], "act_kinds": [1, 0, 0]},
+        "value": {"widths": [1, hidden, task.state_size], "act_kinds": [1, 0, 0]},
+    }
+
+
+def rollout(task: TaskSpec, steps: int, seed: int, noise: float) -> tuple[list[dict[str, float]], dict[str, np.ndarray]]:
+    rng = np.random.default_rng(seed)
+    state = task.initial_state(rng)
+    rows: list[dict[str, float]] = []
+    states = []
+    actions = []
+    next_states = []
+    rewards = []
+    for step_idx in range(steps):
+        encoded = task.encode_state(state)
+        action = task.controller(state, rng, noise)
+        next_state, reward, done = task.step(state, action)
+        next_encoded = task.encode_state(next_state)
+        row = {
+            "step": float(step_idx),
+            "reward": float(reward),
+            "done": float(done),
+        }
+        for idx, value in enumerate(encoded):
+            row[f"state_{idx}"] = float(value)
+        for idx, value in enumerate(action):
+            row[f"action_{idx}"] = float(value)
+        if task.name == "mountaincar_continuous":
+            row["raw_position"] = float(next_state[0])  # type: ignore[index]
+            row["raw_velocity"] = float(next_state[1])  # type: ignore[index]
+        rows.append(row)
+        states.append(encoded)
+        actions.append(action)
+        next_states.append(next_encoded)
+        rewards.append(float(reward))
+        state = task.initial_state(rng) if done else next_state
+    arrays = {
+        "states": np.asarray(states, dtype=np.float64),
+        "actions": np.asarray(actions, dtype=np.float64),
+        "next_states": np.asarray(next_states, dtype=np.float64),
+        "rewards": np.asarray(rewards, dtype=np.float64).reshape(-1, 1),
+    }
+    return rows, arrays
+
+
+def build_dataset(task: TaskSpec, episodes: int, steps: int, seed: int, discount: float) -> dict[str, np.ndarray]:
+    all_states = []
+    all_actions = []
+    all_next_states = []
+    all_returns = []
+    for episode in range(episodes):
+        _rows, arrays = rollout(task, steps, seed + episode, noise=0.35)
+        rewards = arrays["rewards"].reshape(-1)
+        returns = np.zeros_like(rewards)
+        running = 0.0
+        for idx in range(len(rewards) - 1, -1, -1):
+            running = float(rewards[idx]) + discount * running
+            returns[idx] = running
+        all_states.append(arrays["states"])
+        all_actions.append(arrays["actions"])
+        all_next_states.append(arrays["next_states"])
+        all_returns.append(returns.reshape(-1, 1))
+    returns = np.vstack(all_returns)
+    returns /= max(float(np.max(np.abs(returns))), 1.0)
+    return {
+        "states": np.vstack(all_states),
+        "actions": np.vstack(all_actions),
+        "next_states": np.vstack(all_next_states),
+        "returns": returns,
+    }
+
+
+def forward(inputs: np.ndarray, w0: np.ndarray, b0: np.ndarray, w1: np.ndarray, b1: np.ndarray) -> np.ndarray:
+    hidden = np.maximum(inputs @ w0 + b0, 0.0)
+    return hidden @ w1 + b1
+
+
+def rmse(inputs: np.ndarray, targets: np.ndarray, w0: np.ndarray, b0: np.ndarray, w1: np.ndarray, b1: np.ndarray) -> float:
+    return float(np.sqrt(np.mean((forward(inputs, w0, b0, w1, b1) - targets) ** 2)))
+
+
+def train_online_role(
+    payload: dict[str, object],
+    role: str,
+    widths: list[int],
+    degree: int,
+    inputs: np.ndarray,
+    targets: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    epochs: int,
+    lr: float,
+) -> dict[str, float]:
+    mask0 = adjacent_weight_mask(widths[0], widths[1], degree)
+    mask1 = adjacent_weight_mask(widths[1], widths[2], degree)
+    w0 = rng.normal(0.0, 0.25, size=mask0.shape) * mask0
+    b0 = rng.normal(0.0, 0.02, size=(widths[1],))
+    w1 = rng.normal(0.0, 0.25, size=mask1.shape) * mask1
+    b1 = np.zeros(widths[2], dtype=np.float64)
+    initial = rmse(inputs, targets, w0, b0, w1, b1)
+    samples = inputs.shape[0]
+    for _epoch in range(epochs):
+        for sample_idx in rng.permutation(samples):
+            x = inputs[sample_idx]
+            y = targets[sample_idx]
+            pre = x @ w0 + b0
+            hidden = np.maximum(pre, 0.0)
+            pred = hidden @ w1 + b1
+            err = pred - y
+            grad_w1 = np.outer(hidden, err) * mask1
+            grad_b1 = err
+            back = (err @ w1.T) * (pre > 0.0)
+            grad_w0 = np.outer(x, back) * mask0
+            w1 = np.clip(w1 - lr * grad_w1, -1.0, 1.0) * mask1
+            b1 = np.clip(b1 - lr * grad_b1, -1.0, 1.0)
+            w0 = np.clip(w0 - lr * grad_w0, -1.0, 1.0) * mask0
+            b0 = np.clip(b0 - lr * back, -1.0, 1.0)
+    final = rmse(inputs, targets, w0, b0, w1, b1)
+    payload[f"{role}_W0"] = w0.astype(np.float64)
+    payload[f"{role}_b0"] = b0.astype(np.float64)
+    payload[f"{role}_mask0"] = mask0
+    payload[f"{role}_W1"] = w1.astype(np.float64)
+    payload[f"{role}_b1"] = b1.astype(np.float64)
+    payload[f"{role}_mask1"] = mask1
+    return {
+        "initial_rmse": initial,
+        "final_rmse": final,
+        "improvement": initial - final,
+        "convergence_ratio": final / max(initial, 1e-12),
+    }
+
+
+def role_training_data(task: TaskSpec, data: dict[str, np.ndarray]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    states = data["states"]
+    actions = data["actions"]
+    return {
+        "encoder": (states, states),
+        "decoder": (states, states),
+        "transition": (np.column_stack([states, actions]), data["next_states"]),
+        "policy": (actions, states),
+        "value": (data["returns"], states),
+    }
+
+
+def write_reports(json_path: Path, md_path: Path, summary: dict[str, object]) -> None:
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
+    lines = [
+        f"# {summary['task']} Artifact Verification",
+        "",
+        f"- status: `{summary['status']}`",
+        f"- online batch size: `{summary['online_learning']['batch_size']}`",
+        f"- samples: `{summary['dataset']['samples']}`",
+        f"- fit tolerance: `{summary['fit_tolerance']}`",
+        "",
+        "## Role Fit",
+    ]
+    role_fit = summary["role_fit"]
+    assert isinstance(role_fit, dict)
+    for role, values in role_fit.items():
+        assert isinstance(values, dict)
+        lines.append(f"- {role}: final_rmse `{values['final_rmse']:.6f}`, improvement `{values['improvement']:.6f}`")
+    lines.extend(["", "## Task Metric"])
+    metric = summary["task_metric"]
+    assert isinstance(metric, dict)
+    for key, value in metric.items():
+        lines.append(f"- {key}: `{value}`")
+    md_path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+def default_artifact_path(task_name: str) -> Path:
+    return ROOT / "runs" / f"{task_name}_online_ops" / f"{task_name}_online_ops.npz"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--task", choices=sorted(TASKS), default="pendulum")
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--verify-json", type=Path, default=None)
+    parser.add_argument("--verify-md", type=Path, default=None)
+    parser.add_argument("--hidden", type=int, default=8)
+    parser.add_argument("--degree", type=int, default=4)
+    parser.add_argument("--steps", type=int, default=64)
+    parser.add_argument("--episodes", type=int, default=32)
+    parser.add_argument("--discount", type=float, default=0.97)
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--lr", type=float, default=0.01)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+
+    if args.hidden <= 0:
+        raise SystemExit("--hidden must be positive")
+    if args.degree <= 0:
+        raise SystemExit("--degree must be positive")
+    if args.episodes <= 0 or args.steps <= 0:
+        raise SystemExit("--episodes and --steps must be positive")
+
+    task = TASKS[args.task]
+    out = args.out or default_artifact_path(task.name)
+    out = out if out.is_absolute() else ROOT / out
+    verify_json = args.verify_json or out.with_suffix(".verify.json")
+    verify_md = args.verify_md or out.with_suffix(".verify.md")
+    verify_json = verify_json if verify_json.is_absolute() else ROOT / verify_json
+    verify_md = verify_md if verify_md.is_absolute() else ROOT / verify_md
+
+    rng = np.random.default_rng(args.seed)
+    roles = role_specs(task, args.hidden)
+    data = build_dataset(task, args.episodes, args.steps, args.seed, args.discount)
+    training = role_training_data(task, data)
+    sample_rows, _sample_arrays = rollout(task, min(args.steps, 64), args.seed, noise=0.05)
+    payload: dict[str, object] = {}
+    role_fit = {}
+    for role, spec in roles.items():
+        inputs, targets = training[role]
+        role_fit[role] = train_online_role(
+            payload,
+            role,
+            spec["widths"],
+            args.degree,
+            inputs,
+            targets,
+            rng,
+            epochs=args.epochs,
+            lr=args.lr,
+        )
+    worst_final = max(values["final_rmse"] for values in role_fit.values())
+    summary: dict[str, object] = {
+        "status": "pass" if worst_final <= task.fit_tolerance else "fail",
+        "task": task.name,
+        "artifact": str(out),
+        "fit_tolerance": task.fit_tolerance,
+        "dataset": {
+            "episodes": args.episodes,
+            "steps_per_episode": args.steps,
+            "samples": int(data["states"].shape[0]),
+        },
+        "online_learning": {
+            "algorithm": "single-sample local masked SGD artifact training",
+            "batch_size": 1,
+            "epochs": args.epochs,
+            "lr": args.lr,
+            "role_order": list(roles),
+        },
+        "role_fit": role_fit,
+        "task_metric": task.success_metric(sample_rows),
+    }
+    meta = {
+        "format": "task_online_ops_v1",
+        "task_name": task.name,
+        "artifact_source": "online_batch1_rollouts",
+        "state_size": task.state_size,
+        "action_size": task.action_size,
+        "transition_input_size": task.state_size + task.action_size,
+        "hidden": int(args.hidden),
+        "training_samples": int(data["states"].shape[0]),
+        "discount": float(args.discount),
+        "locality": {"enabled": True, "degree": int(args.degree)},
+        "online_learning": summary["online_learning"],
+        "roles": roles,
+        "fit_rmse": {role: values["final_rmse"] for role, values in role_fit.items()},
+        "verification": summary,
+        "ops": [],
+        "sample_rollout": sample_rows,
+    }
+    payload["meta_json"] = np.asarray(json.dumps(meta, indent=2))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(out, **payload)
+    write_reports(verify_json, verify_md, summary)
+    print(json.dumps(summary, indent=2))
+    return 0 if summary["status"] == "pass" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -28,12 +28,14 @@ For each new task, do this in order:
 
 ```text
 1. Python agent/artifact runs.
-2. Artifact defines network roles, widths, weights, biases, and local masks.
-3. Local PC manifest is generated.
-4. RTL is generated.
-5. Verilator equivalence passes.
-6. Engine wrapper exposes the correct task boundary.
-7. OpenLane route-clean GDS is produced if the task reaches physical flow.
+2. Artifact training is online: batch size 1, one transition/sample at a time.
+3. Artifact defines network roles, widths, weights, biases, and local masks.
+4. Python verification shows role-fit convergence for that task.
+5. Local PC manifest is generated.
+6. RTL is generated.
+7. Verilator equivalence passes.
+8. Engine wrapper exposes the correct task boundary.
+9. OpenLane route-clean GDS is produced if the task reaches physical flow.
 ```
 
 ## Boundary Rule
@@ -56,6 +58,14 @@ Current locked milestone:
 CartPole five-network local PC inference engine
 -> Verilator checks pass
 -> OpenLane produces route-clean GDS
+```
+
+Current task artifact path:
+
+```text
+01_python_rtl/task_artifact.py
+-> runs/<task>_online_ops/<task>_online_ops.npz
+-> 02_scripts/main_flow.py --engine artifact --artifact ...
 ```
 
 Do not scale to the next task by creating a parallel flow. Extend the current

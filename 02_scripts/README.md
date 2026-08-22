@@ -6,7 +6,8 @@ RTL verification, and physical flow.
 ## Main Flow
 
 ```text
-Python .npz artifact or explicit widths
+01_python_rtl/task_artifact.py
+  -> Python .npz artifact
   -> manifest.py
   -> rtl_gen.py --rtl-style sequential
   -> tb_gen.py
@@ -24,6 +25,13 @@ Fast verification command:
 python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential
 ```
 
+Task artifact command:
+
+```sh
+python3 01_python_rtl/task_artifact.py --task pendulum
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential
+```
+
 Physical command:
 
 ```sh
@@ -33,6 +41,7 @@ python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-o
 ## Local-Neighbor / Inference-Engine Scripts
 
 ```text
+../01_python_rtl/task_artifact.py shared task artifact generator
 main_flow.py                    main flow driver
 manifest.py                     widths/degree or .npz artifact -> local manifest
 rtl_gen.py                      local manifest -> sequential local RTL

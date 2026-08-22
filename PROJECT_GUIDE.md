@@ -17,6 +17,14 @@ Run it:
 python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential
 ```
 
+Generate task artifacts:
+
+```bash
+python3 01_python_rtl/task_artifact.py --task pendulum
+python3 01_python_rtl/task_artifact.py --task mountaincar_continuous
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential
+```
+
 Run the physical flow:
 
 ```bash
@@ -26,6 +34,7 @@ python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-o
 ## Files To Study
 
 ```text
+01_python_rtl/task_artifact.py task dynamics -> batch-size-1 online artifacts
 02_scripts/main_flow.py        one-command flow driver
 02_scripts/manifest.py         local graph/edge manifest generation
 02_scripts/rtl_gen.py          local Q4.10 PC RTL generation
@@ -35,6 +44,21 @@ python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-o
 ```
 
 The active RTL is generated into `runs/<flow>/generated/`.
+
+## Task Artifacts
+
+`01_python_rtl/task_artifact.py` is the shared Python side of the task ladder.
+Each task supplies only its dynamics, controller seed behavior, boundary
+dimensions, metric, and tolerance. The shared code builds the five role
+artifacts, trains local masked networks one sample at a time, writes the `.npz`,
+and writes a short Python convergence report.
+
+This is the rule to preserve:
+
+```text
+task-specific: dynamics, controller, metric, tolerance
+shared: role schema, local masks, batch-size-1 online training, .npz format
+```
 
 ## Current Claim
 
