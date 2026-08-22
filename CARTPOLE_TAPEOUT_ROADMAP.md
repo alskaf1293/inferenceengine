@@ -73,10 +73,10 @@ path.  This constraint is intentionally permanent.
   restored as the product path.  The next physical target must preserve
   mutable synapses and PC learning/update ticks.
 
-Regenerate the scoreboard:
+Regenerate the current local flow proof:
 
 ```sh
-02_scripts/rtl_sweep.py --suite cartpole-demo-readiness
+python3 02_scripts/run_local_flow.py
 ```
 
 ## Roadmap
