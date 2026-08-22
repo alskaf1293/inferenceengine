@@ -103,12 +103,10 @@ Supporting / older baseline files:
 01_python_rtl/online_pc_engine.py
 01_python_rtl/pc_network.py
 01_python_rtl/run_cartpole_millidge.py
-02_scripts/generate_pc_tile_q4_10.py
-02_scripts/pc_tile_q4_10_trace.py
 03_rtl/core/nc_neuralcomputer_q4_10.sv
 03_rtl/core/nc_neuralcomputer_q4_10_lite.sv
 03_rtl/core/pc_tile_q4_10.sv
-03_rtl/generated_cartpole/*_q4_10.sv and 03_rtl/generated_local_neighbor/*_q4_10.sv
+03_rtl/generated_local_neighbor/*_q4_10.sv
 03_rtl/tb/
 ```
 
@@ -159,7 +157,8 @@ The current RTL substrate is:
 03_rtl/core/pc_tile_q4_10.sv
   neuron_core_single_back_q4_10
   neuron_core_single_back_q4_10_lite
-  generated CartPole Q4.10 tile wrappers
+03_rtl/generated_local_neighbor/
+  generated local-neighbor Q4.10 RTL fixtures
 ```
 
 The current command wrapper is:
@@ -314,21 +313,6 @@ net_antenna_violations: 6079
 DRC/LVS were not the acceptance gate for this route-first proof
 ```
 
-## Legacy Dense CartPole Baseline
-
-The older dense/tile CartPole flow is still useful as a reference, but it is not
-the main path for locality:
-
-```text
-runs/cartpole_online_ops/cartpole_online_ops.npz
-  -> 02_scripts/generate_pc_tile_q4_10.py
-  -> 03_rtl/generated_cartpole/
-  -> 02_scripts/pc_tile_q4_10_trace.py
-  -> 03_rtl/tb/tb_cartpole_*.sv
-  -> 02_scripts/run_test.sh
-  -> 02_scripts/physical/openlane/pc_tile_q4_10/
-```
-
 ## What Is Proven
 
 The clean engineering milestone is:
@@ -349,7 +333,8 @@ The current proof stack covers:
 ```text
 Q4.10 tile smoke
 Q4.10 tile dynamics
-generated CartPole value-l0 tile trace
+local-neighbor inference equivalence
+local-neighbor learning equivalence
 fixed-point q-format validation
 Q4.10 area attribution summaries
 ```
@@ -427,12 +412,11 @@ engine transient activity:
   may be reset between ops/episodes while weights persist
 ```
 
-The Q4.10 tile path keeps state reset local to tile/neuron state:
+The Q4.10 local flow keeps state reset local to generated network state:
 
 ```text
-pc_tile_q4_10.state_reset_i
-  -> neuron_core_single_back_q4_10.state_reset_i
-  -> tile-local x/back/back_vec state
+generated local RTL state_reset_i
+  -> local x_state_q / eps_q scratch state
 ```
 
 The reset clears transient neuron state/scratch and returns neurons to idle,
@@ -585,16 +569,6 @@ python3 02_scripts/run_local_flow.py \
   --openlane-run-tag cartpole_policy_local_flow_route
 ```
 
-Older dense CartPole tile trace:
-
-```sh
-02_scripts/pc_tile_q4_10_trace.py \
-  --kernel value \
-  --layer 0 \
-  --ticks 5 \
-  --out-json runs/cartpole_tile_q4_10_trace/value_l0_trace.json
-```
-
 Lightweight Python syntax checks:
 
 ```sh
@@ -656,9 +630,6 @@ Active benches after the fixed-point cleanup:
 ```text
 tb_pc_tile_q4_10_smoke.sv
 tb_pc_tile_q4_10_dynamics.sv
-tb_cartpole_value_l0_tile_q4_10.sv
-tb_cartpole_value_l1_generic_tile_q4_10_trace.sv
-tb_cartpole_value_l1_clustered_q4_10.sv
 ```
 
 ## Cleanup Rule
@@ -676,8 +647,8 @@ Everything else should stay ignored local output or move to `archive/`.
 The next meaningful work should strengthen the current substrate rather than
 restart from old replay/history machinery:
 
-1. Keep Q4.10 tile golden checking strong against Python fixed-point traces.
-2. Extend generated value/policy tile traces into a complete CartPole demo vector set.
+1. Keep Q4.10 local-neighbor checking strong against Python fixed-point traces.
+2. Extend local-flow task artifacts into a complete CartPole demo vector set.
 3. Push synthesis/OpenROAD/OpenLane evidence from Q4.10 sanity to real PPA.
 4. Use the efficiency model to compare post-layout tick time and energy/tick
    against the pre-layout estimates.

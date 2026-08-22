@@ -31,16 +31,6 @@ equiv_tb.py                     local manifest -> Python-equivalence testbench
 run_test.sh                     compile/run the generated RTL testbench
 ```
 
-## Legacy Dense CartPole Baseline
-
-These are kept as an older baseline and for older physical scripts. They are
-not the main flow to study first.
-
-```text
-generate_pc_tile_q4_10.py       .npz weights -> generated CartPole RTL wrappers
-pc_tile_q4_10_trace.py          .npz weights -> expected Q4.10 tile trace
-```
-
 Physical helpers:
 
 ```text

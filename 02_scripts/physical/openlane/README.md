@@ -16,7 +16,6 @@ Current design directories:
 
 ```text
 pc_local_neighbor_q4_10/          main local-neighbor RTL-to-GDS flow
-pc_tile_q4_10/                    older dense CartPole tile baseline
 ```
 
 Study `pc_local_neighbor_q4_10/` first.

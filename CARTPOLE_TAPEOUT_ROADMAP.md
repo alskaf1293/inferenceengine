@@ -36,12 +36,15 @@ path.  This constraint is intentionally permanent.
 
 ## Current Evidence
 
-- The active product direction is the generated Q4.10 tile path:
-  `03_rtl/core/pc_tile_q4_10.sv` plus generated CartPole value/policy wrappers under
-  `03_rtl/generated_cartpole/`.
-- `02_scripts/pc_tile_q4_10_trace.py` checks generated tile dynamics
-  against the Python fixed-point trace. The current value-l0 trace is recorded
-  in `runs/cartpole_tile_q4_10_trace/value_l0_trace.json`.
+- The active product direction is the local-neighbor Q4.10 flow:
+  `runs/cartpole_online_ops/cartpole_online_ops.npz`
+  -> `02_scripts/topology.py`
+  -> `02_scripts/generic_rtl.py`
+  -> `02_scripts/equiv_tb.py`
+  -> `02_scripts/run_test.sh`
+  -> `02_scripts/physical/openlane/pc_local_neighbor_q4_10/`.
+- `02_scripts/run_local_flow.py` checks generated local-neighbor RTL against
+  Python-computed inference and learning traces.
 - The compact CartPole op artifact remains checked in at
   `runs/cartpole_online_ops/cartpole_online_ops.npz` with CSV/trace companions
   for regenerating Q4.10 wrappers.
@@ -87,9 +90,9 @@ python3 02_scripts/run_local_flow.py
    tolerance.
 
 3. Generate physical-ready fixed-point RTL.
-   Emit synthesis/OpenLane-compatible Q4.10 value/policy tile wrappers for the
-   exact `2,8,4` product target. The generated path should preserve mutable
-   tile state, local prediction errors, and explicit learning ticks.
+   Emit synthesis/OpenLane-compatible Q4.10 local-neighbor RTL for the exact
+   `2,8,4` product target. The generated path should preserve mutable network
+   state, local prediction errors, and explicit learning ticks.
 
 4. Run equivalence.
    Check Python model vs simulator-facing RTL vs flattened generated RTL on the
