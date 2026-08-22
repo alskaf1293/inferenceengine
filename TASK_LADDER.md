@@ -79,9 +79,16 @@ environment physics, reward calculation, replay buffer, experiment logging, task
 Current locked milestone:
 
 ```text
-CartPole five-network local PC inference engine
--> Verilator checks pass
--> OpenLane produces route-clean GDS
+Six lightweight task artifacts
+-> Python solve/fitting checks pass
+-> generated local Q4.10 RTL checks pass
+
+Pendulum physical proof point
+-> OpenLane flow completes
+-> KLayout GDS produced
+-> TritonRoute DRC = 0
+-> typical setup/hold timing violations = 0
+-> final antenna signoff still open
 ```
 
 Current task artifact path:

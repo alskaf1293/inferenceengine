@@ -33,6 +33,7 @@ Run the physical flow:
 
 ```bash
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential --run-openlane
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential --run-openlane
 ```
 
 ## Files To Study
@@ -84,6 +85,12 @@ third:  main_flow  checks generated RTL against the artifact
 ```
 
 ## Current Claim
+
+The current repo demonstrates one shared path from Python task artifacts to
+local-neighbor Q4.10 PC RTL, Verilator equivalence/smoke tests, and OpenLane
+GDS generation. Six lightweight task artifacts fit in Python and pass the
+generated RTL checks. Pendulum also reaches routed GDS with zero TritonRoute
+DRC and clean typical setup/hold timing. Final antenna signoff is still open.
 
 The generated cores implement local-neighbor predictive-coding inference and
 learning in Q4.10 fixed point. With fixed local degree, active edges scale with
@@ -171,6 +178,7 @@ Current connected local-engine route evidence:
 ```text
 command:
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential --run-openlane
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential --run-openlane
 
 observed:
 Verilator child equivalence tests pass
@@ -178,10 +186,11 @@ Verilator engine smoke test passes
 OpenLane flow completes
 KLayout GDS is produced
 detailed routing violations = 0
+typical setup/hold timing violations = 0
 
 caveat:
-final reports still show antenna warnings and max-slew warnings, so this is
-route-clean GDS evidence, not final signoff-clean silicon evidence.
+final reports still show antenna violations, so this is route-clean GDS
+evidence, not final signoff-clean silicon evidence.
 ```
 
 ## Preserve During Cleanup
