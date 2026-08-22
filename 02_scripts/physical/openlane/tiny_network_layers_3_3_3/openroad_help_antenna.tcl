@@ -1,3 +1,0 @@
-help check_antennas
-help repair_antennas
-help detailed_route
