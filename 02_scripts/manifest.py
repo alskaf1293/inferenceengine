@@ -117,7 +117,7 @@ def build_manifest(widths: list[int], degree: int, networks: int) -> dict[str, o
         "physical_intent": {
             "placement": "layer rows or columns preserve neuron index order",
             "routing": "only adjacent-layer local-window wires cross between neighboring physical layers",
-            "main_flow": "run_local_flow.py",
+            "main_flow": "main_flow.py",
         },
         "layer_pairs": pairs,
     }

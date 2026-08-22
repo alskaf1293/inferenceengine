@@ -14,22 +14,22 @@ Python/task artifact or explicit widths
 Run it:
 
 ```bash
-python3 02_scripts/run_local_flow.py --engine cartpole --rtl-style sequential
+python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential
 ```
 
 Run the physical flow:
 
 ```bash
-python3 02_scripts/run_local_flow.py --engine cartpole --rtl-style sequential --run-openlane
+python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-openlane
 ```
 
 ## Files To Study
 
 ```text
-02_scripts/run_local_flow.py   one-command flow driver
-02_scripts/topology.py         local graph/edge manifest generation
-02_scripts/generic_rtl.py      local Q4.10 PC RTL generation
-02_scripts/equiv_tb.py         Python expected behavior -> SystemVerilog testbench
+02_scripts/main_flow.py        one-command flow driver
+02_scripts/manifest.py         local graph/edge manifest generation
+02_scripts/rtl_gen.py          local Q4.10 PC RTL generation
+02_scripts/tb_gen.py           Python expected behavior -> SystemVerilog testbench
 02_scripts/run_test.sh         Verilator compile/run wrapper
 02_scripts/dpi_casts.cc        tiny DPI helper used by Verilator tests
 02_scripts/sv2v_yosys.py       sv2v cleanup before OpenLane

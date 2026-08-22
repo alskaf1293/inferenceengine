@@ -7,9 +7,9 @@ RTL verification, and physical flow.
 
 ```text
 Python .npz artifact or explicit widths
-  -> topology.py
-  -> generic_rtl.py --rtl-style sequential
-  -> equiv_tb.py
+  -> manifest.py
+  -> rtl_gen.py --rtl-style sequential
+  -> tb_gen.py
   -> run_test.sh
   -> optional OpenLane/GDS
 ```
@@ -21,26 +21,26 @@ OpenLane target.
 Fast verification command:
 
 ```sh
-python3 02_scripts/run_local_flow.py --engine cartpole --rtl-style sequential
+python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential
 ```
 
 Physical command:
 
 ```sh
-python3 02_scripts/run_local_flow.py --engine cartpole --rtl-style sequential --run-openlane
+python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-openlane
 ```
 
 ## Local-Neighbor / Inference-Engine Scripts
 
 ```text
-run_local_flow.py               main flow driver
-topology.py                     widths/degree or .npz artifact -> local manifest
-generic_rtl.py                  local manifest -> sequential local RTL
-equiv_tb.py                     local manifest -> Python-equivalence testbench
+main_flow.py                    main flow driver
+manifest.py                     widths/degree or .npz artifact -> local manifest
+rtl_gen.py                      local manifest -> sequential local RTL
+tb_gen.py                       local manifest -> Python-equivalence testbench
 run_test.sh                     compile/run the generated RTL testbench
 dpi_casts.cc                    tiny DPI helper used by Verilator tests
 sv2v_yosys.py                   sv2v output cleanup before OpenLane
 ```
 
 OpenLane/GDS for the current engine flow is driven directly by
-`run_local_flow.py`.
+`main_flow.py`.

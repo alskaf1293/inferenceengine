@@ -10,12 +10,19 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from cartpole_common import ACTION_SIZE, STATE_SIZE, as_float_list
 from online_pc_engine import OnlinePCOp
 from pc_network import PCNet3Layer
 
 if TYPE_CHECKING:
     from cartpole_pc_models import PCObservationModel, PCPolicyModel, PCTransitionModel, PCValueModel
+
+
+ACTION_SIZE = 2
+STATE_SIZE = 4
+
+
+def as_float_list(values: np.ndarray) -> list[float]:
+    return [float(v) for v in np.asarray(values, dtype=np.float64).reshape(-1)]
 
 
 class AIFStepTerms:

@@ -485,7 +485,7 @@ def main() -> int:
             topology_md = out_dir / f"{block_module}_topology.md"
             cmd = [
                 sys.executable,
-                "02_scripts/topology.py",
+                "02_scripts/manifest.py",
                 "--degree",
                 str(args.degree),
                 "--networks",
@@ -504,7 +504,7 @@ def main() -> int:
             run(
                 [
                     sys.executable,
-                    "02_scripts/generic_rtl.py",
+                    "02_scripts/rtl_gen.py",
                     "--topology-json",
                     str(topology_json),
                     "--module",
@@ -525,7 +525,7 @@ def main() -> int:
                 tb_sv = tb_dir / f"{tb_module}.sv"
                 cmd = [
                     sys.executable,
-                    "02_scripts/equiv_tb.py",
+                    "02_scripts/tb_gen.py",
                     "--topology-json",
                     str(topology_json),
                     "--module",
@@ -600,7 +600,7 @@ def main() -> int:
         print()
         print("OpenLane command:")
         print(
-            "python3 02_scripts/run_local_flow.py --engine cartpole --run-openlane"
+            "python3 02_scripts/main_flow.py --engine cartpole --run-openlane"
             + " --rtl-style "
             + args.rtl_style
             + " --openlane-work-dir "
@@ -629,7 +629,7 @@ def main() -> int:
     run(
         [
             sys.executable,
-            "02_scripts/topology.py",
+            "02_scripts/manifest.py",
             "--artifact",
             str(artifact),
             "--kernel",
@@ -647,7 +647,7 @@ def main() -> int:
     run(
         [
             sys.executable,
-            "02_scripts/generic_rtl.py",
+            "02_scripts/rtl_gen.py",
             "--topology-json",
             str(topology_json),
             "--module",
@@ -669,7 +669,7 @@ def main() -> int:
         tb_sv = tb_dir / f"{tb_module}.sv"
         cmd = [
             sys.executable,
-            "02_scripts/equiv_tb.py",
+            "02_scripts/tb_gen.py",
             "--topology-json",
             str(topology_json),
             "--module",
