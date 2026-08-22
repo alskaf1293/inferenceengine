@@ -81,13 +81,53 @@ def artifact_hidden(path: Path) -> int:
     return int(meta["hidden"])
 
 
-def kernel_widths(kernel: str, hidden: int) -> list[int]:
+def artifact_meta(path: Path) -> dict[str, object]:
+    import numpy as np
+
+    data = np.load(path, allow_pickle=False)
+    return json.loads(str(data["meta_json"]))
+
+
+def artifact_engine_kernels(meta: dict[str, object]) -> list[str]:
+    roles = meta.get("roles")
+    if isinstance(roles, dict):
+        kernels = [kernel for kernel in ENGINE_KERNELS if kernel in roles]
+        if kernels:
+            missing = [kernel for kernel in ENGINE_KERNELS if kernel not in kernels]
+            if missing:
+                raise ValueError(f"artifact roles missing engine kernels: {', '.join(missing)}")
+            return kernels
+    return ENGINE_KERNELS
+
+
+def kernel_widths(kernel: str, hidden: int, meta: dict[str, object] | None = None) -> list[int]:
+    if meta is not None:
+        roles = meta.get("roles")
+        if isinstance(roles, dict):
+            spec = roles.get(kernel)
+            if isinstance(spec, dict) and "widths" in spec:
+                widths = [int(v) for v in spec["widths"]]  # type: ignore[index]
+                if len(widths) < 2 or any(width <= 0 for width in widths):
+                    raise ValueError(f"invalid artifact widths for {kernel}: {widths}")
+                return widths
     if kernel in {"value", "policy"}:
         return [2, hidden, 4]
     if kernel in {"transition", "encoder", "decoder"}:
         top_dim = 6 if kernel == "transition" else 4
         return [4, hidden, top_dim]
     raise ValueError(f"unsupported engine kernel: {kernel}")
+
+
+def q_bus_bits(width: int) -> int:
+    return max(width, 1) * 14
+
+
+def q_bus_decl(width: int) -> str:
+    return f"[{q_bus_bits(width) - 1}:0]"
+
+
+def q_slice(signal: str, idx: str = "load_idx_q") -> str:
+    return f"{signal}[({idx}*14) +: 14]"
 
 
 def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, dict[str, object]]]) -> None:
@@ -97,8 +137,31 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
     for role, _block_module, manifest in blocks:
         widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
         role_meta[role] = {
+            "widths": widths,
             "layers": len(widths),
+            "bottom": widths[0],
+            "top": widths[-1],
+            "max_width": max(widths),
         }
+    required = {"encoder", "transition", "decoder", "policy", "value"}
+    missing_roles = sorted(required - set(role_meta))
+    if missing_roles:
+        raise ValueError(f"engine requires roles: {', '.join(missing_roles)}")
+    encoder = role_meta["encoder"]
+    transition = role_meta["transition"]
+    decoder = role_meta["decoder"]
+    policy = role_meta["policy"]
+    value = role_meta["value"]
+    obs_load_count = max(int(encoder["bottom"]), int(transition["bottom"]))
+    latent_load_count = int(encoder["top"])
+    load_count = max(obs_load_count, latent_load_count)
+    load_idx_w = clog2_width(load_count)
+    obs_bits = q_bus_decl(obs_load_count)
+    latent_bits = q_bus_decl(latent_load_count)
+    action_bits = q_bus_decl(int(policy["bottom"]))
+    value_bits = q_bus_decl(int(value["bottom"]))
+    decoder_bits = q_bus_decl(int(decoder["top"]))
+    transition_bits = q_bus_decl(int(transition["top"]))
 
     lines = [
         "`timescale 1ns/1ps",
@@ -112,14 +175,14 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
         "    input  logic learn_enable_i,",
         "    input  logic signed [13:0] alpha_q_i,",
         "    input  logic signed [13:0] gamma_q_i,",
-        "    input  logic signed [55:0] observation_q_i,",
-        "    input  logic signed [55:0] transition_context_q_i,",
+        f"    input  logic signed {obs_bits} observation_q_i,",
+        f"    input  logic signed {obs_bits} transition_context_q_i,",
         "    output logic tick_o,",
-        "    output logic signed [27:0] action_q_o,",
-        "    output logic signed [27:0] value_q_o,",
-        "    output logic signed [55:0] latent_state_q_o,",
-        "    output logic signed [55:0] decoder_recon_q_o,",
-        "    output logic signed [83:0] transition_prediction_q_o,",
+        f"    output logic signed {action_bits} action_q_o,",
+        f"    output logic signed {value_bits} value_q_o,",
+        f"    output logic signed {latent_bits} latent_state_q_o,",
+        f"    output logic signed {decoder_bits} decoder_recon_q_o,",
+        f"    output logic signed {transition_bits} transition_prediction_q_o,",
         "    output logic [31:0] active_edges_per_engine_o,",
         "    output logic [31:0] logical_neurons_total_o",
         ");",
@@ -137,7 +200,7 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
         "  } engine_st_e;",
         "",
         "  engine_st_e engine_st_q;",
-        "  logic [2:0] load_idx_q;",
+        f"  logic [{load_idx_w - 1}:0] load_idx_q;",
         "",
     ]
 
@@ -196,18 +259,15 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
                 "",
             ]
         )
-    policy = role_meta["policy"]
-    value = role_meta["value"]
-    decoder = role_meta["decoder"]
     encoder_top_slice = "encoder_final_x_flat_q[(load_idx_q*14) +: 14]"
     all_roles_done = " & ".join(role_done_terms)
     lines.extend(
         [
-            f"  assign latent_state_q_o = encoder_final_x_flat_q[55:0];",
-            f"  assign decoder_recon_q_o = decoder_final_x_flat_q[55:0];",
-            f"  assign transition_prediction_q_o = transition_final_x_flat_q[83:0];",
-            "  assign action_q_o = policy_all_x_flat_q[27:0];",
-            "  assign value_q_o = value_all_x_flat_q[27:0];",
+            f"  assign latent_state_q_o = encoder_final_x_flat_q[{q_bus_bits(latent_load_count) - 1}:0];",
+            f"  assign decoder_recon_q_o = decoder_final_x_flat_q[{q_bus_bits(int(decoder['top'])) - 1}:0];",
+            f"  assign transition_prediction_q_o = transition_final_x_flat_q[{q_bus_bits(int(transition['top'])) - 1}:0];",
+            f"  assign action_q_o = policy_all_x_flat_q[{q_bus_bits(int(policy['bottom'])) - 1}:0];",
+            f"  assign value_q_o = value_all_x_flat_q[{q_bus_bits(int(value['bottom'])) - 1}:0];",
             "",
             "  always_comb begin",
         ]
@@ -225,24 +285,24 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
         [
             "    unique case (engine_st_q)",
             "      E_LOAD_OBS: begin",
-            "        encoder_load_x = 1'b1;",
+            f"        encoder_load_x = (load_idx_q < {load_idx_w}'d{int(encoder['bottom'])});",
             "        encoder_load_layer = '0;",
-            "        encoder_load_value_q = observation_q_i[(load_idx_q*14) +: 14];",
-            "        transition_load_x = 1'b1;",
+            f"        encoder_load_value_q = {q_slice('observation_q_i')};",
+            f"        transition_load_x = (load_idx_q < {load_idx_w}'d{int(transition['bottom'])});",
             "        transition_load_layer = '0;",
-            "        transition_load_value_q = transition_context_q_i[(load_idx_q*14) +: 14];",
+            f"        transition_load_value_q = {q_slice('transition_context_q_i')};",
             "      end",
             "      E_TICK_ENCODER: begin",
             "        encoder_tick_i = !encoder_done_q;",
             "      end",
             "      E_LOAD_LATENT: begin",
-            "        policy_load_x = 1'b1;",
+            f"        policy_load_x = (load_idx_q < {load_idx_w}'d{int(policy['top'])});",
             f"        policy_load_layer = {clog2_width(policy['layers'])}'d{int(policy['layers']) - 1};",
             f"        policy_load_value_q = {encoder_top_slice};",
-            "        value_load_x = 1'b1;",
+            f"        value_load_x = (load_idx_q < {load_idx_w}'d{int(value['top'])});",
             f"        value_load_layer = {clog2_width(value['layers'])}'d{int(value['layers']) - 1};",
             f"        value_load_value_q = {encoder_top_slice};",
-            "        decoder_load_x = 1'b1;",
+            f"        decoder_load_x = (load_idx_q < {load_idx_w}'d{int(decoder['top'])});",
             f"        decoder_load_layer = {clog2_width(decoder['layers'])}'d{int(decoder['layers']) - 1};",
             f"        decoder_load_value_q = {encoder_top_slice};",
             "      end",
@@ -289,7 +349,7 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
             "          end",
             "        end",
             "        E_LOAD_OBS: begin",
-            "          if (load_idx_q == 3'd3) begin",
+            f"          if (load_idx_q == {load_idx_w}'d{obs_load_count - 1}) begin",
             "            load_idx_q <= '0;",
             "            engine_st_q <= E_TICK_ENCODER;",
             "          end else begin",
@@ -303,7 +363,7 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
             "          end",
             "        end",
             "        E_LOAD_LATENT: begin",
-            "          if (load_idx_q == 3'd3) begin",
+            f"          if (load_idx_q == {load_idx_w}'d{latent_load_count - 1}) begin",
             "            load_idx_q <= '0;",
             "            transition_done_q <= 1'b0;",
             "            decoder_done_q <= 1'b0;",
@@ -335,7 +395,24 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
-def write_engine_smoke_tb(path: Path, *, module: str, total_edges: int, total_neurons: int) -> str:
+def write_engine_smoke_tb(
+    path: Path,
+    *,
+    module: str,
+    blocks: list[tuple[str, str, dict[str, object]]],
+    total_edges: int,
+    total_neurons: int,
+) -> str:
+    role_widths = {
+        role: [int(v) for v in manifest["widths"]]  # type: ignore[index]
+        for role, _block_module, manifest in blocks
+    }
+    obs_count = max(role_widths["encoder"][0], role_widths["transition"][0])
+    latent_count = role_widths["encoder"][-1]
+    action_count = role_widths["policy"][0]
+    value_count = role_widths["value"][0]
+    decoder_count = role_widths["decoder"][-1]
+    transition_count = role_widths["transition"][-1]
     tb_module = f"tb_{module}_smoke"
     lines = [
         "`timescale 1ns/1ps",
@@ -349,14 +426,14 @@ def write_engine_smoke_tb(path: Path, *, module: str, total_edges: int, total_ne
         "  logic learn_enable_i = 1'b0;",
         "  logic signed [13:0] alpha_q_i = 14'sd102;",
         "  logic signed [13:0] gamma_q_i = 14'sd102;",
-        "  logic signed [55:0] observation_q_i = {14'sd0, 14'sd256, -14'sd512, 14'sd1024};",
-        "  logic signed [55:0] transition_context_q_i = {14'sd102, 14'sd204, 14'sd306, 14'sd408};",
+        f"  logic signed {q_bus_decl(obs_count)} observation_q_i = '0;",
+        f"  logic signed {q_bus_decl(obs_count)} transition_context_q_i = '0;",
         "  logic tick_o;",
-        "  logic signed [27:0] action_q_o;",
-        "  logic signed [27:0] value_q_o;",
-        "  logic signed [55:0] latent_state_q_o;",
-        "  logic signed [55:0] decoder_recon_q_o;",
-        "  logic signed [83:0] transition_prediction_q_o;",
+        f"  logic signed {q_bus_decl(action_count)} action_q_o;",
+        f"  logic signed {q_bus_decl(value_count)} value_q_o;",
+        f"  logic signed {q_bus_decl(latent_count)} latent_state_q_o;",
+        f"  logic signed {q_bus_decl(decoder_count)} decoder_recon_q_o;",
+        f"  logic signed {q_bus_decl(transition_count)} transition_prediction_q_o;",
         "  logic [31:0] active_edges_per_engine_o;",
         "  logic [31:0] logical_neurons_total_o;",
         "",
@@ -383,6 +460,10 @@ def write_engine_smoke_tb(path: Path, *, module: str, total_edges: int, total_ne
         "  );",
         "",
         "  initial begin",
+        f"    for (int i = 0; i < {obs_count}; i++) begin",
+        "      observation_q_i[(i*14) +: 14] = 14'sd128 + 14'sd64 * i;",
+        "      transition_context_q_i[(i*14) +: 14] = 14'sd64 + 14'sd32 * i;",
+        "    end",
         "    repeat (2) @(posedge clk);",
         "    rst_n = 1'b1;",
         "    repeat (1) @(posedge clk);",
@@ -604,7 +685,7 @@ def main() -> int:
     )
     parser.add_argument("--artifact", type=Path, default=DEFAULT_ARTIFACT)
     parser.add_argument("--kernel", default="policy")
-    parser.add_argument("--engine", choices=["cartpole"], default=None)
+    parser.add_argument("--engine", choices=["cartpole", "artifact"], default=None)
     parser.add_argument("--degree", type=int, default=4)
     parser.add_argument("--networks", type=int, default=1)
     parser.add_argument("--module", default=None)
@@ -626,7 +707,9 @@ def main() -> int:
     if not artifact.exists():
         raise SystemExit(f"artifact not found: {artifact}")
 
-    module = sv_ident(args.module or (f"{args.engine}_engine_local_q4_10" if args.engine else f"cartpole_{args.kernel}_local_q4_10"))
+    meta = artifact_meta(artifact)
+    task_name = sv_ident(str(meta.get("task_name", args.engine or "cartpole")))
+    module = sv_ident(args.module or (f"{task_name}_engine_local_q4_10" if args.engine else f"cartpole_{args.kernel}_local_q4_10"))
     out_dir = args.out_dir if args.out_dir is not None else Path("runs") / f"{module}_flow"
     out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
     rtl_dir = out_dir / "generated"
@@ -634,9 +717,10 @@ def main() -> int:
 
     if args.engine:
         keys = artifact_keys(artifact)
-        hidden = artifact_hidden(artifact)
+        hidden = int(meta["hidden"])
+        kernels = artifact_engine_kernels(meta)
         blocks: list[tuple[str, str, dict[str, object]]] = []
-        for kernel in ENGINE_KERNELS:
+        for kernel in kernels:
             block_module = sv_ident(f"{module}_{kernel}")
             topology_json = out_dir / f"{block_module}_topology.json"
             topology_md = out_dir / f"{block_module}_topology.md"
@@ -655,7 +739,7 @@ def main() -> int:
             if f"{kernel}_W0" in keys:
                 cmd.extend(["--artifact", str(artifact), "--kernel", kernel])
             else:
-                widths = ",".join(str(width) for width in kernel_widths(kernel, hidden))
+                widths = ",".join(str(width) for width in kernel_widths(kernel, hidden, meta))
                 cmd.extend(["--widths", widths])
             run(cmd)
             run(
@@ -718,6 +802,7 @@ def main() -> int:
         tb_module = write_engine_smoke_tb(
             tb_sv,
             module=module,
+            blocks=blocks,
             total_edges=total_edges,
             total_neurons=total_neurons,
         )
@@ -755,9 +840,11 @@ def main() -> int:
         print()
         print("OpenLane command:")
         print(
-            "python3 02_scripts/main_flow.py --engine cartpole --run-openlane"
+            f"python3 02_scripts/main_flow.py --engine {args.engine} --run-openlane"
             + " --rtl-style "
             + args.rtl_style
+            + " --artifact "
+            + rel(artifact)
             + " --openlane-work-dir "
             + str(openlane_work_dir)
             + " --openlane-run-tag "
@@ -858,7 +945,7 @@ def main() -> int:
     print(f"RTL:      {rtl_sv}")
     print(f"Tests:    {tb_dir}")
     if args.run_openlane:
-        raise SystemExit("OpenLane/GDS is supported through --engine cartpole.")
+        raise SystemExit("OpenLane/GDS is supported through --engine.")
     return 0
 
 

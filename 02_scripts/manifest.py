@@ -123,7 +123,24 @@ def build_manifest(widths: list[int], degree: int, networks: int) -> dict[str, o
     }
 
 
-def kernel_widths(kernel: str, hidden: int) -> list[int]:
+def artifact_role_spec(meta: dict[str, object], kernel: str) -> dict[str, object] | None:
+    roles = meta.get("roles")
+    if not isinstance(roles, dict):
+        return None
+    spec = roles.get(kernel)
+    if not isinstance(spec, dict):
+        return None
+    return spec
+
+
+def kernel_widths(kernel: str, hidden: int, meta: dict[str, object] | None = None) -> list[int]:
+    if meta is not None:
+        spec = artifact_role_spec(meta, kernel)
+        if spec is not None and "widths" in spec:
+            widths = [int(v) for v in spec["widths"]]  # type: ignore[index]
+            if len(widths) < 2 or any(width <= 0 for width in widths):
+                raise ValueError(f"invalid widths for artifact role {kernel}: {widths}")
+            return widths
     if kernel in {"value", "policy"}:
         return [2, hidden, 4]
     if kernel in {"transition", "encoder", "decoder"}:
@@ -132,7 +149,14 @@ def kernel_widths(kernel: str, hidden: int) -> list[int]:
     raise ValueError(f"unsupported artifact kernel: {kernel}")
 
 
-def kernel_act_kinds(kernel: str, widths: list[int]) -> list[int]:
+def kernel_act_kinds(kernel: str, widths: list[int], meta: dict[str, object] | None = None) -> list[int]:
+    if meta is not None:
+        spec = artifact_role_spec(meta, kernel)
+        if spec is not None and "act_kinds" in spec:
+            act_kinds = [int(v) for v in spec["act_kinds"]]  # type: ignore[index]
+            if len(act_kinds) != len(widths):
+                raise ValueError(f"act_kinds for {kernel} must match widths")
+            return act_kinds
     if kernel in {"value", "policy"}:
         return [1, 0, 0]
     if kernel in {"transition", "encoder", "decoder"}:
@@ -144,7 +168,7 @@ def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: 
     data = np.load(artifact, allow_pickle=False)
     meta = json.loads(str(data["meta_json"]))
     hidden = int(meta["hidden"])
-    widths = kernel_widths(kernel, hidden)
+    widths = kernel_widths(kernel, hidden, meta)
     manifest = build_manifest(widths, degree, networks)
 
     weight_arrays = [
@@ -192,7 +216,7 @@ def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: 
     manifest["active_edges_per_network"] = total_active
     manifest["possible_edges_per_network"] = total_possible
     manifest["edge_density"] = total_active / total_possible if total_possible else 0.0
-    manifest["act_kinds"] = kernel_act_kinds(kernel, widths)
+    manifest["act_kinds"] = kernel_act_kinds(kernel, widths, meta)
     manifest["init_bias_q"] = [
         [q4_10_int(value) for value in bias]
         for bias in bias_arrays
