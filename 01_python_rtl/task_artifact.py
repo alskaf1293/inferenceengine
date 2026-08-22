@@ -198,7 +198,235 @@ def mountaincar_success(rows: list[dict[str, float]]) -> dict[str, float]:
     }
 
 
+def acrobot_initial(rng: np.random.Generator) -> tuple[float, float, float, float]:
+    return (
+        float(rng.uniform(-0.1, 0.1)),
+        float(rng.uniform(-0.1, 0.1)),
+        float(rng.uniform(-0.05, 0.05)),
+        float(rng.uniform(-0.05, 0.05)),
+    )
+
+
+def acrobot_encode(state: object) -> np.ndarray:
+    theta1, theta2, dtheta1, dtheta2 = state  # type: ignore[misc]
+    return np.asarray(
+        [
+            math.cos(theta1),
+            math.sin(theta1),
+            math.cos(theta2),
+            math.sin(theta2),
+            np.clip(dtheta1 / 4.0, -1.0, 1.0),
+            np.clip(dtheta2 / 9.0, -1.0, 1.0),
+        ],
+        dtype=np.float64,
+    )
+
+
+def acrobot_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
+    theta1, theta2, dtheta1, dtheta2 = state  # type: ignore[misc]
+    score = theta1 + theta2 + 0.25 * dtheta1 + 0.15 * dtheta2 + rng.normal(0.0, noise)
+    action_idx = 2 if score >= 0.15 else 0 if score <= -0.15 else 1
+    action = np.zeros(3, dtype=np.float64)
+    action[action_idx] = 1.0
+    return action
+
+
+def acrobot_step(state: object, action_vec: np.ndarray) -> tuple[object, float, bool]:
+    theta1, theta2, dtheta1, dtheta2 = state  # type: ignore[misc]
+    torque = float(int(np.argmax(action_vec)) - 1)
+    dt = 0.05
+    dtheta2 += dt * (torque - 0.25 * math.sin(theta2) - 0.05 * dtheta2)
+    dtheta1 += dt * (-0.45 * math.sin(theta1) + 0.12 * dtheta2 - 0.04 * dtheta1)
+    dtheta1 = float(np.clip(dtheta1, -4.0, 4.0))
+    dtheta2 = float(np.clip(dtheta2, -9.0, 9.0))
+    theta1 = angle_normalize(theta1 + dt * dtheta1)
+    theta2 = angle_normalize(theta2 + dt * dtheta2)
+    tip_height = -math.cos(theta1) - math.cos(theta1 + theta2)
+    done = tip_height > 1.0
+    reward = 0.0 if done else -1.0
+    return (theta1, theta2, dtheta1, dtheta2), reward, done
+
+
+def acrobot_success(rows: list[dict[str, float]]) -> dict[str, float]:
+    tip_heights = [
+        -row["state_0"] - (row["state_0"] * row["state_2"] - row["state_1"] * row["state_3"])
+        for row in rows
+    ]
+    return {
+        "max_tip_height": float(max(tip_heights)),
+        "mean_reward": float(np.mean([row["reward"] for row in rows])),
+        "reached_height": float(any(row["done"] > 0.5 for row in rows)),
+    }
+
+
+def lunar_initial(rng: np.random.Generator) -> tuple[float, float, float, float, float, float, float, float]:
+    return (
+        float(rng.uniform(-0.2, 0.2)),
+        float(rng.uniform(0.8, 1.2)),
+        float(rng.uniform(-0.1, 0.1)),
+        float(rng.uniform(-0.15, 0.0)),
+        float(rng.uniform(-0.08, 0.08)),
+        float(rng.uniform(-0.05, 0.05)),
+        0.0,
+        0.0,
+    )
+
+
+def lunar_encode(state: object) -> np.ndarray:
+    x, y, vx, vy, angle, angular_v, left_contact, right_contact = state  # type: ignore[misc]
+    return np.asarray(
+        [
+            np.clip(x, -1.0, 1.0),
+            np.clip(y, -1.0, 1.0),
+            np.clip(vx, -1.0, 1.0),
+            np.clip(vy, -1.0, 1.0),
+            np.clip(angle, -1.0, 1.0),
+            np.clip(angular_v, -1.0, 1.0),
+            left_contact,
+            right_contact,
+        ],
+        dtype=np.float64,
+    )
+
+
+def lunar_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
+    x, y, vx, vy, angle, angular_v, _left_contact, _right_contact = state  # type: ignore[misc]
+    main = 0.55 + 0.75 * max(0.0, -vy) + 0.25 * max(0.0, y - 0.15)
+    side = -0.9 * x - 0.35 * vx - 0.55 * angle - 0.18 * angular_v
+    action = np.asarray([main, side], dtype=np.float64) + rng.normal(0.0, noise, size=2)
+    return np.clip(action, -1.0, 1.0)
+
+
+def lunar_step(state: object, action_vec: np.ndarray) -> tuple[object, float, bool]:
+    x, y, vx, vy, angle, angular_v, _left_contact, _right_contact = state  # type: ignore[misc]
+    main = float(np.clip(action_vec[0], 0.0, 1.0))
+    side = float(np.clip(action_vec[1], -1.0, 1.0))
+    dt = 0.05
+    vx += dt * (0.22 * side - 0.05 * vx)
+    vy += dt * (0.55 * main - 0.35 - 0.04 * vy)
+    angular_v += dt * (-0.35 * side - 0.18 * angle - 0.05 * angular_v)
+    x += dt * vx
+    y += dt * vy
+    angle += dt * angular_v
+    landed = y <= 0.0 and abs(x) < 0.12 and abs(vx) < 0.12 and abs(vy) < 0.18 and abs(angle) < 0.15
+    crashed = y <= -0.1 or abs(x) > 1.2 or abs(angle) > 1.2
+    left_contact = 1.0 if y <= 0.0 and abs(angle) < 0.25 else 0.0
+    right_contact = left_contact
+    reward = -(abs(x) + abs(y) + 0.3 * abs(vx) + 0.3 * abs(vy) + 0.2 * abs(angle))
+    if landed:
+        reward += 10.0
+    if crashed:
+        reward -= 10.0
+    done = landed or crashed
+    return (
+        float(x),
+        float(max(y, -0.2)),
+        float(np.clip(vx, -1.0, 1.0)),
+        float(np.clip(vy, -1.0, 1.0)),
+        float(np.clip(angle, -1.5, 1.5)),
+        float(np.clip(angular_v, -1.5, 1.5)),
+        left_contact,
+        right_contact,
+    ), float(reward), bool(done)
+
+
+def lunar_success(rows: list[dict[str, float]]) -> dict[str, float]:
+    return {
+        "final_height": rows[-1]["state_1"],
+        "final_abs_x": abs(rows[-1]["state_0"]),
+        "mean_reward": float(np.mean([row["reward"] for row in rows])),
+        "landed_or_terminal": float(any(row["done"] > 0.5 for row in rows)),
+    }
+
+
+def reacher_initial(rng: np.random.Generator) -> tuple[float, float, float, float, float, float]:
+    target_angle = float(rng.uniform(-math.pi, math.pi))
+    target_radius = float(rng.uniform(0.35, 0.75))
+    return (
+        float(rng.uniform(-math.pi, math.pi)),
+        float(rng.uniform(-math.pi, math.pi)),
+        0.0,
+        0.0,
+        target_radius * math.cos(target_angle),
+        target_radius * math.sin(target_angle),
+    )
+
+
+def reacher_tip(theta1: float, theta2: float) -> tuple[float, float]:
+    return (
+        0.5 * math.cos(theta1) + 0.5 * math.cos(theta1 + theta2),
+        0.5 * math.sin(theta1) + 0.5 * math.sin(theta1 + theta2),
+    )
+
+
+def reacher_encode(state: object) -> np.ndarray:
+    theta1, theta2, dtheta1, dtheta2, target_x, target_y = state  # type: ignore[misc]
+    tip_x, tip_y = reacher_tip(theta1, theta2)
+    return np.asarray(
+        [
+            math.cos(theta1),
+            math.sin(theta1),
+            math.cos(theta2),
+            math.sin(theta2),
+            np.clip(target_x - tip_x, -1.0, 1.0),
+            np.clip(target_y - tip_y, -1.0, 1.0),
+        ],
+        dtype=np.float64,
+    )
+
+
+def reacher_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
+    theta1, theta2, dtheta1, dtheta2, target_x, target_y = state  # type: ignore[misc]
+    tip_x, tip_y = reacher_tip(theta1, theta2)
+    error_angle = math.atan2(target_y - tip_y, target_x - tip_x)
+    action = np.asarray(
+        [
+            0.7 * angle_normalize(error_angle - theta1) - 0.15 * dtheta1,
+            0.45 * angle_normalize(error_angle - theta1 - theta2) - 0.12 * dtheta2,
+        ],
+        dtype=np.float64,
+    )
+    action += rng.normal(0.0, noise, size=2)
+    return np.clip(action, -1.0, 1.0)
+
+
+def reacher_step(state: object, action_vec: np.ndarray) -> tuple[object, float, bool]:
+    theta1, theta2, dtheta1, dtheta2, target_x, target_y = state  # type: ignore[misc]
+    action = np.clip(action_vec, -1.0, 1.0)
+    dt = 0.05
+    dtheta1 = float(np.clip(0.94 * dtheta1 + dt * action[0], -3.0, 3.0))
+    dtheta2 = float(np.clip(0.94 * dtheta2 + dt * action[1], -3.0, 3.0))
+    theta1 = angle_normalize(theta1 + dt * dtheta1)
+    theta2 = angle_normalize(theta2 + dt * dtheta2)
+    tip_x, tip_y = reacher_tip(theta1, theta2)
+    dist = math.hypot(target_x - tip_x, target_y - tip_y)
+    reward = -dist - 0.01 * float(np.sum(action * action))
+    done = dist < 0.04
+    return (theta1, theta2, dtheta1, dtheta2, target_x, target_y), float(reward), done
+
+
+def reacher_success(rows: list[dict[str, float]]) -> dict[str, float]:
+    distances = [math.hypot(row["state_4"], row["state_5"]) for row in rows]
+    return {
+        "final_distance": float(distances[-1]),
+        "min_distance": float(min(distances)),
+        "mean_reward": float(np.mean([row["reward"] for row in rows])),
+        "reached_target": float(any(row["done"] > 0.5 for row in rows)),
+    }
+
+
 TASKS: dict[str, TaskSpec] = {
+    "acrobot": TaskSpec(
+        name="acrobot",
+        state_size=6,
+        action_size=3,
+        initial_state=acrobot_initial,
+        encode_state=acrobot_encode,
+        controller=acrobot_controller,
+        step=acrobot_step,
+        success_metric=acrobot_success,
+        fit_tolerance=0.8,
+    ),
     "cartpole": TaskSpec(
         name="cartpole",
         state_size=4,
@@ -232,7 +460,38 @@ TASKS: dict[str, TaskSpec] = {
         success_metric=mountaincar_success,
         fit_tolerance=0.45,
     ),
+    "lunarlander_continuous": TaskSpec(
+        name="lunarlander_continuous",
+        state_size=8,
+        action_size=2,
+        initial_state=lunar_initial,
+        encode_state=lunar_encode,
+        controller=lunar_controller,
+        step=lunar_step,
+        success_metric=lunar_success,
+        fit_tolerance=0.8,
+    ),
+    "reacher": TaskSpec(
+        name="reacher",
+        state_size=6,
+        action_size=2,
+        initial_state=reacher_initial,
+        encode_state=reacher_encode,
+        controller=reacher_controller,
+        step=reacher_step,
+        success_metric=reacher_success,
+        fit_tolerance=0.8,
+    ),
 }
+
+TASK_ORDER = [
+    "cartpole",
+    "pendulum",
+    "mountaincar_continuous",
+    "acrobot",
+    "lunarlander_continuous",
+    "reacher",
+]
 
 
 def role_specs(task: TaskSpec, hidden: int) -> dict[str, dict[str, list[int]]]:
@@ -420,30 +679,8 @@ def default_artifact_path(task_name: str) -> Path:
     return ROOT / "runs" / f"{task_name}_online_ops" / f"{task_name}_online_ops.npz"
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--task", choices=sorted(TASKS), default="pendulum")
-    parser.add_argument("--out", type=Path, default=None)
-    parser.add_argument("--verify-json", type=Path, default=None)
-    parser.add_argument("--verify-md", type=Path, default=None)
-    parser.add_argument("--hidden", type=int, default=8)
-    parser.add_argument("--degree", type=int, default=4)
-    parser.add_argument("--steps", type=int, default=64)
-    parser.add_argument("--episodes", type=int, default=32)
-    parser.add_argument("--discount", type=float, default=0.97)
-    parser.add_argument("--epochs", type=int, default=12)
-    parser.add_argument("--lr", type=float, default=0.01)
-    parser.add_argument("--seed", type=int, default=0)
-    args = parser.parse_args()
-
-    if args.hidden <= 0:
-        raise SystemExit("--hidden must be positive")
-    if args.degree <= 0:
-        raise SystemExit("--degree must be positive")
-    if args.episodes <= 0 or args.steps <= 0:
-        raise SystemExit("--episodes and --steps must be positive")
-
-    task = TASKS[args.task]
+def emit_task_artifact(task_name: str, args: argparse.Namespace) -> dict[str, object]:
+    task = TASKS[task_name]
     out = args.out or default_artifact_path(task.name)
     out = out if out.is_absolute() else ROOT / out
     verify_json = args.verify_json or out.with_suffix(".verify.json")
@@ -514,8 +751,39 @@ def main() -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(out, **payload)
     write_reports(verify_json, verify_md, summary)
-    print(json.dumps(summary, indent=2))
-    return 0 if summary["status"] == "pass" else 1
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--task", choices=[*TASK_ORDER, "all"], default="pendulum")
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--verify-json", type=Path, default=None)
+    parser.add_argument("--verify-md", type=Path, default=None)
+    parser.add_argument("--hidden", type=int, default=8)
+    parser.add_argument("--degree", type=int, default=4)
+    parser.add_argument("--steps", type=int, default=64)
+    parser.add_argument("--episodes", type=int, default=32)
+    parser.add_argument("--discount", type=float, default=0.97)
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--lr", type=float, default=0.01)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+
+    if args.hidden <= 0:
+        raise SystemExit("--hidden must be positive")
+    if args.degree <= 0:
+        raise SystemExit("--degree must be positive")
+    if args.episodes <= 0 or args.steps <= 0:
+        raise SystemExit("--episodes and --steps must be positive")
+    if args.task == "all" and (args.out is not None or args.verify_json is not None or args.verify_md is not None):
+        raise SystemExit("--out/--verify-json/--verify-md can only be used with one --task")
+
+    task_names = TASK_ORDER if args.task == "all" else [args.task]
+    summaries = [emit_task_artifact(task_name, args) for task_name in task_names]
+    result: object = summaries if args.task == "all" else summaries[0]
+    print(json.dumps(result, indent=2))
+    return 0 if all(summary["status"] == "pass" for summary in summaries) else 1
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ Generate task artifacts:
 python3 01_python_rtl/task_artifact.py --task cartpole
 python3 01_python_rtl/task_artifact.py --task pendulum
 python3 01_python_rtl/task_artifact.py --task mountaincar_continuous
+python3 01_python_rtl/task_artifact.py --task all
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential
 ```
 
@@ -61,6 +62,9 @@ Current tasks in this shared path:
 cartpole
 pendulum
 mountaincar_continuous
+acrobot
+lunarlander_continuous
+reacher
 ```
 
 This is the rule to preserve:

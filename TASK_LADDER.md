@@ -38,6 +38,28 @@ For each new task, do this in order:
 9. OpenLane route-clean GDS is produced if the task reaches physical flow.
 ```
 
+## Python Fit Milestone
+
+Before pushing a task into RTL/GDS, run the software fit pass:
+
+```bash
+python3 01_python_rtl/task_artifact.py --task all
+```
+
+Current Python fit tasks:
+
+```text
+cartpole
+pendulum
+mountaincar_continuous
+acrobot
+lunarlander_continuous
+reacher
+```
+
+This checks batch-size-1 online fitting for the five roles. It does not claim
+the full control task is solved.
+
 ## Boundary Rule
 
 Keep the chip boundary explicit:
@@ -74,6 +96,9 @@ Currently implemented in that shared path:
 cartpole
 pendulum
 mountaincar_continuous
+acrobot
+lunarlander_continuous
+reacher
 ```
 
 Do not scale to the next task by creating a parallel flow. Extend the current
