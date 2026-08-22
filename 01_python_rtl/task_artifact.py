@@ -97,6 +97,69 @@ def pendulum_success(rows: list[dict[str, float]]) -> dict[str, float]:
     }
 
 
+def cartpole_initial(rng: np.random.Generator) -> tuple[float, float, float, float]:
+    return tuple(float(v) for v in rng.uniform(-0.05, 0.05, size=4))  # type: ignore[return-value]
+
+
+def cartpole_encode(state: object) -> np.ndarray:
+    x, x_dot, theta, theta_dot = state  # type: ignore[misc]
+    return np.asarray(
+        [
+            np.clip(x / 2.4, -1.0, 1.0),
+            np.clip(x_dot / 3.0, -1.0, 1.0),
+            np.clip(theta / 0.20943951, -1.0, 1.0),
+            np.clip(theta_dot / 3.5, -1.0, 1.0),
+        ],
+        dtype=np.float64,
+    )
+
+
+def cartpole_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
+    _x, x_dot, theta, theta_dot = state  # type: ignore[misc]
+    score = 1.8 * theta + 0.35 * theta_dot + 0.08 * x_dot + rng.normal(0.0, noise)
+    action_idx = 1 if score >= 0.0 else 0
+    action = np.zeros(2, dtype=np.float64)
+    action[action_idx] = 1.0
+    return action
+
+
+def cartpole_step(state: object, action_vec: np.ndarray) -> tuple[object, float, bool]:
+    x, x_dot, theta, theta_dot = state  # type: ignore[misc]
+    action_idx = int(np.argmax(action_vec))
+    force = 10.0 if action_idx == 1 else -10.0
+    gravity = 9.8
+    masscart = 1.0
+    masspole = 0.1
+    total_mass = masscart + masspole
+    length = 0.5
+    polemass_length = masspole * length
+    tau = 0.02
+
+    cos_theta = math.cos(theta)
+    sin_theta = math.sin(theta)
+    temp = (force + polemass_length * theta_dot**2 * sin_theta) / total_mass
+    theta_acc = (gravity * sin_theta - cos_theta * temp) / (
+        length * (4.0 / 3.0 - masspole * cos_theta**2 / total_mass)
+    )
+    x_acc = temp - polemass_length * theta_acc * cos_theta / total_mass
+    x = x + tau * x_dot
+    x_dot = x_dot + tau * x_acc
+    theta = theta + tau * theta_dot
+    theta_dot = theta_dot + tau * theta_acc
+    done = bool(abs(x) > 2.4 or abs(theta) > 0.20943951)
+    reward = 1.0 if not done else 0.0
+    return (float(x), float(x_dot), float(theta), float(theta_dot)), reward, done
+
+
+def cartpole_success(rows: list[dict[str, float]]) -> dict[str, float]:
+    return {
+        "survival_steps": float(sum(1 for row in rows if row["done"] < 0.5)),
+        "final_abs_position": abs(rows[-1]["raw_x"]),
+        "final_abs_angle": abs(rows[-1]["raw_theta"]),
+        "mean_reward": float(np.mean([row["reward"] for row in rows])),
+    }
+
+
 def mountaincar_initial(rng: np.random.Generator) -> tuple[float, float]:
     return float(rng.uniform(-0.6, -0.4)), 0.0
 
@@ -136,6 +199,17 @@ def mountaincar_success(rows: list[dict[str, float]]) -> dict[str, float]:
 
 
 TASKS: dict[str, TaskSpec] = {
+    "cartpole": TaskSpec(
+        name="cartpole",
+        state_size=4,
+        action_size=2,
+        initial_state=cartpole_initial,
+        encode_state=cartpole_encode,
+        controller=cartpole_controller,
+        step=cartpole_step,
+        success_metric=cartpole_success,
+        fit_tolerance=0.75,
+    ),
     "pendulum": TaskSpec(
         name="pendulum",
         state_size=3,
@@ -194,6 +268,11 @@ def rollout(task: TaskSpec, steps: int, seed: int, noise: float) -> tuple[list[d
             row[f"state_{idx}"] = float(value)
         for idx, value in enumerate(action):
             row[f"action_{idx}"] = float(value)
+        if task.name == "cartpole":
+            row["raw_x"] = float(next_state[0])  # type: ignore[index]
+            row["raw_x_dot"] = float(next_state[1])  # type: ignore[index]
+            row["raw_theta"] = float(next_state[2])  # type: ignore[index]
+            row["raw_theta_dot"] = float(next_state[3])  # type: ignore[index]
         if task.name == "mountaincar_continuous":
             row["raw_position"] = float(next_state[0])  # type: ignore[index]
             row["raw_velocity"] = float(next_state[1])  # type: ignore[index]

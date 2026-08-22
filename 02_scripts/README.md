@@ -22,12 +22,14 @@ OpenLane target.
 Fast verification command:
 
 ```sh
-python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential
+python3 01_python_rtl/task_artifact.py --task cartpole
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential
 ```
 
 Task artifact command:
 
 ```sh
+python3 01_python_rtl/task_artifact.py --task cartpole
 python3 01_python_rtl/task_artifact.py --task pendulum
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential
 ```
@@ -35,7 +37,7 @@ python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_onlin
 Physical command:
 
 ```sh
-python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-openlane
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential --run-openlane
 ```
 
 ## Local-Neighbor / Inference-Engine Scripts

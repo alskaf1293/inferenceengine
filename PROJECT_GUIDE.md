@@ -14,12 +14,14 @@ Python/task artifact or explicit widths
 Run it:
 
 ```bash
-python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential
+python3 01_python_rtl/task_artifact.py --task cartpole
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential
 ```
 
 Generate task artifacts:
 
 ```bash
+python3 01_python_rtl/task_artifact.py --task cartpole
 python3 01_python_rtl/task_artifact.py --task pendulum
 python3 01_python_rtl/task_artifact.py --task mountaincar_continuous
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential
@@ -28,7 +30,7 @@ python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_onlin
 Run the physical flow:
 
 ```bash
-python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-openlane
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential --run-openlane
 ```
 
 ## Files To Study
@@ -52,6 +54,14 @@ Each task supplies only its dynamics, controller seed behavior, boundary
 dimensions, metric, and tolerance. The shared code builds the five role
 artifacts, trains local masked networks one sample at a time, writes the `.npz`,
 and writes a short Python convergence report.
+
+Current tasks in this shared path:
+
+```text
+cartpole
+pendulum
+mountaincar_continuous
+```
 
 This is the rule to preserve:
 
@@ -147,7 +157,7 @@ Current connected local-engine route evidence:
 
 ```text
 command:
-python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential --run-openlane
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential --run-openlane
 
 observed:
 Verilator child equivalence tests pass
@@ -190,5 +200,5 @@ Safe cleanup rule: remove surrounding files only if the command below still
 passes:
 
 ```bash
-python3 02_scripts/main_flow.py --engine cartpole --rtl-style sequential
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential
 ```
