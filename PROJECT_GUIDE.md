@@ -89,8 +89,9 @@ third:  main_flow  checks generated RTL against the artifact
 The current repo demonstrates one shared path from Python task artifacts to
 local-neighbor Q4.10 PC RTL, Verilator equivalence/smoke tests, and OpenLane
 GDS generation. Six lightweight task artifacts fit in Python and pass the
-generated RTL checks. Pendulum also reaches routed GDS with zero TritonRoute
-DRC and clean typical setup/hold timing. Final antenna signoff is still open.
+generated RTL checks. The non-CartPole task ladder reaches routed GDS with zero
+TritonRoute DRC and clean typical setup/hold timing. Final antenna signoff is
+still open.
 
 The generated cores implement local-neighbor predictive-coding inference and
 learning in Q4.10 fixed point. With fixed local degree, active edges scale with

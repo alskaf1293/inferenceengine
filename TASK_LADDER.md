@@ -82,14 +82,19 @@ Current locked milestone:
 Six lightweight task artifacts
 -> Python solve/fitting checks pass
 -> generated local Q4.10 RTL checks pass
-
-Pendulum physical proof point
--> OpenLane flow completes
--> KLayout GDS produced
+-> non-CartPole OpenLane/GDS flows complete
 -> TritonRoute DRC = 0
 -> typical setup/hold timing violations = 0
 -> final antenna signoff still open
 ```
+
+| Task | OpenLane/GDS | TritonRoute DRC | Setup/Hold | Antenna |
+| --- | --- | ---: | --- | --- |
+| pendulum | complete | 0 | clean | open |
+| mountaincar_continuous | complete | 0 | clean | open |
+| acrobot | complete | 0 | clean | open |
+| lunarlander_continuous | complete | 0 | clean | open |
+| reacher | complete | 0 | clean | open |
 
 Current task artifact path:
 
