@@ -97,6 +97,19 @@ Six lightweight task artifacts
 | lunarlander_continuous | complete | 0 | clean | open |
 | reacher | complete | 0 | clean | open |
 
+Wrapper-fixed physical anchor:
+
+```text
+pendulum five-role engine
+-> wrapper output equivalence passes
+-> fixed one-cycle child tick scheduler
+-> OpenLane flow completes
+-> TritonRoute DRC = 0
+-> typical setup/hold timing violations = 0
+-> max slew/fanout/cap violations = 0
+-> final antenna signoff still open
+```
+
 Current task artifact path:
 
 ```text

@@ -93,6 +93,10 @@ generated child RTL checks and full five-role engine wrapper checks. The
 non-CartPole task ladder reaches routed GDS with zero TritonRoute DRC and
 clean typical setup/hold timing. Final antenna signoff is still open.
 
+After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
+the Pendulum five-role engine still reaches route-clean GDS with clean typical
+setup/hold timing and clean max slew/fanout/cap checks. Antenna remains open.
+
 The generated cores implement local-neighbor predictive-coding inference and
 learning in Q4.10 fixed point. With fixed local degree, active edges scale with
 the local graph rather than with dense all-to-all layer products.
