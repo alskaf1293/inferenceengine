@@ -627,6 +627,8 @@ TASK_ORDER = [
     "reacher",
 ]
 
+BUILTIN_TASK_ORDER = [task_name for task_name in TASK_ORDER if task_name != "pendulum_gym"]
+
 
 def role_specs(task: TaskSpec, hidden: int) -> dict[str, dict[str, list[int]]]:
     transition_input = task.state_size + task.action_size
@@ -804,6 +806,12 @@ SOLVE_THRESHOLDS = {
     "reacher": 0.08,
 }
 
+SOLVE_DEFAULTS = {
+    "mountaincar_continuous": {"steps": 300, "iters": 30, "population": 48, "sigma": 0.8},
+    "acrobot": {"steps": 300, "iters": 30, "population": 48, "sigma": 0.8},
+    "reacher": {"steps": 150, "iters": 30, "population": 48, "sigma": 0.8},
+}
+
 
 def solve_policy_dim(task: TaskSpec) -> int:
     if task.name == "pendulum":
@@ -888,22 +896,27 @@ def solve_task(task_name: str, args: argparse.Namespace) -> dict[str, object]:
     task = TASKS[task_name]
     if task.name == "pendulum_gym":
         raise SystemExit("pendulum_gym uses real Gymnasium rollouts; --solve is only wired for the built-in toy dynamics.")
+    solve_defaults = SOLVE_DEFAULTS.get(task.name, {})
+    steps = max(args.steps, int(solve_defaults.get("steps", args.steps)))
+    solve_iters = max(args.solve_iters, int(solve_defaults.get("iters", args.solve_iters)))
+    solve_population = max(args.solve_population, int(solve_defaults.get("population", args.solve_population)))
+    solve_sigma = max(args.solve_sigma, float(solve_defaults.get("sigma", args.solve_sigma)))
     rng = np.random.default_rng(args.seed)
     dim = solve_policy_dim(task)
-    mean = solve_seed_policy(task, args.seed, args.solve_population)
-    sigma = np.full(dim, args.solve_sigma, dtype=np.float64)
-    baseline = evaluate_policy(task, mean, args.solve_eval_episodes, args.steps, args.seed)
+    mean = solve_seed_policy(task, args.seed, solve_population)
+    sigma = np.full(dim, solve_sigma, dtype=np.float64)
+    baseline = evaluate_policy(task, mean, args.solve_eval_episodes, steps, args.seed)
     history = []
     best_theta = mean.copy()
     best_score = float(baseline["mean_return"])
-    elite_count = max(2, int(args.solve_population * args.solve_elite_frac))
+    elite_count = max(2, int(solve_population * args.solve_elite_frac))
 
-    for iteration in range(args.solve_iters):
-        candidates = rng.normal(mean, sigma, size=(args.solve_population, dim))
+    for iteration in range(solve_iters):
+        candidates = rng.normal(mean, sigma, size=(solve_population, dim))
         candidates[0] = mean
         scores = np.asarray(
             [
-                float(evaluate_policy(task, candidate, args.solve_eval_episodes, args.steps, args.seed + 1000 * iteration)["mean_return"])
+                float(evaluate_policy(task, candidate, args.solve_eval_episodes, steps, args.seed + 1000 * iteration)["mean_return"])
                 for candidate in candidates
             ],
             dtype=np.float64,
@@ -917,8 +930,8 @@ def solve_task(task_name: str, args: argparse.Namespace) -> dict[str, object]:
             best_theta = candidates[order[0]].copy()
         history.append({"iteration": iteration, "best_mean_return": float(scores[order[0]]), "elite_mean_return": float(np.mean(scores[order[:elite_count]]))})
 
-    final = evaluate_policy(task, best_theta, args.solve_eval_episodes, args.steps, args.seed + 9999)
-    mean_per_step = float(final["mean_return"]) / float(args.steps)
+    final = evaluate_policy(task, best_theta, args.solve_eval_episodes, steps, args.seed + 9999)
+    mean_per_step = float(final["mean_return"]) / float(steps)
     status, criterion, criterion_value, threshold = solve_status(task, final)
     summary = {
         "status": status,
@@ -926,13 +939,17 @@ def solve_task(task_name: str, args: argparse.Namespace) -> dict[str, object]:
         "criterion": criterion,
         "threshold": threshold,
         "criterion_value": criterion_value,
-        "baseline_mean_return_per_step": float(baseline["mean_return"]) / float(args.steps),
+        "baseline_mean_return_per_step": float(baseline["mean_return"]) / float(steps),
         "final_mean_return_per_step": mean_per_step,
         "final": final,
         "online_learning": {
             "outer_loop": "cross_entropy_episode_return_search",
             "policy": "task_parameterized_state_to_action",
             "episodes_per_candidate": args.solve_eval_episodes,
+            "steps": steps,
+            "population": solve_population,
+            "iters": solve_iters,
+            "sigma": solve_sigma,
         },
         "history": history,
     }
@@ -1732,7 +1749,7 @@ def main() -> int:
     if not (0.0 < args.solve_elite_frac <= 1.0):
         raise SystemExit("--solve-elite-frac must be in (0, 1]")
 
-    task_names = TASK_ORDER if args.task == "all" else [args.task]
+    task_names = BUILTIN_TASK_ORDER if args.task == "all" else [args.task]
     if args.online_aif:
         summaries = [run_online_pendulum_aif(args)]
     elif args.solve:

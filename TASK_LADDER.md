@@ -59,9 +59,22 @@ lunarlander_continuous
 reacher
 ```
 
+`--task all` covers the six built-in lightweight tasks. `pendulum_gym` is
+explicit because it uses real Gymnasium rollouts and closed-loop evaluation.
+
 `--solve` checks end-to-end policy behavior in the Python task dynamics.
 The artifact command checks batch-size-1 online fitting for the five roles.
 Do both before pushing a task into RTL/GDS.
+
+Current solve status:
+
+```text
+python3 01_python_rtl/task_artifact.py --task all --solve
+-> pass for cartpole, pendulum, mountaincar_continuous, acrobot,
+   lunarlander_continuous, reacher
+```
+
+Use `--online-aif` for the separate real Gymnasium Pendulum path.
 
 ## Boundary Rule
 
