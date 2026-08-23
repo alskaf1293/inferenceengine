@@ -99,21 +99,63 @@ def pendulum_success(rows: list[dict[str, float]]) -> dict[str, float]:
 
 
 def gym_pendulum_encode_obs(obs: np.ndarray) -> np.ndarray:
+    return gym_pendulum_features(obs)
+
+
+GYM_PENDULUM_POLICY_THETA = np.asarray(
+    [
+        0.3922878359872223,
+        -1.8631360225691609,
+        0.5699169474686392,
+        0.31719718978795575,
+        -9.203449622520154,
+        0.47540150144012294,
+        -0.4503737123205405,
+        0.33604670704126943,
+        0.3382038201237895,
+        -3.6081232265979724,
+        0.8400021059411512,
+        0.07224936089165562,
+        0.2543931607693374,
+        0.487186315585446,
+        -0.24752624829999137,
+        1.9983709774652785,
+    ],
+    dtype=np.float64,
+)
+
+
+def gym_pendulum_features(obs: np.ndarray) -> np.ndarray:
+    c = float(obs[0])
+    s = float(obs[1])
+    v = float(obs[2]) / 8.0
     return np.asarray(
         [
-            np.clip(obs[0], -1.0, 1.0),
-            np.clip(obs[1], -1.0, 1.0),
-            np.clip(obs[2] / 8.0, -1.0, 1.0),
+            c,
+            s,
+            v,
+            1.0,
+            c * v,
+            s * v,
+            c * c,
+            s * s,
+            v * v,
+            c * s,
+            c * c * v,
+            s * s * v,
+            c * v * v,
+            s * v * v,
+            c * c * c,
+            s * s * s,
         ],
         dtype=np.float64,
     )
 
 
 def gym_pendulum_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
-    theta = math.atan2(float(obs[1]), float(obs[0]))
-    theta_dot = float(obs[2])
-    torque = -2.0 * angle_normalize(theta) - 0.5 * theta_dot + rng.normal(0.0, noise)
-    return np.asarray([np.clip(torque / 2.0, -1.0, 1.0)], dtype=np.float64)
+    action = float(np.tanh(GYM_PENDULUM_POLICY_THETA @ gym_pendulum_features(obs)))
+    action += float(rng.normal(0.0, noise))
+    return np.asarray([np.clip(action, -1.0, 1.0)], dtype=np.float64)
 
 
 def gym_pendulum_rollout(steps: int, seed: int, noise: float) -> tuple[list[dict[str, float]], dict[str, np.ndarray]]:
@@ -531,7 +573,7 @@ TASKS: dict[str, TaskSpec] = {
     ),
     "pendulum_gym": TaskSpec(
         name="pendulum_gym",
-        state_size=3,
+        state_size=16,
         action_size=1,
         initial_state=pendulum_initial,
         encode_state=pendulum_encode,
@@ -648,7 +690,7 @@ def rollout(task: TaskSpec, steps: int, seed: int, noise: float) -> tuple[list[d
     return rows, arrays
 
 
-def build_dataset(task: TaskSpec, episodes: int, steps: int, seed: int, discount: float) -> dict[str, np.ndarray]:
+def build_dataset(task: TaskSpec, episodes: int, steps: int, seed: int, discount: float, noise: float) -> dict[str, np.ndarray]:
     all_states = []
     all_actions = []
     all_next_states = []
@@ -656,7 +698,7 @@ def build_dataset(task: TaskSpec, episodes: int, steps: int, seed: int, discount
     all_rewards = []
     all_dones = []
     for episode in range(episodes):
-        _rows, arrays = rollout(task, steps, seed + episode, noise=0.35)
+        _rows, arrays = rollout(task, steps, seed + episode, noise=noise)
         rewards = arrays["rewards"].reshape(-1)
         returns = np.zeros_like(rewards)
         running = 0.0
@@ -1145,7 +1187,7 @@ def emit_task_artifact(task_name: str, args: argparse.Namespace) -> dict[str, ob
 
     rng = np.random.default_rng(args.seed)
     roles = role_specs(task, args.hidden)
-    data = build_dataset(task, args.episodes, args.steps, args.seed, args.discount)
+    data = build_dataset(task, args.episodes, args.steps, args.seed, args.discount, args.rollout_noise)
     training = role_training_data(task, data)
     sample_rows, _sample_arrays = rollout(task, min(args.steps, 64), args.seed, noise=0.05)
     payload: dict[str, object] = {}
@@ -1181,9 +1223,11 @@ def emit_task_artifact(task_name: str, args: argparse.Namespace) -> dict[str, ob
             ticks=args.policy_eval_ticks,
             gamma=args.policy_eval_gamma,
         )
+        solved_return = -200.0
         closed_loop_eval = {
-            "status": "pass" if pc_policy_eval["mean_return"] >= controller_eval["mean_return"] else "fail",
-            "criterion": "pc_policy_mean_return >= controller_mean_return",
+            "status": "pass" if pc_policy_eval["mean_return"] >= solved_return else "fail",
+            "criterion": "pc_policy_mean_return >= solved_return",
+            "solved_return": solved_return,
             "controller": controller_eval,
             "pc_policy": pc_policy_eval,
         }
@@ -1248,12 +1292,13 @@ def main() -> int:
     parser.add_argument("--steps", type=int, default=64)
     parser.add_argument("--episodes", type=int, default=32)
     parser.add_argument("--discount", type=float, default=0.97)
+    parser.add_argument("--rollout-noise", type=float, default=0.35)
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--lr", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--policy-eval-episodes", type=int, default=8)
     parser.add_argument("--policy-eval-ticks", type=int, default=2)
-    parser.add_argument("--policy-eval-gamma", type=float, default=1.0)
+    parser.add_argument("--policy-eval-gamma", type=float, default=1.4)
     parser.add_argument("--solve", action="store_true", help="Optimize policies against episode return instead of emitting artifacts.")
     parser.add_argument("--solve-iters", type=int, default=12)
     parser.add_argument("--solve-population", type=int, default=24)

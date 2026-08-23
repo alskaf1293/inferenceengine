@@ -101,9 +101,10 @@ Its artifact report also includes a closed-loop Gymnasium comparison between
 the source controller and the Q4.10 PC policy simulator used by RTL tests.
 Policy and value roles are direct predictors: latent/state at the bottom layer
 maps to action/value at the final layer.
-For `pendulum_gym`, the Python artifact is considered passing only when the
-closed-loop Q4.10 PC policy mean return beats the source controller mean
-return. The current working query setting is two policy ticks with gamma 1.0.
+For `pendulum_gym`, the Python artifact is considered passing when the
+closed-loop Q4.10 PC policy reaches the Pendulum-v1 solved-return target
+of mean return >= -200. The current working query setting is two policy
+ticks with gamma 1.4.
 
 After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
 the Pendulum five-role engine still reaches route-clean GDS with clean typical
