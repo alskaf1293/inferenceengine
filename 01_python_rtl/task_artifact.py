@@ -592,8 +592,8 @@ def role_specs(task: TaskSpec, hidden: int) -> dict[str, dict[str, list[int]]]:
         "encoder": {"widths": [task.state_size, hidden, task.state_size], "act_kinds": [0, 1, 0]},
         "decoder": {"widths": [task.state_size, hidden, task.state_size], "act_kinds": [0, 1, 0]},
         "transition": {"widths": [transition_input, hidden, task.state_size], "act_kinds": [0, 1, 0]},
-        "policy": {"widths": [task.action_size, hidden, task.state_size], "act_kinds": [1, 0, 0]},
-        "value": {"widths": [1, hidden, task.state_size], "act_kinds": [1, 0, 0]},
+        "policy": {"widths": [task.action_size, hidden, task.state_size], "act_kinds": [0, 1, 0]},
+        "value": {"widths": [1, hidden, task.state_size], "act_kinds": [0, 1, 0]},
     }
 
 
@@ -972,6 +972,126 @@ def role_training_data(task: TaskSpec, data: dict[str, np.ndarray]) -> dict[str,
     }
 
 
+def q4_10_int(value: float) -> int:
+    return int(np.clip(np.rint(float(value) * 1024.0), -(1 << 13), (1 << 13) - 1))
+
+
+def load_tb_gen_module():
+    import importlib.util
+
+    path = ROOT / "02_scripts" / "tb_gen.py"
+    spec = importlib.util.spec_from_file_location("task_artifact_tb_gen", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def role_manifest_from_payload(payload: dict[str, object], role: str, spec: dict[str, list[int]]) -> dict[str, object]:
+    widths = spec["widths"]
+    pairs = []
+    for idx in range(len(widths) - 1):
+        mask = np.asarray(payload[f"{role}_mask{idx}"], dtype=np.float64)
+        weights = np.asarray(payload[f"{role}_W{idx}"], dtype=np.float64)
+        edges = [
+            {"lower": int(lower), "upper": int(upper), "weight_q": q4_10_int(weights[lower, upper])}
+            for lower, upper in zip(*np.nonzero(mask))
+        ]
+        possible = widths[idx] * widths[idx + 1]
+        pairs.append(
+            {
+                "from_layer": idx,
+                "to_layer": idx + 1,
+                "lower_width": widths[idx],
+                "upper_width": widths[idx + 1],
+                "active_edges": len(edges),
+                "possible_edges": possible,
+                "edges": edges,
+            }
+        )
+    bias_arrays = [np.asarray(payload[f"{role}_b{idx}"], dtype=np.float64) for idx in range(len(widths) - 1)]
+    bias_arrays.append(np.zeros(widths[-1], dtype=np.float64))
+    return {
+        "widths": widths,
+        "layers": len(widths),
+        "networks": 1,
+        "act_kinds": spec["act_kinds"],
+        "layer_pairs": pairs,
+        "init_bias_q": [[q4_10_int(value) for value in bias] for bias in bias_arrays],
+    }
+
+
+def evaluate_gym_pendulum_pc_policy(payload: dict[str, object], roles: dict[str, dict[str, list[int]]], *, episodes: int, steps: int, seed: int) -> dict[str, object]:
+    try:
+        import gymnasium as gym
+    except ImportError as exc:
+        raise SystemExit("pendulum_gym policy evaluation requires gymnasium.") from exc
+
+    tb_gen = load_tb_gen_module()
+    policy_manifest = role_manifest_from_payload(payload, "policy", roles["policy"])
+    top_layer = len(roles["policy"]["widths"]) - 1
+    returns = []
+    for episode in range(episodes):
+        env = gym.make("Pendulum-v1")
+        obs, _info = env.reset(seed=seed + episode)
+        total = 0.0
+        for _step in range(steps):
+            encoded = gym_pendulum_encode_obs(np.asarray(obs, dtype=np.float64))
+            x_trace, *_ = tb_gen.simulate(
+                policy_manifest,
+                ticks=16,
+                act_kind=1,
+                gamma_q=102,
+                alpha_q=0,
+                learn=False,
+                initial_x_q={top_layer: [q4_10_int(value) for value in encoded]},
+            )
+            action = np.asarray([np.clip(x_trace[-1][0][0] / 1024.0, -1.0, 1.0)], dtype=np.float64)
+            obs, reward, terminated, truncated, _info = env.step(np.asarray([float(action[0] * 2.0)], dtype=np.float32))
+            total += float(reward)
+            if terminated or truncated:
+                break
+        env.close()
+        returns.append(total)
+    return {
+        "episodes": episodes,
+        "steps": steps,
+        "mean_return": float(np.mean(returns)),
+        "best_return": float(np.max(returns)),
+        "worst_return": float(np.min(returns)),
+    }
+
+
+def evaluate_gym_pendulum_controller(*, episodes: int, steps: int, seed: int) -> dict[str, object]:
+    try:
+        import gymnasium as gym
+    except ImportError as exc:
+        raise SystemExit("pendulum_gym controller evaluation requires gymnasium.") from exc
+
+    rng = np.random.default_rng(seed)
+    returns = []
+    for episode in range(episodes):
+        env = gym.make("Pendulum-v1")
+        obs, _info = env.reset(seed=seed + episode)
+        total = 0.0
+        for _step in range(steps):
+            action = gym_pendulum_controller(np.asarray(obs, dtype=np.float64), rng, noise=0.0)
+            obs, reward, terminated, truncated, _info = env.step(np.asarray([float(action[0] * 2.0)], dtype=np.float32))
+            total += float(reward)
+            if terminated or truncated:
+                break
+        env.close()
+        returns.append(total)
+    return {
+        "episodes": episodes,
+        "steps": steps,
+        "mean_return": float(np.mean(returns)),
+        "best_return": float(np.max(returns)),
+        "worst_return": float(np.min(returns)),
+    }
+
+
 def write_reports(json_path: Path, md_path: Path, summary: dict[str, object]) -> None:
     json_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
@@ -1037,6 +1157,12 @@ def emit_task_artifact(task_name: str, args: argparse.Namespace) -> dict[str, ob
             lr=args.lr,
         )
     worst_final = max(values["final_rmse"] for values in role_fit.values())
+    closed_loop_eval = None
+    if task.name == "pendulum_gym":
+        closed_loop_eval = {
+            "controller": evaluate_gym_pendulum_controller(episodes=8, steps=args.steps, seed=args.seed + 5000),
+            "pc_policy": evaluate_gym_pendulum_pc_policy(payload, roles, episodes=8, steps=args.steps, seed=args.seed + 5000),
+        }
     summary: dict[str, object] = {
         "status": "pass" if worst_final <= task.fit_tolerance else "fail",
         "task": task.name,
@@ -1057,6 +1183,8 @@ def emit_task_artifact(task_name: str, args: argparse.Namespace) -> dict[str, ob
         "role_fit": role_fit,
         "task_metric": task.success_metric(sample_rows),
     }
+    if closed_loop_eval is not None:
+        summary["closed_loop_eval"] = closed_loop_eval
     meta = {
         "format": "task_online_ops_v1",
         "task_name": task.name,

@@ -97,6 +97,8 @@ The first real Gymnasium source task is `pendulum_gym`: Gymnasium Pendulum-v1
 rollout samples are saved in the artifact as observations, actions, next
 observations, rewards, and dones, then pushed through the same five-role
 local PC artifact -> RTL -> wrapper equivalence -> OpenLane/GDS path.
+Its artifact report also includes a closed-loop Gymnasium comparison between
+the source controller and the Q4.10 PC policy simulator used by RTL tests.
 
 After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
 the Pendulum five-role engine still reaches route-clean GDS with clean typical
