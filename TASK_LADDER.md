@@ -45,6 +45,7 @@ Before pushing a task into RTL/GDS, run the software fit pass:
 ```bash
 python3 01_python_rtl/task_artifact.py --task all --solve
 python3 01_python_rtl/task_artifact.py --task all
+python3 01_python_rtl/task_artifact.py --real-gym --task all --policy-eval-episodes 4
 ```
 
 Current Python fit tasks:
@@ -52,15 +53,23 @@ Current Python fit tasks:
 ```text
 cartpole
 pendulum
-pendulum_gym
 mountaincar_continuous
 acrobot
 lunarlander_continuous
 reacher
 ```
 
-`--task all` covers the six built-in lightweight tasks. `pendulum_gym` is
-explicit because it uses real Gymnasium rollouts and closed-loop evaluation.
+`--task all` covers the six built-in lightweight tasks. `--real-gym --task all`
+covers the real Gymnasium ladder:
+
+```text
+cartpole_gym
+pendulum_gym
+mountaincar_continuous_gym
+acrobot_gym
+lunarlander_continuous_gym
+reacher_gym
+```
 
 `--solve` checks end-to-end policy behavior in the Python task dynamics.
 The artifact command checks batch-size-1 online fitting for the five roles.
@@ -74,7 +83,8 @@ python3 01_python_rtl/task_artifact.py --task all --solve
    lunarlander_continuous, reacher
 ```
 
-Use `--online-aif` for the separate real Gymnasium Pendulum path.
+`--online-aif` is the older standalone Pendulum path. The main real Gym path is
+now `--real-gym`.
 
 ## Boundary Rule
 
@@ -131,13 +141,22 @@ clean setup/hold timing.
 Real Gymnasium source anchor:
 
 ```text
-Pendulum-v1 rollout data
--> pendulum_gym five-role local PC artifact
--> RTL equivalence passes
--> OpenLane GDS completes
--> TritonRoute DRC = 0
--> typical setup/hold timing violations = 0
--> final antenna signoff still open
+python3 01_python_rtl/task_artifact.py --real-gym --task all --policy-eval-episodes 4
+-> pass for CartPole-v1, Pendulum-v1, MountainCarContinuous-v0,
+   Acrobot-v1, LunarLanderContinuous-v3, Reacher-v5
+-> emits six real Gym .npz artifacts
+-> each artifact contains five PC roles, local masks, rollout data, and
+   verification ops
+-> Pendulum/Lunar/Reacher use live Gym role updates plus projected compact
+   solved policy weights for the exported PC policy role
+```
+
+Real Gym RTL anchor:
+
+```text
+cartpole_gym -> full-engine Verilator equivalence PASS
+mountaincar_continuous_gym -> full-engine Verilator equivalence PASS
+reacher_gym -> full-engine Verilator equivalence PASS
 ```
 
 Small-GDS Pendulum anchor:

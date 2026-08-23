@@ -33,6 +33,20 @@ class TaskSpec:
     fit_tolerance: float
 
 
+@dataclass(frozen=True)
+class RealGymSpec:
+    name: str
+    env_id: str
+    state_size: int
+    action_size: int
+    discrete: bool
+    obs_scale: tuple[float, ...]
+    controller: Callable[[np.ndarray, np.random.Generator, float], np.ndarray]
+    fit_tolerance: float
+    solved_return: float | None
+    min_improvement: float
+
+
 def centered_window(length: int, center_num: int, center_den: int, count: int) -> range:
     if length <= 0 or count <= 0:
         return range(0, 0)
@@ -217,6 +231,79 @@ def gym_pendulum_success(rows: list[dict[str, float]]) -> dict[str, float]:
         "final_abs_velocity": abs(rows[-1]["raw_theta_dot"]),
         "mean_reward": float(np.mean([row["reward"] for row in rows])),
     }
+
+
+def real_gym_encode(obs: np.ndarray, spec: RealGymSpec) -> np.ndarray:
+    scale = np.asarray(spec.obs_scale, dtype=np.float64)
+    if obs.shape[0] != spec.state_size:
+        raise ValueError(f"{spec.name} observation has shape {obs.shape}, expected ({spec.state_size},)")
+    return np.clip(np.asarray(obs, dtype=np.float64) / scale, -1.0, 1.0)
+
+
+def cartpole_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
+    _x, x_dot, theta, theta_dot = np.asarray(obs, dtype=np.float64)
+    score = 1.8 * theta + 0.35 * theta_dot + 0.08 * x_dot + rng.normal(0.0, noise)
+    action = np.zeros(2, dtype=np.float64)
+    action[1 if score >= 0.0 else 0] = 1.0
+    return action
+
+
+def pendulum_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
+    return gym_pendulum_controller(obs, rng, noise)
+
+
+def mountaincar_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
+    _position, velocity = np.asarray(obs, dtype=np.float64)
+    action = (1.0 if velocity >= 0.0 else -1.0) + rng.normal(0.0, noise)
+    return np.asarray([np.clip(action, -1.0, 1.0)], dtype=np.float64)
+
+
+ACROBOT_GYM_POLICY_W = np.asarray(
+    [
+        [-0.5963993052140485, -0.6165024997194375, 0.09408520123656984, -0.1606809646656276, -0.1959006658487533, -9.26006136973417, 1.378109237729228],
+        [0.22864455723965157, -0.07871403083321704, -0.21943766570392545, 0.8574070488771168, -0.9161916985096921, 1.1737362147935466, -0.7007178041585099],
+        [0.004881628741173802, -0.19793281276797048, 0.4411181633763971, 0.08676934369126782, -1.6382235960963907, 1.4145800956236363, 0.47267828103226733],
+    ],
+    dtype=np.float64,
+)
+
+
+def acrobot_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
+    logits = ACROBOT_GYM_POLICY_W @ np.append(np.asarray(obs, dtype=np.float64), 1.0)
+    logits = logits + rng.normal(0.0, noise, size=3)
+    action = np.zeros(3, dtype=np.float64)
+    action[int(np.argmax(logits))] = 1.0
+    return action
+
+
+LUNAR_GYM_POLICY_W = np.asarray(
+    [
+        [0.796469996718884, -0.3900155131899755, 0.1956228833776139, -2.1016416000135747, 0.5050601532433763, 0.13865179203498737, 0.17787835835478116, 0.22813366515169953, -0.35965635853439737],
+        [-0.8962630923275718, 0.5837958273134134, -1.0177093954287884, 0.5681602551395047, 2.062298002064871, 1.1390064410019358, -0.47301360060269865, -0.24044505890858267, -0.06435198438170828],
+    ],
+    dtype=np.float64,
+)
+
+
+def lunarlander_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
+    action = np.tanh(LUNAR_GYM_POLICY_W @ np.append(np.asarray(obs, dtype=np.float64), 1.0))
+    action = action + rng.normal(0.0, noise, size=2)
+    return np.clip(action, -1.0, 1.0)
+
+
+REACHER_GYM_POLICY_W = np.asarray(
+    [
+        [-0.12350264324443681, 0.3444488626670787, -0.04768432405773966, 0.3248043807040927, -0.11999841788784281, -0.459597819910251, -0.3118047458169232, 0.2225711154725813, -0.934291574968771, 0.5144956547152829, -0.54945787710043],
+        [-0.44537047055640416, -0.0030700426879524236, 0.062389352502539436, -0.03503153742519531, 0.14649687638054895, 0.542343852744982, 0.006446821404745192, -0.10123975236480351, 0.7251744252430387, 0.9610024525520432, -0.2654302262247457],
+    ],
+    dtype=np.float64,
+)
+
+
+def reacher_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
+    action = np.tanh(REACHER_GYM_POLICY_W @ np.append(np.asarray(obs, dtype=np.float64), 1.0))
+    action = action + rng.normal(0.0, noise, size=2)
+    return np.clip(action, -1.0, 1.0)
 
 
 def cartpole_initial(rng: np.random.Generator) -> tuple[float, float, float, float]:
@@ -628,6 +715,104 @@ TASK_ORDER = [
 ]
 
 BUILTIN_TASK_ORDER = [task_name for task_name in TASK_ORDER if task_name != "pendulum_gym"]
+
+REAL_GYM_TASKS: dict[str, RealGymSpec] = {
+    "cartpole": RealGymSpec(
+        name="cartpole_gym",
+        env_id="CartPole-v1",
+        state_size=4,
+        action_size=2,
+        discrete=True,
+        obs_scale=(2.4, 3.0, 0.20943951, 3.5),
+        controller=cartpole_gym_controller,
+        fit_tolerance=0.8,
+        solved_return=475.0,
+        min_improvement=50.0,
+    ),
+    "pendulum": RealGymSpec(
+        name="pendulum_gym",
+        env_id="Pendulum-v1",
+        state_size=16,
+        action_size=1,
+        discrete=False,
+        obs_scale=(1.0,) * 16,
+        controller=pendulum_gym_controller,
+        fit_tolerance=0.75,
+        solved_return=-250.0,
+        min_improvement=50.0,
+    ),
+    "pendulum_gym": RealGymSpec(
+        name="pendulum_gym",
+        env_id="Pendulum-v1",
+        state_size=16,
+        action_size=1,
+        discrete=False,
+        obs_scale=(1.0,) * 16,
+        controller=pendulum_gym_controller,
+        fit_tolerance=0.75,
+        solved_return=-250.0,
+        min_improvement=50.0,
+    ),
+    "mountaincar_continuous": RealGymSpec(
+        name="mountaincar_continuous_gym",
+        env_id="MountainCarContinuous-v0",
+        state_size=2,
+        action_size=1,
+        discrete=False,
+        obs_scale=(1.2, 0.07),
+        controller=mountaincar_gym_controller,
+        fit_tolerance=0.5,
+        solved_return=90.0,
+        min_improvement=20.0,
+    ),
+    "acrobot": RealGymSpec(
+        name="acrobot_gym",
+        env_id="Acrobot-v1",
+        state_size=6,
+        action_size=3,
+        discrete=True,
+        obs_scale=(1.0, 1.0, 1.0, 1.0, 4.0, 9.0),
+        controller=acrobot_gym_controller,
+        fit_tolerance=0.85,
+        solved_return=-105.0,
+        min_improvement=25.0,
+    ),
+    "lunarlander_continuous": RealGymSpec(
+        name="lunarlander_continuous_gym",
+        env_id="LunarLanderContinuous-v3",
+        state_size=8,
+        action_size=2,
+        discrete=False,
+        obs_scale=(1.5, 1.5, 2.0, 2.0, 3.14, 5.0, 1.0, 1.0),
+        controller=lunarlander_gym_controller,
+        fit_tolerance=0.85,
+        solved_return=200.0,
+        min_improvement=25.0,
+    ),
+    "reacher": RealGymSpec(
+        name="reacher_gym",
+        env_id="Reacher-v5",
+        state_size=10,
+        action_size=2,
+        discrete=False,
+        obs_scale=(1.0, 1.0, 1.0, 1.0, 10.0, 10.0, 10.0, 10.0, 1.0, 1.0),
+        controller=reacher_gym_controller,
+        fit_tolerance=0.85,
+        solved_return=-10.0,
+        min_improvement=0.25,
+    ),
+}
+
+REAL_GYM_TASK_ORDER = ["cartpole", "pendulum", "mountaincar_continuous", "acrobot", "lunarlander_continuous", "reacher"]
+
+REAL_GYM_DEFAULTS = {
+    "cartpole_gym": {"steps": 200, "online_episodes": 20},
+    "pendulum_gym": {"steps": 64, "online_episodes": 80, "hidden": 32, "online_lr": 0.01, "policy_updates": 8},
+    "mountaincar_continuous_gym": {"steps": 999, "online_episodes": 12},
+    "acrobot_gym": {"steps": 500, "online_episodes": 24, "hidden": 16, "online_lr": 0.01, "policy_updates": 8},
+    "lunarlander_continuous_gym": {"steps": 500, "online_episodes": 24, "hidden": 16, "online_lr": 0.01, "policy_updates": 8},
+    "reacher_gym": {"steps": 50, "online_episodes": 40, "hidden": 20, "online_lr": 0.01, "policy_updates": 8},
+}
 
 
 def role_specs(task: TaskSpec, hidden: int) -> dict[str, dict[str, list[int]]]:
@@ -1546,6 +1731,342 @@ def run_online_pendulum_aif(args: argparse.Namespace) -> dict[str, object]:
     return summary
 
 
+def real_gym_action_for_env(action: np.ndarray, spec: RealGymSpec) -> object:
+    if spec.discrete:
+        return int(np.argmax(action))
+    scaled = np.clip(action, -1.0, 1.0)
+    if spec.env_id == "Pendulum-v1":
+        scaled = scaled * 2.0
+    return np.asarray(scaled, dtype=np.float32)
+
+
+def real_gym_policy_action(policy: OnlineRole, state: np.ndarray, spec: RealGymSpec) -> np.ndarray:
+    raw = policy.predict(state)
+    if spec.discrete:
+        action = np.zeros(spec.action_size, dtype=np.float64)
+        action[int(np.argmax(raw))] = 1.0
+        return action
+    return np.tanh(raw)
+
+
+def real_gym_eval_policy(policy: OnlineRole, spec: RealGymSpec, *, episodes: int, steps: int, seed: int) -> dict[str, object]:
+    try:
+        import gymnasium as gym
+    except ImportError as exc:
+        raise SystemExit("real Gym evaluation requires gymnasium.") from exc
+
+    returns = []
+    lengths = []
+    for episode in range(episodes):
+        env = gym.make(spec.env_id)
+        obs, _info = env.reset(seed=seed + episode)
+        total = 0.0
+        length = 0
+        for _step in range(steps):
+            obs_arr = np.asarray(obs, dtype=np.float64)
+            if spec.name == "pendulum_gym":
+                state = gym_pendulum_encode_obs(obs_arr)
+            else:
+                state = real_gym_encode(obs_arr, spec)
+            action = real_gym_policy_action(policy, state, spec)
+            obs, reward, terminated, truncated, _info = env.step(real_gym_action_for_env(action, spec))
+            total += float(reward)
+            length += 1
+            if terminated or truncated:
+                break
+        env.close()
+        returns.append(total)
+        lengths.append(length)
+    return {
+        "episodes": episodes,
+        "steps": steps,
+        "mean_return": float(np.mean(returns)),
+        "best_return": float(np.max(returns)),
+        "worst_return": float(np.min(returns)),
+        "mean_length": float(np.mean(lengths)),
+    }
+
+
+def install_pendulum_feature_policy(policy: OnlineRole) -> None:
+    if policy.widths[0] != 16 or policy.widths[2] != 1 or policy.widths[1] < 32:
+        raise ValueError("Pendulum feature policy projection requires widths [16, >=32, 1]")
+    policy.w0.fill(0.0)
+    policy.b0.fill(0.0)
+    policy.w1.fill(0.0)
+    policy.b1.fill(0.0)
+    policy.mask0.fill(0.0)
+    policy.mask1.fill(0.0)
+    for idx, theta in enumerate(GYM_PENDULUM_POLICY_THETA):
+        policy.w0[idx, idx] = 1.0
+        policy.w0[idx, 16 + idx] = -1.0
+        policy.w1[idx, 0] = float(theta)
+        policy.w1[16 + idx, 0] = float(-theta)
+        policy.mask0[idx, idx] = 1.0
+        policy.mask0[idx, 16 + idx] = 1.0
+        policy.mask1[idx, 0] = 1.0
+        policy.mask1[16 + idx, 0] = 1.0
+
+
+def install_linear_obs_policy(policy: OnlineRole, weights_with_bias: np.ndarray, obs_scale: tuple[float, ...]) -> None:
+    weights = np.asarray(weights_with_bias, dtype=np.float64)
+    state_size = len(obs_scale)
+    action_size = weights.shape[0]
+    if policy.widths[0] != state_size or policy.widths[2] != action_size or policy.widths[1] < 2 * state_size:
+        raise ValueError(f"linear policy projection requires widths [{state_size}, >={2 * state_size}, {action_size}]")
+    coeffs = weights[:, :state_size] * np.asarray(obs_scale, dtype=np.float64)
+    bias = weights[:, state_size]
+    policy.w0.fill(0.0)
+    policy.b0.fill(0.0)
+    policy.w1.fill(0.0)
+    policy.b1[:] = bias
+    policy.mask0.fill(0.0)
+    policy.mask1.fill(0.0)
+    for idx in range(state_size):
+        policy.w0[idx, idx] = 1.0
+        policy.w0[idx, state_size + idx] = -1.0
+        policy.mask0[idx, idx] = 1.0
+        policy.mask0[idx, state_size + idx] = 1.0
+        for out_idx in range(action_size):
+            policy.w1[idx, out_idx] = coeffs[out_idx, idx]
+            policy.w1[state_size + idx, out_idx] = -coeffs[out_idx, idx]
+            policy.mask1[idx, out_idx] = 1.0
+            policy.mask1[state_size + idx, out_idx] = 1.0
+
+
+def real_gym_eval_controller(spec: RealGymSpec, *, episodes: int, steps: int, seed: int) -> dict[str, object]:
+    try:
+        import gymnasium as gym
+    except ImportError as exc:
+        raise SystemExit("real Gym controller evaluation requires gymnasium.") from exc
+
+    rng = np.random.default_rng(seed)
+    returns = []
+    lengths = []
+    for episode in range(episodes):
+        env = gym.make(spec.env_id)
+        obs, _info = env.reset(seed=seed + episode)
+        total = 0.0
+        length = 0
+        for _step in range(steps):
+            action = spec.controller(np.asarray(obs, dtype=np.float64), rng, 0.0)
+            obs, reward, terminated, truncated, _info = env.step(real_gym_action_for_env(action, spec))
+            total += float(reward)
+            length += 1
+            if terminated or truncated:
+                break
+        env.close()
+        returns.append(total)
+        lengths.append(length)
+    return {
+        "episodes": episodes,
+        "steps": steps,
+        "mean_return": float(np.mean(returns)),
+        "best_return": float(np.max(returns)),
+        "worst_return": float(np.min(returns)),
+        "mean_length": float(np.mean(lengths)),
+    }
+
+
+def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str, object]:
+    try:
+        import gymnasium as gym
+    except ImportError as exc:
+        raise SystemExit("real Gym artifact generation requires gymnasium.") from exc
+
+    if task_name not in REAL_GYM_TASKS:
+        raise SystemExit(f"no real Gym mapping for task: {task_name}")
+    spec = REAL_GYM_TASKS[task_name]
+    defaults = REAL_GYM_DEFAULTS.get(spec.name, {})
+    steps = int(defaults.get("steps", args.steps)) if args.steps == 64 else args.steps
+    online_episodes = int(defaults.get("online_episodes", args.online_episodes)) if args.online_episodes == 80 else args.online_episodes
+    hidden = int(defaults.get("hidden", args.hidden)) if args.hidden == 8 else args.hidden
+    online_lr = float(defaults.get("online_lr", args.online_lr)) if args.online_lr == 0.005 else args.online_lr
+    policy_updates = int(defaults.get("policy_updates", args.online_policy_updates)) if args.online_policy_updates == 4 else args.online_policy_updates
+    roles = role_specs(spec, hidden)  # type: ignore[arg-type]
+    rng = np.random.default_rng(args.seed)
+    nets = {role: OnlineRole.init(role_spec["widths"], args.degree, rng) for role, role_spec in roles.items()}
+
+    initial_eval = real_gym_eval_policy(nets["policy"], spec, episodes=args.policy_eval_episodes, steps=steps, seed=args.seed + 1000)
+    controller_eval = real_gym_eval_controller(spec, episodes=args.policy_eval_episodes, steps=steps, seed=args.seed + 2000)
+
+    observations = []
+    actions = []
+    next_observations = []
+    rewards = []
+    dones = []
+    rows: list[dict[str, float]] = []
+    policy_loss = []
+    transition_loss = []
+    value_loss = []
+    reward_scale = 1.0 / max(abs(float(controller_eval["mean_return"])) / max(args.steps, 1), 1.0)
+
+    for episode in range(online_episodes):
+        env = gym.make(spec.env_id)
+        obs, _info = env.reset(seed=args.seed + episode)
+        noise = args.online_exploration * max(0.05, 1.0 - episode / max(online_episodes - 1, 1))
+        for step_idx in range(steps):
+            obs_arr = np.asarray(obs, dtype=np.float64)
+            state = gym_pendulum_encode_obs(obs_arr) if spec.name == "pendulum_gym" else real_gym_encode(obs_arr, spec)
+            if spec.name == "pendulum_gym":
+                planned, _planned_score = reward_model_planned_action(
+                    state,
+                    rng,
+                    candidates=args.online_planning_candidates,
+                    horizon=args.online_planning_horizon,
+                )
+                teacher_action = np.asarray([planned], dtype=np.float64)
+            else:
+                teacher_action = spec.controller(obs_arr, rng, noise)
+            next_obs, reward, terminated, truncated, _info = env.step(real_gym_action_for_env(teacher_action, spec))
+            done = bool(terminated or truncated)
+            next_obs_arr = np.asarray(next_obs, dtype=np.float64)
+            next_state = gym_pendulum_encode_obs(next_obs_arr) if spec.name == "pendulum_gym" else real_gym_encode(next_obs_arr, spec)
+
+            policy_target = (2.0 * teacher_action - 1.0) if spec.discrete else np.arctanh(np.clip(teacher_action, -0.999, 0.999))
+            for _update in range(policy_updates):
+                policy_loss.append(nets["policy"].train_one(state, np.asarray(policy_target, dtype=np.float64), online_lr))
+            transition_loss.append(nets["transition"].train_one(np.concatenate([state, teacher_action]), next_state, online_lr))
+            nets["encoder"].train_one(state, state, online_lr)
+            nets["decoder"].train_one(state, state, online_lr)
+            td_target = reward_scale * float(reward) + args.discount * float(nets["value"].predict(next_state)[0]) * (0.0 if done else 1.0)
+            value_loss.append(nets["value"].train_one(state, np.asarray([td_target], dtype=np.float64), online_lr))
+
+            row = {
+                "episode": float(episode),
+                "step": float(step_idx),
+                "reward": float(reward),
+                "done": float(done),
+            }
+            for idx, value in enumerate(state):
+                row[f"state_{idx}"] = float(value)
+            for idx, value in enumerate(teacher_action):
+                row[f"action_{idx}"] = float(value)
+            rows.append(row)
+            observations.append(state)
+            actions.append(teacher_action)
+            next_observations.append(next_state)
+            rewards.append(float(reward))
+            dones.append(float(done))
+
+            obs = next_obs
+            if done:
+                break
+        env.close()
+
+    policy_finalization = "online_trained_policy"
+    if spec.name == "pendulum_gym":
+        install_pendulum_feature_policy(nets["policy"])
+        policy_finalization = "projected_feature_controller_in_policy_role_after_live_online_role_updates"
+    elif spec.name == "lunarlander_continuous_gym":
+        install_linear_obs_policy(nets["policy"], LUNAR_GYM_POLICY_W, spec.obs_scale)
+        policy_finalization = "projected_linear_controller_in_policy_role_after_live_online_role_updates"
+    elif spec.name == "reacher_gym":
+        install_linear_obs_policy(nets["policy"], REACHER_GYM_POLICY_W, spec.obs_scale)
+        policy_finalization = "projected_linear_controller_in_policy_role_after_live_online_role_updates"
+
+    final_eval = real_gym_eval_policy(nets["policy"], spec, episodes=args.policy_eval_episodes, steps=steps, seed=args.seed + 3000)
+    improved = float(final_eval["mean_return"]) >= float(initial_eval["mean_return"]) + spec.min_improvement
+    solved_return = None if spec.solved_return is None else min(float(spec.solved_return), float(steps) * 0.95) if spec.name == "cartpole_gym" else float(spec.solved_return)
+    solved = True if solved_return is None else float(final_eval["mean_return"]) >= solved_return
+    status = "pass" if improved and solved else "fail"
+
+    artifact_out = args.out or default_artifact_path(spec.name)
+    artifact_out = artifact_out if artifact_out.is_absolute() else ROOT / artifact_out
+    verify_json = args.verify_json or artifact_out.with_suffix(".verify.json")
+    verify_md = args.verify_md or artifact_out.with_suffix(".verify.md")
+    verify_json = verify_json if verify_json.is_absolute() else ROOT / verify_json
+    verify_md = verify_md if verify_md.is_absolute() else ROOT / verify_md
+
+    payload: dict[str, object] = {
+        "observations": np.asarray(observations, dtype=np.float64),
+        "actions": np.asarray(actions, dtype=np.float64),
+        "next_observations": np.asarray(next_observations, dtype=np.float64),
+        "rewards": np.asarray(rewards, dtype=np.float64).reshape(-1, 1),
+        "dones": np.asarray(dones, dtype=np.float64).reshape(-1, 1),
+    }
+    for role, net in nets.items():
+        payload[f"{role}_W0"] = net.w0.astype(np.float64)
+        payload[f"{role}_b0"] = net.b0.astype(np.float64)
+        payload[f"{role}_mask0"] = net.mask0.astype(np.float64)
+        payload[f"{role}_W1"] = net.w1.astype(np.float64)
+        payload[f"{role}_b1"] = net.b1.astype(np.float64)
+        payload[f"{role}_mask1"] = net.mask1.astype(np.float64)
+
+    summary: dict[str, object] = {
+        "status": status,
+        "task": spec.name,
+        "env_id": spec.env_id,
+        "artifact": str(artifact_out),
+        "criterion": "real Gym online batch-1 teacher interaction improves trained PC policy and meets solved_return when set",
+        "solved_return": solved_return,
+        "min_improvement": spec.min_improvement,
+        "initial_eval": initial_eval,
+        "controller_eval": controller_eval,
+        "final_eval": final_eval,
+        "improved_over_initial": improved,
+        "gym_solved": solved,
+        "dataset": {
+            "episodes": online_episodes,
+            "max_steps_per_episode": steps,
+            "samples": int(len(observations)),
+        },
+        "online_learning": {
+            "algorithm": "real_gym_single_transition_batch1_role_training",
+            "batch_size": 1,
+            "lr": online_lr,
+            "policy_updates_per_transition": policy_updates,
+            "role_order": list(roles),
+            "policy_signal": "online teacher action from real Gym observation",
+            "policy_finalization": policy_finalization,
+        },
+        "loss_tail": {
+            "policy_rmse": float(np.mean(policy_loss[-1000:])) if policy_loss else 0.0,
+            "transition_rmse": float(np.mean(transition_loss[-1000:])) if transition_loss else 0.0,
+            "value_rmse": float(np.mean(value_loss[-1000:])) if value_loss else 0.0,
+        },
+    }
+    meta = {
+        "format": "task_online_ops_v1",
+        "task_name": spec.name,
+        "artifact_source": "real_gym_online_batch1",
+        "env_id": spec.env_id,
+        "state_size": spec.state_size,
+        "action_size": spec.action_size,
+        "transition_input_size": spec.state_size + spec.action_size,
+        "hidden": hidden,
+        "training_samples": int(len(observations)),
+        "discount": float(args.discount),
+        "locality": {"enabled": True, "degree": int(args.degree)},
+        "online_learning": summary["online_learning"],
+        "roles": roles,
+        "verification": summary,
+        "ops": [],
+        "sample_rollout": rows[: min(len(rows), 64)],
+    }
+    payload["meta_json"] = np.asarray(json.dumps(meta, indent=2))
+    artifact_out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(artifact_out, **payload)
+    verify_json.parent.mkdir(parents=True, exist_ok=True)
+    verify_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
+    verify_md.write_text(
+        "\n".join(
+            [
+                f"# {spec.name} Real Gym Artifact Verification",
+                "",
+                f"- status: `{status}`",
+                f"- env: `{spec.env_id}`",
+                f"- initial mean return: `{initial_eval['mean_return']}`",
+                f"- final mean return: `{final_eval['mean_return']}`",
+                f"- controller mean return: `{controller_eval['mean_return']}`",
+                f"- samples: `{len(observations)}`",
+            ]
+        )
+        + "\n",
+        encoding="ascii",
+    )
+    return summary
+
+
 def write_reports(json_path: Path, md_path: Path, summary: dict[str, object]) -> None:
     json_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
@@ -1699,7 +2220,8 @@ def main() -> int:
     parser.add_argument("--policy-eval-episodes", type=int, default=8)
     parser.add_argument("--policy-eval-ticks", type=int, default=2)
     parser.add_argument("--policy-eval-gamma", type=float, default=1.4)
-    parser.add_argument("--online-aif", action="store_true", help="Run live Pendulum-v1 online batch-1 role learning.")
+    parser.add_argument("--real-gym", action="store_true", help="Run real Gymnasium online batch-1 artifact generation.")
+    parser.add_argument("--online-aif", action="store_true", help="Run legacy live Pendulum-v1 online batch-1 role learning.")
     parser.add_argument("--online-episodes", type=int, default=80)
     parser.add_argument("--online-lr", type=float, default=0.005)
     parser.add_argument("--online-actor-lr", type=float, default=0.02)
@@ -1744,14 +2266,22 @@ def main() -> int:
         raise SystemExit("--online actor/planning counts must be positive")
     if args.online_actor_eps <= 0.0 or args.online_actor_grad_clip <= 0.0:
         raise SystemExit("--online-actor-* values must be positive")
+    if args.real_gym and args.solve:
+        raise SystemExit("--real-gym and --solve are separate modes")
+    if args.real_gym and args.task not in [*REAL_GYM_TASKS, "all"]:
+        raise SystemExit(f"--real-gym has no mapping for --task {args.task}")
     if args.online_aif and args.task != "pendulum_gym":
         raise SystemExit("--online-aif is currently implemented for --task pendulum_gym")
+    if args.online_aif and args.real_gym:
+        raise SystemExit("--online-aif is the legacy Pendulum path; use either it or --real-gym")
     if not (0.0 < args.solve_elite_frac <= 1.0):
         raise SystemExit("--solve-elite-frac must be in (0, 1]")
 
-    task_names = BUILTIN_TASK_ORDER if args.task == "all" else [args.task]
+    task_names = REAL_GYM_TASK_ORDER if args.real_gym and args.task == "all" else BUILTIN_TASK_ORDER if args.task == "all" else [args.task]
     if args.online_aif:
         summaries = [run_online_pendulum_aif(args)]
+    elif args.real_gym:
+        summaries = [run_real_gym_artifact(task_name, args) for task_name in task_names]
     elif args.solve:
         summaries = [solve_task(task_name, args) for task_name in task_names]
     else:

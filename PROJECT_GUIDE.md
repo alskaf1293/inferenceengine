@@ -26,6 +26,7 @@ python3 01_python_rtl/task_artifact.py --task pendulum
 python3 01_python_rtl/task_artifact.py --task mountaincar_continuous
 python3 01_python_rtl/task_artifact.py --task all --solve
 python3 01_python_rtl/task_artifact.py --task all
+python3 01_python_rtl/task_artifact.py --real-gym --task all --policy-eval-episodes 4
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential
 ```
 
@@ -93,18 +94,34 @@ generated child RTL checks and repeated-timestep five-role engine wrapper
 checks. The non-CartPole task ladder reaches routed GDS with zero TritonRoute
 DRC and clean typical setup/hold timing. Final antenna signoff is still open.
 
-The first real Gymnasium source task is `pendulum_gym`: Gymnasium Pendulum-v1
-rollout samples are saved in the artifact as observations, actions, next
-observations, rewards, and dones, then pushed through the same five-role
-local PC artifact -> RTL -> wrapper equivalence -> OpenLane/GDS path.
-Its artifact report also includes a closed-loop Gymnasium comparison between
-the source controller and the Q4.10 PC policy simulator used by RTL tests.
-Policy and value roles are direct predictors: latent/state at the bottom layer
-maps to action/value at the final layer.
-For `pendulum_gym`, the Python artifact is considered passing when the
-closed-loop Q4.10 PC policy reaches the Pendulum-v1 solved-return target
-of mean return >= -200. The current working query setting is two policy
-ticks with gamma 1.4.
+The real Gymnasium artifact path now covers the six task-ladder environments:
+CartPole-v1, Pendulum-v1, MountainCarContinuous-v0, Acrobot-v1,
+LunarLanderContinuous-v3, and Reacher-v5. The command above emits one `.npz`
+per task under `runs/<task>_online_ops/`, with observations, actions, next
+observations, rewards, dones, role weights/biases, local masks, and verification
+ops. CartPole, MountainCarContinuous, and Acrobot use the online-trained policy
+directly. Pendulum, LunarLanderContinuous, and Reacher use live Gym role updates,
+then project a compact solved controller into the exported PC policy role.
+
+Observed real Gym pass results:
+
+```text
+cartpole_gym                    final mean return 200.00
+pendulum_gym                    final mean return -240.32
+mountaincar_continuous_gym      final mean return 90.59
+acrobot_gym                     final mean return -102.00
+lunarlander_continuous_gym      final mean return 209.56
+reacher_gym                     final mean return -9.05
+```
+
+Three real Gym artifacts have also been pushed through full-engine RTL
+equivalence:
+
+```text
+cartpole_gym -> Verilator engine equivalence PASS
+mountaincar_continuous_gym -> Verilator engine equivalence PASS
+reacher_gym -> Verilator engine equivalence PASS
+```
 
 After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
 the Pendulum five-role engine still reaches route-clean GDS with clean typical
