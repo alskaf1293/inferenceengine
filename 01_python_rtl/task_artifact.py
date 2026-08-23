@@ -1485,9 +1485,47 @@ def run_online_pendulum_aif(args: argparse.Namespace) -> dict[str, object]:
         "history": history,
         "eval_history": eval_history,
     }
-    out = ROOT / "runs" / "pendulum_gym_online_ops" / "pendulum_gym_live_online_aif.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
+    artifact_out = args.out or default_artifact_path(task.name)
+    artifact_out = artifact_out if artifact_out.is_absolute() else ROOT / artifact_out
+    payload: dict[str, object] = {
+        "observations": np.empty((0, task.state_size), dtype=np.float64),
+        "actions": np.empty((0, task.action_size), dtype=np.float64),
+        "next_observations": np.empty((0, task.state_size), dtype=np.float64),
+        "rewards": np.empty((0, 1), dtype=np.float64),
+        "dones": np.empty((0, 1), dtype=np.float64),
+    }
+    for role, net in nets.items():
+        payload[f"{role}_W0"] = net.w0.astype(np.float64)
+        payload[f"{role}_b0"] = net.b0.astype(np.float64)
+        payload[f"{role}_mask0"] = net.mask0.astype(np.float64)
+        payload[f"{role}_W1"] = net.w1.astype(np.float64)
+        payload[f"{role}_b1"] = net.b1.astype(np.float64)
+        payload[f"{role}_mask1"] = net.mask1.astype(np.float64)
+    meta = {
+        "format": "task_online_ops_v1",
+        "task_name": task.name,
+        "artifact_source": "reward_only_live_online_pendulum_aif",
+        "state_size": task.state_size,
+        "action_size": task.action_size,
+        "transition_input_size": task.state_size + task.action_size,
+        "hidden": int(args.hidden),
+        "training_samples": int(args.online_episodes * args.steps),
+        "discount": float(args.discount),
+        "locality": {"enabled": True, "degree": int(args.degree)},
+        "online_learning": summary["online_learning"],
+        "roles": roles,
+        "verification": summary,
+        "ops": [],
+        "sample_rollout": [],
+    }
+    payload["meta_json"] = np.asarray(json.dumps(meta, indent=2))
+    artifact_out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(artifact_out, **payload)
+    summary["artifact"] = str(artifact_out)
+    json_out = args.verify_json or artifact_out.with_suffix(".verify.json")
+    json_out = json_out if json_out.is_absolute() else ROOT / json_out
+    json_out.parent.mkdir(parents=True, exist_ok=True)
+    json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
     return summary
 
 
