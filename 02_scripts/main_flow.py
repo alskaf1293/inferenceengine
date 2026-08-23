@@ -762,6 +762,10 @@ def prepare_engine_openlane(
     total_edges: int,
     clock_period: float,
     rtl_style: str,
+    heuristic_diodes: bool,
+    diode_on_ports: str,
+    grt_ant_iters: int,
+    grt_ant_margin: int,
 ) -> None:
     src_dir = work_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
@@ -823,9 +827,13 @@ def prepare_engine_openlane(
         "GRT_ALLOW_CONGESTION": True,
         "GRT_ADJUSTMENT": 0.30,
         "GRT_REPAIR_ANTENNAS": True,
+        "GRT_ANT_ITERS": grt_ant_iters,
+        "GRT_ANT_MARGIN": grt_ant_margin,
         "GRT_MAX_DIODE_INS_ITERS": 8,
-        "RUN_HEURISTIC_DIODE_INSERTION": False,
-        "DIODE_ON_PORTS": "none",
+        "RUN_HEURISTIC_DIODE_INSERTION": heuristic_diodes,
+        "HEURISTIC_ANTENNA_THRESHOLD": 90,
+        "HEURISTIC_ANTENNA_INSERTION_MODE": "balanced",
+        "DIODE_ON_PORTS": diode_on_ports,
         "RUN_FILL_INSERTION": False,
         "ROUTING_CORES": 4,
         "RUN_MAGIC": False,
@@ -924,6 +932,10 @@ def main() -> int:
     parser.add_argument("--openlane-run-tag", default=None)
     parser.add_argument("--openlane-cpus", type=int, default=4)
     parser.add_argument("--openlane-memory", default="16g")
+    parser.add_argument("--openlane-heuristic-diodes", action="store_true")
+    parser.add_argument("--openlane-diode-on-ports", choices=["none", "in", "out", "both"], default="none")
+    parser.add_argument("--openlane-grt-ant-iters", type=int, default=8)
+    parser.add_argument("--openlane-grt-ant-margin", type=int, default=10)
     args = parser.parse_args()
 
     artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
@@ -1059,6 +1071,10 @@ def main() -> int:
                 total_edges=total_edges,
                 clock_period=100.0,
                 rtl_style=args.rtl_style,
+                heuristic_diodes=args.openlane_heuristic_diodes,
+                diode_on_ports=args.openlane_diode_on_ports,
+                grt_ant_iters=args.openlane_grt_ant_iters,
+                grt_ant_margin=args.openlane_grt_ant_margin,
             )
             print(f"OpenLane work dir: {openlane_work_dir}")
         print()
@@ -1073,6 +1089,13 @@ def main() -> int:
             + str(openlane_work_dir)
             + " --openlane-run-tag "
             + openlane_run_tag
+            + (" --openlane-heuristic-diodes" if args.openlane_heuristic_diodes else "")
+            + " --openlane-diode-on-ports "
+            + args.openlane_diode_on_ports
+            + " --openlane-grt-ant-iters "
+            + str(args.openlane_grt_ant_iters)
+            + " --openlane-grt-ant-margin "
+            + str(args.openlane_grt_ant_margin)
         )
         if args.run_openlane:
             run_openlane_docker(

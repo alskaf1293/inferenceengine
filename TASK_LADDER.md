@@ -141,6 +141,23 @@ runs/pendulum_gym_online_ops/pendulum_gym_h16_online_ops.npz
 -> max slew warning still open
 ```
 
+Antenna/split lesson from older physical work:
+
+```text
+what worked before:
+tiny parent signoff closed antenna by inserting sink diodes before routing,
+regenerating route guides, then running detailed routing.
+
+what did not fully close here yet:
+the simplified Pendulum engine is a flat standard-cell five-role design.
+It is easier to understand, but it has many more routed nets than the old
+tiny hard-macro parent and still needs antenna cleanup.
+
+current repo hook:
+main_flow.py exposes OpenLane diode/antenna knobs so the same flow can try
+heuristic diode insertion without creating another parallel physical flow.
+```
+
 Repeated-timestep wrapper verification:
 
 ```text
