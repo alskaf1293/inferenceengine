@@ -99,6 +99,8 @@ observations, rewards, and dones, then pushed through the same five-role
 local PC artifact -> RTL -> wrapper equivalence -> OpenLane/GDS path.
 Its artifact report also includes a closed-loop Gymnasium comparison between
 the source controller and the Q4.10 PC policy simulator used by RTL tests.
+Policy and value roles are direct predictors: latent/state at the bottom layer
+maps to action/value at the final layer.
 
 After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
 the Pendulum five-role engine still reaches route-clean GDS with clean typical

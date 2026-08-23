@@ -158,8 +158,8 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
     load_idx_w = clog2_width(load_count)
     obs_bits = q_bus_decl(obs_load_count)
     latent_bits = q_bus_decl(latent_load_count)
-    action_bits = q_bus_decl(int(policy["bottom"]))
-    value_bits = q_bus_decl(int(value["bottom"]))
+    action_bits = q_bus_decl(int(policy["top"]))
+    value_bits = q_bus_decl(int(value["top"]))
     decoder_bits = q_bus_decl(int(decoder["top"]))
     transition_bits = q_bus_decl(int(transition["top"]))
 
@@ -268,8 +268,8 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
             f"  assign latent_state_q_o = encoder_final_x_flat_q[{q_bus_bits(latent_load_count) - 1}:0];",
             f"  assign decoder_recon_q_o = decoder_final_x_flat_q[{q_bus_bits(int(decoder['top'])) - 1}:0];",
             f"  assign transition_prediction_q_o = transition_final_x_flat_q[{q_bus_bits(int(transition['top'])) - 1}:0];",
-            f"  assign action_q_o = policy_all_x_flat_q[{q_bus_bits(int(policy['bottom'])) - 1}:0];",
-            f"  assign value_q_o = value_all_x_flat_q[{q_bus_bits(int(value['bottom'])) - 1}:0];",
+            f"  assign action_q_o = policy_final_x_flat_q[{q_bus_bits(int(policy['top'])) - 1}:0];",
+            f"  assign value_q_o = value_final_x_flat_q[{q_bus_bits(int(value['top'])) - 1}:0];",
             "",
             "  always_comb begin",
         ]
@@ -298,11 +298,11 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
             "        encoder_tick_i = !encoder_done_q && !encoder_started_q;",
             "      end",
             "      E_LOAD_LATENT: begin",
-            f"        policy_load_x = (load_idx_q < {int(policy['top'])});",
-            f"        policy_load_layer = {clog2_width(policy['layers'])}'d{int(policy['layers']) - 1};",
+            f"        policy_load_x = (load_idx_q < {int(policy['bottom'])});",
+            "        policy_load_layer = '0;",
             f"        policy_load_value_q = {encoder_top_slice};",
-            f"        value_load_x = (load_idx_q < {int(value['top'])});",
-            f"        value_load_layer = {clog2_width(value['layers'])}'d{int(value['layers']) - 1};",
+            f"        value_load_x = (load_idx_q < {int(value['bottom'])});",
+            "        value_load_layer = '0;",
             f"        value_load_value_q = {encoder_top_slice};",
             f"        decoder_load_x = (load_idx_q < {int(decoder['top'])});",
             f"        decoder_load_layer = {clog2_width(decoder['layers'])}'d{int(decoder['layers']) - 1};",
@@ -426,8 +426,8 @@ def write_engine_smoke_tb(
     }
     obs_count = max(role_widths["encoder"][0], role_widths["transition"][0])
     latent_count = role_widths["encoder"][-1]
-    action_count = role_widths["policy"][0]
-    value_count = role_widths["value"][0]
+    action_count = role_widths["policy"][-1]
+    value_count = role_widths["value"][-1]
     decoder_count = role_widths["decoder"][-1]
     transition_count = role_widths["transition"][-1]
     tb_module = f"tb_{module}_smoke"
@@ -525,8 +525,8 @@ def write_engine_equiv_tb(
     }
     obs_count = max(role_widths["encoder"][0], role_widths["transition"][0])
     latent_count = role_widths["encoder"][-1]
-    action_count = role_widths["policy"][0]
-    value_count = role_widths["value"][0]
+    action_count = role_widths["policy"][-1]
+    value_count = role_widths["value"][-1]
     decoder_count = role_widths["decoder"][-1]
     transition_count = role_widths["transition"][-1]
     obs_q = [128 + 64 * idx for idx in range(obs_count)]
@@ -586,7 +586,7 @@ def write_engine_equiv_tb(
             gamma_q=102,
             alpha_q=102,
             learn=False,
-            initial_x_q=initial_for("policy", {len(role_widths["policy"]) - 1: latent_q[: role_widths["policy"][-1]]}),
+            initial_x_q=initial_for("policy", {0: latent_q[: role_widths["policy"][0]]}),
         )
         role_state["policy"] = policy_x[0]
 
@@ -597,15 +597,15 @@ def write_engine_equiv_tb(
             gamma_q=102,
             alpha_q=102,
             learn=False,
-            initial_x_q=initial_for("value", {len(role_widths["value"]) - 1: latent_q[: role_widths["value"][-1]]}),
+            initial_x_q=initial_for("value", {0: latent_q[: role_widths["value"][0]]}),
         )
         role_state["value"] = value_x[0]
 
         expected_by_tick.append(
             {
                 "latent_state_q_o": latent_q,
-                "action_q_o": policy_x[0][0][:action_count],
-                "value_q_o": value_x[0][0][:value_count],
+                "action_q_o": policy_x[0][-1][:action_count],
+                "value_q_o": value_x[0][-1][:value_count],
                 "decoder_recon_q_o": decoder_x[0][-1][:decoder_count],
                 "transition_prediction_q_o": transition_x[0][-1][:transition_count],
             }

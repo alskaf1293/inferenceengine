@@ -592,8 +592,8 @@ def role_specs(task: TaskSpec, hidden: int) -> dict[str, dict[str, list[int]]]:
         "encoder": {"widths": [task.state_size, hidden, task.state_size], "act_kinds": [0, 1, 0]},
         "decoder": {"widths": [task.state_size, hidden, task.state_size], "act_kinds": [0, 1, 0]},
         "transition": {"widths": [transition_input, hidden, task.state_size], "act_kinds": [0, 1, 0]},
-        "policy": {"widths": [task.action_size, hidden, task.state_size], "act_kinds": [0, 1, 0]},
-        "value": {"widths": [1, hidden, task.state_size], "act_kinds": [0, 1, 0]},
+        "policy": {"widths": [task.state_size, hidden, task.action_size], "act_kinds": [0, 1, 0]},
+        "value": {"widths": [task.state_size, hidden, 1], "act_kinds": [0, 1, 0]},
     }
 
 
@@ -967,8 +967,8 @@ def role_training_data(task: TaskSpec, data: dict[str, np.ndarray]) -> dict[str,
         "encoder": (states, states),
         "decoder": (states, states),
         "transition": (np.column_stack([states, actions]), data["next_states"]),
-        "policy": (actions, states),
-        "value": (data["returns"], states),
+        "policy": (states, actions),
+        "value": (states, data["returns"]),
     }
 
 
@@ -1030,7 +1030,7 @@ def evaluate_gym_pendulum_pc_policy(payload: dict[str, object], roles: dict[str,
 
     tb_gen = load_tb_gen_module()
     policy_manifest = role_manifest_from_payload(payload, "policy", roles["policy"])
-    top_layer = len(roles["policy"]["widths"]) - 1
+    output_layer = len(roles["policy"]["widths"]) - 1
     returns = []
     for episode in range(episodes):
         env = gym.make("Pendulum-v1")
@@ -1045,9 +1045,9 @@ def evaluate_gym_pendulum_pc_policy(payload: dict[str, object], roles: dict[str,
                 gamma_q=102,
                 alpha_q=0,
                 learn=False,
-                initial_x_q={top_layer: [q4_10_int(value) for value in encoded]},
+                initial_x_q={0: [q4_10_int(value) for value in encoded]},
             )
-            action = np.asarray([np.clip(x_trace[-1][0][0] / 1024.0, -1.0, 1.0)], dtype=np.float64)
+            action = np.asarray([np.clip(x_trace[-1][output_layer][0] / 1024.0, -1.0, 1.0)], dtype=np.float64)
             obs, reward, terminated, truncated, _info = env.step(np.asarray([float(action[0] * 2.0)], dtype=np.float32))
             total += float(reward)
             if terminated or truncated:
