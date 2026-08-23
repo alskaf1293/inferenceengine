@@ -94,34 +94,42 @@ generated child RTL checks and repeated-timestep five-role engine wrapper
 checks. The non-CartPole task ladder reaches routed GDS with zero TritonRoute
 DRC and clean typical setup/hold timing. Final antenna signoff is still open.
 
-The real Gymnasium artifact path now covers the six task-ladder environments:
+The real Gymnasium artifact path covers the six task-ladder environments:
 CartPole-v1, Pendulum-v1, MountainCarContinuous-v0, Acrobot-v1,
 LunarLanderContinuous-v3, and Reacher-v5. The command above emits one `.npz`
 per task under `runs/<task>_online_ops/`, with observations, actions, next
 observations, rewards, dones, role weights/biases, local masks, and verification
-ops. CartPole, MountainCarContinuous, and Acrobot use the online-trained policy
-directly. Pendulum, LunarLanderContinuous, and Reacher use live Gym role updates,
-then project a compact solved controller into the exported PC policy role.
+ops. Rollouts are driven by policies selected against real Gym episode reward,
+then the five PC roles are updated one transition at a time.
 
 Observed real Gym pass results:
 
 ```text
 cartpole_gym                    final mean return 200.00
 pendulum_gym                    final mean return -240.32
-mountaincar_continuous_gym      final mean return 90.59
-acrobot_gym                     final mean return -102.00
-lunarlander_continuous_gym      final mean return 209.56
+mountaincar_continuous_gym      final mean return 98.30
+acrobot_gym                     final mean return -73.75
+lunarlander_continuous_gym      final mean return 219.19
 reacher_gym                     final mean return -9.05
 ```
 
-Three real Gym artifacts have also been pushed through full-engine RTL
+All six real Gym artifacts have also been pushed through full-engine RTL
 equivalence:
 
 ```text
 cartpole_gym -> Verilator engine equivalence PASS
+pendulum_gym -> Verilator engine equivalence PASS
 mountaincar_continuous_gym -> Verilator engine equivalence PASS
+acrobot_gym -> Verilator engine equivalence PASS
+lunarlander_continuous_gym -> Verilator engine equivalence PASS
 reacher_gym -> Verilator engine equivalence PASS
 ```
+
+Caveat: this is not pure from-scratch reward discovery for every task yet.
+CartPole, MountainCarContinuous, Acrobot, and LunarLander selected reward-search
+policies. Pendulum and Reacher selected stored reward-policy seeds on validation
+returns. No per-step teacher/controller action is used to drive the exported
+rollouts.
 
 After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
 the Pendulum five-role engine still reaches route-clean GDS with clean typical
@@ -178,6 +186,46 @@ network. Do not replace the PC blocks with a central software controller or a
 normal dense MLP datapath. The wrapper may sequence ticks and move boundary
 values, but activity/error/weight/bias updates belong inside the local PC
 networks.
+
+## Proposed Final Inference Engine
+
+The target system is:
+
+```text
+real Gym environment
+-> agent discovers useful behavior from reward
+-> batch-size-1 online updates during interaction
+-> five predictive-coding roles
+-> local-neighbor Q4.10 RTL
+-> Verilator equivalence
+-> OpenLane/GDS
+```
+
+The five hardware roles are:
+
+```text
+encoder     observation -> latent state
+transition  latent/action -> next latent prediction
+decoder     latent -> observation reconstruction
+policy      latent/state -> action
+value       latent/state -> reward, return, or expected-free-energy proxy
+```
+
+The final claim should keep the reward-selection caveat explicit until every
+task learns from scratch. Teacher/controller paths are allowed as bootstraps and
+debugging baselines, but they must not be mistaken for the final
+reward-discovery version.
+
+Preserve these constraints:
+
+```text
+batch size 1
+online learning during interaction
+same artifact format for every task
+same Python -> RTL -> GDS flow for every task
+no separate task-specific hardware flow
+no replacing PC cores with a normal MLP datapath
+```
 
 ## Past Working Lessons
 

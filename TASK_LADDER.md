@@ -38,6 +38,36 @@ For each new task, do this in order:
 9. OpenLane route-clean GDS is produced if the task reaches physical flow.
 ```
 
+## Final Target
+
+The proposed inference engine is not just "can export a controller." The target
+is:
+
+```text
+real Gym task
+-> behavior is discovered from reward
+-> updates happen online, one sample at a time
+-> five PC roles are learned/updated
+-> one artifact is emitted
+-> the same artifact drives RTL generation and verification
+-> the same RTL path reaches GDS
+```
+
+The five roles stay fixed across tasks:
+
+```text
+encoder
+transition
+decoder
+policy
+value
+```
+
+Current status: the real Gym path emits six reward-selected artifacts and all
+six pass full-engine RTL equivalence. Pendulum and Reacher still rely on stored
+reward-policy seeds selected by validation return; the others selected policies
+from reward search.
+
 ## Python Fit Milestone
 
 Before pushing a task into RTL/GDS, run the software fit pass:
@@ -147,15 +177,19 @@ python3 01_python_rtl/task_artifact.py --real-gym --task all --policy-eval-episo
 -> emits six real Gym .npz artifacts
 -> each artifact contains five PC roles, local masks, rollout data, and
    verification ops
--> Pendulum/Lunar/Reacher use live Gym role updates plus projected compact
-   solved policy weights for the exported PC policy role
+-> rollouts use policies selected by real Gym episode reward
+-> Pendulum/Reacher currently select stored reward-policy seeds on validation
+   return instead of from-scratch reward-search winners
 ```
 
 Real Gym RTL anchor:
 
 ```text
 cartpole_gym -> full-engine Verilator equivalence PASS
+pendulum_gym -> full-engine Verilator equivalence PASS
 mountaincar_continuous_gym -> full-engine Verilator equivalence PASS
+acrobot_gym -> full-engine Verilator equivalence PASS
+lunarlander_continuous_gym -> full-engine Verilator equivalence PASS
 reacher_gym -> full-engine Verilator equivalence PASS
 ```
 
