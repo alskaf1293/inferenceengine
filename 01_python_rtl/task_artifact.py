@@ -1022,7 +1022,16 @@ def role_manifest_from_payload(payload: dict[str, object], role: str, spec: dict
     }
 
 
-def evaluate_gym_pendulum_pc_policy(payload: dict[str, object], roles: dict[str, dict[str, list[int]]], *, episodes: int, steps: int, seed: int) -> dict[str, object]:
+def evaluate_gym_pendulum_pc_policy(
+    payload: dict[str, object],
+    roles: dict[str, dict[str, list[int]]],
+    *,
+    episodes: int,
+    steps: int,
+    seed: int,
+    ticks: int,
+    gamma: float,
+) -> dict[str, object]:
     try:
         import gymnasium as gym
     except ImportError as exc:
@@ -1031,6 +1040,7 @@ def evaluate_gym_pendulum_pc_policy(payload: dict[str, object], roles: dict[str,
     tb_gen = load_tb_gen_module()
     policy_manifest = role_manifest_from_payload(payload, "policy", roles["policy"])
     output_layer = len(roles["policy"]["widths"]) - 1
+    gamma_q = q4_10_int(gamma)
     returns = []
     for episode in range(episodes):
         env = gym.make("Pendulum-v1")
@@ -1040,9 +1050,9 @@ def evaluate_gym_pendulum_pc_policy(payload: dict[str, object], roles: dict[str,
             encoded = gym_pendulum_encode_obs(np.asarray(obs, dtype=np.float64))
             x_trace, *_ = tb_gen.simulate(
                 policy_manifest,
-                ticks=16,
+                ticks=ticks,
                 act_kind=1,
-                gamma_q=102,
+                gamma_q=gamma_q,
                 alpha_q=0,
                 learn=False,
                 initial_x_q={0: [q4_10_int(value) for value in encoded]},
@@ -1057,6 +1067,8 @@ def evaluate_gym_pendulum_pc_policy(payload: dict[str, object], roles: dict[str,
     return {
         "episodes": episodes,
         "steps": steps,
+        "policy_ticks": ticks,
+        "policy_gamma": gamma,
         "mean_return": float(np.mean(returns)),
         "best_return": float(np.max(returns)),
         "worst_return": float(np.min(returns)),
@@ -1159,12 +1171,27 @@ def emit_task_artifact(task_name: str, args: argparse.Namespace) -> dict[str, ob
     worst_final = max(values["final_rmse"] for values in role_fit.values())
     closed_loop_eval = None
     if task.name == "pendulum_gym":
+        controller_eval = evaluate_gym_pendulum_controller(episodes=args.policy_eval_episodes, steps=args.steps, seed=args.seed + 5000)
+        pc_policy_eval = evaluate_gym_pendulum_pc_policy(
+            payload,
+            roles,
+            episodes=args.policy_eval_episodes,
+            steps=args.steps,
+            seed=args.seed + 5000,
+            ticks=args.policy_eval_ticks,
+            gamma=args.policy_eval_gamma,
+        )
         closed_loop_eval = {
-            "controller": evaluate_gym_pendulum_controller(episodes=8, steps=args.steps, seed=args.seed + 5000),
-            "pc_policy": evaluate_gym_pendulum_pc_policy(payload, roles, episodes=8, steps=args.steps, seed=args.seed + 5000),
+            "status": "pass" if pc_policy_eval["mean_return"] >= controller_eval["mean_return"] else "fail",
+            "criterion": "pc_policy_mean_return >= controller_mean_return",
+            "controller": controller_eval,
+            "pc_policy": pc_policy_eval,
         }
+    status = "pass" if worst_final <= task.fit_tolerance else "fail"
+    if closed_loop_eval is not None and closed_loop_eval["status"] != "pass":
+        status = "fail"
     summary: dict[str, object] = {
-        "status": "pass" if worst_final <= task.fit_tolerance else "fail",
+        "status": status,
         "task": task.name,
         "artifact": str(out),
         "fit_tolerance": task.fit_tolerance,
@@ -1224,6 +1251,9 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--lr", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--policy-eval-episodes", type=int, default=8)
+    parser.add_argument("--policy-eval-ticks", type=int, default=2)
+    parser.add_argument("--policy-eval-gamma", type=float, default=1.0)
     parser.add_argument("--solve", action="store_true", help="Optimize policies against episode return instead of emitting artifacts.")
     parser.add_argument("--solve-iters", type=int, default=12)
     parser.add_argument("--solve-population", type=int, default=24)
@@ -1242,6 +1272,10 @@ def main() -> int:
         raise SystemExit("--out/--verify-json/--verify-md can only be used with one --task")
     if args.solve_population <= 0 or args.solve_iters <= 0 or args.solve_eval_episodes <= 0:
         raise SystemExit("--solve-* counts must be positive")
+    if args.policy_eval_episodes <= 0 or args.policy_eval_ticks <= 0:
+        raise SystemExit("--policy-eval-episodes and --policy-eval-ticks must be positive")
+    if args.policy_eval_gamma <= 0.0:
+        raise SystemExit("--policy-eval-gamma must be positive")
     if not (0.0 < args.solve_elite_frac <= 1.0):
         raise SystemExit("--solve-elite-frac must be in (0, 1]")
 
