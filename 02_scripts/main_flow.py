@@ -514,6 +514,7 @@ def write_engine_equiv_tb(
     blocks: list[tuple[str, str, dict[str, object]]],
     total_edges: int,
     total_neurons: int,
+    ticks: int,
 ) -> str:
     from tb_gen import simulate, sv_q
 
@@ -530,62 +531,85 @@ def write_engine_equiv_tb(
     transition_count = role_widths["transition"][-1]
     obs_q = [128 + 64 * idx for idx in range(obs_count)]
     transition_context_q = [64 + 32 * idx for idx in range(obs_count)]
+    role_state: dict[str, list[list[int]] | None] = {role: None for role in role_widths}
 
-    encoder_x, *_ = simulate(
-        manifests["encoder"],
-        ticks=1,
-        act_kind=1,
-        gamma_q=102,
-        alpha_q=102,
-        learn=False,
-        initial_x_q={0: obs_q[: role_widths["encoder"][0]]},
-    )
-    latent_q = encoder_x[0][-1][:latent_count]
+    def initial_for(role: str, overrides: dict[int, list[int]]) -> dict[int, list[int]]:
+        initial: dict[int, list[int]] = {}
+        prior = role_state[role]
+        if prior is not None:
+            for layer_idx, width in enumerate(role_widths[role]):
+                initial[layer_idx] = prior[layer_idx][:width]
+        for layer_idx, values in overrides.items():
+            initial[layer_idx] = values[: role_widths[role][layer_idx]]
+        return initial
 
-    transition_x, *_ = simulate(
-        manifests["transition"],
-        ticks=1,
-        act_kind=1,
-        gamma_q=102,
-        alpha_q=102,
-        learn=False,
-        initial_x_q={0: transition_context_q[: role_widths["transition"][0]]},
-    )
-    decoder_x, *_ = simulate(
-        manifests["decoder"],
-        ticks=1,
-        act_kind=1,
-        gamma_q=102,
-        alpha_q=102,
-        learn=False,
-        initial_x_q={len(role_widths["decoder"]) - 1: latent_q[: role_widths["decoder"][-1]]},
-    )
-    policy_x, *_ = simulate(
-        manifests["policy"],
-        ticks=1,
-        act_kind=1,
-        gamma_q=102,
-        alpha_q=102,
-        learn=False,
-        initial_x_q={len(role_widths["policy"]) - 1: latent_q[: role_widths["policy"][-1]]},
-    )
-    value_x, *_ = simulate(
-        manifests["value"],
-        ticks=1,
-        act_kind=1,
-        gamma_q=102,
-        alpha_q=102,
-        learn=False,
-        initial_x_q={len(role_widths["value"]) - 1: latent_q[: role_widths["value"][-1]]},
-    )
+    expected_by_tick = []
+    for _ in range(max(ticks, 1)):
+        encoder_x, *_ = simulate(
+            manifests["encoder"],
+            ticks=1,
+            act_kind=1,
+            gamma_q=102,
+            alpha_q=102,
+            learn=False,
+            initial_x_q=initial_for("encoder", {0: obs_q[: role_widths["encoder"][0]]}),
+        )
+        role_state["encoder"] = encoder_x[0]
+        latent_q = encoder_x[0][-1][:latent_count]
 
-    expected = {
-        "latent_state_q_o": latent_q,
-        "action_q_o": policy_x[0][0][:action_count],
-        "value_q_o": value_x[0][0][:value_count],
-        "decoder_recon_q_o": decoder_x[0][-1][:decoder_count],
-        "transition_prediction_q_o": transition_x[0][-1][:transition_count],
-    }
+        transition_x, *_ = simulate(
+            manifests["transition"],
+            ticks=1,
+            act_kind=1,
+            gamma_q=102,
+            alpha_q=102,
+            learn=False,
+            initial_x_q=initial_for("transition", {0: transition_context_q[: role_widths["transition"][0]]}),
+        )
+        role_state["transition"] = transition_x[0]
+
+        decoder_x, *_ = simulate(
+            manifests["decoder"],
+            ticks=1,
+            act_kind=1,
+            gamma_q=102,
+            alpha_q=102,
+            learn=False,
+            initial_x_q=initial_for("decoder", {len(role_widths["decoder"]) - 1: latent_q[: role_widths["decoder"][-1]]}),
+        )
+        role_state["decoder"] = decoder_x[0]
+
+        policy_x, *_ = simulate(
+            manifests["policy"],
+            ticks=1,
+            act_kind=1,
+            gamma_q=102,
+            alpha_q=102,
+            learn=False,
+            initial_x_q=initial_for("policy", {len(role_widths["policy"]) - 1: latent_q[: role_widths["policy"][-1]]}),
+        )
+        role_state["policy"] = policy_x[0]
+
+        value_x, *_ = simulate(
+            manifests["value"],
+            ticks=1,
+            act_kind=1,
+            gamma_q=102,
+            alpha_q=102,
+            learn=False,
+            initial_x_q=initial_for("value", {len(role_widths["value"]) - 1: latent_q[: role_widths["value"][-1]]}),
+        )
+        role_state["value"] = value_x[0]
+
+        expected_by_tick.append(
+            {
+                "latent_state_q_o": latent_q,
+                "action_q_o": policy_x[0][0][:action_count],
+                "value_q_o": value_x[0][0][:value_count],
+                "decoder_recon_q_o": decoder_x[0][-1][:decoder_count],
+                "transition_prediction_q_o": transition_x[0][-1][:transition_count],
+            }
+        )
     tb_module = f"tb_{module}_engine_equiv"
     lines = [
         "`timescale 1ns/1ps",
@@ -645,30 +669,35 @@ def write_engine_equiv_tb(
             "    repeat (1) @(posedge clk);",
             f"    if (active_edges_per_engine_o !== 32'd{total_edges}) $fatal(1, \"engine edge count mismatch\");",
             f"    if (logical_neurons_total_o !== 32'd{total_neurons}) $fatal(1, \"engine neuron count mismatch\");",
-            "    @(negedge clk);",
-            "    tick_i = 1'b1;",
-            "    @(posedge clk);",
-            "    @(negedge clk);",
-            "    tick_i = 1'b0;",
-            "    seen_tick = 1'b0;",
-            "    for (int wait_cycle = 0; wait_cycle < 100000; wait_cycle++) begin",
-            "      @(posedge clk);",
-            "      if (tick_o) begin",
-            "        seen_tick = 1'b1;",
-            "        @(negedge clk);",
-            "        #1;",
-            "        break;",
-            "      end",
-            "    end",
-            "    if (!seen_tick) $fatal(1, \"engine tick_o did not rise\");",
         ]
     )
-    for signal, values in expected.items():
-        for idx, value in enumerate(values):
-            lines.append(
-                f"    if ({signal}[({idx}*14) +: 14] !== {sv_q(value)}) "
-                f"$fatal(1, \"{signal} idx {idx} mismatch: got %0d\", {signal}[({idx}*14) +: 14]);"
-            )
+    for tick_idx, expected in enumerate(expected_by_tick):
+        lines.extend(
+            [
+                "    @(negedge clk);",
+                "    tick_i = 1'b1;",
+                "    @(posedge clk);",
+                "    @(negedge clk);",
+                "    tick_i = 1'b0;",
+                "    seen_tick = 1'b0;",
+                "    for (int wait_cycle = 0; wait_cycle < 100000; wait_cycle++) begin",
+                "      @(posedge clk);",
+                "      if (tick_o) begin",
+                "        seen_tick = 1'b1;",
+                "        @(negedge clk);",
+                "        #1;",
+                "        break;",
+                "      end",
+                "    end",
+                f"    if (!seen_tick) $fatal(1, \"engine tick_o did not rise on timestep {tick_idx + 1}\");",
+            ]
+        )
+        for signal, values in expected.items():
+            for idx, value in enumerate(values):
+                lines.append(
+                    f"    if ({signal}[({idx}*14) +: 14] !== {sv_q(value)}) "
+                    f"$fatal(1, \"timestep {tick_idx + 1} {signal} idx {idx} mismatch: got %0d\", {signal}[({idx}*14) +: 14]);"
+                )
     lines.extend(
         [
             f"    $display(\"PASS {tb_module}\");",
@@ -999,6 +1028,7 @@ def main() -> int:
             blocks=blocks,
             total_edges=total_edges,
             total_neurons=total_neurons,
+            ticks=args.ticks,
         )
         if not args.skip_verilator:
             env = os.environ.copy()

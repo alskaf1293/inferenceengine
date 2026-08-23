@@ -89,13 +89,15 @@ third:  main_flow  checks generated RTL against the artifact
 The current repo demonstrates one shared path from Python task artifacts to
 local-neighbor Q4.10 PC RTL, Verilator equivalence/smoke tests, and OpenLane
 GDS generation. Six lightweight task artifacts fit in Python and pass the
-generated child RTL checks and full five-role engine wrapper checks. The
-non-CartPole task ladder reaches routed GDS with zero TritonRoute DRC and
-clean typical setup/hold timing. Final antenna signoff is still open.
+generated child RTL checks and repeated-timestep five-role engine wrapper
+checks. The non-CartPole task ladder reaches routed GDS with zero TritonRoute
+DRC and clean typical setup/hold timing. Final antenna signoff is still open.
 
 After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
 the Pendulum five-role engine still reaches route-clean GDS with clean typical
 setup/hold timing and clean max slew/fanout/cap checks. Antenna remains open.
+The larger Reacher five-role engine also reaches route-clean GDS after the
+wrapper fix, with clean setup/hold timing and remaining max slew/antenna work.
 
 The generated cores implement local-neighbor predictive-coding inference and
 learning in Q4.10 fixed point. With fixed local degree, active edges scale with
@@ -187,7 +189,7 @@ python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_onlin
 
 observed:
 Verilator child equivalence tests pass
-Verilator engine wrapper equivalence test passes
+Verilator engine wrapper equivalence test passes across repeated timesteps
 OpenLane flow completes
 KLayout GDS is produced
 detailed routing violations = 0

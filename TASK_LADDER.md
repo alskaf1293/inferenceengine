@@ -82,7 +82,7 @@ Current locked milestone:
 Six lightweight task artifacts
 -> Python solve/fitting checks pass
 -> generated local Q4.10 RTL checks pass
--> five-role engine wrapper equivalence checks pass
+-> five-role engine wrapper equivalence checks pass across repeated timesteps
 -> non-CartPole OpenLane/GDS flows complete
 -> TritonRoute DRC = 0
 -> typical setup/hold timing violations = 0
@@ -100,15 +100,32 @@ Six lightweight task artifacts
 Wrapper-fixed physical anchor:
 
 ```text
-pendulum five-role engine
+pendulum and reacher five-role engines
 -> wrapper output equivalence passes
 -> fixed one-cycle child tick scheduler
 -> OpenLane flow completes
 -> TritonRoute DRC = 0
 -> typical setup/hold timing violations = 0
--> max slew/fanout/cap violations = 0
 -> final antenna signoff still open
 ```
+
+Pendulum has clean max slew/fanout/cap checks after the wrapper fix. Reacher
+still reports max slew warnings, but reaches GDS with zero TritonRoute DRC and
+clean setup/hold timing.
+
+Repeated-timestep wrapper verification:
+
+```text
+cartpole
+pendulum
+mountaincar_continuous
+acrobot
+lunarlander_continuous
+reacher
+```
+
+Each task passes a two-timestep wrapper equivalence test with persistent PC
+network state between wrapper ticks.
 
 Current task artifact path:
 
