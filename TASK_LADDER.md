@@ -63,10 +63,10 @@ policy
 value
 ```
 
-Current status: the real Gym path emits six reward-selected artifacts and all
-six pass full-engine RTL equivalence. Pendulum and Reacher still rely on stored
-reward-policy seeds selected by validation return; the others selected policies
-from reward search.
+Current status: the strict real Gym path emits six from-scratch reward-selected
+artifacts and all six pass full-engine RTL equivalence. The real Gym path starts
+from a zero policy, searches by episode reward, exports the best discovered
+policy into a five-role PC artifact, and uses no stored policy seed.
 
 ## Python Fit Milestone
 
@@ -177,9 +177,9 @@ python3 01_python_rtl/task_artifact.py --real-gym --task all --policy-eval-episo
 -> emits six real Gym .npz artifacts
 -> each artifact contains five PC roles, local masks, rollout data, and
    verification ops
--> rollouts use policies selected by real Gym episode reward
--> Pendulum/Reacher currently select stored reward-policy seeds on validation
-   return instead of from-scratch reward-search winners
+-> rollouts use policies discovered from scratch and selected by real Gym
+   episode reward
+-> no stored policy seed and no per-step teacher/controller rollout in this path
 ```
 
 Real Gym RTL anchor:

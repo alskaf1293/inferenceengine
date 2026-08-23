@@ -54,10 +54,10 @@ The active RTL is generated into `runs/<flow>/generated/`.
 ## Task Artifacts
 
 `01_python_rtl/task_artifact.py` is the shared Python side of the task ladder.
-Each task supplies only its dynamics, controller seed behavior, boundary
-dimensions, metric, and tolerance. The shared code builds the five role
-artifacts, trains local masked networks one sample at a time, writes the `.npz`,
-and writes a short Python convergence report.
+Each task supplies its dynamics/environment boundary, dimensions, metric, and
+tolerance. The shared code builds the five role artifacts, trains local masked
+networks one sample at a time, writes the `.npz`, and writes a short Python
+convergence report.
 
 Current tasks in this shared path:
 
@@ -73,7 +73,7 @@ reacher
 This is the rule to preserve:
 
 ```text
-task-specific: dynamics, controller, metric, tolerance
+task-specific: dynamics/environment, metric, tolerance
 shared: role schema, local masks, batch-size-1 online training, .npz format
 ```
 
@@ -102,15 +102,15 @@ observations, rewards, dones, role weights/biases, local masks, and verification
 ops. Rollouts are driven by policies selected against real Gym episode reward,
 then the five PC roles are updated one transition at a time.
 
-Observed real Gym pass results:
+Observed strict real Gym pass results:
 
 ```text
 cartpole_gym                    final mean return 200.00
-pendulum_gym                    final mean return -240.32
-mountaincar_continuous_gym      final mean return 98.30
-acrobot_gym                     final mean return -73.75
-lunarlander_continuous_gym      final mean return 219.19
-reacher_gym                     final mean return -9.05
+pendulum_gym                    final mean return -192.17
+mountaincar_continuous_gym      final mean return 98.38
+acrobot_gym                     final mean return -80.00
+lunarlander_continuous_gym      final mean return 263.40
+reacher_gym                     final mean return -9.62
 ```
 
 All six real Gym artifacts have also been pushed through full-engine RTL
@@ -125,11 +125,11 @@ lunarlander_continuous_gym -> Verilator engine equivalence PASS
 reacher_gym -> Verilator engine equivalence PASS
 ```
 
-Caveat: this is not pure from-scratch reward discovery for every task yet.
-CartPole, MountainCarContinuous, Acrobot, and LunarLander selected reward-search
-policies. Pendulum and Reacher selected stored reward-policy seeds on validation
-returns. No per-step teacher/controller action is used to drive the exported
-rollouts.
+Strict gate: all six real Gym artifacts select policies by from-scratch reward
+search. The real Gym artifact path starts from a zero policy, samples candidate
+policies, keeps reward-selected elites, and exports the best reward-selected
+policy into the five-role PC artifact. No stored policy seed and no per-step
+teacher/controller rollout is used in this path.
 
 After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
 the Pendulum five-role engine still reaches route-clean GDS with clean typical
@@ -193,7 +193,7 @@ The target system is:
 
 ```text
 real Gym environment
--> agent discovers useful behavior from reward
+-> agent discovers useful behavior from reward, from scratch
 -> batch-size-1 online updates during interaction
 -> five predictive-coding roles
 -> local-neighbor Q4.10 RTL
@@ -211,10 +211,9 @@ policy      latent/state -> action
 value       latent/state -> reward, return, or expected-free-energy proxy
 ```
 
-The final claim should keep the reward-selection caveat explicit until every
-task learns from scratch. Teacher/controller paths are allowed as bootstraps and
-debugging baselines, but they must not be mistaken for the final
-reward-discovery version.
+The current strict gate has this behavior for the six Gym ladder tasks through
+full-engine Verilator equivalence. Controller helpers may remain as debugging
+baselines, but they are not part of the real Gym from-scratch artifact path.
 
 Preserve these constraints:
 

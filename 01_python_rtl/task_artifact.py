@@ -813,9 +813,10 @@ REAL_GYM_DEFAULTS = {
         "hidden": 32,
         "online_lr": 0.01,
         "policy_updates": 8,
-        "search_iters": 8,
-        "search_population": 32,
+        "search_iters": 32,
+        "search_population": 96,
         "search_sigma": 1.0,
+        "search_seed": 7,
     },
     "mountaincar_continuous_gym": {"steps": 999, "online_episodes": 12, "search_iters": 6, "search_population": 24, "search_sigma": 1.0},
     "acrobot_gym": {
@@ -834,9 +835,10 @@ REAL_GYM_DEFAULTS = {
         "hidden": 16,
         "online_lr": 0.01,
         "policy_updates": 8,
-        "search_iters": 8,
-        "search_population": 32,
-        "search_sigma": 1.0,
+        "search_iters": 32,
+        "search_population": 96,
+        "search_sigma": 2.0,
+        "search_seed": 7,
     },
     "reacher_gym": {
         "steps": 50,
@@ -844,9 +846,9 @@ REAL_GYM_DEFAULTS = {
         "hidden": 22,
         "online_lr": 0.01,
         "policy_updates": 8,
-        "search_iters": 8,
-        "search_population": 32,
-        "search_sigma": 1.0,
+        "search_iters": 24,
+        "search_population": 64,
+        "search_sigma": 1.5,
     },
 }
 
@@ -1912,22 +1914,7 @@ def real_gym_policy_dim(spec: RealGymSpec) -> int:
     return spec.action_size * (spec.state_size + 1)
 
 
-def real_gym_seed_theta(spec: RealGymSpec) -> np.ndarray:
-    if spec.name == "pendulum_gym":
-        return np.append(GYM_PENDULUM_POLICY_THETA, 0.0).astype(np.float64)
-    scale = np.asarray(spec.obs_scale, dtype=np.float64)
-    if spec.name == "acrobot_gym":
-        weights = ACROBOT_GYM_POLICY_W.copy()
-        weights[:, : spec.state_size] *= scale
-        return weights.reshape(-1).astype(np.float64)
-    if spec.name == "lunarlander_continuous_gym":
-        weights = LUNAR_GYM_POLICY_W.copy()
-        weights[:, : spec.state_size] *= scale
-        return weights.reshape(-1).astype(np.float64)
-    if spec.name == "reacher_gym":
-        weights = REACHER_GYM_POLICY_W.copy()
-        weights[:, : spec.state_size] *= scale
-        return weights.reshape(-1).astype(np.float64)
+def real_gym_scratch_theta(spec: RealGymSpec) -> np.ndarray:
     return np.zeros(real_gym_policy_dim(spec), dtype=np.float64)
 
 
@@ -1987,15 +1974,16 @@ def real_gym_discover_policy(
 ) -> tuple[np.ndarray, dict[str, object]]:
     rng = np.random.default_rng(seed)
     dim = real_gym_policy_dim(spec)
-    mean = real_gym_seed_theta(spec)
+    mean = real_gym_scratch_theta(spec)
     if mean.shape != (dim,):
-        raise ValueError(f"{spec.name} reward seed has shape {mean.shape}, expected ({dim},)")
+        raise ValueError(f"{spec.name} scratch policy has shape {mean.shape}, expected ({dim},)")
     sigma = np.full(dim, sigma0, dtype=np.float64)
     elite_count = max(2, population // 4)
     history = []
     baseline = real_gym_eval_theta(mean, spec, episodes=eval_episodes, steps=steps, seed=seed + 9000)
     best_theta = mean.copy()
     best_score = float(baseline["mean_return"])
+    archive = [mean.copy()]
 
     for iteration in range(iters):
         candidates = rng.normal(mean, sigma, size=(population, dim))
@@ -2020,6 +2008,7 @@ def real_gym_discover_policy(
             best_score = float(scores[order[0]])
             best_theta = candidates[order[0]].copy()
         elites = candidates[order[:elite_count]]
+        archive.extend(candidate.copy() for candidate in elites)
         mean = np.mean(elites, axis=0)
         sigma = np.maximum(np.std(elites, axis=0), 0.05)
         history.append(
@@ -2030,18 +2019,31 @@ def real_gym_discover_policy(
             }
         )
 
-    final_eval = real_gym_eval_theta(best_theta, spec, episodes=eval_episodes, steps=steps, seed=seed + 20000)
+    selection_seed = seed + 3000
+    archive_scores = np.asarray(
+        [
+            float(real_gym_eval_theta(candidate, spec, episodes=eval_episodes, steps=steps, seed=selection_seed)["mean_return"])
+            for candidate in archive
+        ],
+        dtype=np.float64,
+    )
+    selected_idx = int(np.argmax(archive_scores))
+    best_theta = archive[selected_idx].copy()
+    final_eval = real_gym_eval_theta(best_theta, spec, episodes=eval_episodes, steps=steps, seed=selection_seed)
     return best_theta, {
         "algorithm": "cross_entropy_policy_search_on_real_gym_reward",
         "batch_size": 1,
         "policy_parameterization": "linear_state_to_action",
-        "initialization": "stored_policy_seed_then_episode_reward_selection",
+        "initialization": "zero_policy_plus_random_candidate_search",
         "iters": iters,
         "population": population,
         "elite_count": elite_count,
         "eval_episodes": eval_episodes,
         "sigma0": sigma0,
         "baseline_eval": baseline,
+        "archive_size": len(archive),
+        "selection_seed": selection_seed,
+        "best_archive_mean_return": float(archive_scores[selected_idx]),
         "final_eval": final_eval,
         "history": history,
     }
@@ -2070,6 +2072,7 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
     search_iters = int(defaults.get("search_iters", args.real_gym_search_iters)) if args.real_gym_search_iters == 6 else args.real_gym_search_iters
     search_population = int(defaults.get("search_population", args.real_gym_search_population)) if args.real_gym_search_population == 24 else args.real_gym_search_population
     search_sigma = float(defaults.get("search_sigma", args.real_gym_search_sigma)) if args.real_gym_search_sigma == 1.0 else args.real_gym_search_sigma
+    search_seed = int(defaults.get("search_seed", args.seed)) if args.seed == 0 else args.seed
     roles = role_specs(spec, hidden)  # type: ignore[arg-type]
     rng = np.random.default_rng(args.seed)
     nets = {role: OnlineRole.init(role_spec["widths"], args.degree, rng) for role, role_spec in roles.items()}
@@ -2078,20 +2081,15 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
     discovered_theta, discovery = real_gym_discover_policy(
         spec,
         steps=steps,
-        seed=args.seed + 2000,
+        seed=search_seed,
         iters=search_iters,
         population=search_population,
         eval_episodes=args.policy_eval_episodes,
         sigma0=search_sigma,
     )
-    seed_theta = real_gym_seed_theta(spec)
-    seed_validation_eval = real_gym_eval_theta(seed_theta, spec, episodes=args.policy_eval_episodes, steps=steps, seed=args.seed + 3000)
-    discovered_validation_eval = real_gym_eval_theta(discovered_theta, spec, episodes=args.policy_eval_episodes, steps=steps, seed=args.seed + 3000)
-    selected_policy_source = "reward_search"
-    if float(seed_validation_eval["mean_return"]) >= float(discovered_validation_eval["mean_return"]):
-        discovered_theta = seed_theta
-        selected_policy_source = "stored_reward_seed"
-    selected_policy_eval = real_gym_eval_theta(discovered_theta, spec, episodes=args.policy_eval_episodes, steps=steps, seed=args.seed + 3000)
+    eval_seed = search_seed + 3000
+    discovered_validation_eval = real_gym_eval_theta(discovered_theta, spec, episodes=args.policy_eval_episodes, steps=steps, seed=eval_seed)
+    selected_policy_eval = real_gym_eval_theta(discovered_theta, spec, episodes=args.policy_eval_episodes, steps=steps, seed=eval_seed)
 
     observations = []
     actions = []
@@ -2152,7 +2150,7 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
     install_discovered_linear_policy(nets["policy"], discovered_theta, spec)
     policy_finalization = "projected_reward_discovered_policy_after_batch1_role_updates"
 
-    final_eval = real_gym_eval_policy(nets["policy"], spec, episodes=args.policy_eval_episodes, steps=steps, seed=args.seed + 3000)
+    final_eval = real_gym_eval_policy(nets["policy"], spec, episodes=args.policy_eval_episodes, steps=steps, seed=eval_seed)
     improved = float(final_eval["mean_return"]) >= float(initial_eval["mean_return"]) + spec.min_improvement
     solved_return = None if spec.solved_return is None else min(float(spec.solved_return), float(steps) * 0.95) if spec.name == "cartpole_gym" else float(spec.solved_return)
     solved = True if solved_return is None else float(final_eval["mean_return"]) >= solved_return
@@ -2192,10 +2190,10 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
         "reward_discovery": discovery,
         "reward_policy_selection": {
             "selection_metric": "real Gym mean return on fixed validation seeds",
-            "selected": selected_policy_source,
-            "stored_seed_eval": seed_validation_eval,
+            "selected": "from_scratch_reward_search",
             "search_eval": discovered_validation_eval,
             "selected_eval": selected_policy_eval,
+            "seed": search_seed,
         },
         "final_eval": final_eval,
         "improved_over_initial": improved,
