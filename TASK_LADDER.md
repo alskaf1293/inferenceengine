@@ -127,6 +127,20 @@ Pendulum-v1 rollout data
 -> final antenna signoff still open
 ```
 
+Small-GDS Pendulum anchor:
+
+```text
+runs/pendulum_gym_online_ops/pendulum_gym_h16_online_ops.npz
+-> solved Pendulum-v1 in Python: final mean return -156.59
+-> five-role local Q4.10 RTL equivalence passes
+-> OpenLane completes with 32g Docker memory
+-> GDS: /tmp/ol_pendulum_gym_h16_engine_local_q4_10_flow_32g/runs/pendulum_gym_h16_engine_local_q4_10_route_32g/results/signoff/pendulum_gym_engine_local_q4_10.klayout.gds
+-> TritonRoute DRC = 0
+-> typical setup/hold timing violations = 0
+-> final antenna signoff still open: 13748 pin, 9255 net
+-> max slew warning still open
+```
+
 Repeated-timestep wrapper verification:
 
 ```text
