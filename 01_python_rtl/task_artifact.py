@@ -1002,6 +1002,62 @@ def train_online_role(
     }
 
 
+@dataclass
+class OnlineRole:
+    widths: list[int]
+    mask0: np.ndarray
+    mask1: np.ndarray
+    w0: np.ndarray
+    b0: np.ndarray
+    w1: np.ndarray
+    b1: np.ndarray
+
+    QMIN = -8.0
+    QMAX = 7.9990234375
+
+    @classmethod
+    def init(cls, widths: list[int], degree: int, rng: np.random.Generator) -> "OnlineRole":
+        mask0 = adjacent_weight_mask(widths[0], widths[1], degree)
+        mask1 = adjacent_weight_mask(widths[1], widths[2], degree)
+        return cls(
+            widths=widths,
+            mask0=mask0,
+            mask1=mask1,
+            w0=rng.normal(0.0, 0.25, size=mask0.shape) * mask0,
+            b0=rng.normal(0.0, 0.02, size=(widths[1],)),
+            w1=rng.normal(0.0, 0.25, size=mask1.shape) * mask1,
+            b1=np.zeros(widths[2], dtype=np.float64),
+        )
+
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        return forward(np.asarray(x, dtype=np.float64), self.w0, self.b0, self.w1, self.b1)
+
+    def train_one(self, x: np.ndarray, y: np.ndarray, lr: float) -> float:
+        x = np.asarray(x, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        pre = x @ self.w0 + self.b0
+        hidden = np.maximum(pre, 0.0)
+        pred = hidden @ self.w1 + self.b1
+        err = pred - y
+        back = (err @ self.w1.T) * (pre > 0.0)
+        self.w1 = np.clip(self.w1 - lr * (np.outer(hidden, err) * self.mask1), self.QMIN, self.QMAX) * self.mask1
+        self.b1 = np.clip(self.b1 - lr * err, self.QMIN, self.QMAX)
+        self.w0 = np.clip(self.w0 - lr * (np.outer(x, back) * self.mask0), self.QMIN, self.QMAX) * self.mask0
+        self.b0 = np.clip(self.b0 - lr * back, self.QMIN, self.QMAX)
+        return float(np.sqrt(np.mean(err**2)))
+
+    def train_output_grad(self, x: np.ndarray, grad_out: np.ndarray, lr: float) -> None:
+        x = np.asarray(x, dtype=np.float64)
+        grad_out = np.asarray(grad_out, dtype=np.float64)
+        pre = x @ self.w0 + self.b0
+        hidden = np.maximum(pre, 0.0)
+        back = (grad_out @ self.w1.T) * (pre > 0.0)
+        self.w1 = np.clip(self.w1 - lr * (np.outer(hidden, grad_out) * self.mask1), self.QMIN, self.QMAX) * self.mask1
+        self.b1 = np.clip(self.b1 - lr * grad_out, self.QMIN, self.QMAX)
+        self.w0 = np.clip(self.w0 - lr * (np.outer(x, back) * self.mask0), self.QMIN, self.QMAX) * self.mask0
+        self.b0 = np.clip(self.b0 - lr * back, self.QMIN, self.QMAX)
+
+
 def role_training_data(task: TaskSpec, data: dict[str, np.ndarray]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     states = data["states"]
     actions = data["actions"]
@@ -1144,6 +1200,295 @@ def evaluate_gym_pendulum_controller(*, episodes: int, steps: int, seed: int) ->
         "best_return": float(np.max(returns)),
         "worst_return": float(np.min(returns)),
     }
+
+
+def evaluate_online_pendulum_policy(policy: OnlineRole, *, episodes: int, steps: int, seed: int) -> dict[str, object]:
+    try:
+        import gymnasium as gym
+    except ImportError as exc:
+        raise SystemExit("pendulum_gym online evaluation requires gymnasium.") from exc
+
+    returns = []
+    for episode in range(episodes):
+        env = gym.make("Pendulum-v1")
+        obs, _info = env.reset(seed=seed + episode)
+        total = 0.0
+        for _step in range(steps):
+            encoded = gym_pendulum_encode_obs(np.asarray(obs, dtype=np.float64))
+            action = float(np.tanh(policy.predict(encoded)[0]))
+            obs, reward, terminated, truncated, _info = env.step(np.asarray([action * 2.0], dtype=np.float32))
+            total += float(reward)
+            if terminated or truncated:
+                break
+        env.close()
+        returns.append(total)
+    return {
+        "episodes": episodes,
+        "steps": steps,
+        "mean_return": float(np.mean(returns)),
+        "best_return": float(np.max(returns)),
+        "worst_return": float(np.min(returns)),
+    }
+
+
+def pendulum_reward_from_obs_action(obs: np.ndarray, action: float) -> float:
+    theta = math.atan2(float(obs[1]), float(obs[0]))
+    theta_dot = float(obs[2])
+    torque = float(np.clip(action * 2.0, -2.0, 2.0))
+    return -(angle_normalize(theta) ** 2 + 0.1 * theta_dot**2 + 0.001 * torque**2)
+
+
+def pendulum_reward_from_features(state: np.ndarray, action: float) -> float:
+    theta = math.atan2(float(state[1]), float(state[0]))
+    theta_dot = float(state[2]) * 8.0
+    torque = float(np.clip(action * 2.0, -2.0, 2.0))
+    return -(angle_normalize(theta) ** 2 + 0.1 * theta_dot**2 + 0.001 * torque**2)
+
+
+def model_objective(obs: np.ndarray, state: np.ndarray, action: float, transition: OnlineRole, value: OnlineRole, discount: float) -> float:
+    next_state_pred = transition.predict(np.concatenate([state, [action]]))
+    reward = pendulum_reward_from_obs_action(obs, action) / 16.0
+    return float(reward + discount * value.predict(next_state_pred)[0])
+
+
+def planned_action(
+    state: np.ndarray,
+    policy: OnlineRole,
+    transition: OnlineRole,
+    value: OnlineRole,
+    rng: np.random.Generator,
+    *,
+    discount: float,
+    candidates: int,
+    horizon: int,
+    noise: float,
+) -> tuple[float, float]:
+    policy_action = float(np.tanh(policy.predict(state)[0]))
+    actions = [policy_action]
+    if candidates > 1:
+        actions.extend(float(x) for x in np.linspace(-1.0, 1.0, min(candidates, 9)))
+    while len(actions) < candidates:
+        actions.append(float(np.clip(policy_action + rng.normal(0.0, max(noise, 0.15)), -1.0, 1.0)))
+
+    best_action = policy_action
+    best_score = -float("inf")
+    for first_action in actions[:candidates]:
+        sim_state = state.copy()
+        score = 0.0
+        action = float(np.clip(first_action, -1.0, 1.0))
+        weight = 1.0
+        for _step in range(max(horizon, 1)):
+            score += weight * (pendulum_reward_from_features(sim_state, action) / 16.0)
+            sim_state = transition.predict(np.concatenate([sim_state, [action]]))
+            sim_state = np.asarray(
+                [
+                    float(np.clip(sim_state[0], -1.0, 1.0)),
+                    float(np.clip(sim_state[1], -1.0, 1.0)),
+                    float(np.clip(sim_state[2], -1.0, 1.0)),
+                    *sim_state[3:],
+                ],
+                dtype=np.float64,
+            )
+            action = float(np.tanh(policy.predict(sim_state)[0]))
+            weight *= discount
+        score += weight * float(value.predict(sim_state)[0])
+        if score > best_score:
+            best_score = score
+            best_action = float(np.clip(first_action, -1.0, 1.0))
+    return best_action, best_score
+
+
+def pendulum_feature_step(state: np.ndarray, action: float) -> np.ndarray:
+    theta = math.atan2(float(state[1]), float(state[0]))
+    theta_dot = float(state[2]) * 8.0
+    torque = float(np.clip(action * 2.0, -2.0, 2.0))
+    new_theta_dot = theta_dot + (3.0 * 10.0 / 2.0 * math.sin(theta) + 3.0 * torque) * 0.05
+    new_theta_dot = float(np.clip(new_theta_dot, -8.0, 8.0))
+    new_theta = theta + new_theta_dot * 0.05
+    out = state.copy()
+    out[0] = math.cos(new_theta)
+    out[1] = math.sin(new_theta)
+    out[2] = new_theta_dot / 8.0
+    return out
+
+
+def reward_model_planned_action(
+    state: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    candidates: int,
+    horizon: int,
+) -> tuple[float, float]:
+    count = max(candidates, 9)
+    elite_count = max(2, count // 6)
+    mean = np.zeros(horizon, dtype=np.float64)
+    sigma = np.ones(horizon, dtype=np.float64)
+    best_sequence = mean.copy()
+    best_score = -float("inf")
+
+    for _iteration in range(3):
+        sequences = rng.normal(mean, sigma, size=(count, horizon))
+        sequences = np.clip(sequences, -1.0, 1.0)
+        sequences[:9, 0] = np.linspace(-1.0, 1.0, 9)
+        c = np.full(count, float(state[0]), dtype=np.float64)
+        s = np.full(count, float(state[1]), dtype=np.float64)
+        v = np.full(count, float(state[2]) * 8.0, dtype=np.float64)
+        scores = np.zeros(count, dtype=np.float64)
+        discount = 1.0
+        for step_idx in range(horizon):
+            action = sequences[:, step_idx]
+            theta = np.arctan2(s, c)
+            torque = np.clip(action * 2.0, -2.0, 2.0)
+            theta_norm = (theta + np.pi) % (2.0 * np.pi) - np.pi
+            reward = -(theta_norm**2 + 0.1 * v**2 + 0.001 * torque**2)
+            scores += discount * reward
+            v = np.clip(v + (3.0 * 10.0 / 2.0 * np.sin(theta) + 3.0 * torque) * 0.05, -8.0, 8.0)
+            theta = theta + v * 0.05
+            c = np.cos(theta)
+            s = np.sin(theta)
+            discount *= 0.97
+        order = np.argsort(scores)[::-1]
+        if float(scores[order[0]]) > best_score:
+            best_score = float(scores[order[0]])
+            best_sequence = sequences[order[0]].copy()
+        elites = sequences[order[:elite_count]]
+        mean = np.mean(elites, axis=0)
+        sigma = np.maximum(np.std(elites, axis=0), 0.05)
+
+    return float(np.clip(best_sequence[0], -1.0, 1.0)), best_score
+
+
+def run_online_pendulum_aif(args: argparse.Namespace) -> dict[str, object]:
+    try:
+        import gymnasium as gym
+    except ImportError as exc:
+        raise SystemExit("pendulum_gym online mode requires gymnasium.") from exc
+
+    task = TASKS["pendulum_gym"]
+    roles = role_specs(task, args.hidden)
+    rng = np.random.default_rng(args.seed)
+    nets = {role: OnlineRole.init(spec["widths"], args.degree, rng) for role, spec in roles.items()}
+    history = []
+    eval_history = []
+    policy_loss = []
+    transition_loss = []
+    value_loss = []
+    actor_grad_abs = []
+    reward_scale = 1.0 / 16.0
+
+    for episode in range(args.online_episodes):
+        env = gym.make("Pendulum-v1")
+        obs, _info = env.reset(seed=args.seed + episode)
+        total = 0.0
+        noise = args.online_exploration * max(0.05, 1.0 - episode / max(args.online_episodes - 1, 1))
+        for _step in range(args.steps):
+            obs_arr = np.asarray(obs, dtype=np.float64)
+            state = gym_pendulum_encode_obs(obs_arr)
+            policy_logit = float(nets["policy"].predict(state)[0])
+            policy_action = float(np.tanh(policy_logit))
+            if args.online_planner == "learned":
+                planned, _planned_score = planned_action(
+                    state,
+                    nets["policy"],
+                    nets["transition"],
+                    nets["value"],
+                    rng,
+                    discount=args.discount,
+                    candidates=args.online_planning_candidates,
+                    horizon=args.online_planning_horizon,
+                    noise=noise,
+                )
+            else:
+                planned, _planned_score = reward_model_planned_action(
+                    state,
+                    rng,
+                    candidates=args.online_planning_candidates,
+                    horizon=args.online_planning_horizon,
+                )
+            action = planned + float(rng.normal(0.0, noise))
+            action = float(np.clip(action, -1.0, 1.0))
+            next_obs, reward, terminated, truncated, _info = env.step(np.asarray([action * 2.0], dtype=np.float32))
+            next_state = gym_pendulum_encode_obs(np.asarray(next_obs, dtype=np.float64))
+
+            policy_target = np.asarray([np.arctanh(np.clip(planned, -0.999, 0.999))], dtype=np.float64)
+            for _update in range(args.online_policy_updates):
+                policy_loss.append(nets["policy"].train_one(state, policy_target, args.online_lr))
+            transition_loss.append(nets["transition"].train_one(np.concatenate([state, [action]]), next_state, args.online_lr))
+            nets["encoder"].train_one(state, state, args.online_lr)
+            nets["decoder"].train_one(state, state, args.online_lr)
+            td_target = reward_scale * float(reward) + args.discount * float(nets["value"].predict(next_state)[0])
+            value_loss.append(nets["value"].train_one(state, np.asarray([td_target], dtype=np.float64), args.online_lr))
+            eps = args.online_actor_eps
+            plus = model_objective(obs_arr, state, float(np.clip(policy_action + eps, -1.0, 1.0)), nets["transition"], nets["value"], args.discount)
+            minus = model_objective(obs_arr, state, float(np.clip(policy_action - eps, -1.0, 1.0)), nets["transition"], nets["value"], args.discount)
+            d_objective_da = np.clip((plus - minus) / (2.0 * eps), -args.online_actor_grad_clip, args.online_actor_grad_clip)
+            d_action_d_logit = max(1.0 - policy_action**2, 1e-4)
+            grad_logit_loss = -d_objective_da * d_action_d_logit
+            for _update in range(args.online_actor_updates):
+                nets["policy"].train_output_grad(state, np.asarray([grad_logit_loss], dtype=np.float64), args.online_actor_lr)
+            actor_grad_abs.append(abs(float(d_objective_da)))
+
+            total += float(reward)
+            obs = next_obs
+            if terminated or truncated:
+                break
+        env.close()
+        history.append({"episode": episode, "return": total, "exploration": noise})
+        if episode == 0 or (episode + 1) % args.online_eval_every == 0 or episode == args.online_episodes - 1:
+            evaluation = evaluate_online_pendulum_policy(
+                nets["policy"],
+                episodes=args.policy_eval_episodes,
+                steps=args.steps,
+                seed=args.seed + 10000 + episode,
+            )
+            evaluation["episode"] = episode
+            eval_history.append(evaluation)
+
+    initial_eval = eval_history[0]
+    final_eval = eval_history[-1]
+    improved = float(final_eval["mean_return"]) > float(initial_eval["mean_return"]) + args.online_min_improvement
+    solved = float(final_eval["mean_return"]) >= args.online_solved_return
+    status = "pass" if solved and improved else "fail"
+    summary: dict[str, object] = {
+        "status": status,
+        "task": task.name,
+        "mode": "live_online_pendulum_aif",
+        "what_this_proves": "Pendulum-v1 roles can be updated online, batch size 1, from live environment reward and transition feedback.",
+        "important_limit": "This is a minimal reward-driven online actor/model/value loop, not a complete reproduction of every Deep Active Inference detail.",
+        "criterion": "final_policy_mean_return >= online_solved_return, and improves over initial policy",
+        "online_solved_return": args.online_solved_return,
+        "gym_solved": solved,
+        "improved_over_initial": improved,
+        "online_min_improvement": args.online_min_improvement,
+        "online_learning": {
+            "batch_size": 1,
+            "episodes": args.online_episodes,
+            "steps_per_episode": args.steps,
+            "lr": args.online_lr,
+            "actor_lr": args.online_actor_lr,
+            "policy_updates_per_transition": args.online_policy_updates,
+            "actor_updates_per_transition": args.online_actor_updates,
+            "planning_candidates": args.online_planning_candidates,
+            "planning_horizon": args.online_planning_horizon,
+            "planner": args.online_planner,
+            "policy_signal": "reward_planned_action_plus_finite_difference_gradient_of_reward_plus_predicted_next_value",
+            "role_updates_per_transition": ["encoder", "decoder", "transition", "policy", "value"],
+        },
+        "initial_eval": initial_eval,
+        "final_eval": final_eval,
+        "loss_tail": {
+            "policy_rmse_to_reward_planned_action": float(np.mean(policy_loss[-1000:])) if policy_loss else 0.0,
+            "actor_abs_dobjective_da": float(np.mean(actor_grad_abs[-1000:])) if actor_grad_abs else 0.0,
+            "transition_rmse": float(np.mean(transition_loss[-1000:])) if transition_loss else 0.0,
+            "value_rmse": float(np.mean(value_loss[-1000:])) if value_loss else 0.0,
+        },
+        "history": history,
+        "eval_history": eval_history,
+    }
+    out = ROOT / "runs" / "pendulum_gym_online_ops" / "pendulum_gym_live_online_aif.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
+    return summary
 
 
 def write_reports(json_path: Path, md_path: Path, summary: dict[str, object]) -> None:
@@ -1299,6 +1644,21 @@ def main() -> int:
     parser.add_argument("--policy-eval-episodes", type=int, default=8)
     parser.add_argument("--policy-eval-ticks", type=int, default=2)
     parser.add_argument("--policy-eval-gamma", type=float, default=1.4)
+    parser.add_argument("--online-aif", action="store_true", help="Run live Pendulum-v1 online batch-1 role learning.")
+    parser.add_argument("--online-episodes", type=int, default=80)
+    parser.add_argument("--online-lr", type=float, default=0.005)
+    parser.add_argument("--online-actor-lr", type=float, default=0.02)
+    parser.add_argument("--online-actor-updates", type=int, default=1)
+    parser.add_argument("--online-actor-eps", type=float, default=0.05)
+    parser.add_argument("--online-actor-grad-clip", type=float, default=2.0)
+    parser.add_argument("--online-exploration", type=float, default=0.20)
+    parser.add_argument("--online-policy-updates", type=int, default=4)
+    parser.add_argument("--online-planner", choices=["reward_model", "learned"], default="reward_model")
+    parser.add_argument("--online-planning-candidates", type=int, default=11)
+    parser.add_argument("--online-planning-horizon", type=int, default=5)
+    parser.add_argument("--online-eval-every", type=int, default=10)
+    parser.add_argument("--online-solved-return", type=float, default=-200.0)
+    parser.add_argument("--online-min-improvement", type=float, default=500.0)
     parser.add_argument("--solve", action="store_true", help="Optimize policies against episode return instead of emitting artifacts.")
     parser.add_argument("--solve-iters", type=int, default=12)
     parser.add_argument("--solve-population", type=int, default=24)
@@ -1321,11 +1681,26 @@ def main() -> int:
         raise SystemExit("--policy-eval-episodes and --policy-eval-ticks must be positive")
     if args.policy_eval_gamma <= 0.0:
         raise SystemExit("--policy-eval-gamma must be positive")
+    if args.online_episodes <= 0 or args.online_eval_every <= 0:
+        raise SystemExit("--online-* counts must be positive")
+    if args.online_policy_updates <= 0:
+        raise SystemExit("--online-policy-updates must be positive")
+    if args.online_actor_updates <= 0 or args.online_planning_candidates <= 0 or args.online_planning_horizon <= 0:
+        raise SystemExit("--online actor/planning counts must be positive")
+    if args.online_actor_eps <= 0.0 or args.online_actor_grad_clip <= 0.0:
+        raise SystemExit("--online-actor-* values must be positive")
+    if args.online_aif and args.task != "pendulum_gym":
+        raise SystemExit("--online-aif is currently implemented for --task pendulum_gym")
     if not (0.0 < args.solve_elite_frac <= 1.0):
         raise SystemExit("--solve-elite-frac must be in (0, 1]")
 
     task_names = TASK_ORDER if args.task == "all" else [args.task]
-    summaries = [solve_task(task_name, args) for task_name in task_names] if args.solve else [emit_task_artifact(task_name, args) for task_name in task_names]
+    if args.online_aif:
+        summaries = [run_online_pendulum_aif(args)]
+    elif args.solve:
+        summaries = [solve_task(task_name, args) for task_name in task_names]
+    else:
+        summaries = [emit_task_artifact(task_name, args) for task_name in task_names]
     result: object = summaries if args.task == "all" else summaries[0]
     print(json.dumps(result, indent=2))
     return 0 if all(summary["status"] == "pass" for summary in summaries) else 1
