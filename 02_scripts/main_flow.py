@@ -766,6 +766,10 @@ def prepare_engine_openlane(
     diode_on_ports: str,
     grt_ant_iters: int,
     grt_ant_margin: int,
+    die_area_override: str | None,
+    core_area_override: str | None,
+    core_util: int,
+    placement_density: float | None,
 ) -> None:
     src_dir = work_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
@@ -790,6 +794,12 @@ def prepare_engine_openlane(
     pin_order = work_dir / "pin_order.cfg"
     write_engine_pin_order(pin_order)
     die_area, core_area, density = engine_floorplan(total_neurons, total_edges)
+    if die_area_override is not None:
+        die_area = die_area_override
+    if core_area_override is not None:
+        core_area = core_area_override
+    if placement_density is not None:
+        density = placement_density
     config = {
         "DESIGN_NAME": module,
         "VERILOG_FILES": [str(lowered_v)],
@@ -801,7 +811,7 @@ def prepare_engine_openlane(
         "FP_SIZING": "absolute",
         "DIE_AREA": die_area,
         "CORE_AREA": core_area,
-        "FP_CORE_UTIL": 6,
+        "FP_CORE_UTIL": core_util,
         "PL_TARGET_DENSITY": density,
         "RUN_LINTER": False,
         "RUN_CVC": False,
@@ -936,6 +946,10 @@ def main() -> int:
     parser.add_argument("--openlane-diode-on-ports", choices=["none", "in", "out", "both"], default="none")
     parser.add_argument("--openlane-grt-ant-iters", type=int, default=8)
     parser.add_argument("--openlane-grt-ant-margin", type=int, default=10)
+    parser.add_argument("--openlane-die-area", default=None)
+    parser.add_argument("--openlane-core-area", default=None)
+    parser.add_argument("--openlane-core-util", type=int, default=6)
+    parser.add_argument("--openlane-density", type=float, default=None)
     args = parser.parse_args()
 
     artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
@@ -1075,6 +1089,10 @@ def main() -> int:
                 diode_on_ports=args.openlane_diode_on_ports,
                 grt_ant_iters=args.openlane_grt_ant_iters,
                 grt_ant_margin=args.openlane_grt_ant_margin,
+                die_area_override=args.openlane_die_area,
+                core_area_override=args.openlane_core_area,
+                core_util=args.openlane_core_util,
+                placement_density=args.openlane_density,
             )
             print(f"OpenLane work dir: {openlane_work_dir}")
         print()
@@ -1096,6 +1114,11 @@ def main() -> int:
             + str(args.openlane_grt_ant_iters)
             + " --openlane-grt-ant-margin "
             + str(args.openlane_grt_ant_margin)
+            + ((" --openlane-die-area " + repr(args.openlane_die_area)) if args.openlane_die_area else "")
+            + ((" --openlane-core-area " + repr(args.openlane_core_area)) if args.openlane_core_area else "")
+            + " --openlane-core-util "
+            + str(args.openlane_core_util)
+            + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
         )
         if args.run_openlane:
             run_openlane_docker(

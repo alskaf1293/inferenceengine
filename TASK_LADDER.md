@@ -141,6 +141,18 @@ runs/pendulum_gym_online_ops/pendulum_gym_h16_online_ops.npz
 -> max slew warning still open
 ```
 
+Best antenna cleanup result so far:
+
+```text
+same h16 Pendulum artifact and same generated RTL
+-> mid-size floorplan + heuristic/input diode insertion
+-> OpenLane flow completes
+-> TritonRoute DRC = 0
+-> typical setup/hold timing violations = 0
+-> antenna improves to 397 pin, 390 net
+-> still not final antenna-clean signoff
+```
+
 Antenna/split lesson from older physical work:
 
 ```text
