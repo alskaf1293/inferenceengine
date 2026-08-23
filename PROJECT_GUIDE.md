@@ -93,6 +93,11 @@ generated child RTL checks and repeated-timestep five-role engine wrapper
 checks. The non-CartPole task ladder reaches routed GDS with zero TritonRoute
 DRC and clean typical setup/hold timing. Final antenna signoff is still open.
 
+The first real Gymnasium source task is `pendulum_gym`: Gymnasium Pendulum-v1
+rollout samples are saved in the artifact as observations, actions, next
+observations, rewards, and dones, then pushed through the same five-role
+local PC artifact -> RTL -> wrapper equivalence -> OpenLane/GDS path.
+
 After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
 the Pendulum five-role engine still reaches route-clean GDS with clean typical
 setup/hold timing and clean max slew/fanout/cap checks. Antenna remains open.

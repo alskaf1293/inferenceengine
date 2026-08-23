@@ -52,6 +52,7 @@ Current Python fit tasks:
 ```text
 cartpole
 pendulum
+pendulum_gym
 mountaincar_continuous
 acrobot
 lunarlander_continuous
@@ -91,6 +92,7 @@ Six lightweight task artifacts
 
 | Task | OpenLane/GDS | TritonRoute DRC | Setup/Hold | Antenna |
 | --- | --- | ---: | --- | --- |
+| pendulum_gym | complete | 0 | clean | open |
 | pendulum | complete | 0 | clean | open |
 | mountaincar_continuous | complete | 0 | clean | open |
 | acrobot | complete | 0 | clean | open |
@@ -112,6 +114,18 @@ pendulum and reacher five-role engines
 Pendulum has clean max slew/fanout/cap checks after the wrapper fix. Reacher
 still reports max slew warnings, but reaches GDS with zero TritonRoute DRC and
 clean setup/hold timing.
+
+Real Gymnasium source anchor:
+
+```text
+Pendulum-v1 rollout data
+-> pendulum_gym five-role local PC artifact
+-> RTL equivalence passes
+-> OpenLane GDS completes
+-> TritonRoute DRC = 0
+-> typical setup/hold timing violations = 0
+-> final antenna signoff still open
+```
 
 Repeated-timestep wrapper verification:
 

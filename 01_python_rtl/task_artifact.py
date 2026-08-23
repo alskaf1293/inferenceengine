@@ -98,6 +98,85 @@ def pendulum_success(rows: list[dict[str, float]]) -> dict[str, float]:
     }
 
 
+def gym_pendulum_encode_obs(obs: np.ndarray) -> np.ndarray:
+    return np.asarray(
+        [
+            np.clip(obs[0], -1.0, 1.0),
+            np.clip(obs[1], -1.0, 1.0),
+            np.clip(obs[2] / 8.0, -1.0, 1.0),
+        ],
+        dtype=np.float64,
+    )
+
+
+def gym_pendulum_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
+    theta = math.atan2(float(obs[1]), float(obs[0]))
+    theta_dot = float(obs[2])
+    torque = -2.0 * angle_normalize(theta) - 0.5 * theta_dot + rng.normal(0.0, noise)
+    return np.asarray([np.clip(torque / 2.0, -1.0, 1.0)], dtype=np.float64)
+
+
+def gym_pendulum_rollout(steps: int, seed: int, noise: float) -> tuple[list[dict[str, float]], dict[str, np.ndarray]]:
+    try:
+        import gymnasium as gym
+    except ImportError as exc:
+        raise SystemExit("pendulum_gym requires gymnasium; install it with `python3 -m pip install gymnasium`.") from exc
+
+    env = gym.make("Pendulum-v1")
+    rng = np.random.default_rng(seed)
+    obs, _info = env.reset(seed=seed)
+    rows: list[dict[str, float]] = []
+    states = []
+    actions = []
+    next_states = []
+    rewards = []
+    dones = []
+    for step_idx in range(steps):
+        encoded = gym_pendulum_encode_obs(np.asarray(obs, dtype=np.float64))
+        action = gym_pendulum_controller(np.asarray(obs, dtype=np.float64), rng, noise)
+        next_obs, reward, terminated, truncated, _info = env.step(np.asarray([float(action[0] * 2.0)], dtype=np.float32))
+        done = bool(terminated or truncated)
+        next_encoded = gym_pendulum_encode_obs(np.asarray(next_obs, dtype=np.float64))
+        theta = math.atan2(float(obs[1]), float(obs[0]))
+        row = {
+            "step": float(step_idx),
+            "reward": float(reward),
+            "done": float(done),
+            "raw_cos": float(obs[0]),
+            "raw_sin": float(obs[1]),
+            "raw_theta": float(theta),
+            "raw_theta_dot": float(obs[2]),
+        }
+        for idx, value in enumerate(encoded):
+            row[f"state_{idx}"] = float(value)
+        for idx, value in enumerate(action):
+            row[f"action_{idx}"] = float(value)
+        rows.append(row)
+        states.append(encoded)
+        actions.append(action)
+        next_states.append(next_encoded)
+        rewards.append(float(reward))
+        dones.append(float(done))
+        obs = env.reset(seed=seed + step_idx + 1)[0] if done else next_obs
+    env.close()
+    arrays = {
+        "states": np.asarray(states, dtype=np.float64),
+        "actions": np.asarray(actions, dtype=np.float64),
+        "next_states": np.asarray(next_states, dtype=np.float64),
+        "rewards": np.asarray(rewards, dtype=np.float64).reshape(-1, 1),
+        "dones": np.asarray(dones, dtype=np.float64).reshape(-1, 1),
+    }
+    return rows, arrays
+
+
+def gym_pendulum_success(rows: list[dict[str, float]]) -> dict[str, float]:
+    return {
+        "final_abs_angle": abs(angle_normalize(rows[-1]["raw_theta"])),
+        "final_abs_velocity": abs(rows[-1]["raw_theta_dot"]),
+        "mean_reward": float(np.mean([row["reward"] for row in rows])),
+    }
+
+
 def cartpole_initial(rng: np.random.Generator) -> tuple[float, float, float, float]:
     return tuple(float(v) for v in rng.uniform(-0.05, 0.05, size=4))  # type: ignore[return-value]
 
@@ -450,6 +529,17 @@ TASKS: dict[str, TaskSpec] = {
         success_metric=pendulum_success,
         fit_tolerance=0.75,
     ),
+    "pendulum_gym": TaskSpec(
+        name="pendulum_gym",
+        state_size=3,
+        action_size=1,
+        initial_state=pendulum_initial,
+        encode_state=pendulum_encode,
+        controller=pendulum_controller,
+        step=pendulum_step,
+        success_metric=gym_pendulum_success,
+        fit_tolerance=0.75,
+    ),
     "mountaincar_continuous": TaskSpec(
         name="mountaincar_continuous",
         state_size=2,
@@ -488,6 +578,7 @@ TASKS: dict[str, TaskSpec] = {
 TASK_ORDER = [
     "cartpole",
     "pendulum",
+    "pendulum_gym",
     "mountaincar_continuous",
     "acrobot",
     "lunarlander_continuous",
@@ -507,6 +598,9 @@ def role_specs(task: TaskSpec, hidden: int) -> dict[str, dict[str, list[int]]]:
 
 
 def rollout(task: TaskSpec, steps: int, seed: int, noise: float) -> tuple[list[dict[str, float]], dict[str, np.ndarray]]:
+    if task.name == "pendulum_gym":
+        return gym_pendulum_rollout(steps, seed, noise)
+
     rng = np.random.default_rng(seed)
     state = task.initial_state(rng)
     rows: list[dict[str, float]] = []
@@ -514,6 +608,7 @@ def rollout(task: TaskSpec, steps: int, seed: int, noise: float) -> tuple[list[d
     actions = []
     next_states = []
     rewards = []
+    dones = []
     for step_idx in range(steps):
         encoded = task.encode_state(state)
         action = task.controller(state, rng, noise)
@@ -541,12 +636,14 @@ def rollout(task: TaskSpec, steps: int, seed: int, noise: float) -> tuple[list[d
         actions.append(action)
         next_states.append(next_encoded)
         rewards.append(float(reward))
+        dones.append(float(done))
         state = task.initial_state(rng) if done else next_state
     arrays = {
         "states": np.asarray(states, dtype=np.float64),
         "actions": np.asarray(actions, dtype=np.float64),
         "next_states": np.asarray(next_states, dtype=np.float64),
         "rewards": np.asarray(rewards, dtype=np.float64).reshape(-1, 1),
+        "dones": np.asarray(dones, dtype=np.float64).reshape(-1, 1),
     }
     return rows, arrays
 
@@ -556,6 +653,8 @@ def build_dataset(task: TaskSpec, episodes: int, steps: int, seed: int, discount
     all_actions = []
     all_next_states = []
     all_returns = []
+    all_rewards = []
+    all_dones = []
     for episode in range(episodes):
         _rows, arrays = rollout(task, steps, seed + episode, noise=0.35)
         rewards = arrays["rewards"].reshape(-1)
@@ -567,7 +666,9 @@ def build_dataset(task: TaskSpec, episodes: int, steps: int, seed: int, discount
         all_states.append(arrays["states"])
         all_actions.append(arrays["actions"])
         all_next_states.append(arrays["next_states"])
+        all_rewards.append(arrays["rewards"])
         all_returns.append(returns.reshape(-1, 1))
+        all_dones.append(arrays["dones"])
     returns = np.vstack(all_returns)
     returns /= max(float(np.max(np.abs(returns))), 1.0)
     return {
@@ -575,6 +676,8 @@ def build_dataset(task: TaskSpec, episodes: int, steps: int, seed: int, discount
         "actions": np.vstack(all_actions),
         "next_states": np.vstack(all_next_states),
         "returns": returns,
+        "rewards": np.vstack(all_rewards),
+        "dones": np.vstack(all_dones),
     }
 
 
@@ -741,6 +844,8 @@ def solve_status(task: TaskSpec, final: dict[str, object]) -> tuple[str, str, fl
 
 def solve_task(task_name: str, args: argparse.Namespace) -> dict[str, object]:
     task = TASKS[task_name]
+    if task.name == "pendulum_gym":
+        raise SystemExit("pendulum_gym uses real Gymnasium rollouts; --solve is only wired for the built-in toy dynamics.")
     rng = np.random.default_rng(args.seed)
     dim = solve_policy_dim(task)
     mean = solve_seed_policy(task, args.seed, args.solve_population)
@@ -912,6 +1017,11 @@ def emit_task_artifact(task_name: str, args: argparse.Namespace) -> dict[str, ob
     training = role_training_data(task, data)
     sample_rows, _sample_arrays = rollout(task, min(args.steps, 64), args.seed, noise=0.05)
     payload: dict[str, object] = {}
+    payload["observations"] = data["states"].astype(np.float64)
+    payload["actions"] = data["actions"].astype(np.float64)
+    payload["next_observations"] = data["next_states"].astype(np.float64)
+    payload["rewards"] = data["rewards"].astype(np.float64)
+    payload["dones"] = data["dones"].astype(np.float64)
     role_fit = {}
     for role, spec in roles.items():
         inputs, targets = training[role]
