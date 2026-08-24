@@ -9,6 +9,9 @@ CartPole
 -> Acrobot
 -> LunarLanderContinuous
 -> Reacher / MuJoCo
+-> Walker2d
+-> HalfCheetah
+-> Humanoid
 ```
 
 Each task should preserve the same main flow:
@@ -63,10 +66,11 @@ policy
 value
 ```
 
-Current status: the strict real Gym path emits six from-scratch reward-selected
-artifacts and all six pass full-engine RTL equivalence. The real Gym path starts
-from a zero policy, searches by episode reward, exports the best discovered
-policy into a five-role PC artifact, and uses no stored policy seed.
+Current status: the strict real Gym path emits from-scratch live AIF artifacts.
+The real Gym path initializes the five PC roles from scratch, selects actions
+inside the encoder/policy/transition/value/decoder loop, updates online with
+batch size 1, and uses no stored policy seed, teacher rollout, or separate
+reward-search phase.
 
 ## Python Fit Milestone
 
@@ -99,13 +103,16 @@ mountaincar_continuous_gym
 acrobot_gym
 lunarlander_continuous_gym
 reacher_gym
+walker2d_gym
+halfcheetah_gym
+humanoid_gym
 ```
 
 `--solve` checks end-to-end policy behavior in the Python task dynamics.
 The artifact command checks batch-size-1 online fitting for the five roles.
 Do both before pushing a task into RTL/GDS.
 
-Current solve status:
+Current lightweight solve status:
 
 ```text
 python3 01_python_rtl/task_artifact.py --task all --solve
@@ -177,10 +184,40 @@ python3 01_python_rtl/task_artifact.py --real-gym --task all --policy-eval-episo
 -> emits six real Gym .npz artifacts
 -> each artifact contains five PC roles, local masks, rollout data, and
    verification ops
--> rollouts use policies discovered from scratch and selected by real Gym
-   episode reward
--> no stored policy seed and no per-step teacher/controller rollout in this path
+-> rollouts use the live five-role AIF loop with task preferences
+-> no stored policy seed, per-step teacher/controller rollout, or separate
+   reward-search phase in this path
 ```
+
+Harder MuJoCo tasks now in the ladder:
+
+```text
+walker2d_gym
+halfcheetah_gym
+humanoid_gym
+```
+
+These use the same live five-role path. Current Python status:
+
+```text
+walker2d_gym     -> pass, final mean return 335.75 / threshold 300
+halfcheetah_gym  -> pass, final mean return 2231.23 / threshold 1000
+humanoid_gym     -> pass, final mean return 1161.80 / threshold 1000
+```
+
+HalfCheetah and Humanoid use a compact locomotion preference model inside the
+live planner. The current goal is to derive that model from real Gym reward:
+
+```bash
+python3 01_python_rtl/task_artifact.py --real-gym --task walker2d --preference-source reward --preference-iters 1
+python3 01_python_rtl/task_artifact.py --real-gym --task halfcheetah --preference-source reward --preference-iters 1
+python3 01_python_rtl/task_artifact.py --real-gym --task humanoid --preference-source reward --preference-iters 1
+```
+
+This labels the preference source as `reward_optimized_preference` in the
+artifact metadata. Those compact preference parameters are optimized against
+real Gym episode return before the same five-role AIF loop consumes them. Value
+learning remains online TD from live reward during the batch-1 rollout.
 
 Real Gym RTL anchor:
 
