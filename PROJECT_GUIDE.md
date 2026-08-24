@@ -1,5 +1,82 @@
 # Project Guide
 
+Known-good paper reproduction:
+
+```text
+_papers/DeepActiveInference/active_inference.jl
+-> 01_python_rtl/run_cartpole_millidge.py bp
+-> CartPole-v1 reaches final_avg50 = 500.0 over 15000 episodes
+```
+
+This paper-shaped baseline uses replay memory, minibatch 200, and a target
+value net. Preserve it separately from the stricter batch-size-1/no-replay
+hardware experiments.
+
+Minibatch bridge result:
+
+```text
+batch 200 -> final_avg50 500.00, pass
+batch 128 -> final_avg50 500.00, pass
+batch 64  -> final_avg50 500.00, pass
+batch 32  -> final_avg50 9.26, fail
+batch 1   -> final_avg50 57.42, fail
+```
+
+The first preserved reduction point is batch 64. Naive minibatch-1 replay does
+not preserve the paper result.
+
+Next preserved bridge point:
+
+```text
+batch 64 + target_update_every 1 -> final_avg50 500.00, pass
+batch 48 + target_update_every 1 -> final_avg50 131.52, fail
+batch 32 + target_update_every 1 -> final_avg50 145.68, fail
+```
+
+So the current reduced-but-working CartPole anchor is batch 64 with the target
+value net synced every episode.
+
+First preserved batch-size-1 CartPole point:
+
+```text
+batch_size 1
+replay_updates_per_step 1
+replay_updates_per_episode 0
+target_update_every 50
+lr_value 0.001
+lr_policy 0.001
+
+seed 42 -> final_avg50 500.00, pass
+seed 7  -> final_avg50 500.00, pass
+```
+
+This is batch-size-1 value learning during live interaction. It still preserves
+two paper stabilizers: replay memory and the target value net.
+
+Current Pendulum batch-size-1 Python anchor:
+
+```text
+python3 01_python_rtl/task_artifact.py --online-aif --task pendulum_gym \
+  --online-episodes 200 --online-eval-every 10 --policy-eval-episodes 6 \
+  --steps 200 --hidden 32 --online-lr 0.01 --online-actor-lr 0.0 \
+  --online-policy-updates 24 --online-planning-candidates 48 \
+  --online-planning-horizon 20 --online-exploration 0.10 --seed 42
+
+initial mean return -1102.13
+final mean return   -176.56
+status pass
+```
+
+This emits:
+
+```text
+runs/pendulum_gym_online_ops/pendulum_gym_online_ops.npz
+```
+
+Boundary: this is the batch-size-1 AIF reward/preference-model path. The
+stricter learned-value-only path is tracked separately below; current locked
+strict Pendulum seed42 reaches -201.53.
+
 This repo currently has one main hardware story:
 
 ```text
@@ -99,18 +176,15 @@ CartPole-v1, Pendulum-v1, MountainCarContinuous-v0, Acrobot-v1,
 LunarLanderContinuous-v3, and Reacher-v5. The command above emits one `.npz`
 per task under `runs/<task>_online_ops/`, with observations, actions, next
 observations, rewards, dones, role weights/biases, local masks, and verification
-ops. Rollouts are driven by policies selected against real Gym episode reward,
-then the five PC roles are updated one transition at a time.
-
-Observed strict real Gym pass results:
+ops. The six lightweight real-Gym Python artifacts currently pass:
 
 ```text
 cartpole_gym                    final mean return 200.00
-pendulum_gym                    final mean return -192.17
-mountaincar_continuous_gym      final mean return 98.38
-acrobot_gym                     final mean return -80.00
-lunarlander_continuous_gym      final mean return 263.40
-reacher_gym                     final mean return -9.62
+pendulum_gym                    final mean return -176.56
+mountaincar_continuous_gym      final mean return 98.26
+acrobot_gym                     final mean return -104.25
+lunarlander_continuous_gym      final mean return 253.44
+reacher_gym                     final mean return -8.25
 ```
 
 All six real Gym artifacts have also been pushed through full-engine RTL
@@ -125,11 +199,9 @@ lunarlander_continuous_gym -> Verilator engine equivalence PASS
 reacher_gym -> Verilator engine equivalence PASS
 ```
 
-Strict gate: all six real Gym artifacts select policies by from-scratch reward
-search. The real Gym artifact path starts from a zero policy, samples candidate
-policies, keeps reward-selected elites, and exports the best reward-selected
-policy into the five-role PC artifact. No stored policy seed and no per-step
-teacher/controller rollout is used in this path.
+Boundary: these are Python behavior/artifact passes for the lightweight task
+ladder. They are batch-size-1 online role-update artifacts, but not all are the
+stricter learned-value-only path.
 
 After the wrapper scheduler was fixed to pulse child PC networks for one cycle,
 the Pendulum five-role engine still reaches route-clean GDS with clean typical
@@ -211,9 +283,43 @@ policy      latent/state -> action
 value       latent/state -> reward, return, or expected-free-energy proxy
 ```
 
-The current strict gate has this behavior for the six Gym ladder tasks through
-full-engine Verilator equivalence. Controller helpers may remain as debugging
-baselines, but they are not part of the real Gym from-scratch artifact path.
+Strict Algorithm 1 status is tracked separately from older artifact/helper
+paths. Do not call a task strict unless it obeys the hard gate:
+
+```text
+NO EXCEPTIONS
+
+real Gym interaction
+batch size 1 updates
+learned encoder, transition, decoder, policy, and G/value
+action selection through learned G / expected free energy
+preferences encoded only as task reward/objective
+no teacher/controller
+no reward-search outer loop
+no handcrafted action prior
+no proxy target action
+no imitation/distillation
+no offline dataset
+no minibatch
+no replay buffer
+no "solved" claim from artifact fitting alone
+
+NO EXCEPTIONS
+```
+
+Current strict Algorithm 1 Python status:
+
+```text
+cartpole_gym seed42 -> pass, final learned-G return 200.0
+cartpole_gym seed7  -> pass, final learned-G return 200.0
+pendulum_gym seed42 -> pass, final learned-G return -201.53
+pendulum_gym seed7  -> pass, final learned-G return -158.12
+pendulum_gym seed13 -> fail, final learned-G return -987.52
+harder Gym tasks    -> not yet strict-locked
+```
+
+Older six-task artifact/helper results remain useful for hardware-flow testing,
+but they are not the strict Algorithm 1 claim.
 
 Preserve these constraints:
 

@@ -17,6 +17,7 @@ try:
 except ImportError:
     import gym
 
+import cartpole_pc_models
 from cartpole_pc_models import (
     BPMLP,
     BPPolicyModel,
@@ -95,6 +96,7 @@ def make_models(args: argparse.Namespace, device: torch.device):
 
 def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]:
     set_seed(args.seed)
+    cartpole_pc_models.BATCH_SIZE = args.batch_size
     device = select_device(args.device)
     if args.print_device:
         print(f'using device: {device}')
@@ -113,12 +115,13 @@ def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]
     os.makedirs(os.path.dirname(args.out_csv) or '.', exist_ok=True)
     with open(args.out_csv, 'w', newline='') as f:
         writer = csv.writer(f)
-        writer.writerow(['episode', 'reward', 'avg_reward_ema', 'policy_loss', 'value_loss', 'value_backend', 'policy_backend', 'pc_value_substrate', 'pc_policy_substrate', 'pc_value_settle_avg_ticks', 'pc_value_settle_cap_rate', 'pc_value_settle_avg_delta', 'pc_policy_settle_avg_ticks', 'pc_policy_settle_cap_rate', 'pc_policy_settle_avg_delta', 'pc_value_query_mse', 'pc_value_query_max_abs', 'pc_value_query_direct_abs_mean', 'pc_value_query_tick_abs_mean', 'pc_value_target_query_mse', 'pc_value_target_query_max_abs', 'pc_value_weight_norm', 'pc_value_target_weight_gap'])
+        writer.writerow(['episode', 'reward', 'avg_reward_ema', 'policy_loss', 'value_loss', 'batch_size', 'value_backend', 'policy_backend', 'pc_value_substrate', 'pc_policy_substrate', 'pc_value_settle_avg_ticks', 'pc_value_settle_cap_rate', 'pc_value_settle_avg_delta', 'pc_policy_settle_avg_ticks', 'pc_policy_settle_cap_rate', 'pc_policy_settle_avg_delta', 'pc_value_query_mse', 'pc_value_query_max_abs', 'pc_value_query_direct_abs_mean', 'pc_value_query_tick_abs_mean', 'pc_value_target_query_mse', 'pc_value_target_query_max_abs', 'pc_value_weight_norm', 'pc_value_target_weight_gap'])
         for episode in range(1, args.episodes + 1):
             obs, _ = env.reset()
             state = np.asarray(obs, dtype=np.float32)
             history = History(STATE_SIZE, ACTION_SIZE, args.discount)
             episode_reward = 0
+            step_replay_losses = []
             for _ in range(10000):
                 action = policy_model.sample_action(state)
                 obs, reward, terminated, truncated, _ = env.step(action)
@@ -130,6 +133,8 @@ def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]
                 if len(memory) == MEM_SIZE:
                     del memory[0]
                 memory.append((state.copy(), action, float(reward), next_state.copy(), done))
+                for _ in range(args.replay_updates_per_step):
+                    step_replay_losses.append(value_model.replay_update(memory, policy_model))
                 state = next_state
                 episode_reward += reward
                 if done:
@@ -154,7 +159,8 @@ def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]
                     replay_losses.append(value_model.distill_from_teacher(memory, teacher_value_model))
                 else:
                     replay_losses.append(value_model.replay_update(memory, policy_model))
-            vloss = float(np.mean(replay_losses)) if replay_losses else 0.0
+            all_replay_losses = step_replay_losses + replay_losses
+            vloss = float(np.mean(all_replay_losses)) if all_replay_losses else 0.0
             rewards.append(int(episode_reward))
             plosses.append(float(ploss))
             vlosses.append(float(vloss))
@@ -165,7 +171,7 @@ def main(args: argparse.Namespace) -> tuple[list[int], list[float], list[float]]
                 diag.update(value_model.query_drift_diagnostics(drift_states))
             if hasattr(policy_model, 'diagnostics'):
                 diag.update(policy_model.diagnostics())
-            writer.writerow([episode, episode_reward, avgreward, plosses[-1], vlosses[-1], args.value_backend, args.policy_backend, args.pc_value_substrate, args.pc_policy_substrate, diag.get('pc_value_settle_avg_ticks', ''), diag.get('pc_value_settle_cap_rate', ''), diag.get('pc_value_settle_avg_delta', ''), diag.get('pc_policy_settle_avg_ticks', ''), diag.get('pc_policy_settle_cap_rate', ''), diag.get('pc_policy_settle_avg_delta', ''), diag.get('pc_value_query_mse', ''), diag.get('pc_value_query_max_abs', ''), diag.get('pc_value_query_direct_abs_mean', ''), diag.get('pc_value_query_tick_abs_mean', ''), diag.get('pc_value_target_query_mse', ''), diag.get('pc_value_target_query_max_abs', ''), diag.get('pc_value_weight_norm', ''), diag.get('pc_value_target_weight_gap', '')])
+            writer.writerow([episode, episode_reward, avgreward, plosses[-1], vlosses[-1], args.batch_size, args.value_backend, args.policy_backend, args.pc_value_substrate, args.pc_policy_substrate, diag.get('pc_value_settle_avg_ticks', ''), diag.get('pc_value_settle_cap_rate', ''), diag.get('pc_value_settle_avg_delta', ''), diag.get('pc_policy_settle_avg_ticks', ''), diag.get('pc_policy_settle_cap_rate', ''), diag.get('pc_policy_settle_avg_delta', ''), diag.get('pc_value_query_mse', ''), diag.get('pc_value_query_max_abs', ''), diag.get('pc_value_query_direct_abs_mean', ''), diag.get('pc_value_query_tick_abs_mean', ''), diag.get('pc_value_target_query_mse', ''), diag.get('pc_value_target_query_max_abs', ''), diag.get('pc_value_weight_norm', ''), diag.get('pc_value_target_weight_gap', '')])
     env.close()
     return (rewards, plosses, vlosses)
 
@@ -178,6 +184,7 @@ def run_online_loop(args: argparse.Namespace) -> tuple[list[int], list[float], l
     use a target network.
     """
     set_seed(args.seed)
+    cartpole_pc_models.BATCH_SIZE = args.batch_size
     device = select_device(args.device)
     if args.print_device:
         print(f'using device: {device}')
@@ -313,6 +320,7 @@ def run_full_aif_loop(args: argparse.Namespace) -> tuple[list[int], list[float],
     policy_model is Q_xi, and transition_model is p_phi.
     """
     set_seed(args.seed)
+    cartpole_pc_models.BATCH_SIZE = args.batch_size
     device = select_device(args.device)
     if args.print_device:
         print(f'using device: {device}')
@@ -653,6 +661,8 @@ def parse_args(argv: Optional[list[str]]=None, default_episodes: int=2000, defau
     ap.add_argument('--policy-train-every', type=int, default=5)
     ap.add_argument('--target-update-every', type=int, default=50)
     ap.add_argument('--replay-updates-per-episode', type=int, default=1)
+    ap.add_argument('--replay-updates-per-step', type=int, default=0)
+    ap.add_argument('--batch-size', type=int, default=BATCH_SIZE)
     ap.add_argument('--distill-value-from-bp-teacher', action='store_true')
     ap.add_argument('--gamma-pc', type=float, default=0.1)
     ap.add_argument('--pc-infer', type=int, default=50)

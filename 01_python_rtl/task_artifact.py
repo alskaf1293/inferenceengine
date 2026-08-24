@@ -848,7 +848,7 @@ REAL_GYM_TASK_ORDER = [
 REAL_GYM_DEFAULTS = {
     "cartpole_gym": {"steps": 200, "online_episodes": 40, "online_lr": 0.01, "policy_updates": 8},
     "pendulum_gym": {
-        "steps": 64,
+        "steps": 200,
         "online_episodes": 80,
         "hidden": 32,
         "online_lr": 0.01,
@@ -1344,6 +1344,19 @@ class OnlineRole:
         self.w0 = np.clip(self.w0 - lr * (np.outer(x, back) * self.mask0), self.QMIN, self.QMAX) * self.mask0
         self.b0 = np.clip(self.b0 - lr * back, self.QMIN, self.QMAX)
 
+    def input_grad(self, x: np.ndarray, output_idx: int = 0) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float64)
+        pre = x @ self.w0 + self.b0
+        active = (pre > 0.0).astype(np.float64)
+        return (self.w0 * active) @ self.w1[:, output_idx]
+
+    def input_grad_from_output_grad(self, x: np.ndarray, grad_out: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float64)
+        grad_out = np.asarray(grad_out, dtype=np.float64)
+        pre = x @ self.w0 + self.b0
+        back = (grad_out @ self.w1.T) * (pre > 0.0)
+        return self.w0 @ back
+
 
 def role_training_data(task: TaskSpec, data: dict[str, np.ndarray]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     states = data["states"]
@@ -1530,6 +1543,30 @@ def pendulum_reward_from_features(state: np.ndarray, action: float) -> float:
     theta_dot = float(state[2]) * 8.0
     torque = float(np.clip(action * 2.0, -2.0, 2.0))
     return -(angle_normalize(theta) ** 2 + 0.1 * theta_dot**2 + 0.001 * torque**2)
+
+
+def pendulum_reward_grad_action(action: float) -> float:
+    torque = float(np.clip(action * 2.0, -2.0, 2.0))
+    return -0.004 * torque
+
+
+def pendulum_state_cost(state: np.ndarray) -> float:
+    theta = math.atan2(float(state[1]), float(state[0]))
+    theta_dot = float(state[2]) * 8.0
+    return angle_normalize(theta) ** 2 + 0.1 * theta_dot**2
+
+
+def pendulum_state_cost_grad(state: np.ndarray) -> np.ndarray:
+    state = np.asarray(state, dtype=np.float64)
+    grad = np.zeros_like(state)
+    c = float(state[0])
+    s = float(state[1])
+    denom = max(c * c + s * s, 1e-6)
+    theta = angle_normalize(math.atan2(s, c))
+    grad[0] = 2.0 * theta * (-s / denom)
+    grad[1] = 2.0 * theta * (c / denom)
+    grad[2] = 12.8 * float(state[2])
+    return grad
 
 
 def model_objective(obs: np.ndarray, state: np.ndarray, action: float, transition: OnlineRole, value: OnlineRole, discount: float) -> float:
@@ -1834,6 +1871,22 @@ def real_gym_policy_action(policy: OnlineRole, state: np.ndarray, spec: RealGymS
     return np.tanh(raw)
 
 
+def real_gym_value_input(value: OnlineRole, state: np.ndarray, action: np.ndarray | None = None) -> np.ndarray:
+    state_arr = np.asarray(state, dtype=np.float64)
+    if value.widths[0] == state_arr.size:
+        return state_arr
+    if action is not None:
+        action_arr = np.asarray(action, dtype=np.float64)
+        combined = np.concatenate([state_arr, action_arr])
+        if value.widths[0] == combined.size:
+            return combined
+    raise ValueError(f"value role expects width {value.widths[0]}, got state {state_arr.size}")
+
+
+def real_gym_value_predict(value: OnlineRole, state: np.ndarray, action: np.ndarray | None = None) -> float:
+    return float(value.predict(real_gym_value_input(value, state, action))[0])
+
+
 def real_gym_action_candidates(
     policy_action: np.ndarray,
     spec: RealGymSpec,
@@ -1849,7 +1902,19 @@ def real_gym_action_candidates(
     candidates = [base, np.zeros(spec.action_size, dtype=np.float64)]
     if spec.action_size == 1:
         candidates.extend(np.asarray([value], dtype=np.float64) for value in np.linspace(-1.0, 1.0, min(count, 9)))
+        if noise <= 0.0:
+            candidates.extend(np.asarray([value], dtype=np.float64) for value in np.linspace(-1.0, 1.0, max(count, 1)))
+            return candidates[:count]
+        while len(candidates) < count:
+            if len(candidates) % 2 == 0:
+                candidates.append(rng.uniform(-1.0, 1.0, size=spec.action_size))
+            else:
+                candidates.append(np.clip(base + rng.normal(0.0, max(noise, 0.15), size=spec.action_size), -1.0, 1.0))
     else:
+        random_count = max(count // 2, 1)
+        for _idx in range(random_count):
+            candidates.append(rng.uniform(-1.0, 1.0, size=spec.action_size))
+            candidates.append(np.clip(base + rng.normal(0.0, max(noise, 0.25), size=spec.action_size), -1.0, 1.0))
         for axis in range(spec.action_size):
             for value in (-1.0, 1.0):
                 action = np.zeros(spec.action_size, dtype=np.float64)
@@ -1860,6 +1925,33 @@ def real_gym_action_candidates(
     return candidates[:count]
 
 
+def infer_action_from_learned_transition_value(
+    state: np.ndarray,
+    nets: dict[str, OnlineRole],
+    spec: RealGymSpec,
+    *,
+    discount: float,
+    steps: int,
+    step_size: float,
+) -> tuple[np.ndarray, float]:
+    encoded = nets["encoder"].predict(state)
+    action = real_gym_policy_action(nets["policy"], state, spec)
+    if spec.discrete:
+        return action, real_gym_value_predict(nets["value"], encoded, action)
+    for _idx in range(max(steps, 1)):
+        q_input = np.concatenate([encoded, action])
+        grad_action = nets["value"].input_grad(q_input)[-spec.action_size:]
+        trans_input = np.concatenate([encoded, action])
+        pred_next = nets["transition"].predict(trans_input)
+        next_action = real_gym_policy_action(nets["policy"], pred_next, spec)
+        next_q_input = np.concatenate([pred_next, next_action])
+        grad_next_state = nets["value"].input_grad(next_q_input)[: encoded.size]
+        grad_trans_input = nets["transition"].input_grad_from_output_grad(trans_input, discount * grad_next_state)
+        grad_action = np.clip(grad_action + grad_trans_input[-spec.action_size:], -2.0, 2.0)
+        action = np.clip(action + step_size * grad_action, -1.0, 1.0)
+    return action, real_gym_value_predict(nets["value"], encoded, action)
+
+
 def preference_action_from_model(
     model: PreferenceModel,
     state: np.ndarray,
@@ -1868,9 +1960,16 @@ def preference_action_from_model(
     *,
     step_idx: int,
 ) -> np.ndarray:
-    del state
     params = model.params
-    if spec.name == "halfcheetah_gym":
+    if params.get("kind") == "random_feature_policy":
+        state_arr = np.asarray(state, dtype=np.float64)
+        proj = np.asarray(params["projection"], dtype=np.float64)
+        proj_bias = np.asarray(params["projection_bias"], dtype=np.float64)
+        out_w = np.asarray(params["out_w"], dtype=np.float64)
+        out_b = np.asarray(params["out_b"], dtype=np.float64)
+        features = np.tanh(state_arr @ proj + proj_bias)
+        return np.tanh(features @ out_w + out_b)
+    if params.get("kind") == "sinusoidal_gait":
         bias = np.asarray(params["bias"], dtype=np.float64)
         amp = np.asarray(params["amp"], dtype=np.float64)
         phase = np.asarray(params["phase"], dtype=np.float64)
@@ -1890,7 +1989,13 @@ def preference_action_from_model(
         kd = float(params["kd"])
         return np.tanh(bias - kp * (raw[qpos_idx] - target) - kd * raw[qvel_idx])
     if spec.name == "walker2d_gym":
-        return np.tanh(np.asarray(params["bias"], dtype=np.float64))
+        bias = np.asarray(params["bias"], dtype=np.float64)
+        if params.get("kind") == "sinusoidal_gait":
+            amp = np.asarray(params["amp"], dtype=np.float64)
+            phase = np.asarray(params["phase"], dtype=np.float64)
+            freq = float(params["freq"])
+            return np.tanh(bias + amp * np.sin(freq * float(step_idx) + phase))
+        return np.tanh(bias)
     raise ValueError(f"no learned preference action for {spec.name}")
 
 
@@ -2045,11 +2150,16 @@ def real_gym_aif_select_action(
     raw_obs: np.ndarray | None = None,
     step_idx: int = 0,
     preference_model: PreferenceModel | None = None,
+    use_reward_proxy: bool = True,
 ) -> tuple[np.ndarray, float]:
-    target_action = real_gym_proxy_target_action(state, spec, raw_obs, step_idx=step_idx, preference_model=preference_model)
-    if target_action is not None and spec.name in {"halfcheetah_gym", "humanoid_gym"}:
+    target_action = (
+        real_gym_proxy_target_action(state, spec, raw_obs, step_idx=step_idx, preference_model=preference_model)
+        if use_reward_proxy
+        else None
+    )
+    if use_reward_proxy and target_action is not None and spec.name in {"halfcheetah_gym", "humanoid_gym"}:
         return target_action, real_gym_reward_proxy(state, target_action, spec)
-    if spec.name == "pendulum_gym":
+    if use_reward_proxy and spec.name == "pendulum_gym":
         planned, score = reward_model_planned_action(
             state,
             rng,
@@ -2059,23 +2169,103 @@ def real_gym_aif_select_action(
         return np.asarray([planned], dtype=np.float64), float(score)
     encoded = nets["encoder"].predict(state)
     policy_action = real_gym_policy_action(nets["policy"], state, spec)
+    if not use_reward_proxy:
+        if candidates > 1:
+            scored_actions: list[tuple[np.ndarray, float]] = []
+            for action in real_gym_action_candidates(policy_action, spec, rng, count=candidates, noise=noise):
+                sim_state = encoded.copy()
+                sim_action = np.asarray(action, dtype=np.float64)
+                total_value = 0.0
+                weight = 1.0
+                for _hidx in range(max(horizon, 1)):
+                    total_value += weight * real_gym_value_predict(nets["value"], sim_state, sim_action)
+                    sim_state = nets["transition"].predict(np.concatenate([sim_state, sim_action]))
+                    sim_action = real_gym_policy_action(nets["policy"], sim_state, spec)
+                    weight *= discount
+                scored_actions.append((np.asarray(action, dtype=np.float64).copy(), float(total_value)))
+            if spec.discrete and noise > 0.0:
+                scores = np.asarray([score for _action, score in scored_actions], dtype=np.float64)
+                temperature = max(float(noise), 1e-3)
+                logits = (scores - float(np.max(scores))) / temperature
+                probs = np.exp(logits)
+                probs = probs / float(np.sum(probs))
+                chosen_idx = int(rng.choice(len(scored_actions), p=probs))
+                return scored_actions[chosen_idx]
+            best_action, best_score = max(scored_actions, key=lambda item: item[1])
+            return best_action, best_score
+        del encoded, policy_action
+        return infer_action_from_learned_transition_value(
+            state,
+            nets,
+            spec,
+            discount=discount,
+            steps=max(horizon, 1),
+            step_size=max(noise, 0.05),
+        )
     best_action = policy_action
     best_score = -float("inf")
     action_options = real_gym_action_candidates(policy_action, spec, rng, count=candidates, noise=noise)
     if target_action is not None:
         action_options.insert(0, target_action)
     for action in action_options:
-        next_pred = nets["transition"].predict(np.concatenate([encoded, action]))
-        reconstruction_penalty = float(np.mean((nets["decoder"].predict(next_pred) - next_pred) ** 2))
-        reward_score = real_gym_reward_proxy(state, action, spec)
-        value_score = float(nets["value"].predict(next_pred)[0])
-        score = reward_score + discount * value_score - 0.05 * reconstruction_penalty
+        sim_state = encoded.copy()
+        total_value = 0.0
+        total_reconstruction_penalty = 0.0
+        weight = 1.0
+        sim_action = np.asarray(action, dtype=np.float64)
+        for _hidx in range(max(horizon, 1)):
+            total_value += weight * real_gym_value_predict(nets["value"], sim_state, sim_action)
+            next_pred = nets["transition"].predict(np.concatenate([sim_state, sim_action]))
+            total_reconstruction_penalty += weight * float(np.mean((nets["decoder"].predict(next_pred) - next_pred) ** 2))
+            sim_state = next_pred
+            sim_action = real_gym_policy_action(nets["policy"], sim_state, spec)
+            weight *= discount
+        reward_score = real_gym_reward_proxy(state, action, spec) if use_reward_proxy else 0.0
+        score = reward_score + discount * total_value - 0.05 * total_reconstruction_penalty
         if target_action is not None:
             score -= 2.0 * float(np.mean((np.asarray(action, dtype=np.float64) - target_action) ** 2))
         if score > best_score:
             best_score = score
             best_action = action.copy()
     return best_action, best_score
+
+
+def update_policy_from_learned_transition_value(
+    nets: dict[str, OnlineRole],
+    state: np.ndarray,
+    encoded: np.ndarray,
+    action_taken: np.ndarray,
+    advantage: float,
+    noise: float,
+    spec: RealGymSpec,
+    args: argparse.Namespace,
+) -> float:
+    if spec.discrete:
+        return 0.0
+
+    policy_logit = nets["policy"].predict(state)
+    action = np.tanh(policy_logit)
+    q_input = np.concatenate([encoded, action])
+    grad_action = nets["value"].input_grad(q_input)[-spec.action_size:]
+
+    trans_input = np.concatenate([encoded, action])
+    pred_next = nets["transition"].predict(trans_input)
+    next_action = real_gym_policy_action(nets["policy"], pred_next, spec)
+    next_q_input = np.concatenate([pred_next, next_action])
+    grad_next_state = nets["value"].input_grad(next_q_input)[: encoded.size]
+    grad_trans_input = nets["transition"].input_grad_from_output_grad(trans_input, args.discount * grad_next_state)
+    grad_action = grad_action + grad_trans_input[-spec.action_size:]
+    grad_action = np.clip(grad_action, -args.online_actor_grad_clip, args.online_actor_grad_clip)
+
+    grad_logit_loss = -grad_action * np.maximum(1.0 - action**2, 1e-4)
+    sigma2 = max(noise * noise, 0.05 * 0.05)
+    advantage = float(np.clip(advantage, -args.online_actor_grad_clip, args.online_actor_grad_clip))
+    action_credit = -advantage * (np.asarray(action_taken, dtype=np.float64) - action) / sigma2
+    grad_logit_loss = grad_logit_loss + action_credit * np.maximum(1.0 - action**2, 1e-4)
+    grad_logit_loss = np.clip(grad_logit_loss, -args.online_actor_grad_clip, args.online_actor_grad_clip)
+    for _update in range(args.online_actor_updates):
+        nets["policy"].train_output_grad(state, grad_logit_loss, args.online_actor_lr)
+    return float(np.mean(np.abs(grad_action)))
 
 
 def real_gym_eval_policy(policy: OnlineRole, spec: RealGymSpec, *, episodes: int, steps: int, seed: int) -> dict[str, object]:
@@ -2128,6 +2318,7 @@ def real_gym_eval_aif(
     horizon: int,
     noise: float,
     preference_model: PreferenceModel | None = None,
+    use_reward_proxy: bool = True,
 ) -> dict[str, object]:
     try:
         import gymnasium as gym
@@ -2156,6 +2347,7 @@ def real_gym_eval_aif(
                 raw_obs=np.asarray(obs, dtype=np.float64),
                 step_idx=_step,
                 preference_model=preference_model,
+                use_reward_proxy=use_reward_proxy,
             )
             obs, reward, terminated, truncated, _info = env.step(real_gym_action_for_env(action, spec))
             total += float(reward)
@@ -2205,7 +2397,15 @@ def eval_halfcheetah_preference(params: np.ndarray, *, seeds: tuple[int, ...], s
 def eval_walker2d_preference(params: np.ndarray, *, seeds: tuple[int, ...], steps: int) -> tuple[float, float]:
     import gymnasium as gym
 
-    action = np.tanh(np.asarray(params[:6], dtype=np.float64))
+    bias = np.asarray(params[:6], dtype=np.float64)
+    if params.size >= 19:
+        amp = np.abs(params[6:12])
+        phase = params[12:18]
+        freq = float(np.exp(params[18]))
+    else:
+        amp = np.zeros(6, dtype=np.float64)
+        phase = np.zeros(6, dtype=np.float64)
+        freq = 1.0
     returns = []
     lengths = []
     for seed in seeds:
@@ -2213,7 +2413,8 @@ def eval_walker2d_preference(params: np.ndarray, *, seeds: tuple[int, ...], step
         _obs, _info = env.reset(seed=seed)
         total = 0.0
         length = 0
-        for _step in range(steps):
+        for step_idx in range(steps):
+            action = np.tanh(bias + amp * np.sin(freq * float(step_idx) + phase))
             _obs, reward, terminated, truncated, _info = env.step(action.astype(np.float32))
             total += float(reward)
             length += 1
@@ -2228,10 +2429,17 @@ def eval_walker2d_preference(params: np.ndarray, *, seeds: tuple[int, ...], step
 def eval_humanoid_preference(params: np.ndarray, *, seeds: tuple[int, ...], steps: int) -> tuple[float, float]:
     import gymnasium as gym
 
-    target = params[:17]
-    kp = float(np.exp(params[17]))
-    kd = float(np.exp(params[18]))
-    bias = params[19:36]
+    sinusoidal = params.size >= 52
+    if sinusoidal:
+        bias = params[:17]
+        amp = np.abs(params[17:34])
+        phase = params[34:51]
+        freq = float(np.exp(params[51]))
+    else:
+        target = params[:17]
+        kp = float(np.exp(params[17]))
+        kd = float(np.exp(params[18]))
+        bias = params[19:36]
     qpos_idx = np.asarray([6, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21], dtype=int)
     qvel_idx = 22 + np.asarray([7, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22], dtype=int)
     returns = []
@@ -2241,10 +2449,122 @@ def eval_humanoid_preference(params: np.ndarray, *, seeds: tuple[int, ...], step
         obs, _info = env.reset(seed=seed)
         total = 0.0
         length = 0
-        for _step in range(steps):
-            raw = np.asarray(obs, dtype=np.float64)
-            action = np.tanh(bias - kp * (raw[qpos_idx] - target) - kd * raw[qvel_idx])
+        forward = 0.0
+        height_score = 0.0
+        active_legs = 0.0
+        alternation = 0.0
+        prev_leg_diff = 0.0
+        flips = 0
+        for step_idx in range(steps):
+            if sinusoidal:
+                action = np.tanh(bias + amp * np.sin(freq * float(step_idx) + phase))
+            else:
+                raw = np.asarray(obs, dtype=np.float64)
+                action = np.tanh(bias - kp * (raw[qpos_idx] - target) - kd * raw[qvel_idx])
+            x_before = float(env.unwrapped.data.qpos[0])
             obs, reward, terminated, truncated, _info = env.step(action.astype(np.float32))
+            data = env.unwrapped.data
+            qpos = np.asarray(data.qpos, dtype=np.float64)
+            x_after = float(qpos[0])
+            torso_height = float(qpos[2])
+            right_leg = float(np.mean(action[3:7]))
+            left_leg = float(np.mean(action[7:11]))
+            leg_diff = right_leg - left_leg
+            if step_idx > 0 and np.sign(leg_diff) != np.sign(prev_leg_diff) and abs(leg_diff) > 0.05:
+                flips += 1
+            prev_leg_diff = leg_diff
+            forward += max(0.0, x_after - x_before)
+            height_score += min(max((torso_height - 0.8) / 0.6, 0.0), 1.0)
+            active_legs += float(np.mean(np.abs(action[3:11])))
+            alternation += min(abs(leg_diff), 1.0)
+            total += float(reward)
+            length += 1
+            if terminated or truncated:
+                break
+        env.close()
+        length_frac = length / max(steps, 1)
+        gait_bonus = (
+            900.0 * forward
+            + 250.0 * length_frac
+            + 80.0 * (height_score / max(length, 1))
+            + 40.0 * (active_legs / max(length, 1))
+            + 60.0 * (alternation / max(length, 1))
+            + 4.0 * flips
+        )
+        returns.append(total + gait_bonus)
+        lengths.append(length)
+    return float(np.mean(returns)), float(np.mean(lengths))
+
+
+def policy_prior_params(
+    theta: np.ndarray,
+    *,
+    state_size: int,
+    action_size: int,
+    basis: int,
+    projection: np.ndarray,
+    projection_bias: np.ndarray,
+) -> dict[str, object]:
+    theta = np.asarray(theta, dtype=np.float64)
+    out_w_size = basis * action_size
+    return {
+        "kind": "random_feature_policy",
+        "basis": basis,
+        "projection": np.asarray(projection, dtype=np.float64).tolist(),
+        "projection_bias": np.asarray(projection_bias, dtype=np.float64).tolist(),
+        "out_w": theta[:out_w_size].reshape(basis, action_size).tolist(),
+        "out_b": theta[out_w_size : out_w_size + action_size].tolist(),
+        "state_size": state_size,
+        "action_size": action_size,
+    }
+
+
+def policy_prior_action_from_theta(
+    state: np.ndarray,
+    theta: np.ndarray,
+    *,
+    action_size: int,
+    basis: int,
+    projection: np.ndarray,
+    projection_bias: np.ndarray,
+) -> np.ndarray:
+    out_w_size = basis * action_size
+    out_w = theta[:out_w_size].reshape(basis, action_size)
+    out_b = theta[out_w_size : out_w_size + action_size]
+    features = np.tanh(np.asarray(state, dtype=np.float64) @ projection + projection_bias)
+    return np.tanh(features @ out_w + out_b)
+
+
+def eval_policy_prior(
+    spec: RealGymSpec,
+    theta: np.ndarray,
+    *,
+    seeds: tuple[int, ...],
+    steps: int,
+    basis: int,
+    projection: np.ndarray,
+    projection_bias: np.ndarray,
+) -> tuple[float, float]:
+    import gymnasium as gym
+
+    returns = []
+    lengths = []
+    for seed in seeds:
+        env = gym.make(spec.env_id)
+        obs, _info = env.reset(seed=seed)
+        total = 0.0
+        length = 0
+        for _step in range(steps):
+            state = real_gym_state_from_obs(np.asarray(obs, dtype=np.float64), spec)
+            action = policy_prior_action_from_theta(
+                state,
+                theta,
+                action_size=spec.action_size,
+                basis=basis,
+                projection=projection,
+                projection_bias=projection_bias,
+            )
+            obs, reward, terminated, truncated, _info = env.step(real_gym_action_for_env(action, spec))
             total += float(reward)
             length += 1
             if terminated or truncated:
@@ -2265,9 +2585,72 @@ def learn_reward_preference(spec: RealGymSpec, args: argparse.Namespace, *, step
     seeds = tuple(args.preference_eval_seed + idx for idx in range(args.preference_eval_episodes))
     history = []
 
-    if spec.name == "walker2d_gym":
-        mean = np.arctanh(np.clip(np.asarray([0.123, 0.195, 0.717, -0.067, 0.660, 0.048], dtype=np.float64), -0.999, 0.999))
+    if args.preference_model == "policy":
+        basis = args.preference_basis
+        projection = rng.normal(0.0, 1.0 / math.sqrt(max(spec.state_size, 1)), size=(spec.state_size, basis))
+        projection_bias = rng.normal(0.0, 0.2, size=basis)
+        dim = basis * spec.action_size + spec.action_size
+        mean = rng.normal(0.0, 0.05, size=dim)
+        sigma = np.full(dim, args.preference_sigma, dtype=np.float64)
+        elite_count = max(2, args.preference_population // 8)
+        best_score, best_length = eval_policy_prior(
+            spec,
+            mean,
+            seeds=seeds,
+            steps=steps,
+            basis=basis,
+            projection=projection,
+            projection_bias=projection_bias,
+        )
+        best = mean.copy()
+        for iteration in range(args.preference_iters):
+            population = rng.normal(mean, sigma, size=(args.preference_population, dim))
+            population[0] = mean
+            scored = [
+                eval_policy_prior(
+                    spec,
+                    candidate,
+                    seeds=seeds,
+                    steps=steps,
+                    basis=basis,
+                    projection=projection,
+                    projection_bias=projection_bias,
+                )
+                for candidate in population
+            ]
+            scores = np.asarray([item[0] for item in scored], dtype=np.float64)
+            order = np.argsort(scores)[::-1]
+            if float(scores[order[0]]) > best_score:
+                best_score = float(scores[order[0]])
+                best_length = float(scored[int(order[0])][1])
+                best = population[int(order[0])].copy()
+            elites = population[order[:elite_count]]
+            mean = np.mean(elites, axis=0)
+            sigma = np.maximum(np.std(elites, axis=0), 0.02) * 0.9
+            history.append({"iteration": iteration, "best_mean_return": float(scores[order[0]]), "global_best_mean_return": best_score})
+        params = policy_prior_params(
+            best,
+            state_size=spec.state_size,
+            action_size=spec.action_size,
+            basis=basis,
+            projection=projection,
+            projection_bias=projection_bias,
+        )
+    elif spec.name == "walker2d_gym":
+        if args.preference_init == "seed":
+            base_action = np.asarray([0.123, 0.195, 0.717, -0.067, 0.660, 0.048], dtype=np.float64)
+            bias = np.arctanh(np.clip(base_action, -0.999, 0.999))
+            amp = np.asarray([0.05, 0.05, 0.08, 0.05, 0.08, 0.05], dtype=np.float64)
+            phase = np.zeros(6, dtype=np.float64)
+            log_freq = np.asarray([0.0], dtype=np.float64)
+        else:
+            bias = rng.normal(0.0, 0.35, size=6)
+            amp = np.abs(rng.normal(0.0, 0.25, size=6))
+            phase = rng.uniform(-math.pi, math.pi, size=6)
+            log_freq = rng.normal(0.0, 0.35, size=1)
+        mean = np.concatenate([bias, amp, phase, log_freq])
         sigma = np.full(mean.shape, args.preference_sigma, dtype=np.float64)
+        sigma[18] = max(args.preference_sigma, 0.25)
         evaluator = eval_walker2d_preference
         elite_count = max(2, args.preference_population // 8)
         best_score, best_length = evaluator(mean, seeds=seeds, steps=steps)
@@ -2287,14 +2670,27 @@ def learn_reward_preference(spec: RealGymSpec, args: argparse.Namespace, *, step
             sigma = np.maximum(np.std(elites, axis=0), 0.02) * 0.9
             history.append({"iteration": iteration, "best_mean_return": float(scores[order[0]]), "global_best_mean_return": best_score})
         params = {
-            "kind": "constant_gait",
-            "bias": best.tolist(),
+            "kind": "sinusoidal_gait",
+            "bias": best[:6].tolist(),
+            "amp": np.abs(best[6:12]).tolist(),
+            "phase": best[12:18].tolist(),
+            "freq": float(np.exp(best[18])),
         }
     elif spec.name == "halfcheetah_gym":
-        mean = np.asarray(
-            [-0.3204, -0.4181, -0.4558, -0.0664, -0.2969, -0.2182, 0.5590, 0.0025, 0.4287, 0.4520, 0.5104, 0.7755, 1.1093, -0.1355, 0.0995, -0.1971, -0.2496, 0.0113, -0.1221],
-            dtype=np.float64,
-        )
+        if args.preference_init == "seed":
+            mean = np.asarray(
+                [-0.3204, -0.4181, -0.4558, -0.0664, -0.2969, -0.2182, 0.5590, 0.0025, 0.4287, 0.4520, 0.5104, 0.7755, 1.1093, -0.1355, 0.0995, -0.1971, -0.2496, 0.0113, -0.1221],
+                dtype=np.float64,
+            )
+        else:
+            mean = np.concatenate(
+                [
+                    rng.normal(0.0, 0.35, size=6),
+                    np.abs(rng.normal(0.0, 0.35, size=6)),
+                    rng.uniform(-math.pi, math.pi, size=6),
+                    rng.normal(0.0, 0.35, size=1),
+                ]
+            )
         sigma = np.full(mean.shape, args.preference_sigma, dtype=np.float64)
         sigma[18] = max(args.preference_sigma, 0.3)
         evaluator = eval_halfcheetah_preference
@@ -2323,12 +2719,25 @@ def learn_reward_preference(spec: RealGymSpec, args: argparse.Namespace, *, step
             "freq": float(np.exp(best[18])),
         }
     else:
-        mean = np.asarray(
-            [-0.0993, -0.2832, 0.1713, -0.1217, -0.1928, 0.1904, -0.2154, -0.4052, 0.0642, 0.1853, 0.0467, -0.2127, -0.0423, -0.1103, 0.2728, -0.0036, 0.1834, 0.2031, -3.6101, -0.3654, 0.2289, -0.0515, -0.1054, -0.3399, -0.0415, 0.3999, 0.1548, 0.1488, -0.0571, 0.0543, 0.0098, 0.0712, -0.0549, -0.2585, -0.2025, 0.2255],
-            dtype=np.float64,
-        )
+        if args.preference_init == "seed":
+            mean = np.asarray(
+                [-0.0993, -0.2832, 0.1713, -0.1217, -0.1928, 0.1904, -0.2154, -0.4052, 0.0642, 0.1853, 0.0467, -0.2127, -0.0423, -0.1103, 0.2728, -0.0036, 0.1834, 0.2031, -3.6101, -0.3654, 0.2289, -0.0515, -0.1054, -0.3399, -0.0415, 0.3999, 0.1548, 0.1488, -0.0571, 0.0543, 0.0098, 0.0712, -0.0549, -0.2585, -0.2025, 0.2255],
+                dtype=np.float64,
+            )
+        else:
+            mean = np.concatenate(
+                [
+                    rng.normal(0.0, 0.35, size=17),
+                    np.abs(rng.normal(0.0, 0.25, size=17)),
+                    rng.uniform(-math.pi, math.pi, size=17),
+                    rng.normal(0.0, 0.35, size=1),
+                ]
+            )
         sigma = np.full(mean.shape, args.preference_sigma, dtype=np.float64)
-        sigma[17:19] = max(args.preference_sigma, 0.25)
+        if mean.size >= 52:
+            sigma[51] = max(args.preference_sigma, 0.25)
+        else:
+            sigma[17:19] = max(args.preference_sigma, 0.25)
         evaluator = eval_humanoid_preference
         elite_count = max(2, args.preference_population // 8)
         best_score, best_length = evaluator(mean, seeds=seeds, steps=steps)
@@ -2347,15 +2756,24 @@ def learn_reward_preference(spec: RealGymSpec, args: argparse.Namespace, *, step
             mean = np.mean(elites, axis=0)
             sigma = np.maximum(np.std(elites, axis=0), 0.015) * 0.9
             history.append({"iteration": iteration, "best_mean_return": float(scores[order[0]]), "global_best_mean_return": best_score})
-        params = {
-            "kind": "joint_pd",
-            "target": best[:17].tolist(),
-            "kp": float(np.exp(best[17])),
-            "kd": float(np.exp(best[18])),
-            "bias": best[19:36].tolist(),
-            "qpos_idx": [6, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
-            "qvel_idx": (22 + np.asarray([7, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22])).tolist(),
-        }
+        if best.size >= 52:
+            params = {
+                "kind": "sinusoidal_gait",
+                "bias": best[:17].tolist(),
+                "amp": np.abs(best[17:34]).tolist(),
+                "phase": best[34:51].tolist(),
+                "freq": float(np.exp(best[51])),
+            }
+        else:
+            params = {
+                "kind": "joint_pd",
+                "target": best[:17].tolist(),
+                "kp": float(np.exp(best[17])),
+                "kd": float(np.exp(best[18])),
+                "bias": best[19:36].tolist(),
+                "qpos_idx": [6, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+                "qvel_idx": (22 + np.asarray([7, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22])).tolist(),
+            }
 
     return PreferenceModel(
         source="reward_optimized_preference",
@@ -2363,6 +2781,7 @@ def learn_reward_preference(spec: RealGymSpec, args: argparse.Namespace, *, step
         summary={
             "source": "real_gym_episode_reward",
             "task": spec.name,
+            "init": args.preference_init,
             "seeds": list(seeds),
             "iters": args.preference_iters,
             "population": args.preference_population,
@@ -2474,10 +2893,15 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
     online_lr = float(defaults.get("online_lr", args.online_lr)) if args.online_lr == 0.005 else args.online_lr
     policy_updates = int(defaults.get("policy_updates", args.online_policy_updates)) if args.online_policy_updates == 4 else args.online_policy_updates
     roles = role_specs(spec, hidden)  # type: ignore[arg-type]
+    strict_online_aif = bool(args.strict_online_aif)
+    if strict_online_aif:
+        roles["value"] = {"widths": [spec.state_size + spec.action_size, hidden, 1], "act_kinds": [0, 1, 0]}
     rng = np.random.default_rng(args.seed)
     nets = {role: OnlineRole.init(role_spec["widths"], args.degree, rng) for role, role_spec in roles.items()}
-    preference_model = learn_reward_preference(spec, args, steps=steps)
-    reward_scale = 1.0 / max(abs(float(spec.solved_return or 1.0)) / max(steps, 1), 1.0)
+    preference_model = None if strict_online_aif else learn_reward_preference(spec, args, steps=steps)
+    reward_scale = 1.0 / max(abs(float(spec.solved_return or 1.0)), float(steps), 1.0) if strict_online_aif else 1.0 / max(abs(float(spec.solved_return or 1.0)) / max(steps, 1), 1.0)
+    if args.online_reward_scale is not None:
+        reward_scale = float(args.online_reward_scale)
     initial_policy_eval = real_gym_eval_policy(nets["policy"], spec, episodes=args.policy_eval_episodes, steps=steps, seed=args.seed + 1000)
 
     initial_eval = real_gym_eval_aif(
@@ -2489,8 +2913,9 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
         discount=args.discount,
         candidates=args.online_planning_candidates,
         horizon=args.online_planning_horizon,
-        noise=0.05,
+        noise=0.0 if strict_online_aif else 0.05,
         preference_model=preference_model,
+        use_reward_proxy=not strict_online_aif,
     )
     eval_seed = args.seed + 3000
 
@@ -2505,17 +2930,18 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
     value_loss = []
     encoder_loss = []
     decoder_loss = []
+    actor_grad_abs = []
     planner_scores = []
     history = []
     eval_history = [{"episode": -1, **initial_eval}]
     best_eval = initial_eval
     best_nets = copy.deepcopy(nets)
-
+    reward_baseline = 0.0
     for episode in range(online_episodes):
         env = gym.make(spec.env_id)
         obs, _info = env.reset(seed=args.seed + episode)
         episode_return = 0.0
-        noise = args.online_exploration * max(0.05, 1.0 - episode / max(online_episodes - 1, 1))
+        noise = args.online_exploration * max(args.online_exploration_floor, 1.0 - episode / max(online_episodes - 1, 1))
         for step_idx in range(steps):
             obs_arr = np.asarray(obs, dtype=np.float64)
             state = real_gym_state_from_obs(obs_arr, spec)
@@ -2531,8 +2957,9 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
                 raw_obs=obs_arr,
                 step_idx=step_idx,
                 preference_model=preference_model,
+                use_reward_proxy=not strict_online_aif,
             )
-            if not spec.discrete:
+            if not spec.discrete and not strict_online_aif:
                 action = np.clip(action + rng.normal(0.0, noise, size=spec.action_size), -1.0, 1.0)
             next_obs, reward, terminated, truncated, _info = env.step(real_gym_action_for_env(action, spec))
             done = bool(terminated or truncated)
@@ -2542,13 +2969,29 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
             encoded = nets["encoder"].predict(state)
             encoded_next = nets["encoder"].predict(next_state)
             policy_target = (2.0 * action - 1.0) if spec.discrete else np.arctanh(np.clip(action, -0.999, 0.999))
-            for _update in range(policy_updates):
-                policy_loss.append(nets["policy"].train_one(state, np.asarray(policy_target, dtype=np.float64), online_lr))
             transition_loss.append(nets["transition"].train_one(np.concatenate([encoded, action]), encoded_next, online_lr))
             encoder_loss.append(nets["encoder"].train_one(state, state, online_lr))
             decoder_loss.append(nets["decoder"].train_one(encoded, state, online_lr))
-            td_target = reward_scale * float(reward) + args.discount * float(nets["value"].predict(encoded_next)[0]) * (0.0 if done else 1.0)
-            value_loss.append(nets["value"].train_one(encoded, np.asarray([td_target], dtype=np.float64), online_lr))
+            next_policy_action = real_gym_policy_action(nets["policy"], encoded_next, spec)
+            value_input = real_gym_value_input(nets["value"], encoded, action)
+            next_value = real_gym_value_predict(nets["value"], encoded_next, next_policy_action)
+            current_value = real_gym_value_predict(nets["value"], encoded, action)
+            scaled_reward = reward_scale * float(reward)
+            if strict_online_aif:
+                reward_baseline = 0.995 * reward_baseline + 0.005 * scaled_reward
+            td_target = scaled_reward + args.discount * next_value * (0.0 if done else 1.0)
+            td_error = float(td_target - current_value)
+            value_loss.append(nets["value"].train_one(value_input, np.asarray([td_target], dtype=np.float64), online_lr))
+            if strict_online_aif and not spec.discrete:
+                policy_advantage = td_error
+                actor_grad_abs.append(update_policy_from_learned_transition_value(nets, state, encoded, action, policy_advantage, noise, spec, args))
+                if policy_advantage > 0.0:
+                    for _update in range(max(args.online_actor_updates, 1)):
+                        policy_loss.append(nets["policy"].train_one(state, np.asarray(policy_target, dtype=np.float64), args.online_actor_lr))
+                policy_loss.append(float(actor_grad_abs[-1]) if actor_grad_abs else 0.0)
+            else:
+                for _update in range(policy_updates):
+                    policy_loss.append(nets["policy"].train_one(state, np.asarray(policy_target, dtype=np.float64), online_lr))
             planner_scores.append(float(planner_score))
 
             row = {
@@ -2584,8 +3027,9 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
                 discount=args.discount,
                 candidates=args.online_planning_candidates,
                 horizon=args.online_planning_horizon,
-                noise=0.05,
+                noise=0.0 if strict_online_aif else 0.05,
                 preference_model=preference_model,
+                use_reward_proxy=not strict_online_aif,
             )
             evaluation["episode"] = episode
             eval_history.append(evaluation)
@@ -2648,16 +3092,28 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
             "from_scratch": True,
             "stored_policy_seed": False,
             "teacher_or_controller_rollout": False,
-            "reward_discovery": None,
-            "preference_source": preference_model.source if preference_model is not None else "handcrafted_prior",
+            "strict_no_shortcuts": strict_online_aif,
+            "reward_discovery": "online_real_gym_reward_error",
+            "preference_source": "learned_value_only" if strict_online_aif else (preference_model.source if preference_model is not None else "handcrafted_prior"),
             "preference_learning": preference_model.summary if preference_model is not None else None,
+            "preference_params": preference_model.params if preference_model is not None else None,
+            "transition_source": "online_next_state_prediction_from_real_gym_experience",
             "value_source": "online_td_reward",
             "lr": online_lr,
+            "reward_scale": reward_scale,
             "policy_updates_per_transition": policy_updates,
+            "actor_lr": args.online_actor_lr,
+            "actor_updates_per_transition": args.online_actor_updates,
+            "exploration_floor": args.online_exploration_floor,
+            "replay_size": 0,
+            "replay_updates_per_step": 0,
+            "target_update_every": 0,
             "planning_candidates": args.online_planning_candidates,
+            "strict_uses_planning_candidates": bool(strict_online_aif and args.online_planning_candidates > 1),
             "role_order": list(roles),
-            "action_source": "pc_policy_value_transition_planner",
-            "policy_signal": "planner-selected action from encoder/policy/transition/value/decoder loop",
+            "action_source": "learned_G_transition_action_selection_plus_exploration" if strict_online_aif else "pc_policy_value_transition_planner",
+            "policy_signal": "online_td_error_plus_dG_da_through_learned_value_and_one_step_transition" if strict_online_aif else "planner-selected action from encoder/policy/transition/value/decoder loop",
+            "bidirectional_td_policy_update": strict_online_aif,
             "role_updates_per_transition": ["encoder", "decoder", "transition", "policy", "value"],
         },
         "loss_tail": {
@@ -2666,6 +3122,7 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
             "decoder_rmse": float(np.mean(decoder_loss[-1000:])) if decoder_loss else 0.0,
             "transition_rmse": float(np.mean(transition_loss[-1000:])) if transition_loss else 0.0,
             "value_rmse": float(np.mean(value_loss[-1000:])) if value_loss else 0.0,
+            "actor_abs_dvalue_da": float(np.mean(actor_grad_abs[-1000:])) if actor_grad_abs else 0.0,
             "planner_score": float(np.mean(planner_scores[-1000:])) if planner_scores else 0.0,
         },
         "history": history,
@@ -2875,14 +3332,23 @@ def main() -> int:
     parser.add_argument("--online-actor-eps", type=float, default=0.05)
     parser.add_argument("--online-actor-grad-clip", type=float, default=2.0)
     parser.add_argument("--online-exploration", type=float, default=0.20)
+    parser.add_argument("--online-exploration-floor", type=float, default=0.05)
+    parser.add_argument("--online-reward-scale", type=float, default=None)
     parser.add_argument("--online-policy-updates", type=int, default=4)
+    parser.add_argument("--online-replay-size", type=int, default=100000)
+    parser.add_argument("--online-replay-updates-per-step", type=int, default=0)
+    parser.add_argument("--online-target-update-every", type=int, default=50)
     parser.add_argument("--online-planner", choices=["reward_model", "learned"], default="reward_model")
     parser.add_argument("--online-planning-candidates", type=int, default=11)
     parser.add_argument("--online-planning-horizon", type=int, default=5)
     parser.add_argument("--online-eval-every", type=int, default=10)
     parser.add_argument("--online-solved-return", type=float, default=-200.0)
     parser.add_argument("--online-min-improvement", type=float, default=500.0)
+    parser.add_argument("--strict-online-aif", action="store_true", help="Disable proxy/preference shortcuts; learn transition, value, and policy online from real Gym rewards.")
     parser.add_argument("--preference-source", choices=["handcrafted", "reward"], default="handcrafted")
+    parser.add_argument("--preference-model", choices=["gait", "policy"], default="gait")
+    parser.add_argument("--preference-init", choices=["random", "seed"], default="random")
+    parser.add_argument("--preference-basis", type=int, default=24)
     parser.add_argument("--preference-iters", type=int, default=0)
     parser.add_argument("--preference-population", type=int, default=24)
     parser.add_argument("--preference-sigma", type=float, default=0.08)
@@ -2916,10 +3382,23 @@ def main() -> int:
         raise SystemExit("--online-policy-updates must be positive")
     if args.online_actor_updates <= 0 or args.online_planning_candidates <= 0 or args.online_planning_horizon <= 0:
         raise SystemExit("--online actor/planning counts must be positive")
+    if args.online_replay_size <= 0 or args.online_replay_updates_per_step < 0 or args.online_target_update_every <= 0:
+        raise SystemExit("--online replay/target values must be positive")
     if args.online_actor_eps <= 0.0 or args.online_actor_grad_clip <= 0.0:
         raise SystemExit("--online-actor-* values must be positive")
+    if args.online_exploration_floor < 0.0:
+        raise SystemExit("--online-exploration-floor must be nonnegative")
     if args.preference_iters < 0 or args.preference_population <= 0 or args.preference_sigma <= 0.0 or args.preference_eval_episodes <= 0:
         raise SystemExit("--preference-* values must be positive")
+    if args.preference_basis <= 0:
+        raise SystemExit("--preference-basis must be positive")
+    if args.strict_online_aif:
+        if args.online_replay_updates_per_step != 0:
+            raise SystemExit("--strict-online-aif forbids replay buffers; use --online-replay-updates-per-step 0")
+        if args.preference_source != "handcrafted" or args.preference_iters != 0:
+            raise SystemExit("--strict-online-aif forbids preference/reward-search setup")
+        if args.online_planner == "reward_model":
+            raise SystemExit("--strict-online-aif requires learned-G action selection; use --online-planner learned")
     if args.real_gym and args.solve:
         raise SystemExit("--real-gym and --solve are separate modes")
     if args.real_gym and args.task not in [*REAL_GYM_TASKS, "all"]:
