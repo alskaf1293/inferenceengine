@@ -302,6 +302,7 @@ no imitation/distillation
 no offline dataset
 no minibatch
 no replay buffer
+no best-checkpoint restore unless equivalent weight checkpoint hardware exists
 no "solved" claim from artifact fitting alone
 
 NO EXCEPTIONS
@@ -312,9 +313,7 @@ Current strict Algorithm 1 Python status:
 ```text
 cartpole_gym seed42 -> pass, final learned-G return 200.0
 cartpole_gym seed7  -> pass, final learned-G return 200.0
-pendulum_gym seed42 -> pass, final learned-G return -201.53
-pendulum_gym seed7  -> pass, final learned-G return -158.12
-pendulum_gym seed13 -> fail, final learned-G return -987.52
+pendulum_gym        -> not live-final solved yet after banning best-net restore
 harder Gym tasks    -> not yet strict-locked
 ```
 

@@ -375,6 +375,7 @@ real Gym reward
 -> no handcrafted gait prior
 -> candidate actions may be scored only by learned G / expected free energy
 -> no separate optimizer/search outside the live action-selection step
+-> no best-checkpoint restore unless equivalent weight checkpoint hardware exists
 
 NO EXCEPTIONS
 ```
@@ -393,9 +394,9 @@ CartPole-v1:
   strict learned-G action selection passes seed42 and seed7 at 200 return.
 
 Pendulum-v1:
-  strict learned-G loop passes seed42 at -201.53 final return.
-  strict learned-G loop passes seed7 at -158.12 final return.
-  strict learned-G loop fails seed13 at -987.52 final return.
+  previous pass numbers used best-net restore and are invalid under the
+  no-restore hardware gate.
+  current live-final strict loop is not solved yet.
 
 HalfCheetah-v5:
   short runs can show small forward-motion pockets.

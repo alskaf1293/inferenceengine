@@ -3037,9 +3037,24 @@ def run_real_gym_artifact(task_name: str, args: argparse.Namespace) -> dict[str,
                 best_eval = evaluation
                 best_nets = copy.deepcopy(nets)
 
-    nets = best_nets
+    if strict_online_aif:
+        final_eval = real_gym_eval_aif(
+            nets,
+            spec,
+            episodes=args.policy_eval_episodes,
+            steps=steps,
+            seed=eval_seed,
+            discount=args.discount,
+            candidates=args.online_planning_candidates,
+            horizon=args.online_planning_horizon,
+            noise=0.0,
+            preference_model=preference_model,
+            use_reward_proxy=False,
+        )
+    else:
+        nets = best_nets
+        final_eval = best_eval
     final_policy_eval = real_gym_eval_policy(nets["policy"], spec, episodes=args.policy_eval_episodes, steps=steps, seed=eval_seed)
-    final_eval = best_eval
     improved = float(final_eval["mean_return"]) >= float(initial_policy_eval["mean_return"]) + spec.min_improvement
     solved_return = None if spec.solved_return is None else min(float(spec.solved_return), float(steps) * 0.95) if spec.name == "cartpole_gym" else float(spec.solved_return)
     solved = True if solved_return is None else float(final_eval["mean_return"]) >= solved_return
