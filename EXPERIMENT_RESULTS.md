@@ -33,6 +33,21 @@ CartPole/Pendulum/MountainCar/Acrobot/LunarLander/Reacher artifacts
 -> full-engine Verilator equivalence PASS
 ```
 
+Current regenerated full-flow lock:
+
+```text
+2026-08-26 CartPole clean lock
+artifact: runs/cartpole_online_ops/cartpole_online_ops.npz
+artifact status: PASS
+flow: 02_scripts/main_flow.py --engine artifact --rtl-style sequential
+Verilator: full five-role engine wrapper PASS
+OpenLane: flow complete
+GDS: /tmp/ol_cartpole_engine_lock/runs/cartpole_engine_lock_route/results/signoff/cartpole_engine_local_q4_10.klayout.gds
+timing: setup PASS, hold PASS
+route DRC: tritonRoute_violations = 0
+caveat: antenna violations remain; max slew warning remains
+```
+
 Small-GDS anchors:
 
 ```text
@@ -136,4 +151,3 @@ Do not claim strict reward-only batch1/memory1 solves all tasks.
 Do not claim Humanoid policy-adaptive recovery.
 Do not use raw artifact fitting as behavioral solve evidence.
 ```
-
