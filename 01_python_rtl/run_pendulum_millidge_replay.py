@@ -130,6 +130,53 @@ class RunningNorm:
         var = np.maximum(self.m2 / max(self.count - 1.0, 1.0), 1e-6)
         return np.clip((arr - self.mean) / np.sqrt(var), -5.0, 5.0).astype(np.float32)
 
+    def state_dict(self) -> dict[str, object]:
+        return {
+            "count": self.count,
+            "mean": self.mean,
+            "m2": self.m2,
+        }
+
+
+def save_ppo_checkpoint(
+    path: Path,
+    *,
+    env_id: str,
+    actor: StochasticContinuousActor,
+    value: MLP,
+    obs_norm: RunningNorm | None,
+    obs_dim: int,
+    action_dim: int,
+    hidden: int,
+    normalize_obs: bool,
+    eval_result: dict[str, float],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "env_id": env_id,
+            "obs_dim": obs_dim,
+            "action_dim": action_dim,
+            "hidden": hidden,
+            "normalize_obs": normalize_obs,
+            "obs_norm": obs_norm.state_dict() if obs_norm is not None else None,
+            "actor_state_dict": actor.state_dict(),
+            "value_state_dict": value.state_dict(),
+            "eval_result": eval_result,
+        },
+        path,
+    )
+
+
+def load_running_norm(state: dict[str, object] | None, shape: int) -> RunningNorm | None:
+    if state is None:
+        return None
+    out = RunningNorm(shape)
+    out.count = float(state["count"])
+    out.mean = np.asarray(state["mean"], dtype=np.float64)
+    out.m2 = np.asarray(state["m2"], dtype=np.float64)
+    return out
+
 
 def shaped_reward(env_id: str, mode: str, obs: np.ndarray, action: object, reward: float, next_obs: np.ndarray, done: bool) -> float:
     if mode == "env":
@@ -447,6 +494,56 @@ def stochastic_continuous_aif_update(
     return float(g_loss.detach().cpu()), float(actor_loss.detach().cpu()), float(baseline_loss.detach().cpu())
 
 
+def fixed_g_perturb_policy_update(
+    memory: deque[ContinuousTransition],
+    actor: ContinuousActor,
+    g_value: ContinuousG,
+    actor_opt: torch.optim.Optimizer,
+    action_low: np.ndarray,
+    action_high: np.ndarray,
+    *,
+    batch_size: int,
+    sample_mode: str,
+    candidates: int,
+    sigma: float,
+    min_improvement: float,
+    grad_clip: float,
+    device: torch.device,
+) -> tuple[float, float]:
+    states, _actions, _rewards, _next_states, _dones = sample_continuous_batch(memory, batch_size, sample_mode)
+    s = torch.as_tensor(states, device=device)
+    low = torch.as_tensor(action_low, dtype=torch.float32, device=device)
+    high = torch.as_tensor(action_high, dtype=torch.float32, device=device)
+    action_radius = (high - low) * 0.5
+
+    with torch.no_grad():
+        current_action = actor(s)
+        current_score = g_value(s, current_action)
+        candidate_count = max(candidates, 1)
+        noise = torch.randn((s.shape[0], candidate_count, action_low.shape[0]), device=device)
+        candidate_actions = current_action[:, None, :] + sigma * action_radius * noise
+        candidate_actions = torch.maximum(torch.minimum(candidate_actions, high), low)
+        tiled_states = s[:, None, :].expand(-1, candidate_count, -1).reshape(-1, s.shape[1])
+        candidate_scores = g_value(
+            tiled_states,
+            candidate_actions.reshape(-1, action_low.shape[0]),
+        ).reshape(s.shape[0], candidate_count)
+        best_score, best_idx = torch.max(candidate_scores, dim=1)
+        best_action = candidate_actions[torch.arange(s.shape[0], device=device), best_idx]
+        improved = best_score > current_score + min_improvement
+        target_action = torch.where(improved[:, None], best_action, current_action)
+
+    actor_action = actor(s)
+    actor_loss = F.mse_loss(actor_action, target_action)
+    actor_opt.zero_grad()
+    actor_loss.backward()
+    if grad_clip > 0.0:
+        torch.nn.utils.clip_grad_norm_(actor.parameters(), grad_clip)
+    actor_opt.step()
+    score_gain = torch.where(improved, best_score - current_score, torch.zeros_like(current_score))
+    return float(score_gain.mean().detach().cpu()), float(actor_loss.detach().cpu())
+
+
 def continuous_g_diagnostics(
     memory: deque[ContinuousTransition],
     actor: ContinuousActor | StochasticContinuousActor,
@@ -604,6 +701,8 @@ def run_ppo_aif(args: argparse.Namespace, device: torch.device) -> int:
 
     args.out_csv.parent.mkdir(parents=True, exist_ok=True)
     eval_history = []
+    best_eval_mean = -float("inf")
+    best_checkpoint_path = args.save_best_ppo
     with args.out_csv.open("w", newline="", encoding="ascii") as f:
         fieldnames = ["update", "steps", "rollout_return_mean", "policy_loss", "value_loss", "entropy", "eval_mean_return"]
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -728,6 +827,20 @@ def run_ppo_aif(args: argparse.Namespace, device: torch.device) -> int:
                 evaluation["steps"] = total_steps
                 eval_history.append(evaluation)
                 eval_mean = evaluation["mean_return"]
+                if best_checkpoint_path is not None and float(eval_mean) > best_eval_mean:
+                    best_eval_mean = float(eval_mean)
+                    save_ppo_checkpoint(
+                        best_checkpoint_path,
+                        env_id=args.env_id,
+                        actor=actor,
+                        value=value,
+                        obs_norm=obs_norm,
+                        obs_dim=obs_dim,
+                        action_dim=action_dim,
+                        hidden=args.hidden,
+                        normalize_obs=args.normalize_obs,
+                        eval_result=evaluation,
+                    )
             row = {
                 "update": update,
                 "steps": total_steps,
@@ -762,6 +875,8 @@ def run_ppo_aif(args: argparse.Namespace, device: torch.device) -> int:
         "rollout_epochs": args.rollout_epochs,
         "reward_mode": args.reward_mode,
         "reward_scale": args.reward_scale,
+        "save_ppo": str(args.save_ppo) if args.save_ppo is not None else None,
+        "save_best_ppo": str(args.save_best_ppo) if args.save_best_ppo is not None else None,
         "solved_return": args.solved_return,
         "final_eval": final_eval,
         "final_g_diagnostics": {
@@ -770,6 +885,522 @@ def run_ppo_aif(args: argparse.Namespace, device: torch.device) -> int:
             if key.startswith("diag_g_") and value != ""
         },
         "eval_history": eval_history,
+        "csv": str(args.out_csv),
+    }
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
+    if args.save_ppo is not None:
+        save_ppo_checkpoint(
+            args.save_ppo,
+            env_id=args.env_id,
+            actor=actor,
+            value=value,
+            obs_norm=obs_norm,
+            obs_dim=obs_dim,
+            action_dim=action_dim,
+            hidden=args.hidden,
+            normalize_obs=args.normalize_obs,
+            eval_result=final_eval,
+        )
+    print(json.dumps(summary, indent=2))
+    return 0 if summary["status"] == "pass" else 1
+
+
+def fit_g_from_ppo(args: argparse.Namespace, device: torch.device) -> int:
+    if args.load_ppo is None or args.save_g is None:
+        raise SystemExit("--fit-g-from-ppo requires --load-ppo and --save-g")
+    checkpoint = torch.load(args.load_ppo, map_location=device, weights_only=False)
+    env_id = str(checkpoint["env_id"])
+    env_probe = gym.make(env_id)
+    if not isinstance(env_probe.action_space, gym.spaces.Box):
+        raise SystemExit("--fit-g-from-ppo requires a Box action space")
+    obs_scale = obs_scale_for(env_probe.observation_space)
+    action_low = np.asarray(env_probe.action_space.low, dtype=np.float32).reshape(-1)
+    action_high = np.asarray(env_probe.action_space.high, dtype=np.float32).reshape(-1)
+    env_probe.close()
+
+    obs_dim = int(checkpoint["obs_dim"])
+    action_dim = int(checkpoint["action_dim"])
+    hidden = int(checkpoint["hidden"])
+    actor = StochasticContinuousActor(obs_dim, hidden, action_low, action_high).to(device)
+    actor.load_state_dict(checkpoint["actor_state_dict"])
+    actor.eval()
+    obs_norm = load_running_norm(checkpoint.get("obs_norm"), obs_dim)
+    g_value = ContinuousG(obs_dim, action_dim, args.hidden).to(device)
+    g_opt = torch.optim.Adam(g_value.parameters(), lr=args.lr_value)
+
+    states: list[np.ndarray] = []
+    actions: list[np.ndarray] = []
+    returns: list[float] = []
+    rollout_returns: list[float] = []
+    for episode in range(args.g_fit_episodes):
+        env = gym.make(env_id)
+        obs, _info = env.reset(seed=args.seed + episode)
+        episode_states: list[np.ndarray] = []
+        episode_actions: list[np.ndarray] = []
+        episode_rewards: list[float] = []
+        total = 0.0
+        for _step in range(args.steps):
+            encoded = encode_obs(obs, obs_scale)
+            if obs_norm is not None:
+                encoded = obs_norm.normalize(encoded)
+            state_t = torch.as_tensor(encoded[None, :], device=device)
+            with torch.no_grad():
+                action = actor(state_t).detach().cpu().numpy()[0].astype(np.float32)
+            next_obs, reward, terminated, truncated, _info = env.step(action)
+            done = bool(terminated or truncated)
+            train_reward = shaped_reward(env_id, args.reward_mode, obs, action, float(reward), next_obs, done)
+            episode_states.append(encoded.astype(np.float32))
+            episode_actions.append(action)
+            episode_rewards.append(float(train_reward))
+            total += float(reward)
+            obs = next_obs
+            if done:
+                break
+        env.close()
+        episode_returns = discounted_returns(episode_rewards, args.gamma, args.reward_scale)
+        states.extend(episode_states)
+        actions.extend(episode_actions)
+        returns.extend([float(v) for v in episode_returns])
+        rollout_returns.append(total)
+
+    s_all = torch.as_tensor(np.stack(states).astype(np.float32), device=device)
+    a_all = torch.as_tensor(np.stack(actions).astype(np.float32), device=device)
+    ret_all = torch.as_tensor(np.asarray(returns, dtype=np.float32), device=device)
+    count = s_all.shape[0]
+    batch = min(args.batch_size, count)
+    losses: list[float] = []
+    for _epoch in range(args.g_fit_epochs):
+        order = torch.randperm(count, device=device)
+        for start in range(0, count, batch):
+            idx = order[start : start + batch]
+            pred = g_value(s_all[idx], a_all[idx])
+            loss = F.smooth_l1_loss(pred, ret_all[idx])
+            g_opt.zero_grad()
+            loss.backward()
+            if args.grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(g_value.parameters(), args.grad_clip)
+            g_opt.step()
+            losses.append(float(loss.detach().cpu()))
+
+    args.save_g.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "env_id": env_id,
+            "obs_dim": obs_dim,
+            "action_dim": action_dim,
+            "hidden": args.hidden,
+            "normalize_obs": bool(checkpoint["normalize_obs"]),
+            "obs_norm": checkpoint.get("obs_norm"),
+            "g_state_dict": g_value.state_dict(),
+            "source_ppo": str(args.load_ppo),
+        },
+        args.save_g,
+    )
+    summary = {
+        "status": "pass",
+        "env_id": env_id,
+        "method": "fit_state_action_g_from_ppo_policy_returns",
+        "source_ppo": str(args.load_ppo),
+        "save_g": str(args.save_g),
+        "samples": count,
+        "g_fit_episodes": args.g_fit_episodes,
+        "g_fit_epochs": args.g_fit_epochs,
+        "mean_rollout_return": float(np.mean(rollout_returns)),
+        "best_rollout_return": float(np.max(rollout_returns)),
+        "worst_rollout_return": float(np.min(rollout_returns)),
+        "final_g_loss": losses[-1] if losses else None,
+        "mean_g_loss": float(np.mean(losses)) if losses else None,
+    }
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def load_g_checkpoint(args: argparse.Namespace, device: torch.device) -> tuple[
+    str,
+    np.ndarray,
+    np.ndarray,
+    int,
+    int,
+    int,
+    RunningNorm | None,
+    ContinuousG,
+]:
+    if args.load_g is None:
+        raise SystemExit("G checkpoint load requires --load-g")
+    checkpoint = torch.load(args.load_g, map_location=device, weights_only=False)
+    env_id = str(checkpoint["env_id"])
+    env_probe = gym.make(env_id)
+    if not isinstance(env_probe.action_space, gym.spaces.Box):
+        raise SystemExit("G checkpoint requires a Box action space")
+    action_low = np.asarray(env_probe.action_space.low, dtype=np.float32).reshape(-1)
+    action_high = np.asarray(env_probe.action_space.high, dtype=np.float32).reshape(-1)
+    env_probe.close()
+    obs_dim = int(checkpoint["obs_dim"])
+    action_dim = int(checkpoint["action_dim"])
+    hidden = int(checkpoint["hidden"])
+    obs_norm = load_running_norm(checkpoint.get("obs_norm"), obs_dim) if checkpoint.get("normalize_obs") else None
+    g_value = ContinuousG(obs_dim, action_dim, hidden).to(device)
+    g_value.load_state_dict(checkpoint["g_state_dict"])
+    g_value.eval()
+    return env_id, action_low, action_high, obs_dim, action_dim, hidden, obs_norm, g_value
+
+
+def extract_policy_from_g(args: argparse.Namespace, device: torch.device) -> int:
+    if args.save_ppo is None:
+        raise SystemExit("--extract-policy-from-g requires --save-ppo")
+    env_id, action_low, action_high, obs_dim, action_dim, hidden, obs_norm, g_value = load_g_checkpoint(args, device)
+    env_probe = gym.make(env_id)
+    obs_scale = obs_scale_for(env_probe.observation_space)
+    env_probe.close()
+    actor = ContinuousActor(obs_dim, hidden, action_low, action_high).to(device)
+    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr_policy)
+    low = torch.as_tensor(action_low, dtype=torch.float32, device=device)
+    high = torch.as_tensor(action_high, dtype=torch.float32, device=device)
+
+    states: list[np.ndarray] = []
+    env = gym.make(env_id)
+    obs, _info = env.reset(seed=args.seed)
+    for step in range(args.policy_extract_states):
+        encoded = encode_obs(obs, obs_scale)
+        if obs_norm is not None:
+            encoded = obs_norm.normalize(encoded)
+        states.append(encoded.astype(np.float32))
+        if random.random() < 0.5:
+            action = np.random.uniform(action_low, action_high).astype(np.float32)
+        else:
+            with torch.no_grad():
+                action = actor(torch.as_tensor(encoded[None, :], device=device)).detach().cpu().numpy()[0].astype(np.float32)
+        obs, _reward, terminated, truncated, _info = env.step(action)
+        if terminated or truncated:
+            obs, _info = env.reset(seed=args.seed + step + 1)
+    env.close()
+
+    s_all = torch.as_tensor(np.stack(states).astype(np.float32), device=device)
+    with torch.no_grad():
+        candidate_count = args.policy_extract_candidates
+        state_count = s_all.shape[0]
+        best_scores = torch.full((state_count,), -float("inf"), dtype=torch.float32, device=device)
+        target_actions = torch.zeros((state_count, action_dim), dtype=torch.float32, device=device)
+        chunk = max(1, args.policy_extract_score_chunk)
+        for start in range(0, candidate_count, chunk):
+            current_count = min(chunk, candidate_count - start)
+            candidate_actions = low + (high - low) * torch.rand((state_count, current_count, action_dim), device=device)
+            tiled_states = s_all[:, None, :].expand(-1, current_count, -1).reshape(-1, obs_dim)
+            scores = g_value(tiled_states, candidate_actions.reshape(-1, action_dim)).reshape(state_count, current_count)
+            chunk_scores, chunk_idx = torch.max(scores, dim=1)
+            improved = chunk_scores > best_scores
+            target_actions[improved] = candidate_actions[torch.arange(state_count, device=device), chunk_idx][improved]
+            best_scores = torch.where(improved, chunk_scores, best_scores)
+
+    batch = min(args.batch_size, s_all.shape[0])
+    losses: list[float] = []
+    for _epoch in range(args.policy_extract_epochs):
+        order = torch.randperm(s_all.shape[0], device=device)
+        for start in range(0, s_all.shape[0], batch):
+            idx = order[start : start + batch]
+            pred = actor(s_all[idx])
+            loss = F.mse_loss(pred, target_actions[idx])
+            actor_opt.zero_grad()
+            loss.backward()
+            if args.grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(actor.parameters(), args.grad_clip)
+            actor_opt.step()
+            losses.append(float(loss.detach().cpu()))
+
+    evaluation = evaluate_continuous(
+        env_id,
+        actor,
+        obs_scale,
+        obs_norm=obs_norm,
+        episodes=args.eval_episodes,
+        steps=args.steps,
+        seed=args.seed + 10000,
+        device=device,
+    )
+    args.save_ppo.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "env_id": env_id,
+            "obs_dim": obs_dim,
+            "action_dim": action_dim,
+            "hidden": hidden,
+            "normalize_obs": obs_norm is not None,
+            "obs_norm": obs_norm.state_dict() if obs_norm is not None else None,
+            "actor_state_dict": actor.state_dict(),
+            "source_g": str(args.load_g),
+            "eval_result": evaluation,
+        },
+        args.save_ppo,
+    )
+    summary = {
+        "status": "pass" if evaluation["mean_return"] >= args.solved_return else "fail",
+        "env_id": env_id,
+        "method": "extract_actor_policy_from_fixed_g",
+        "source_g": str(args.load_g),
+        "save_policy": str(args.save_ppo),
+        "states": args.policy_extract_states,
+        "candidates": args.policy_extract_candidates,
+        "epochs": args.policy_extract_epochs,
+        "final_loss": losses[-1] if losses else None,
+        "mean_loss": float(np.mean(losses)) if losses else None,
+        "solved_return": args.solved_return,
+        "final_eval": evaluation,
+    }
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
+    print(json.dumps(summary, indent=2))
+    return 0 if summary["status"] == "pass" else 1
+
+
+def load_actor_checkpoint(
+    path: Path,
+    *,
+    obs_dim: int,
+    action_dim: int,
+    hidden: int,
+    action_low: np.ndarray,
+    action_high: np.ndarray,
+    device: torch.device,
+) -> ContinuousActor:
+    checkpoint = torch.load(path, map_location=device, weights_only=False)
+    if int(checkpoint["obs_dim"]) != obs_dim or int(checkpoint["action_dim"]) != action_dim:
+        raise SystemExit("policy checkpoint dimensions do not match fixed G checkpoint")
+    if int(checkpoint["hidden"]) != hidden:
+        raise SystemExit("policy checkpoint hidden size does not match fixed G checkpoint")
+    actor = ContinuousActor(obs_dim, hidden, action_low, action_high).to(device)
+    actor.load_state_dict(checkpoint["actor_state_dict"])
+    return actor
+
+
+def tail_mean(values: list[float], count: int) -> float | None:
+    if not values:
+        return None
+    return float(np.mean(values[-min(count, len(values)) :]))
+
+
+def set_grad_enabled(module: nn.Module, enabled: bool) -> None:
+    for parameter in module.parameters():
+        parameter.requires_grad_(enabled)
+
+
+def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> int:
+    if args.load_policy is None:
+        raise SystemExit("--fixed-g-robustness requires --load-policy")
+    env_id, action_low, action_high, obs_dim, action_dim, hidden, obs_norm, g_value = load_g_checkpoint(args, device)
+    env_probe = gym.make(env_id)
+    obs_scale = obs_scale_for(env_probe.observation_space)
+    env_probe.close()
+
+    actor = load_actor_checkpoint(
+        args.load_policy,
+        obs_dim=obs_dim,
+        action_dim=action_dim,
+        hidden=hidden,
+        action_low=action_low,
+        action_high=action_high,
+        device=device,
+    )
+    anchor_actor = load_actor_checkpoint(
+        args.load_policy,
+        obs_dim=obs_dim,
+        action_dim=action_dim,
+        hidden=hidden,
+        action_low=action_low,
+        action_high=action_high,
+        device=device,
+    )
+    anchor_actor.eval()
+    for parameter in anchor_actor.parameters():
+        parameter.requires_grad_(False)
+    encoder = MLP(obs_dim, hidden, obs_dim).to(device)
+    decoder = MLP(obs_dim, hidden, obs_dim).to(device)
+    transition_model = MLP(obs_dim + action_dim, hidden, obs_dim).to(device)
+    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr_policy)
+    model_opt = torch.optim.Adam(
+        list(encoder.parameters()) + list(decoder.parameters()) + list(transition_model.parameters()),
+        lr=args.lr_model,
+    )
+    for parameter in g_value.parameters():
+        parameter.requires_grad_(False)
+
+    rows: list[dict[str, object]] = []
+    returns: list[float] = []
+    transition_losses: list[float] = []
+    reconstruction_losses: list[float] = []
+    policy_losses: list[float] = []
+    rng = np.random.default_rng(args.seed)
+
+    for episode in range(args.episodes):
+        env = gym.make(env_id)
+        obs, _info = env.reset(seed=args.seed + episode)
+        total = 0.0
+        ep_transition_losses: list[float] = []
+        ep_reconstruction_losses: list[float] = []
+        ep_policy_losses: list[float] = []
+        perturbed = episode >= args.perturb_after_episodes
+        for _step in range(args.steps):
+            encoded = encode_obs(obs, obs_scale)
+            if obs_norm is not None:
+                encoded = obs_norm.normalize(encoded)
+            if perturbed and args.sensor_noise_after > 0.0:
+                encoded = (
+                    encoded
+                    + rng.normal(0.0, args.sensor_noise_after, size=encoded.shape).astype(np.float32)
+                ).astype(np.float32)
+            state = torch.as_tensor(encoded[None, :], dtype=torch.float32, device=device)
+            with torch.no_grad():
+                action_tensor = actor(state)
+            action = action_tensor.detach().cpu().numpy()[0].astype(np.float32)
+            env_action = action * (args.action_scale_after if perturbed else 1.0)
+            next_obs, reward, terminated, truncated, _info = env.step(env_action.astype(np.float32))
+            next_encoded = encode_obs(next_obs, obs_scale)
+            if obs_norm is not None:
+                next_encoded = obs_norm.normalize(next_encoded)
+            if perturbed and args.sensor_noise_after > 0.0:
+                next_encoded = (
+                    next_encoded
+                    + rng.normal(0.0, args.sensor_noise_after, size=next_encoded.shape).astype(np.float32)
+                ).astype(np.float32)
+            next_state = torch.as_tensor(next_encoded[None, :], dtype=torch.float32, device=device)
+            action_for_model = torch.as_tensor(action[None, :], dtype=torch.float32, device=device)
+
+            for _update in range(max(args.model_updates_per_step, 1)):
+                latent = encoder(state)
+                next_latent = encoder(next_state).detach()
+                reconstructed = decoder(latent)
+                transition_input = torch.cat(
+                    [state if args.robustness_transition_model == "state_delta" else latent, action_for_model],
+                    dim=1,
+                )
+                predicted_transition = transition_model(transition_input)
+                reconstruction_loss = F.smooth_l1_loss(reconstructed, state)
+                if args.robustness_transition_model == "state_delta":
+                    transition_target = next_state - state
+                    transition_loss = F.smooth_l1_loss(predicted_transition, transition_target)
+                else:
+                    transition_loss = F.smooth_l1_loss(predicted_transition, next_latent)
+                model_loss = reconstruction_loss + transition_loss
+                model_opt.zero_grad()
+                model_loss.backward()
+                if args.grad_clip > 0.0:
+                    torch.nn.utils.clip_grad_norm_(
+                        list(encoder.parameters()) + list(decoder.parameters()) + list(transition_model.parameters()),
+                        args.grad_clip,
+                    )
+                model_opt.step()
+            ep_transition_losses.append(float(transition_loss.detach().cpu()))
+            ep_reconstruction_losses.append(float(reconstruction_loss.detach().cpu()))
+
+            warmup_done = (not perturbed) or (episode >= args.perturb_after_episodes + args.policy_warmup_episodes)
+            if ((not args.adapt_after_perturb_only) or perturbed) and warmup_done:
+                adapt_policy_now = True
+                if args.policy_adapt_return_floor is not None and perturbed:
+                    adapt_policy_now = total < args.policy_adapt_return_floor
+                for _update in range(max(args.policy_updates_per_step, 1) if adapt_policy_now else 0):
+                    proposed_action = actor(state)
+                    if args.robustness_policy_update == "direct_g":
+                        policy_score = g_value(state, proposed_action).mean()
+                    elif args.robustness_policy_update == "transition_g":
+                        set_grad_enabled(encoder, False)
+                        set_grad_enabled(decoder, False)
+                        set_grad_enabled(transition_model, False)
+                        latent_for_policy = encoder(state).detach()
+                        if args.robustness_transition_model == "state_delta":
+                            predicted_delta = transition_model(torch.cat([state, proposed_action], dim=1))
+                            predicted_state = (state + predicted_delta).clamp(-5.0, 5.0)
+                        else:
+                            predicted_latent = transition_model(torch.cat([latent_for_policy, proposed_action], dim=1))
+                            predicted_state = decoder(predicted_latent)
+                        predicted_action = actor(predicted_state)
+                        policy_score = g_value(predicted_state, predicted_action).mean()
+                        set_grad_enabled(encoder, True)
+                        set_grad_enabled(decoder, True)
+                        set_grad_enabled(transition_model, True)
+                    else:
+                        raise ValueError(f"unknown robustness policy update: {args.robustness_policy_update}")
+                    trust_loss = torch.zeros((), dtype=torch.float32, device=device)
+                    if args.policy_trust_coef > 0.0:
+                        with torch.no_grad():
+                            anchor_action = anchor_actor(state)
+                        trust_loss = F.mse_loss(proposed_action, anchor_action)
+                    policy_loss = -args.actor_loss_scale * policy_score + args.policy_trust_coef * trust_loss
+                    actor_opt.zero_grad()
+                    policy_loss.backward()
+                    if args.grad_clip > 0.0:
+                        torch.nn.utils.clip_grad_norm_(actor.parameters(), args.grad_clip)
+                    actor_opt.step()
+                    ep_policy_losses.append(float(policy_loss.detach().cpu()))
+
+            total += float(reward)
+            obs = next_obs
+            if terminated or truncated:
+                break
+        env.close()
+
+        mean_transition = float(np.mean(ep_transition_losses)) if ep_transition_losses else 0.0
+        mean_reconstruction = float(np.mean(ep_reconstruction_losses)) if ep_reconstruction_losses else 0.0
+        mean_policy = float(np.mean(ep_policy_losses)) if ep_policy_losses else 0.0
+        returns.append(total)
+        transition_losses.append(mean_transition)
+        reconstruction_losses.append(mean_reconstruction)
+        policy_losses.append(mean_policy)
+        row = {
+            "episode": episode,
+            "return": total,
+            "perturbed": perturbed,
+            "transition_loss": mean_transition,
+            "reconstruction_loss": mean_reconstruction,
+            "policy_loss": mean_policy,
+        }
+        rows.append(row)
+        if args.log_every and (episode + 1) % args.log_every == 0:
+            print(json.dumps(row))
+
+    args.out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with args.out_csv.open("w", newline="", encoding="ascii") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["episode", "return", "perturbed", "transition_loss", "reconstruction_loss", "policy_loss"],
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+    window = max(args.robustness_window, 1)
+    pre_returns = returns[: args.perturb_after_episodes]
+    post_returns = returns[args.perturb_after_episodes :]
+    post_initial = post_returns[:window]
+    post_final = post_returns[-window:]
+    summary = {
+        "status": "pass" if post_final and float(np.mean(post_final)) >= args.solved_return else "fail",
+        "env_id": env_id,
+        "method": "fixed_g_online_robustness",
+        "fixed_g": str(args.load_g),
+        "initial_policy": str(args.load_policy),
+        "episodes": args.episodes,
+        "steps": args.steps,
+        "batch_size": 1,
+        "memory_size": 1,
+        "perturb_after_episodes": args.perturb_after_episodes,
+        "action_scale_after": args.action_scale_after,
+        "sensor_noise_after": args.sensor_noise_after,
+        "adapt_after_perturb_only": args.adapt_after_perturb_only,
+        "robustness_policy_update": args.robustness_policy_update,
+        "robustness_transition_model": args.robustness_transition_model,
+        "policy_warmup_episodes": args.policy_warmup_episodes,
+        "policy_trust_coef": args.policy_trust_coef,
+        "policy_adapt_return_floor": args.policy_adapt_return_floor,
+        "pre_perturb_mean_return": float(np.mean(pre_returns)) if pre_returns else None,
+        "post_perturb_initial_mean_return": float(np.mean(post_initial)) if post_initial else None,
+        "post_perturb_final_mean_return": float(np.mean(post_final)) if post_final else None,
+        "transition_loss_first_window": tail_mean(transition_losses[:window], window),
+        "transition_loss_final_window": tail_mean(transition_losses, window),
+        "reconstruction_loss_first_window": tail_mean(reconstruction_losses[:window], window),
+        "reconstruction_loss_final_window": tail_mean(reconstruction_losses, window),
+        "policy_loss_final_window": tail_mean(policy_losses, window),
+        "solved_return": args.solved_return,
         "csv": str(args.out_csv),
     }
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -1002,6 +1633,7 @@ def run_continuous_aif(args: argparse.Namespace, device: torch.device) -> int:
     obs_dim = int(obs_scale.shape[0])
     action_dim = int(action_low.shape[0])
     obs_norm = RunningNorm(obs_dim) if args.normalize_obs else None
+    obs_norm_fixed = False
     actor_cls = StochasticContinuousActor if args.stochastic_aif else ContinuousActor
     actor = actor_cls(obs_dim, args.hidden, action_low, action_high).to(device)
     target_actor = actor_cls(obs_dim, args.hidden, action_low, action_high).to(device)
@@ -1011,9 +1643,15 @@ def run_continuous_aif(args: argparse.Namespace, device: torch.device) -> int:
     target_actor.load_state_dict(actor.state_dict())
     target_g.load_state_dict(g_value.state_dict())
     if args.load_g is not None:
-        checkpoint = torch.load(args.load_g, map_location=device)
+        checkpoint = torch.load(args.load_g, map_location=device, weights_only=False)
         if checkpoint.get("obs_dim") != obs_dim or checkpoint.get("action_dim") != action_dim or checkpoint.get("hidden") != args.hidden:
             raise SystemExit(f"--load-g shape mismatch for {args.env_id}")
+        if checkpoint.get("normalize_obs"):
+            loaded_norm = load_running_norm(checkpoint.get("obs_norm"), obs_dim)
+            if loaded_norm is None:
+                raise SystemExit("--load-g checkpoint expects observation normalization but has no obs_norm")
+            obs_norm = loaded_norm
+            obs_norm_fixed = True
         g_value.load_state_dict(checkpoint["g_state_dict"])
         target_g.load_state_dict(g_value.state_dict())
     actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr_policy)
@@ -1062,7 +1700,8 @@ def run_continuous_aif(args: argparse.Namespace, device: torch.device) -> int:
             for _step in range(args.steps):
                 encoded_state = encode_obs(obs, obs_scale)
                 if obs_norm is not None:
-                    obs_norm.update(encoded_state)
+                    if not obs_norm_fixed:
+                        obs_norm.update(encoded_state)
                     state = obs_norm.normalize(encoded_state)
                 else:
                     state = encoded_state
@@ -1073,7 +1712,8 @@ def run_continuous_aif(args: argparse.Namespace, device: torch.device) -> int:
                 done = bool(terminated or truncated)
                 encoded_next_state = encode_obs(next_obs, obs_scale)
                 if obs_norm is not None:
-                    obs_norm.update(encoded_next_state)
+                    if not obs_norm_fixed:
+                        obs_norm.update(encoded_next_state)
                     next_state = obs_norm.normalize(encoded_next_state)
                 else:
                     next_state = encoded_next_state
@@ -1104,6 +1744,22 @@ def run_continuous_aif(args: argparse.Namespace, device: torch.device) -> int:
                                 device=device,
                             )
                             baseline_losses.append(baseline_loss)
+                        elif args.fixed_g_perturb_policy:
+                            g_loss, actor_loss = fixed_g_perturb_policy_update(
+                                memory,
+                                actor,  # type: ignore[arg-type]
+                                g_value,
+                                actor_opt,
+                                action_low,
+                                action_high,
+                                batch_size=args.batch_size,
+                                sample_mode=args.sample_mode,
+                                candidates=args.policy_perturb_candidates,
+                                sigma=args.policy_perturb_sigma,
+                                min_improvement=args.policy_perturb_min_improvement,
+                                grad_clip=args.grad_clip,
+                                device=device,
+                            )
                         else:
                             actor_loss_scale = 0.0 if args.freeze_actor_after is not None and episode >= args.freeze_actor_after else args.actor_loss_scale
                             g_loss, actor_loss = continuous_aif_update(
@@ -1232,16 +1888,22 @@ def run_continuous_aif(args: argparse.Namespace, device: torch.device) -> int:
             "rollout_advantage": args.rollout_advantage,
             "rollout_epochs": args.rollout_epochs,
             "normalize_obs": args.normalize_obs,
+            "obs_norm_fixed": obs_norm_fixed,
             "entropy_coef": args.entropy_coef,
             "freeze_actor_after": args.freeze_actor_after,
             "freeze_g": args.freeze_g,
             "load_g": str(args.load_g) if args.load_g is not None else None,
             "save_g": str(args.save_g) if args.save_g is not None else None,
+            "fixed_g_perturb_policy": args.fixed_g_perturb_policy,
+            "policy_perturb_candidates": args.policy_perturb_candidates,
+            "policy_perturb_sigma": args.policy_perturb_sigma,
+            "policy_perturb_min_improvement": args.policy_perturb_min_improvement,
         },
         "obs_dim": obs_dim,
         "action_dim": action_dim,
         "reward_mode": args.reward_mode,
         "normalize_obs": args.normalize_obs,
+        "obs_norm_fixed": obs_norm_fixed,
         "stochastic_aif": args.stochastic_aif,
         "rollout_advantage": args.rollout_advantage,
         "rollout_epochs": args.rollout_epochs,
@@ -1250,6 +1912,10 @@ def run_continuous_aif(args: argparse.Namespace, device: torch.device) -> int:
         "freeze_g": args.freeze_g,
         "load_g": str(args.load_g) if args.load_g is not None else None,
         "save_g": str(args.save_g) if args.save_g is not None else None,
+        "fixed_g_perturb_policy": args.fixed_g_perturb_policy,
+        "policy_perturb_candidates": args.policy_perturb_candidates,
+        "policy_perturb_sigma": args.policy_perturb_sigma,
+        "policy_perturb_min_improvement": args.policy_perturb_min_improvement,
         "episodes": args.episodes,
         "batch_size": args.batch_size,
         "memory_size": args.memory_size,
@@ -1275,6 +1941,7 @@ def run_continuous_aif(args: argparse.Namespace, device: torch.device) -> int:
                 "action_dim": action_dim,
                 "hidden": args.hidden,
                 "normalize_obs": args.normalize_obs,
+                "obs_norm": obs_norm.state_dict() if obs_norm is not None else None,
                 "g_state_dict": g_value.state_dict(),
             },
             args.save_g,
@@ -1363,6 +2030,9 @@ def main() -> int:
     )
     parser.add_argument("--env-id", default="Pendulum-v1")
     parser.add_argument("--ppo-aif", action="store_true")
+    parser.add_argument("--fit-g-from-ppo", action="store_true")
+    parser.add_argument("--extract-policy-from-g", action="store_true")
+    parser.add_argument("--fixed-g-robustness", action="store_true")
     parser.add_argument("--continuous-aif", action="store_true")
     parser.add_argument("--normalize-obs", action="store_true")
     parser.add_argument("--stochastic-aif", action="store_true")
@@ -1387,7 +2057,31 @@ def main() -> int:
     parser.add_argument("--freeze-actor-after", type=int, default=None)
     parser.add_argument("--freeze-g", action="store_true", help="Treat continuous G as a fixed supplied objective circuit.")
     parser.add_argument("--load-g", type=Path, default=None, help="Load a continuous G checkpoint before training/evaluation.")
+    parser.add_argument("--load-policy", type=Path, default=None, help="Load an extracted continuous policy checkpoint.")
     parser.add_argument("--save-g", type=Path, default=None, help="Save the final continuous G checkpoint.")
+    parser.add_argument("--save-ppo", type=Path, default=None, help="Save the final PPO-shaped actor/value checkpoint.")
+    parser.add_argument("--save-best-ppo", type=Path, default=None, help="Save the best PPO-shaped checkpoint seen at evaluation time.")
+    parser.add_argument("--load-ppo", type=Path, default=None, help="Load a PPO-shaped checkpoint.")
+    parser.add_argument("--g-fit-episodes", type=int, default=20)
+    parser.add_argument("--g-fit-epochs", type=int, default=20)
+    parser.add_argument("--policy-extract-states", type=int, default=5000)
+    parser.add_argument("--policy-extract-candidates", type=int, default=256)
+    parser.add_argument("--policy-extract-score-chunk", type=int, default=64)
+    parser.add_argument("--policy-extract-epochs", type=int, default=30)
+    parser.add_argument("--fixed-g-perturb-policy", action="store_true", help="Update actor by local action perturbations scored by frozen G.")
+    parser.add_argument("--policy-perturb-candidates", type=int, default=32)
+    parser.add_argument("--policy-perturb-sigma", type=float, default=0.25)
+    parser.add_argument("--policy-perturb-min-improvement", type=float, default=0.0)
+    parser.add_argument("--perturb-after-episodes", type=int, default=20)
+    parser.add_argument("--action-scale-after", type=float, default=0.8)
+    parser.add_argument("--sensor-noise-after", type=float, default=0.0)
+    parser.add_argument("--robustness-window", type=int, default=5)
+    parser.add_argument("--adapt-after-perturb-only", action="store_true")
+    parser.add_argument("--robustness-policy-update", choices=["direct_g", "transition_g"], default="direct_g")
+    parser.add_argument("--robustness-transition-model", choices=["latent_absolute", "state_delta"], default="latent_absolute")
+    parser.add_argument("--policy-warmup-episodes", type=int, default=0)
+    parser.add_argument("--policy-trust-coef", type=float, default=0.0)
+    parser.add_argument("--policy-adapt-return-floor", type=float, default=None)
     parser.add_argument("--reward-scale", type=float, default=0.05)
     parser.add_argument("--value-loss", choices=["mse", "huber"], default="mse")
     parser.add_argument("--ranking-loss-weight", type=float, default=0.0)
@@ -1504,6 +2198,27 @@ def main() -> int:
         raise SystemExit("--eligibility-lambda must be in [0, 1)")
     if args.plan_horizon <= 0 or args.plan_candidates <= 0:
         raise SystemExit("--plan-horizon and --plan-candidates must be positive")
+    if args.fixed_g_perturb_policy and not args.freeze_g:
+        raise SystemExit("--fixed-g-perturb-policy requires --freeze-g")
+    if args.policy_perturb_candidates <= 0 or args.policy_perturb_sigma <= 0.0:
+        raise SystemExit("--policy-perturb-candidates and --policy-perturb-sigma must be positive")
+    if args.g_fit_episodes <= 0 or args.g_fit_epochs <= 0:
+        raise SystemExit("--g-fit-episodes and --g-fit-epochs must be positive")
+    if (
+        args.policy_extract_states <= 0
+        or args.policy_extract_candidates <= 0
+        or args.policy_extract_score_chunk <= 0
+        or args.policy_extract_epochs <= 0
+    ):
+        raise SystemExit("--policy-extract-* values must be positive")
+    if args.perturb_after_episodes < 0 or args.robustness_window <= 0:
+        raise SystemExit("--perturb-after-episodes must be nonnegative and --robustness-window must be positive")
+    if args.action_scale_after < 0.0:
+        raise SystemExit("--action-scale-after must be nonnegative")
+    if args.sensor_noise_after < 0.0:
+        raise SystemExit("--sensor-noise-after must be nonnegative")
+    if args.policy_warmup_episodes < 0 or args.policy_trust_coef < 0.0:
+        raise SystemExit("--policy-warmup-episodes and --policy-trust-coef must be nonnegative")
 
     np.random.seed(args.seed)
     random.seed(args.seed)
@@ -1515,6 +2230,12 @@ def main() -> int:
 
     if args.ppo_aif:
         return run_ppo_aif(args, device)
+    if args.fit_g_from_ppo:
+        return fit_g_from_ppo(args, device)
+    if args.extract_policy_from_g:
+        return extract_policy_from_g(args, device)
+    if args.fixed_g_robustness:
+        return run_fixed_g_robustness(args, device)
     if args.continuous_aif:
         return run_continuous_aif(args, device)
 

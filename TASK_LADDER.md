@@ -263,16 +263,280 @@ HalfCheetah-v5:
       batch 1, replay 100000
       final mean return = -593.87 / threshold 1000
       result: fail.
+    frozen G + plastic actor, hardware-local tuning attempts:
+      runs/halfcheetah_fixed_g_batch1_mem1_lr1e4_u8_500.csv
+        batch 1, memory 1, actor lr 0.0001, updates/step 8
+        stopped at episode 100, eval = -330.80
+        result: fail/flat.
+      runs/halfcheetah_fixed_g_batch1_mem1_lr1e3_u2_300.csv
+        batch 1, memory 1, actor lr 0.001, updates/step 2
+        stopped at episode 100, eval = -599.56
+        result: fail/flat.
+    frozen G + local perturbation policy attempts:
+      mode:
+        current state -> actor action -> nearby action candidates -> fixed G
+        scores candidates -> actor nudges toward best local candidate.
+      runs/halfcheetah_fixed_g_perturb_batch1_mem1_300.csv
+        batch 1, memory 1, candidates 64, sigma 0.25, updates/step 4
+        episode 1 eval = 1176.86
+        episode 50 eval = 830.13
+        stopped at episode 100, eval = -222.21
+        result: promising early signal, unstable.
+      runs/halfcheetah_fixed_g_perturb_batch1_mem1_sig010_300.csv
+        batch 1, memory 1, candidates 128, sigma 0.10, updates/step 4
+        stopped at episode 100, eval = -404.32
+        result: fail/too weak.
   fixed-G boundary:
     Hardcoding G removes the reward-to-G learning bottleneck.
     For HalfCheetah, fixed G + plastic policy works at batch 16.
-    Batch 1 policy adaptation still fails, even when replay is large.
+    Batch 1 policy adaptation still fails, even when replay is large or
+    when local update ticks / actor learning rate are adjusted.
+    A local perturbation rule can find useful behavior briefly, but is not
+    stable yet.
 
 Walker2d-v5:
   PPO-shaped AIF passes.
+  fixed-G attempt:
+    source G:
+      runs/walker2d_fixed_g_source.pt
+      trained from the continuous actor/G path with normalize_obs.
+      result: fail, final mean return = -17.57 / threshold 300
+      best eval during run = 172.75, below threshold.
+    frozen G + plastic actor:
+      runs/walker2d_fixed_g_plastic_actor_batch16_150.json
+      batch 16, replay 100000
+      result: fail, final mean return = -6.56 / threshold 300
+    boundary:
+      Walker2d does not yet have a high-quality continuous state-action G
+      checkpoint. The PPO-shaped path solves Walker2d, but the current fixed-G
+      circuit path needs a solved/exported state-action G before hardware
+      preservation is meaningful.
+  PPO-derived G attempt:
+    PPO checkpoint:
+      runs/walker2d_ppo_best.pt
+      saved from PPO-shaped AIF run.
+      source run final mean return = 572.90 / threshold 300
+    fitted state-action G:
+      runs/walker2d_ppo_fit_g.pt
+      trained from PPO policy rollouts.
+      source rollout mean return = 579.33
+      final G fit loss = 0.00000747
+    frozen PPO-derived G + plastic actor:
+      runs/walker2d_ppo_fit_g_plastic_actor_batch16_200.json
+      batch 16, replay 100000
+      result: fail, final eval mean = 77.17 / threshold 300
+      note: training episodes sometimes exceeded 300, but deterministic eval
+      did not preserve the behavior.
+    frozen PPO-derived G + perturbation policy:
+      runs/walker2d_ppo_fit_g_perturb_batch16_150.json
+      batch 16, replay 100000
+      result: fail, final eval mean = 224.31 / threshold 300
+      best single eval episode = 386.91
+    policy extracted from fixed G:
+      runs/walker2d_extracted_policy_from_g.pt
+      source G = runs/walker2d_ppo_fit_g.pt
+      method:
+        sample states -> score candidate actions with fixed G
+        train actor toward best-G actions
+      result: pass, eval mean = 345.81 / threshold 300
+      best eval episode = 420.85
+    boundary:
+      Walker2d now has a much better fitted G from the solved PPO path.
+      Direct policy extraction from fixed G passes. The next local-hardware
+      bridge is to use this as the initial policy, keep G fixed, and test
+      whether plastic local updates preserve or improve behavior.
+    fixed-G online robustness test:
+      runs/walker2d_fixed_g_robustness_action080_adaptonly.json
+      setup:
+        fixed G = runs/walker2d_ppo_fit_g.pt
+        initial policy = runs/walker2d_extracted_policy_from_g.pt
+        batch 1, memory 1
+        transition model, encoder, and decoder update online every step
+        policy updates start only after perturbation
+        perturbation = actuator command scaled to 0.8 after episode 30
+      result: fail for policy robustness.
+      pre-perturb mean return = 342.83 / threshold 300
+      post-perturb first-window mean return = 136.02
+      post-perturb final-window mean return = 112.64
+      transition loss improved from 0.0159 to 0.00136
+      reconstruction loss improved from 0.0444 to 0.00330
+      meaning:
+        The online sensor/world-model side learns under perturbation.
+        The fixed-G policy adaptation side does not yet recover walking.
+    transition-through-G policy update:
+      code path:
+        --fixed-g-robustness --robustness-policy-update transition_g
+      update:
+        policy action
+        -> learned transition predicts next latent state
+        -> decoder maps predicted latent back to state space
+        -> fixed G scores predicted state/action
+        -> policy update follows that score
+      results:
+        runs/walker2d_fixed_g_robustness_transition_g_action080.json
+          seed42: pass, post-perturb final mean = 305.33 / threshold 300
+        runs/walker2d_fixed_g_robustness_transition_g_action080_seed7.json
+          seed7: near miss, post-perturb final mean = 296.80 / threshold 300
+        runs/walker2d_fixed_g_robustness_transition_g_action080_seed13.json
+          seed13: fail, post-perturb final mean = 168.05 / threshold 300
+        runs/walker2d_fixed_g_robustness_transition_g_action080_seed13_160.json
+          seed13 extended: fail, post-perturb final mean = 155.19 / threshold 300
+        runs/walker2d_fixed_g_robustness_transition_g_action090_seed42.json
+        runs/walker2d_fixed_g_robustness_transition_g_action090_seed7.json
+        runs/walker2d_fixed_g_robustness_transition_g_action090_seed13.json
+          action scale 0.9: all fail.
+        seed-stable stabilized version:
+          config:
+            --robustness-policy-update transition_g
+            --robustness-transition-model state_delta
+            --policy-warmup-episodes 5
+            --policy-trust-coef 0.1
+            --lr-policy 0.00001
+            action scale after perturb = 0.8
+          runs/walker2d_fixed_g_robustness_state_delta_trust010_lr1e5_seed42.json
+            seed42: pass, post-perturb final mean = 345.29 / threshold 300
+          runs/walker2d_fixed_g_robustness_state_delta_trust010_lr1e5_seed7.json
+            seed7: pass, post-perturb final mean = 342.75 / threshold 300
+          runs/walker2d_fixed_g_robustness_state_delta_trust010_lr1e5_seed13.json
+            seed13: pass, post-perturb final mean = 346.74 / threshold 300
+      boundary:
+        This closes the missing code loop through transition -> G and gives
+        seed-stable Walker2d recovery for the tested actuator perturbation.
+        Do not generalize to harder perturbations or Humanoid without rerunning
+        the same multi-seed gate.
 
 Humanoid-v5:
   PPO-shaped AIF passes.
+  fixed-G robustness attempt:
+    source PPO-shaped checkpoint:
+      runs/humanoid_ppo_500k_best.pt
+      eval mean return = 2124.39
+    fitted G:
+      runs/humanoid_ppo_500k_fit_g.pt
+      mean rollout return used for fit = 1695.57
+    G-only extracted policy:
+      runs/humanoid_ppo_500k_extracted_policy_from_g.pt
+      result: fail, eval mean return = 230.50 / threshold 1000
+    deterministic policy converted from PPO actor:
+      runs/humanoid_ppo_500k_policy_from_ppo.pt
+    0.8 actuator scale:
+      runs/humanoid_fixed_g_robustness_state_delta_trust010_lr1e5_seed42.json
+      result: fail, post-perturb final mean = 252.15 / threshold 1000
+    0.9 actuator scale, Walker-style adaptation:
+      runs/humanoid_fixed_g_robustness_state_delta_trust010_lr1e5_action090_seed42.json
+      result: fail, post-perturb final mean = 245.01 / threshold 1000
+    0.9 actuator scale, safer adaptation:
+      config:
+        --robustness-policy-update transition_g
+        --robustness-transition-model state_delta
+        --policy-warmup-episodes 5
+        --policy-trust-coef 1.0
+        --lr-policy 0.000001
+      runs/humanoid_fixed_g_robustness_state_delta_trust100_lr1e6_action090_seed42.json
+        seed42: pass, post-perturb final mean = 1017.42 / threshold 1000
+      runs/humanoid_fixed_g_robustness_state_delta_trust100_lr1e6_action090_seed7.json
+        seed7: fail, post-perturb final mean = 830.52 / threshold 1000
+      runs/humanoid_fixed_g_robustness_state_delta_trust100_lr1e6_action090_seed13.json
+        seed13: pass, post-perturb final mean = 1151.96 / threshold 1000
+    no-policy-adaptation ablation:
+      runs/humanoid_fixed_g_robustness_state_delta_nopolicy_action090_seed42.json
+        seed42: pass, post-perturb final mean = 1224.26 / threshold 1000
+      runs/humanoid_fixed_g_robustness_state_delta_nopolicy_action090_seed7.json
+        seed7: pass, post-perturb final mean = 1638.27 / threshold 1000
+      runs/humanoid_fixed_g_robustness_state_delta_nopolicy_action090_seed13.json
+        seed13: pass, post-perturb final mean = 1633.57 / threshold 1000
+    guarded policy-adaptation ablation:
+      config:
+        same safer adaptation, but policy only updates while current episode
+        return is below 1000.
+      runs/humanoid_fixed_g_robustness_guarded_floor1000_action090_seed42.json
+        seed42: fail, post-perturb final mean = 965.54 / threshold 1000
+      runs/humanoid_fixed_g_robustness_guarded_floor1000_action090_seed7.json
+        seed7: fail, post-perturb final mean = 928.14 / threshold 1000
+      runs/humanoid_fixed_g_robustness_guarded_floor1000_action090_seed13.json
+        seed13: pass, post-perturb final mean = 1031.83 / threshold 1000
+    boundary:
+      Humanoid has a robust learned policy for mild actuator weakening.
+      Humanoid is seed-stable for 0.9 actuator scaling when policy is preserved
+      and world/sensor models keep adapting online.
+      Current fixed-G policy adaptation is not seed-stable and can hurt.
+      Do not claim Humanoid policy-adaptive recovery yet.
+
+Current locomotion boundary:
+
+```text
+Up through Walker2d:
+  fixed prelearned G + learned policy + online world/sensor learning
+  + policy recovery through transition -> G
+  + batch 1 / memory 1
+  passes multi-seed perturbation recovery for the tested perturbation.
+
+Humanoid:
+  fixed prelearned G + learned policy + online world/sensor learning
+  + policy preserved/frozen
+  passes multi-seed mild perturbation robustness.
+
+Humanoid policy-adaptive recovery:
+  not seed-stable yet.
+```
+
+Plasticity rule going forward:
+
+```text
+Freeze or slow:
+  G / value / preference
+
+Keep plastic:
+  encoder
+  decoder
+  transition
+
+Preserve by default:
+  policy
+
+Only adapt policy with slow/gated plasticity when performance collapses or
+prediction error says the current controller is no longer valid.
+```
+
+Fixed-G robustness duplication status:
+
+```text
+HalfCheetah-v5:
+  runs/halfcheetah_ppo_300k_best.pt
+    source policy eval mean = 1724.96 / threshold 1000
+  runs/halfcheetah_ppo_300k_fit_g.pt
+  runs/halfcheetah_ppo_300k_policy_from_ppo.pt
+  0.8 actuator scale, policy preserved:
+    seed42/7/13 fail just below gate:
+      960.99 / 979.54 / 971.63
+  0.9 actuator scale, policy preserved:
+    seed42/7/13 pass:
+      1453.90 / 1451.33 / 1440.27
+
+Reacher-v5:
+  runs/reacher_ppo_100k_best.pt
+    source policy eval mean = -9.34 / threshold -10
+  runs/reacher_ppo_100k_fit_g.pt
+  runs/reacher_ppo_100k_policy_from_ppo.pt
+  0.8 actuator scale, policy preserved:
+    seed42/7 pass, seed13 fail:
+      -8.64 / -9.00 / -11.20
+  0.9 actuator scale, policy preserved:
+    seed42/7 pass, seed13 fail:
+      -9.00 / -9.20 / -11.51
+  boundary:
+    Needs a stronger seed-stable source policy before claiming duplicated
+    fixed-G robustness.
+
+Pendulum-v1:
+  runs/pendulum_ppo_100k_best.pt
+    source policy eval mean = -965.12 / threshold -250
+  boundary:
+    Source policy failed, so fixed-G robustness was not run.
+
+MountainCarContinuous-v0 / LunarLanderContinuous-v3:
+  no clean solved fixed-G-ready checkpoint yet.
+```
 ```
 
 Boundary:

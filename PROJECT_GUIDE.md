@@ -320,6 +320,269 @@ harder Gym tasks    -> not yet strict-locked
 Older six-task artifact/helper results remain useful for hardware-flow testing,
 but they are not the strict Algorithm 1 claim.
 
+## Current AIF Checkpoint
+
+Do not collapse these into one claim. They answer different questions.
+
+```text
+1. Strict Algorithm 1
+   Goal:
+     reward/objective -> learned G -> policy/action selection
+     batch 1, memory 1, no replay, no teacher, no offline data
+   Current status:
+     CartPole strict passes.
+     Pendulum and harder locomotion are not locked under this gate.
+
+2. Paper-shaped AIF baseline
+   Goal:
+     reproduce the stabilised Millidge-style software path.
+   Allows:
+     replay, minibatches, target/lagged value networks.
+   Current status:
+     Useful as a software baseline, but not the hardware-strict claim.
+
+3. Fixed prelearned G bridge
+   Goal:
+     freeze a good G/value circuit, then test whether the other networks and
+     policy can adapt around it.
+   Current status:
+     HalfCheetah fixed G + plastic policy works at batch 16 / large memory.
+     Walker2d fixed G can produce a working extracted policy.
+
+4. Fixed G + batch1/memory1 robustness
+   Goal:
+     fixed G, online encoder/decoder/transition, online policy adaptation.
+   Direct-G Walker2d result:
+     pre-perturb policy works: mean return 342.83.
+     transition learns online: loss 0.0159 -> 0.00136.
+     reconstruction learns online: loss 0.0444 -> 0.00330.
+     policy does not recover after actuator perturbation:
+       post-perturb final mean return 112.64.
+   Transition-through-G Walker2d result:
+     implemented policy update:
+       action -> transition -> predicted next state -> fixed G score
+     seed42, action_scale_after=0.8:
+       pass, post-perturb final mean return 305.33 / threshold 300.
+     seed7, action_scale_after=0.8:
+       near miss, post-perturb final mean return 296.80 / threshold 300.
+     seed13, action_scale_after=0.8:
+       fail, post-perturb final mean return 168.05.
+     seed13 extended to 160 episodes:
+       fail, post-perturb final mean return 155.19.
+     action_scale_after=0.9 seeds 42/7/13:
+       fail, final means 181.69 / 97.40 / 160.71.
+     seed-stable fix:
+       state-space delta transition
+       transition-through-G policy update
+       5 post-perturb warmup episodes
+       policy trust coefficient = 0.1
+       policy learning rate = 0.00001
+       action_scale_after=0.8 seeds 42/7/13:
+         pass, final means 345.29 / 342.75 / 346.74.
+```
+
+Interpretation:
+
+```text
+The online sensor/world-model side can adapt under fixed G.
+Policy recovery through G + transition is seed-stable on Walker2d for the
+current 0.8 actuator-scale perturbation when the policy update uses a
+state-delta transition model, warmup, and trust-region penalty.
+Do not generalize this beyond Walker2d / this perturbation without rerunning
+the same gate.
+```
+
+Do not repeat these holes:
+
+```text
+do not call artifact fitting "task solved"
+do not call PPO-shaped AIF "hardware strict"
+do not call fixed-G extraction "from-scratch Algorithm 1"
+do not add parallel flows for each task
+do not switch to RL transfer unless explicitly labeled as a separate baseline
+```
+
+Humanoid fixed-G checkpoint:
+
+```text
+source PPO-shaped checkpoint:
+  runs/humanoid_ppo_500k_best.pt
+  eval mean return = 2124.39
+
+fitted fixed G:
+  runs/humanoid_ppo_500k_fit_g.pt
+  mean rollout return used for fit = 1695.57
+
+G-only extracted policy:
+  runs/humanoid_ppo_500k_extracted_policy_from_g.pt
+  fail, eval mean return = 230.50
+
+PPO-policy converted to deterministic robustness policy:
+  runs/humanoid_ppo_500k_policy_from_ppo.pt
+```
+
+Humanoid robustness status:
+
+```text
+0.8 actuator scale:
+  seed42 with adaptation fails:
+    pre-perturb mean = 1689.55
+    post-perturb final mean = 252.15 / threshold 1000
+
+0.9 actuator scale, Walker-style adaptation:
+  trust coef 0.1, lr 0.00001:
+    seed42 fails, final mean = 245.01
+
+0.9 actuator scale, safer adaptation:
+  state-delta transition, transition-through-G, warmup 5,
+  trust coef 1.0, lr 0.000001:
+    seed42 passes, final mean = 1017.42 / threshold 1000
+    seed7 fails, final mean = 830.52 / threshold 1000
+    seed13 passes, final mean = 1151.96 / threshold 1000
+
+0.9 actuator scale, no policy adaptation:
+  seed42 passes, final mean = 1224.26 / threshold 1000
+  seed7 passes, final mean = 1638.27 / threshold 1000
+  seed13 passes, final mean = 1633.57 / threshold 1000
+
+0.9 actuator scale, guarded adaptation:
+  adapt policy only while current episode return is below 1000:
+    seed42 fails, final mean = 965.54 / threshold 1000
+    seed7 fails, final mean = 928.14 / threshold 1000
+    seed13 passes, final mean = 1031.83 / threshold 1000
+```
+
+Interpretation:
+
+```text
+Humanoid has a robust learned policy for mild actuator weakening.
+The current fixed-G world/sensor learning path runs online.
+Humanoid is seed-stable for 0.9 actuator scaling when policy is preserved and
+the online world/sensor models keep adapting.
+The policy adaptation rule is not seed-stable on Humanoid yet and can hurt.
+Do not claim Humanoid policy-adaptive recovery yet.
+```
+
+Current locomotion boundary:
+
+```text
+Up through Walker2d:
+  fixed prelearned G
+  learned policy
+  online encoder/decoder/transition learning
+  policy recovery through transition -> G
+  batch 1 / memory 1
+  multi-seed perturbation recovery
+  PASS for tested perturbation.
+
+Humanoid:
+  fixed prelearned G
+  learned policy
+  online encoder/decoder/transition learning
+  policy preserved/frozen
+  multi-seed mild perturbation robustness
+  PASS.
+
+Humanoid policy-adaptive recovery:
+  policy updates through transition -> G
+  NOT seed-stable yet.
+```
+
+Duplicated fixed-G robustness setup below Walker2d:
+
+```text
+HalfCheetah-v5:
+  source policy:
+    runs/halfcheetah_ppo_300k_best.pt
+    eval mean = 1724.96 / threshold 1000
+  fixed G:
+    runs/halfcheetah_ppo_300k_fit_g.pt
+  deterministic policy:
+    runs/halfcheetah_ppo_300k_policy_from_ppo.pt
+  0.8 actuator scale, policy preserved:
+    seed42 fails, final mean = 960.99 / threshold 1000
+    seed7 fails, final mean = 979.54 / threshold 1000
+    seed13 fails, final mean = 971.63 / threshold 1000
+  0.9 actuator scale, policy preserved:
+    seed42 passes, final mean = 1453.90 / threshold 1000
+    seed7 passes, final mean = 1451.33 / threshold 1000
+    seed13 passes, final mean = 1440.27 / threshold 1000
+
+Reacher-v5:
+  source policy:
+    runs/reacher_ppo_100k_best.pt
+    eval mean = -9.34 / threshold -10
+  fixed G:
+    runs/reacher_ppo_100k_fit_g.pt
+  deterministic policy:
+    runs/reacher_ppo_100k_policy_from_ppo.pt
+  0.8 actuator scale, policy preserved:
+    seed42 passes, final mean = -8.64 / threshold -10
+    seed7 passes, final mean = -9.00 / threshold -10
+    seed13 fails, final mean = -11.20 / threshold -10
+  0.9 actuator scale, policy preserved:
+    seed42 passes, final mean = -9.00 / threshold -10
+    seed7 passes, final mean = -9.20 / threshold -10
+    seed13 fails, final mean = -11.51 / threshold -10
+  boundary:
+    seed13 starts below/near the solve gate, so Reacher needs a stronger
+    seed-stable source policy before calling the robustness setup duplicated.
+
+Pendulum-v1:
+  attempted source policy:
+    runs/pendulum_ppo_100k_best.pt
+    eval mean = -965.12 / threshold -250
+  boundary:
+    PPO-shaped source policy did not solve, so fixed-G robustness was not run.
+
+MountainCarContinuous-v0 and LunarLanderContinuous-v3:
+  current saved results do not contain a clean solved fixed-G-ready checkpoint.
+```
+
+## Plasticity Policy
+
+For the Moravec-regime inference engine, use this default split:
+
+```text
+G / value / preference:
+  freeze, or update only on a much slower timescale.
+  This network defines what counts as good: balance, stability, target
+  reaching, energy, safety, task objective.
+
+encoder:
+  plastic.
+  Adapts to sensor calibration, observation statistics, and body/environment
+  changes.
+
+decoder:
+  plastic.
+  Keeps the sensor reconstruction model aligned with the current body and
+  environment.
+
+transition:
+  plastic.
+  Learns changing body/world dynamics: terrain, payload, actuator strength,
+  friction, joint wear, contact changes.
+
+policy:
+  stable by default.
+  Allow only slow or gated plasticity when performance collapses or prediction
+  error says the current controller is no longer valid.
+```
+
+Reason:
+
+```text
+Walker2d tolerated policy plasticity.
+Humanoid did not: policy updates damaged a working gait.
+
+So the safer general rule is:
+  fixed durable preferences
+  + adaptive world/sensor model
+  + preserved policy with cautious gated adaptation
+  = robust sensorimotor behavior
+```
+
 Preserve these constraints:
 
 ```text
