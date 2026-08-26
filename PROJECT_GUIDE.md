@@ -1,17 +1,34 @@
 # Project Guide
 
-Known-good paper-shaped reproduction:
+Main Python software simulation:
 
 ```text
-Millidge-style CartPole active-inference baseline
+01_python_rtl/adaptive_aif_sim.py
+```
+
+This is the active adaptive-inference workbench. The current hardware-facing
+story is fixed/pretrained `G` as a preference/reward circuit, with online
+adaptation in the sensor/world/policy side.
+
+Fixed-G command shape:
+
+```bash
+python3 01_python_rtl/adaptive_aif_sim.py --fit-g-from-ppo --load-ppo runs/<task_policy>.pt --save-g runs/<task_g>.pt
+python3 01_python_rtl/adaptive_aif_sim.py --extract-policy-from-g --load-g runs/<task_g>.pt --save-ppo runs/<task_policy_from_g>.pt
+python3 01_python_rtl/adaptive_aif_sim.py --fixed-g-robustness --load-g runs/<task_g>.pt --load-policy runs/<task_policy_from_g>.pt
+```
+
+Known-good baseline, not the main flow:
+
+```text
+CartPole active-inference reproduction
 -> 01_python_rtl/run_cartpole_millidge.py bp
 -> CartPole-v1 reaches final_avg50 = 500.0 over 15000 episodes
 ```
 
-This paper-shaped baseline uses replay memory, minibatch 200, and a target
-value net. Preserve it separately from the stricter batch-size-1/no-replay
-hardware experiments. The old Julia reference mirror is intentionally not part
-of the active software flow.
+This baseline uses replay memory, minibatch 200, and a target value net.
+Preserve it as evidence/history, but do not treat it as the central
+Python->RTL->GDS flow.
 
 Minibatch bridge result:
 

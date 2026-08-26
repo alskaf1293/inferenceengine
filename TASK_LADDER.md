@@ -1,12 +1,29 @@
 # Task Ladder
 
-## Paper Reproduction Anchor
+## Main Software Direction
+
+```text
+01_python_rtl/adaptive_aif_sim.py
+```
+
+Primary story:
+
+```text
+fixed/pretrained G preference circuit
++ online encoder/decoder/transition adaptation
++ policy robustness or guarded policy adaptation
+```
+
+This is the software side to keep pushing toward the hardware inference-engine
+story.
+
+## Baseline Anchor
 
 Preserve this as the known-good behavioral baseline before tightening hardware
 constraints:
 
 ```text
-source: Millidge-style CartPole active-inference baseline
+source: CartPole active-inference baseline
 task: CartPole-v1
 method: policy net + value net
 training: replay memory, minibatch 200, target value net
@@ -18,8 +35,8 @@ observed result:
   best = 500
 ```
 
-This is the paper-shaped working result. It is not the stricter
-batch-size-1/no-replay hardware loop.
+This is the old working result. It is not the main fixed-G/adaptive hardware
+story.
 
 First bridge step: reduce only the replay minibatch and leave the rest of the
 paper-shaped algorithm alone.

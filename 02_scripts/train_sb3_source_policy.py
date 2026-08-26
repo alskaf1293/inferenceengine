@@ -20,7 +20,7 @@ from stable_baselines3.common.noise import NormalActionNoise
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "01_python_rtl"))
 
-from run_pendulum_millidge_replay import (  # noqa: E402
+from adaptive_aif_sim import (  # noqa: E402
     ContinuousActor,
     MLP,
     StochasticContinuousActor,

@@ -3,6 +3,22 @@
 This folder is the bridge layer between Python artifacts, RTL generation,
 RTL verification, and physical flow.
 
+## Main Software Sim
+
+```text
+../01_python_rtl/adaptive_aif_sim.py
+```
+
+Use this for the fixed-G/adaptive inference-engine software story.
+
+Core modes:
+
+```text
+--fit-g-from-ppo
+--extract-policy-from-g
+--fixed-g-robustness
+```
+
 ## Main Flow
 
 ```text

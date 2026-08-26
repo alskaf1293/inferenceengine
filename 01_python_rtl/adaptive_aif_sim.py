@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Paper-shaped Deep Active Inference baseline for small Gym tasks.
+"""Adaptive AIF software simulations for Gym control tasks.
 
-This intentionally uses the stabilizers from the Julia implementation:
-replay memory, minibatches, and a target value network. Continuous actions are
-discretized so the value/G network can output one score per action.
+This file is the main software-simulation workbench for the adaptive inference
+engine story. Its strongest current path is fixed/pretrained G with online
+world/sensor/policy adaptation. It also preserves the older paper-shaped replay
+baseline as a comparison point.
 """
 
 from __future__ import annotations
@@ -2116,8 +2117,8 @@ def main() -> int:
     parser.add_argument("--g-diagnostic-actions", type=int, default=64)
     parser.add_argument("--solved-return", type=float, default=-250.0)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-    parser.add_argument("--out-csv", type=Path, default=ROOT / "runs" / "pendulum_millidge_replay.csv")
-    parser.add_argument("--out-json", type=Path, default=ROOT / "runs" / "pendulum_millidge_replay.json")
+    parser.add_argument("--out-csv", type=Path, default=ROOT / "runs" / "adaptive_aif_sim.csv")
+    parser.add_argument("--out-json", type=Path, default=ROOT / "runs" / "adaptive_aif_sim.json")
     args = parser.parse_args()
 
     if args.preset == "pendulum_mem1_lr2x":
@@ -2147,9 +2148,9 @@ def main() -> int:
         args.eval_every = 50
         args.eval_episodes = 5
         args.solved_return = -250.0
-        if args.out_csv == ROOT / "runs" / "pendulum_millidge_replay.csv":
+        if args.out_csv == ROOT / "runs" / "adaptive_aif_sim.csv":
             args.out_csv = ROOT / "runs" / "pendulum_millidge_online_mem1_actor_value_lr2x_500.csv"
-        if args.out_json == ROOT / "runs" / "pendulum_millidge_replay.json":
+        if args.out_json == ROOT / "runs" / "adaptive_aif_sim.json":
             args.out_json = ROOT / "runs" / "pendulum_millidge_online_mem1_actor_value_lr2x_500.json"
     elif args.preset == "mountaincar_batch1":
         args.env_id = "MountainCarContinuous-v0"
@@ -2181,9 +2182,9 @@ def main() -> int:
         args.eval_every = 50
         args.eval_episodes = 5
         args.solved_return = 90.0
-        if args.out_csv == ROOT / "runs" / "pendulum_millidge_replay.csv":
+        if args.out_csv == ROOT / "runs" / "adaptive_aif_sim.csv":
             args.out_csv = ROOT / "runs" / "mountaincarcontinuous_rank0025_batch1_eps15_t200_nopol_lrdecay150x0001_300.csv"
-        if args.out_json == ROOT / "runs" / "pendulum_millidge_replay.json":
+        if args.out_json == ROOT / "runs" / "adaptive_aif_sim.json":
             args.out_json = ROOT / "runs" / "mountaincarcontinuous_rank0025_batch1_eps15_t200_nopol_lrdecay150x0001_300.json"
 
     if args.episodes <= 0 or args.steps <= 0 or args.actions <= 1 or args.batch_size <= 0:
