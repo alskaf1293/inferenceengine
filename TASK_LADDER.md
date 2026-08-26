@@ -6,7 +6,7 @@ Preserve this as the known-good behavioral baseline before tightening hardware
 constraints:
 
 ```text
-source: _papers/DeepActiveInference/active_inference.jl
+source: Millidge-style CartPole active-inference baseline
 task: CartPole-v1
 method: policy net + value net
 training: replay memory, minibatch 200, target value net
@@ -243,23 +243,18 @@ HalfCheetah-v5:
     batch 16 is the smallest passing point for this exact setup.
     batch 8 is the first failed shrink point.
   fixed-G hardware-story test:
-    source G:
-      runs/halfcheetah_fixed_g_source.pt
-      trained from the passing continuous actor/G run.
-      final mean return = 5663.18 / threshold 1000
+    source G was trained from the passing continuous actor/G run.
+      final mean return = 5663.18 / threshold 1000.
     frozen G + plastic actor:
-      runs/halfcheetah_fixed_g_plastic_actor_batch16_200.json
       batch 16, replay 100000
       final mean return = 3307.22 / threshold 1000
       actor_top_frac = 0.7500
       result: locomotion is preserved with G fixed and actor plastic.
     frozen G + plastic actor, hardware-strict stress:
-      runs/halfcheetah_fixed_g_plastic_actor_batch1_mem1_200.json
       batch 1, memory 1
       final mean return = -593.97 / threshold 1000
       result: fail.
     frozen G + plastic actor, batch-only stress:
-      runs/halfcheetah_fixed_g_plastic_actor_batch1_mem100k_200.json
       batch 1, replay 100000
       final mean return = -593.87 / threshold 1000
       result: fail.

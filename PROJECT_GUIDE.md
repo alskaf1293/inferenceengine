@@ -1,16 +1,17 @@
 # Project Guide
 
-Known-good paper reproduction:
+Known-good paper-shaped reproduction:
 
 ```text
-_papers/DeepActiveInference/active_inference.jl
+Millidge-style CartPole active-inference baseline
 -> 01_python_rtl/run_cartpole_millidge.py bp
 -> CartPole-v1 reaches final_avg50 = 500.0 over 15000 episodes
 ```
 
 This paper-shaped baseline uses replay memory, minibatch 200, and a target
 value net. Preserve it separately from the stricter batch-size-1/no-replay
-hardware experiments.
+hardware experiments. The old Julia reference mirror is intentionally not part
+of the active software flow.
 
 Minibatch bridge result:
 
