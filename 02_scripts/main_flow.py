@@ -292,6 +292,192 @@ def write_tile_manifests(
     return emitted
 
 
+def tiled_role_manifest(manifest: dict[str, object], *, tile_width: int) -> dict[str, object]:
+    rebuilt = json.loads(json.dumps(manifest))
+    plan = role_tile_plan(manifest, tile_width=tile_width)
+    rebuilt_pairs = []
+    for original_pair, pair_plan in zip(manifest["layer_pairs"], plan["layer_pairs"]):  # type: ignore[index]
+        assert isinstance(original_pair, dict)
+        assert isinstance(pair_plan, dict)
+        edges_by_index: dict[int, dict[str, int]] = {}
+        for tile in pair_plan["tiles"]:  # type: ignore[index]
+            assert isinstance(tile, dict)
+            for edge in tile["edges"]:  # type: ignore[index]
+                assert isinstance(edge, dict)
+                edges_by_index[int(edge["edge_index"])] = {
+                    "lower": int(edge["lower"]),
+                    "upper": int(edge["upper"]),
+                    "weight_q": int(edge["weight_q"]),
+                }
+        rebuilt_pair = dict(original_pair)
+        rebuilt_pair["edges"] = [edges_by_index[idx] for idx in sorted(edges_by_index)]
+        rebuilt_pair["active_edges"] = len(rebuilt_pair["edges"])
+        rebuilt_pairs.append(rebuilt_pair)
+    rebuilt["layer_pairs"] = rebuilt_pairs
+    rebuilt["physical_tiling"] = {
+        "kind": "k_tile_rebuilt_role",
+        "tile_width": tile_width,
+        "source_active_edges": int(manifest["active_edges_per_network"]),
+        "rebuilt_active_edges": sum(int(pair["active_edges"]) for pair in rebuilt_pairs),
+    }
+    if rebuilt["physical_tiling"]["source_active_edges"] != rebuilt["physical_tiling"]["rebuilt_active_edges"]:  # type: ignore[index]
+        raise ValueError("rebuilt tiled role edge count mismatch")
+    return rebuilt
+
+
+def write_role_compare_tb(
+    path: Path,
+    *,
+    ref_module: str,
+    dut_module: str,
+    tb_module: str,
+    manifest: dict[str, object],
+    ticks: int,
+) -> None:
+    from tb_gen import q_from_float, sv_q
+
+    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+    networks = int(manifest["networks"])
+    max_width = max(widths)
+    net_addr_w = clog2_width(networks)
+    layer_addr_w = clog2_width(len(widths))
+    idx_addr_w = clog2_width(max_width)
+    final_bits = networks * max_width * 14
+    all_bits = networks * len(widths) * max_width * 14
+    active_edges = int(manifest["active_edges_per_network"])
+    total_neurons = int(manifest["logical_neurons_total"])
+    default_init = [
+        q_from_float(1.0),
+        q_from_float(-0.5),
+        q_from_float(0.25),
+        q_from_float(0.0),
+        q_from_float(0.75),
+        q_from_float(-1.0),
+        q_from_float(0.125),
+        q_from_float(0.5),
+    ][: widths[0]]
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        f"module {tb_module};",
+        "  logic clk = 1'b0;",
+        "  logic rst_n = 1'b0;",
+        "  logic state_reset_i = 1'b0;",
+        "  logic tick_i = 1'b0;",
+        "  logic learn_enable_i = 1'b0;",
+        "  logic signed [13:0] alpha_q_i = 14'sd102;",
+        "  logic signed [13:0] gamma_q_i = 14'sd102;",
+        "  logic load_x_i = 1'b0;",
+        f"  logic [{net_addr_w - 1}:0] load_network_i = '0;",
+        f"  logic [{layer_addr_w - 1}:0] load_layer_i = '0;",
+        f"  logic [{idx_addr_w - 1}:0] load_index_i = '0;",
+        "  logic signed [13:0] load_value_q_i = 14'sd0;",
+        "  logic ref_tick_o;",
+        "  logic dut_tick_o;",
+        f"  logic signed [{final_bits - 1}:0] ref_final_x_flat_q_o;",
+        f"  logic signed [{final_bits - 1}:0] dut_final_x_flat_q_o;",
+        f"  logic signed [{all_bits - 1}:0] ref_all_x_flat_q_o;",
+        f"  logic signed [{all_bits - 1}:0] dut_all_x_flat_q_o;",
+        "  logic [31:0] ref_active_edges_per_network_o;",
+        "  logic [31:0] dut_active_edges_per_network_o;",
+        "  logic [31:0] ref_logical_neurons_total_o;",
+        "  logic [31:0] dut_logical_neurons_total_o;",
+        "",
+        "  always #5 clk = ~clk;",
+        "",
+    ]
+    for instance, module, prefix in [("ref_inst", ref_module, "ref"), ("dut_inst", dut_module, "dut")]:
+        lines.extend(
+            [
+                f"  {module} {instance} (",
+                "    .clk(clk),",
+                "    .rst_n(rst_n),",
+                "    .state_reset_i(state_reset_i),",
+                "    .tick_i(tick_i),",
+                "    .learn_enable_i(learn_enable_i),",
+                "    .alpha_q_i(alpha_q_i),",
+                "    .gamma_q_i(gamma_q_i),",
+                "    .load_x_i(load_x_i),",
+                "    .load_network_i(load_network_i),",
+                "    .load_layer_i(load_layer_i),",
+                "    .load_index_i(load_index_i),",
+                "    .load_value_q_i(load_value_q_i),",
+                f"    .tick_o({prefix}_tick_o),",
+                f"    .final_x_flat_q_o({prefix}_final_x_flat_q_o),",
+                f"    .all_x_flat_q_o({prefix}_all_x_flat_q_o),",
+                f"    .active_edges_per_network_o({prefix}_active_edges_per_network_o),",
+                f"    .logical_neurons_total_o({prefix}_logical_neurons_total_o)",
+                "  );",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            f"  task automatic load_x(input logic [{layer_addr_w - 1}:0] layer, input logic [{idx_addr_w - 1}:0] idx, input logic signed [13:0] value);",
+            "    begin",
+            "      @(negedge clk);",
+            "      load_network_i = '0;",
+            "      load_layer_i = layer;",
+            "      load_index_i = idx;",
+            "      load_value_q_i = value;",
+            "      load_x_i = 1'b1;",
+            "      @(posedge clk);",
+            "      @(negedge clk);",
+            "      load_x_i = 1'b0;",
+            "    end",
+            "  endtask",
+            "",
+            "  task automatic do_tick(input int tick_no);",
+            "    begin",
+            "      @(negedge clk);",
+            "      tick_i = 1'b1;",
+            "      @(posedge clk);",
+            "      @(negedge clk);",
+            "      tick_i = 1'b0;",
+            "      for (int wait_cycle = 0; wait_cycle < 100000; wait_cycle++) begin",
+            "        @(posedge clk);",
+            "        if (ref_tick_o || dut_tick_o) begin",
+            "          if (!(ref_tick_o && dut_tick_o)) $fatal(1, \"tick mismatch on tick %0d\", tick_no);",
+            "          @(negedge clk);",
+            "          #1;",
+            "          if (ref_final_x_flat_q_o !== dut_final_x_flat_q_o) $fatal(1, \"final output mismatch on tick %0d\", tick_no);",
+            "          if (ref_all_x_flat_q_o !== dut_all_x_flat_q_o) $fatal(1, \"all-state output mismatch on tick %0d\", tick_no);",
+            "          return;",
+            "        end",
+            "      end",
+            "      $fatal(1, \"timeout waiting for tick_o on tick %0d\", tick_no);",
+            "    end",
+            "  endtask",
+            "",
+            "  initial begin",
+            "    repeat (2) @(posedge clk);",
+            "    rst_n = 1'b1;",
+            "    repeat (1) @(posedge clk);",
+            f"    if (ref_active_edges_per_network_o !== 32'd{active_edges}) $fatal(1, \"ref edge count mismatch\");",
+            f"    if (dut_active_edges_per_network_o !== 32'd{active_edges}) $fatal(1, \"dut edge count mismatch\");",
+            f"    if (ref_logical_neurons_total_o !== 32'd{total_neurons}) $fatal(1, \"ref neuron count mismatch\");",
+            f"    if (dut_logical_neurons_total_o !== 32'd{total_neurons}) $fatal(1, \"dut neuron count mismatch\");",
+        ]
+    )
+    for idx, value in enumerate(default_init):
+        lines.append(f"    load_x({layer_addr_w}'d0, {idx_addr_w}'d{idx}, {sv_q(value)});")
+    for tick_idx in range(ticks):
+        lines.append(f"    do_tick({tick_idx + 1});")
+    lines.extend(
+        [
+            f"    $display(\"PASS {tb_module}\");",
+            "    $finish;",
+            "  end",
+            "endmodule",
+            "",
+            "`default_nettype wire",
+        ]
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
 def kernel_widths(kernel: str, hidden: int, meta: dict[str, object] | None = None) -> list[int]:
     if meta is not None:
         roles = meta.get("roles")
@@ -1273,6 +1459,7 @@ def main() -> int:
     parser.add_argument("--degree", type=int, default=4)
     parser.add_argument("--tile-width", type=int, default=8)
     parser.add_argument("--emit-tile-rtl", action="store_true")
+    parser.add_argument("--emit-tiled-role-rtl", action="store_true")
     parser.add_argument("--networks", type=int, default=1)
     parser.add_argument("--module", default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -1432,6 +1619,52 @@ def main() -> int:
                             "--learn-mode",
                             "none" if kernel in fixed_roles else args.learn_mode,
                         ]
+                    )
+            if args.emit_tiled_role_rtl:
+                tiled_module = sv_ident(f"{block_module}_tiled")
+                tiled_manifest_path = out_dir / f"{tiled_module}_topology.json"
+                tiled_manifest = tiled_role_manifest(blocks[-1][2], tile_width=args.tile_width)
+                tiled_manifest_path.write_text(json.dumps(tiled_manifest, indent=2) + "\n", encoding="ascii")
+                run(
+                    [
+                        sys.executable,
+                        "02_scripts/rtl_gen.py",
+                        "--topology-json",
+                        str(tiled_manifest_path),
+                        "--module",
+                        tiled_module,
+                        "--out-dir",
+                        str(rtl_dir),
+                        "--rtl-style",
+                        args.rtl_style,
+                        "--learn-mode",
+                        "none" if role_is_fixed else args.learn_mode,
+                    ]
+                    + (["--frozen-params"] if role_is_fixed else [])
+                )
+                compare_tb = tb_dir / f"tb_{block_module}_vs_tiled_equiv.sv"
+                compare_tb_module = f"tb_{block_module}_vs_tiled_equiv"
+                write_role_compare_tb(
+                    compare_tb,
+                    ref_module=block_module,
+                    dut_module=tiled_module,
+                    tb_module=compare_tb_module,
+                    manifest=blocks[-1][2],
+                    ticks=args.ticks,
+                )
+                if not args.skip_verilator:
+                    env = os.environ.copy()
+                    env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
+                    run(
+                        [
+                            "./02_scripts/run_test.sh",
+                            rel(compare_tb),
+                            compare_tb_module,
+                            "-I" + rel(rtl_dir),
+                            rel(rtl_dir / f"{block_module}.sv"),
+                            rel(rtl_dir / f"{tiled_module}.sv"),
+                        ],
+                        env=env,
                     )
 
         engine_sv = rtl_dir / f"{module}.sv"

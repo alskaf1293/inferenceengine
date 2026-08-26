@@ -107,6 +107,21 @@ K8 tile physical anchor:
   antenna: 55 pin / 51 net
   note: this proves the artifact-derived K8 physical primitive path gets
         through GDS; next missing piece is composing tile RTL into a full role.
+K8 tiled-role equivalence anchor:
+  artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+  command: 02_scripts/main_flow.py --engine artifact --rtl-style sequential --skip-learn --emit-tiled-role-rtl
+  result: Verilator PASS for all five roles and the full engine wrapper
+  roles checked:
+    encoder
+    transition
+    decoder
+    policy
+    value
+  meaning: each role's K8 tile plan can be split and rebuilt without changing
+           the generated role behavior.
+  caveat: this is not yet final tile-module composition. It proves the K8
+          partition is lossless before replacing rebuilt edges with physical
+          edge-compute tile modules.
 
 2026-08-26 Pendulum fixed-G h32 attempt
 source policy distillation: FAIL, mean -455.58 / -250

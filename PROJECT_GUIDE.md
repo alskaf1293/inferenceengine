@@ -22,6 +22,18 @@ python3 02_scripts/main_flow.py --engine artifact --artifact runs/<task>_fixed_g
 The first two commands are the software story. The third command checks that
 the exported fixed-G artifact still enters the Python->RTL->Verilator flow.
 
+Current h64 physical scaling bridge:
+
+```bash
+python3 02_scripts/main_flow.py --engine artifact \
+  --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz \
+  --rtl-style sequential --skip-learn --emit-tiled-role-rtl
+```
+
+This checks that each five-role network can be split into K8 local tiles and
+rebuilt with bit-exact Verilator behavior. The next hardware step is replacing
+the rebuilt edge list with actual K8 edge-compute tile modules.
+
 ## Full Inference Engine Flow
 
 This is the flow to preserve and build toward:
