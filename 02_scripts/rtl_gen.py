@@ -442,7 +442,14 @@ def write_flat_readme(path: Path, *, module: str, manifest_path: Path, manifest:
     )
 
 
-def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object], learn_mode: str) -> None:
+def write_sequential_top(
+    path: Path,
+    *,
+    module: str,
+    manifest: dict[str, object],
+    learn_mode: str,
+    frozen_params: bool,
+) -> None:
     widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
     layers = len(widths)
     networks = int(manifest["networks"])
@@ -459,8 +466,14 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
     idx_addr_w = clog2_width(max_width)
     pair_addr_w = clog2_width(max(layers - 1, 1))
     edge_addr_w = clog2_width(max_edges)
-    can_learn_bias = "1'b1" if learn_mode in {"full", "bias-only"} else "1'b0"
-    can_learn_weight = "1'b1" if learn_mode == "full" else "1'b0"
+    can_learn_bias = "1'b1" if (not frozen_params and learn_mode in {"full", "bias-only"}) else "1'b0"
+    can_learn_weight = "1'b1" if (not frozen_params and learn_mode == "full") else "1'b0"
+    weight_ref = "INIT_WEIGHT_Q[pair_idx][edge_idx]" if frozen_params else "weight_q[net_idx][pair_idx][edge_idx]"
+    bias_ref = "INIT_BIAS_Q[layer_idx][idx]" if frozen_params else "bias_q[net_idx][layer_idx][idx]"
+    bias_reset = "            /* frozen params: bias uses INIT_BIAS_Q directly */" if frozen_params else "            bias_q[n][l][i] <= INIT_BIAS_Q[l][i];"
+    weight_reset = "            /* frozen params: weight uses INIT_WEIGHT_Q directly */" if frozen_params else "            weight_q[n][lp][e] <= INIT_WEIGHT_Q[lp][e];"
+    bias_update = "          /* frozen params: no bias update */" if frozen_params else "          bias_q[net_idx][layer_idx][idx] <= q_add(bias_q[net_idx][layer_idx][idx], mul_y);"
+    weight_update = "          /* frozen params: no weight update */" if frozen_params else "          weight_q[net_idx][pair_idx][edge_idx] <= q_add(weight_q[net_idx][pair_idx][edge_idx], mul_y);"
 
     lines = [
         "`timescale 1ns/1ps",
@@ -520,8 +533,6 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
         "  q_t x_state_q [NETWORKS][LAYERS][MAX_WIDTH];",
         "  q_t x_tick_q  [NETWORKS][LAYERS][MAX_WIDTH];",
         "  q_t eps_q     [NETWORKS][LAYERS][MAX_WIDTH];",
-        "  q_t weight_q  [NETWORKS][LAYERS-1][MAX_EDGES];",
-        "  q_t bias_q    [NETWORKS][LAYERS][MAX_WIDTH];",
         "  q_t mu_q      [NETWORKS][LAYERS][MAX_WIDTH];",
         "  q_t back_q    [NETWORKS][LAYERS][MAX_WIDTH];",
         "",
@@ -563,11 +574,11 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
         "    mul_b = Q_ZERO;",
         "    unique case (st)",
         "      S_PRED: begin",
-        "        mul_a = weight_q[net_idx][pair_idx][edge_idx];",
+        f"        mul_a = {weight_ref};",
         "        mul_b = q_phi(x_tick_q[net_idx][pair_idx][lower_idx], ACT_KINDS[pair_idx]);",
         "      end",
         "      S_BACK: begin",
-        "        mul_a = weight_q[net_idx][pair_idx][edge_idx];",
+        f"        mul_a = {weight_ref};",
         "        mul_b = eps_q[net_idx][upper_layer_idx][upper_idx];",
         "      end",
         "      S_STATE_DERIV: begin",
@@ -657,14 +668,14 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
         "            x_state_q[n][l][i] <= Q_ZERO;",
         "            x_tick_q[n][l][i] <= Q_ZERO;",
         "            eps_q[n][l][i] <= Q_ZERO;",
-        "            bias_q[n][l][i] <= INIT_BIAS_Q[l][i];",
+        bias_reset,
         "            mu_q[n][l][i] <= Q_ZERO;",
         "            back_q[n][l][i] <= Q_ZERO;",
         "          end",
         "        end",
         "        for (int lp = 0; lp < LAYERS - 1; lp++) begin",
         "          for (int e = 0; e < MAX_EDGES; e++) begin",
-        "            weight_q[n][lp][e] <= INIT_WEIGHT_Q[lp][e];",
+        weight_reset,
         "          end",
         "        end",
         "      end",
@@ -691,7 +702,7 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
         "",
         "        S_INIT: begin",
         "          x_tick_q[net_idx][layer_idx][idx] <= x_state_q[net_idx][layer_idx][idx];",
-        "          mu_q[net_idx][layer_idx][idx] <= bias_q[net_idx][layer_idx][idx];",
+        f"          mu_q[net_idx][layer_idx][idx] <= {bias_ref};",
         "          back_q[net_idx][layer_idx][idx] <= Q_ZERO;",
         "          advance_neuron(S_PRED);",
         "        end",
@@ -723,7 +734,7 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
         "        end",
         "",
         "        S_BIAS: begin",
-        "          bias_q[net_idx][layer_idx][idx] <= q_add(bias_q[net_idx][layer_idx][idx], mul_y);",
+        bias_update,
         f"          advance_neuron({can_learn_weight} ? S_WUP_ALPHA : S_DONE);",
         "        end",
         "",
@@ -733,7 +744,7 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
         "        end",
         "",
         "        S_WUP_APPLY: begin",
-        "          weight_q[net_idx][pair_idx][edge_idx] <= q_add(weight_q[net_idx][pair_idx][edge_idx], mul_y);",
+        weight_update,
         "          st <= S_WUP_ALPHA;",
         "          advance_edge(S_DONE);",
         "        end",
@@ -751,6 +762,12 @@ def write_sequential_top(path: Path, *, module: str, manifest: dict[str, object]
         "",
         "`default_nettype wire",
     ]
+    if not frozen_params:
+        insert_at = lines.index("  q_t mu_q      [NETWORKS][LAYERS][MAX_WIDTH];")
+        lines[insert_at:insert_at] = [
+            "  q_t weight_q  [NETWORKS][LAYERS-1][MAX_EDGES];",
+            "  q_t bias_q    [NETWORKS][LAYERS][MAX_WIDTH];",
+        ]
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
@@ -761,6 +778,7 @@ def write_sequential_readme(
     manifest_path: Path,
     manifest: dict[str, object],
     learn_mode: str,
+    frozen_params: bool,
 ) -> None:
     path.write_text(
         "\n".join(
@@ -776,6 +794,7 @@ def write_sequential_readme(
                 f"- logical neurons total: `{manifest['logical_neurons_total']}`",
                 f"- active edges per network: `{manifest['active_edges_per_network']}`",
                 f"- learn mode: `{learn_mode}`",
+                f"- frozen params: `{frozen_params}`",
                 "",
                 "This preserves the same local-neighbor graph, artifact weights, biases,",
                 "activation kinds, mutable state, and testbench-visible arrays as the flat",
@@ -795,6 +814,7 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=Path("runs/generated_local_neighbor"))
     parser.add_argument("--rtl-style", choices=["flat", "sequential"], default="flat")
     parser.add_argument("--learn-mode", choices=["full", "bias-only", "none"], default="full")
+    parser.add_argument("--frozen-params", action="store_true", help="Use INIT_WEIGHT_Q/INIT_BIAS_Q directly instead of mutable weight/bias registers.")
     args = parser.parse_args()
 
     module = sv_ident(args.module)
@@ -806,13 +826,20 @@ def main() -> None:
     readme = args.out_dir / f"{module}.md"
     write_pkg(pkg, module=module, manifest=manifest)
     if args.rtl_style == "sequential":
-        write_sequential_top(top, module=module, manifest=manifest, learn_mode=args.learn_mode)
+        write_sequential_top(
+            top,
+            module=module,
+            manifest=manifest,
+            learn_mode=args.learn_mode,
+            frozen_params=args.frozen_params,
+        )
         write_sequential_readme(
             readme,
             module=module,
             manifest_path=args.topology_json,
             manifest=manifest,
             learn_mode=args.learn_mode,
+            frozen_params=args.frozen_params,
         )
     else:
         write_flat_top(top, module=module, manifest=manifest)

@@ -76,6 +76,13 @@ OpenLane/GDS: not locked for this h64 artifact
   reason: synthesis reached the same Yosys opt pass 36 shiftx point as h128
   action: either use a smaller physical artifact or change generated RTL so
           learned weight/state storage does not explode into huge mux/dff logic
+physical export fix attempted:
+  fixed roles auto-detected from artifact metadata
+  value/G and policy weights/biases synthesize as constants, not registers
+  encoder/decoder/transition remain plastic
+  Verilator result: PASS for roles and wrapper
+  OpenLane result: still stalls in h64 synthesis, so the remaining bottleneck
+                   is plastic role logic/storage, not fixed G/policy registers
 
 2026-08-26 Pendulum fixed-G h32 attempt
 source policy distillation: FAIL, mean -455.58 / -250

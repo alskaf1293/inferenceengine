@@ -100,6 +100,21 @@ def artifact_engine_kernels(meta: dict[str, object]) -> list[str]:
     return ENGINE_KERNELS
 
 
+def physical_fixed_roles(meta: dict[str, object], setting: str) -> set[str]:
+    normalized = setting.strip().lower()
+    if normalized in {"", "none"}:
+        return set()
+    if normalized == "auto":
+        online = meta.get("online_learning")
+        if isinstance(online, dict) and online.get("fixed_g") is True:
+            roles = {"value"}
+            if online.get("policy_adaptation") == "frozen":
+                roles.add("policy")
+            return roles
+        return set()
+    return {role.strip() for role in normalized.split(",") if role.strip()}
+
+
 def kernel_widths(kernel: str, hidden: int, meta: dict[str, object] | None = None) -> list[int]:
     if meta is not None:
         roles = meta.get("roles")
@@ -933,6 +948,12 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--rtl-style", choices=["flat", "sequential"], default="flat")
     parser.add_argument("--learn-mode", choices=["full", "bias-only", "none"], default="full")
+    parser.add_argument(
+        "--physical-fixed-roles",
+        default="auto",
+        help="Comma-separated engine roles whose weights/biases synthesize as constants. "
+        "Use 'auto' for fixed-G artifacts, or 'none' to disable.",
+    )
     parser.add_argument("--ticks", type=int, default=3)
     parser.add_argument("--skip-learn", action="store_true")
     parser.add_argument("--skip-verilator", action="store_true")
@@ -968,6 +989,10 @@ def main() -> int:
         keys = artifact_keys(artifact)
         hidden = int(meta["hidden"])
         kernels = artifact_engine_kernels(meta)
+        fixed_roles = physical_fixed_roles(meta, args.physical_fixed_roles)
+        unknown_fixed = sorted(fixed_roles - set(kernels))
+        if unknown_fixed:
+            raise SystemExit(f"--physical-fixed-roles contains roles not in artifact: {', '.join(unknown_fixed)}")
         blocks: list[tuple[str, str, dict[str, object]]] = []
         for kernel in kernels:
             block_module = sv_ident(f"{module}_{kernel}")
@@ -991,25 +1016,30 @@ def main() -> int:
                 widths = ",".join(str(width) for width in kernel_widths(kernel, hidden, meta))
                 cmd.extend(["--widths", widths])
             run(cmd)
+            role_is_fixed = kernel in fixed_roles
+            role_learn_mode = "none" if role_is_fixed else args.learn_mode
+            rtl_cmd = [
+                sys.executable,
+                "02_scripts/rtl_gen.py",
+                "--topology-json",
+                str(topology_json),
+                "--module",
+                block_module,
+                "--out-dir",
+                str(rtl_dir),
+                "--rtl-style",
+                args.rtl_style,
+                "--learn-mode",
+                role_learn_mode,
+            ]
+            if role_is_fixed:
+                rtl_cmd.append("--frozen-params")
             run(
-                [
-                    sys.executable,
-                    "02_scripts/rtl_gen.py",
-                    "--topology-json",
-                    str(topology_json),
-                    "--module",
-                    block_module,
-                    "--out-dir",
-                    str(rtl_dir),
-                    "--rtl-style",
-                    args.rtl_style,
-                    "--learn-mode",
-                    args.learn_mode,
-                ]
+                rtl_cmd
             )
 
             tests = [(f"tb_{block_module}_equiv", False)]
-            if not args.skip_learn:
+            if not args.skip_learn and not role_is_fixed:
                 tests.append((f"tb_{block_module}_learn_equiv", True))
             for tb_module, learn in tests:
                 tb_sv = tb_dir / f"{tb_module}.sv"
@@ -1118,6 +1148,8 @@ def main() -> int:
             + ((" --openlane-core-area " + repr(args.openlane_core_area)) if args.openlane_core_area else "")
             + " --openlane-core-util "
             + str(args.openlane_core_util)
+            + " --physical-fixed-roles "
+            + args.physical_fixed_roles
             + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
         )
         if args.run_openlane:
