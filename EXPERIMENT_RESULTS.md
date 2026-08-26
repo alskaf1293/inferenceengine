@@ -122,6 +122,22 @@ K8 tiled-role equivalence anchor:
   caveat: this is not yet final tile-module composition. It proves the K8
           partition is lossless before replacing rebuilt edges with physical
           edge-compute tile modules.
+K8 tile-module equivalence anchor:
+  artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+  command: 02_scripts/main_flow.py --engine artifact --rtl-style sequential --skip-learn --emit-tile-module-role-rtl
+  result: Verilator PASS
+  checked:
+    original encoder role == K8 tile-module encoder role
+    original transition role == K8 tile-module transition role
+    original decoder role == K8 tile-module decoder role
+    original policy role == K8 tile-module policy role
+    original value role == K8 tile-module value role
+    original five-role engine == five-role engine built from K8 tile-module roles
+  meaning: the K8 modules preserve the local PC inference dynamics and the
+           five-role wrapper behavior for this h64 artifact.
+  caveat: this tile-module RTL currently proves inference behavior
+          with learn_enable_i disabled. Weight/bias learning inside tile
+          modules is still a later physical-export step.
 
 2026-08-26 Pendulum fixed-G h32 attempt
 source policy distillation: FAIL, mean -455.58 / -250

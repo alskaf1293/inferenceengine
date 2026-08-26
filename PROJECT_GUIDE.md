@@ -34,6 +34,18 @@ This checks that each five-role network can be split into K8 local tiles and
 rebuilt with bit-exact Verilator behavior. The next hardware step is replacing
 the rebuilt edge list with actual K8 edge-compute tile modules.
 
+Current stronger tile-module check:
+
+```bash
+python3 02_scripts/main_flow.py --engine artifact \
+  --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz \
+  --rtl-style sequential --skip-learn --emit-tile-module-role-rtl
+```
+
+This emits actual K8 tile modules, wraps them back into each role, compares
+each original role against its tile-module role, and compares the original
+five-role engine against the tile-module five-role engine.
+
 ## Full Inference Engine Flow
 
 This is the flow to preserve and build toward:
