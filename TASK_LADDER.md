@@ -17,106 +17,6 @@ fixed/pretrained G preference circuit
 This is the software side to keep pushing toward the hardware inference-engine
 story.
 
-## Baseline Anchor
-
-Preserve this as the known-good behavioral baseline before tightening hardware
-constraints:
-
-```text
-source: CartPole active-inference baseline
-task: CartPole-v1
-method: policy net + value net
-training: replay memory, minibatch 200, target value net
-episodes: 15000
-local reproduction:
-  /home/gregoryv/miniconda3/envs/dsl2/bin/python 01_python_rtl/run_cartpole_millidge.py bp --episodes 15000 --device cpu
-observed result:
-  final_avg50 = 500.0
-  best = 500
-```
-
-This is the old working result. It is not the main fixed-G/adaptive hardware
-story.
-
-First bridge step: reduce only the replay minibatch and leave the rest of the
-paper-shaped algorithm alone.
-
-```text
-batch 200: final_avg50 = 500.00, best = 500, pass
-batch 128: final_avg50 = 500.00, best = 500, pass
-batch 64:  final_avg50 = 500.00, best = 500, pass
-batch 32:  final_avg50 = 9.26,   best = 500, fail
-batch 1:   final_avg50 = 57.42,  best = 269, fail
-```
-
-Saved CSVs:
-
-```text
-runs/cartpole_paper_bp_batch200_15000.csv
-runs/cartpole_paper_bp_batch128_15000.csv
-runs/cartpole_paper_bp_batch64_15000.csv
-runs/cartpole_paper_bp_batch32_15000.csv
-runs/cartpole_paper_bp_batch1_15000.csv
-```
-
-So the first preserved reduction point is batch 64. The next bridge step should
-start from batch 64, not batch 1.
-
-Second bridge step: keep batch 64 and sync the target value net every episode.
-
-```text
-batch 64, target_update_every 1: final_avg50 = 500.00, best = 500, pass
-batch 48, target_update_every 1: final_avg50 = 131.52, best = 500, fail
-batch 32, target_update_every 1: final_avg50 = 145.68, best = 500, fail
-```
-
-Saved CSVs:
-
-```text
-runs/cartpole_paper_bp_batch64_target1_15000.csv
-runs/cartpole_paper_bp_batch48_target1_15000.csv
-runs/cartpole_paper_bp_batch32_target1_15000.csv
-```
-
-So the next preserved point is:
-
-```text
-batch 64
-target_update_every 1
-replay memory still enabled
-episodic policy-history update still enabled
-```
-
-Third bridge step: keep the paper target-network lag, but make value learning
-batch-size 1 and move value updates into the live environment timestep.
-
-```text
-batch 1
-replay_updates_per_step 1
-replay_updates_per_episode 0
-target_update_every 50
-lr_value 0.001
-lr_policy 0.001
-```
-
-Observed results:
-
-```text
-seed 42: final_avg50 = 500.00, best = 500, pass
-seed 7:  final_avg50 = 500.00, best = 500, pass
-```
-
-Saved CSVs:
-
-```text
-runs/cartpole_bp_batch1_stepupdate_target50_lr1e3_15000.csv
-runs/cartpole_bp_batch1_stepupdate_target50_lr1e3_seed7_15000.csv
-```
-
-This is the first preserved batch-size-1 CartPole point. It still uses replay
-memory and the target value net, but each value update consumes one sampled
-transition.
-
 ## Pendulum Batch-1 Anchor
 
 Fresh Pendulum-v1 Python milestone:
@@ -587,10 +487,8 @@ diag_g_actor_top_frac
 
 Only after these look stable should we shrink supports again.
 
-Current status: keep two claims separate. The paper-shaped CartPole baseline
-works with replay, minibatches, and a target value net. The stricter
-batch-size-1/no-replay hardware loop is still experimental and should not be
-described as the reproduced paper result.
+Current status: keep the learned-G path and the fixed-G path separate. The
+fixed-G path is the main hardware-facing software story.
 
 ## Python Fit Milestone
 

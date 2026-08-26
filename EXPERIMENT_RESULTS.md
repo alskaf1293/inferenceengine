@@ -57,23 +57,6 @@ Reacher h16: route-clean GDS after wrapper fix.
 
 ## Behavioral Results
 
-Paper-shaped CartPole baseline:
-
-```text
-CartPole-v1
-replay + minibatch 200 + target value net
-final_avg50 = 500.0
-PASS
-```
-
-Strict naive batch-1/no-replay CartPole:
-
-```text
-batch 1
-final_avg50 = 57.42
-FAIL
-```
-
 Pendulum source/fixed-G robustness:
 
 ```text

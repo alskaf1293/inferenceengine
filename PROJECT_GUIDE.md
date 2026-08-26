@@ -18,59 +18,6 @@ python3 01_python_rtl/adaptive_aif_sim.py --extract-policy-from-g --load-g runs/
 python3 01_python_rtl/adaptive_aif_sim.py --fixed-g-robustness --load-g runs/<task_g>.pt --load-policy runs/<task_policy_from_g>.pt
 ```
 
-Known-good baseline, not the main flow:
-
-```text
-CartPole active-inference reproduction
--> 01_python_rtl/run_cartpole_millidge.py bp
--> CartPole-v1 reaches final_avg50 = 500.0 over 15000 episodes
-```
-
-This baseline uses replay memory, minibatch 200, and a target value net.
-Preserve it as evidence/history, but do not treat it as the central
-Python->RTL->GDS flow.
-
-Minibatch bridge result:
-
-```text
-batch 200 -> final_avg50 500.00, pass
-batch 128 -> final_avg50 500.00, pass
-batch 64  -> final_avg50 500.00, pass
-batch 32  -> final_avg50 9.26, fail
-batch 1   -> final_avg50 57.42, fail
-```
-
-The first preserved reduction point is batch 64. Naive minibatch-1 replay does
-not preserve the paper result.
-
-Next preserved bridge point:
-
-```text
-batch 64 + target_update_every 1 -> final_avg50 500.00, pass
-batch 48 + target_update_every 1 -> final_avg50 131.52, fail
-batch 32 + target_update_every 1 -> final_avg50 145.68, fail
-```
-
-So the current reduced-but-working CartPole anchor is batch 64 with the target
-value net synced every episode.
-
-First preserved batch-size-1 CartPole point:
-
-```text
-batch_size 1
-replay_updates_per_step 1
-replay_updates_per_episode 0
-target_update_every 50
-lr_value 0.001
-lr_policy 0.001
-
-seed 42 -> final_avg50 500.00, pass
-seed 7  -> final_avg50 500.00, pass
-```
-
-This is batch-size-1 value learning during live interaction. It still preserves
-two paper stabilizers: replay memory and the target value net.
-
 Current Pendulum batch-size-1 Python anchor:
 
 ```text
@@ -351,15 +298,7 @@ Do not collapse these into one claim. They answer different questions.
      CartPole strict passes.
      Pendulum and harder locomotion are not locked under this gate.
 
-2. Paper-shaped AIF baseline
-   Goal:
-     reproduce the stabilised Millidge-style software path.
-   Allows:
-     replay, minibatches, target/lagged value networks.
-   Current status:
-     Useful as a software baseline, but not the hardware-strict claim.
-
-3. Fixed prelearned G bridge
+2. Fixed prelearned G bridge
    Goal:
      freeze a good G/value circuit, then test whether the other networks and
      policy can adapt around it.
@@ -367,7 +306,7 @@ Do not collapse these into one claim. They answer different questions.
      HalfCheetah fixed G + plastic policy works at batch 16 / large memory.
      Walker2d fixed G can produce a working extracted policy.
 
-4. Fixed G + batch1/memory1 robustness
+3. Fixed G + batch1/memory1 robustness
    Goal:
      fixed G, online encoder/decoder/transition, online policy adaptation.
    Direct-G Walker2d result:
