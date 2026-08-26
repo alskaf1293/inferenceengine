@@ -22,6 +22,65 @@ python3 02_scripts/main_flow.py --engine artifact --artifact runs/<task>_fixed_g
 The first two commands are the software story. The third command checks that
 the exported fixed-G artifact still enters the Python->RTL->Verilator flow.
 
+## Full Inference Engine Flow
+
+This is the flow to preserve and build toward:
+
+```text
+1. Source skill
+   Get a good policy for the task.
+
+2. Fixed circuits
+   Freeze:
+   - G / preference model
+   - initial policy Q(a|s)
+
+3. Adaptive circuits
+   Keep plastic:
+   - encoder
+   - decoder
+   - transition/world model
+   - eventually policy, but gated/slow
+
+4. Python proof
+   Show batch1/memory1 online adaptation:
+   - world model improves
+   - sensor model stays stable
+   - behavior survives perturbation
+   - policy adaptation helps or at least does not destroy behavior
+
+5. Artifact export
+   Emit one .npz containing:
+   - five role networks
+   - fixed/plastic flags
+   - local topology
+   - Q4.10 metadata
+   - verification ops
+
+6. Hardware flow
+   .npz
+   -> local RTL
+   -> Verilator equivalence PASS
+   -> OpenLane GDS PASS
+
+7. Scale proof
+   Repeat on:
+   - Pendulum
+   - HalfCheetah
+   - Walker2d
+   - then Humanoid
+```
+
+Current boundary:
+
+```text
+fixed G + fixed policy + adaptive encoder/decoder/transition is the locked
+hardware-facing path.
+
+adaptive policy is the next research target, but it must be slow/gated and
+must not damage already working behavior.
+```
+
 Current Pendulum batch-size-1 Python anchor:
 
 ```text
