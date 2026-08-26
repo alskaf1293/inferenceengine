@@ -645,6 +645,34 @@ keep parent-level wiring boring and explicit
 avoid reviving old hard-macro folders unless needed for comparison
 ```
 
+Current scaling lesson:
+
+```text
+Do not ask OpenLane/Yosys to flatten a large plastic five-role engine into one
+standard-cell block.
+
+For larger h64/h128 artifacts, preserve the same artifact -> RTL -> Verilator
+front end, but make physical export hierarchical:
+
+artifact roles
+  -> local PC blocks/layers
+  -> hardened network macros
+  -> five-network parent wrapper
+  -> OpenLane routes parent-level stitching
+
+This is why old K8/local-neighbor runs scaled farther: repeated local blocks
+were hardened and reused instead of reopened as one giant mux/register problem.
+
+Role-level macro staging alone is not enough for h64. A frozen policy role still
+stalled in Yosys synthesis when treated as one child macro. The next physical
+export boundary must be inside each role:
+
+h64 role
+  -> K8/local-neighbor tiles or layer macros
+  -> role/network macro
+  -> five-role parent wrapper
+```
+
 Current connected local-engine route evidence:
 
 ```text

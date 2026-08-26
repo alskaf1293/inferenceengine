@@ -83,6 +83,17 @@ physical export fix attempted:
   Verilator result: PASS for roles and wrapper
   OpenLane result: still stalls in h64 synthesis, so the remaining bottleneck
                    is plastic role logic/storage, not fixed G/policy registers
+known fix from history:
+  older K8/local-neighbor physical runs scaled by hardening local blocks/layers
+  first, then routing a five-network parent wrapper around those macros.
+  The current flat h64 path should be replaced by that hierarchical physical
+  export strategy, while preserving the current artifact/Verilator front end.
+role-level hierarchy probe:
+  --openlane-hierarchy roles prepares one OpenLane child design per role
+  Verilator remains PASS for all roles and the full wrapper
+  policy child OpenLane still stalls in Yosys synthesis around techmap/shiftx
+  conclusion: whole-role macros are not deep enough for h64. The scalable
+              physical export needs K8/layer tiling inside each role.
 
 2026-08-26 Pendulum fixed-G h32 attempt
 source policy distillation: FAIL, mean -455.58 / -250

@@ -766,58 +766,28 @@ def engine_floorplan(total_neurons: int, total_edges: int) -> tuple[str, str, fl
     return "0 0 10000 8000", "200 200 9800 7800", 0.06
 
 
-def prepare_engine_openlane(
+def write_openlane_config(
     *,
     work_dir: Path,
     module: str,
-    rtl_dir: Path,
-    engine_sv: Path,
-    block_modules: list[str],
-    total_neurons: int,
-    total_edges: int,
+    verilog_files: list[Path],
+    pin_order: Path,
+    die_area: str,
+    core_area: str,
+    density: float,
     clock_period: float,
-    rtl_style: str,
+    core_util: int,
     heuristic_diodes: bool,
     diode_on_ports: str,
     grt_ant_iters: int,
     grt_ant_margin: int,
-    die_area_override: str | None,
-    core_area_override: str | None,
-    core_util: int,
     placement_density: float | None,
 ) -> None:
-    src_dir = work_dir / "src"
-    src_dir.mkdir(parents=True, exist_ok=True)
-    sv_sources = [engine_sv] + [rtl_dir / f"{block}.sv" for block in block_modules]
-    copied_sources = []
-    for src in sv_sources:
-        dst = src_dir / src.name
-        shutil.copy2(src, dst)
-        copied_sources.append(dst)
-        pkg = src.with_name(src.stem + "_pkg.sv")
-        if pkg.exists():
-            shutil.copy2(pkg, src_dir / pkg.name)
-
-    raw_v = src_dir / f"{module}.sv2v.raw.v"
-    lowered_v = src_dir / f"{module}.sv2v.yosys.v"
-    cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", *[str(src) for src in copied_sources]]
-    with raw_v.open("w", encoding="utf-8") as handle:
-        subprocess.run(cmd, check=True, stdout=handle)
-    lowered, rewrites = rewrite_sv2v_for_yosys(raw_v.read_text(encoding="utf-8"))
-    lowered_v.write_text(lowered, encoding="utf-8")
-
-    pin_order = work_dir / "pin_order.cfg"
-    write_engine_pin_order(pin_order)
-    die_area, core_area, density = engine_floorplan(total_neurons, total_edges)
-    if die_area_override is not None:
-        die_area = die_area_override
-    if core_area_override is not None:
-        core_area = core_area_override
     if placement_density is not None:
         density = placement_density
     config = {
         "DESIGN_NAME": module,
-        "VERILOG_FILES": [str(lowered_v)],
+        "VERILOG_FILES": [str(path) for path in verilog_files],
         "CLOCK_PORT": "clk",
         "CLOCK_PERIOD": clock_period,
         "FP_PIN_ORDER_CFG": str(pin_order),
@@ -867,6 +837,176 @@ def prepare_engine_openlane(
         "RUN_SPEF_EXTRACTION": False,
     }
     (work_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="ascii")
+
+
+def write_block_pin_order(path: Path) -> None:
+    path.write_text(
+        "\n".join(
+            [
+                "#S",
+                "@min_distance=2.0",
+                "clk",
+                "rst_n",
+                "state_reset_i",
+                "tick_i",
+                "learn_enable_i",
+                "alpha_q_i.*",
+                "gamma_q_i.*",
+                "load_x_i",
+                "load_network_i.*",
+                "load_layer_i.*",
+                "load_index_i.*",
+                "load_value_q_i.*",
+                "",
+                "#E",
+                "@min_distance=2.0",
+                "tick_o",
+                "final_x_flat_q_o.*",
+                "all_x_flat_q_o.*",
+                "active_edges_per_network_o.*",
+                "logical_neurons_total_o.*",
+                "",
+            ]
+        ),
+        encoding="ascii",
+    )
+
+
+def prepare_block_openlane(
+    *,
+    work_dir: Path,
+    module: str,
+    block_sv: Path,
+    manifest: dict[str, object],
+    clock_period: float,
+    rtl_style: str,
+    heuristic_diodes: bool,
+    diode_on_ports: str,
+    grt_ant_iters: int,
+    grt_ant_margin: int,
+    core_util: int,
+    placement_density: float | None,
+) -> None:
+    src_dir = work_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    copied = src_dir / block_sv.name
+    shutil.copy2(block_sv, copied)
+    pkg = block_sv.with_name(block_sv.stem + "_pkg.sv")
+    if pkg.exists():
+        shutil.copy2(pkg, src_dir / pkg.name)
+
+    raw_v = src_dir / f"{module}.sv2v.raw.v"
+    lowered_v = src_dir / f"{module}.sv2v.yosys.v"
+    cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", str(copied)]
+    with raw_v.open("w", encoding="utf-8") as handle:
+        subprocess.run(cmd, check=True, stdout=handle)
+    lowered, rewrites = rewrite_sv2v_for_yosys(raw_v.read_text(encoding="utf-8"))
+    lowered_v.write_text(lowered, encoding="utf-8")
+
+    pin_order = work_dir / "pin_order.cfg"
+    write_block_pin_order(pin_order)
+    total_neurons = int(manifest["logical_neurons_total"])
+    total_edges = int(manifest["active_edges_per_network"]) * int(manifest["networks"])
+    die_area, core_area, density = engine_floorplan(total_neurons, total_edges)
+    write_openlane_config(
+        work_dir=work_dir,
+        module=module,
+        verilog_files=[lowered_v],
+        pin_order=pin_order,
+        die_area=die_area,
+        core_area=core_area,
+        density=density,
+        clock_period=clock_period,
+        core_util=core_util,
+        heuristic_diodes=heuristic_diodes,
+        diode_on_ports=diode_on_ports,
+        grt_ant_iters=grt_ant_iters,
+        grt_ant_margin=grt_ant_margin,
+        placement_density=placement_density,
+    )
+    (work_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "design_name": module,
+                "kind": "role_macro_local_q4_10",
+                "rtl_style": rtl_style,
+                "logical_neurons_total": total_neurons,
+                "active_edges_total": total_edges,
+                "source_sv": str(block_sv),
+                "lowered_verilog": str(lowered_v),
+                "rewritten_assignment_patterns": rewrites,
+                "status": "prepared",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="ascii",
+    )
+
+
+def prepare_engine_openlane(
+    *,
+    work_dir: Path,
+    module: str,
+    rtl_dir: Path,
+    engine_sv: Path,
+    block_modules: list[str],
+    total_neurons: int,
+    total_edges: int,
+    clock_period: float,
+    rtl_style: str,
+    heuristic_diodes: bool,
+    diode_on_ports: str,
+    grt_ant_iters: int,
+    grt_ant_margin: int,
+    die_area_override: str | None,
+    core_area_override: str | None,
+    core_util: int,
+    placement_density: float | None,
+) -> None:
+    src_dir = work_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    sv_sources = [engine_sv] + [rtl_dir / f"{block}.sv" for block in block_modules]
+    copied_sources = []
+    for src in sv_sources:
+        dst = src_dir / src.name
+        shutil.copy2(src, dst)
+        copied_sources.append(dst)
+        pkg = src.with_name(src.stem + "_pkg.sv")
+        if pkg.exists():
+            shutil.copy2(pkg, src_dir / pkg.name)
+
+    raw_v = src_dir / f"{module}.sv2v.raw.v"
+    lowered_v = src_dir / f"{module}.sv2v.yosys.v"
+    cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", *[str(src) for src in copied_sources]]
+    with raw_v.open("w", encoding="utf-8") as handle:
+        subprocess.run(cmd, check=True, stdout=handle)
+    lowered, rewrites = rewrite_sv2v_for_yosys(raw_v.read_text(encoding="utf-8"))
+    lowered_v.write_text(lowered, encoding="utf-8")
+
+    pin_order = work_dir / "pin_order.cfg"
+    write_engine_pin_order(pin_order)
+    die_area, core_area, density = engine_floorplan(total_neurons, total_edges)
+    if die_area_override is not None:
+        die_area = die_area_override
+    if core_area_override is not None:
+        core_area = core_area_override
+    write_openlane_config(
+        work_dir=work_dir,
+        module=module,
+        verilog_files=[lowered_v],
+        pin_order=pin_order,
+        die_area=die_area,
+        core_area=core_area,
+        density=density,
+        clock_period=clock_period,
+        core_util=core_util,
+        heuristic_diodes=heuristic_diodes,
+        diode_on_ports=diode_on_ports,
+        grt_ant_iters=grt_ant_iters,
+        grt_ant_margin=grt_ant_margin,
+        placement_density=placement_density,
+    )
     (work_dir / "manifest.json").write_text(
         json.dumps(
             {
@@ -959,6 +1099,7 @@ def main() -> int:
     parser.add_argument("--skip-verilator", action="store_true")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
+    parser.add_argument("--openlane-hierarchy", choices=["flat", "roles"], default="flat")
     parser.add_argument("--openlane-work-dir", type=Path, default=None)
     parser.add_argument("--openlane-run-tag", default=None)
     parser.add_argument("--openlane-cpus", type=int, default=4)
@@ -1105,25 +1246,62 @@ def main() -> int:
         openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
         openlane_run_tag = args.openlane_run_tag or f"{module}_route"
         if args.prepare_openlane or args.run_openlane:
-            prepare_engine_openlane(
-                work_dir=openlane_work_dir,
-                module=module,
-                rtl_dir=rtl_dir,
-                engine_sv=engine_sv,
-                block_modules=[block_module for _, block_module, _ in blocks],
-                total_neurons=total_neurons,
-                total_edges=total_edges,
-                clock_period=100.0,
-                rtl_style=args.rtl_style,
-                heuristic_diodes=args.openlane_heuristic_diodes,
-                diode_on_ports=args.openlane_diode_on_ports,
-                grt_ant_iters=args.openlane_grt_ant_iters,
-                grt_ant_margin=args.openlane_grt_ant_margin,
-                die_area_override=args.openlane_die_area,
-                core_area_override=args.openlane_core_area,
-                core_util=args.openlane_core_util,
-                placement_density=args.openlane_density,
-            )
+            if args.openlane_hierarchy == "flat":
+                prepare_engine_openlane(
+                    work_dir=openlane_work_dir,
+                    module=module,
+                    rtl_dir=rtl_dir,
+                    engine_sv=engine_sv,
+                    block_modules=[block_module for _, block_module, _ in blocks],
+                    total_neurons=total_neurons,
+                    total_edges=total_edges,
+                    clock_period=100.0,
+                    rtl_style=args.rtl_style,
+                    heuristic_diodes=args.openlane_heuristic_diodes,
+                    diode_on_ports=args.openlane_diode_on_ports,
+                    grt_ant_iters=args.openlane_grt_ant_iters,
+                    grt_ant_margin=args.openlane_grt_ant_margin,
+                    die_area_override=args.openlane_die_area,
+                    core_area_override=args.openlane_core_area,
+                    core_util=args.openlane_core_util,
+                    placement_density=args.openlane_density,
+                )
+            else:
+                role_dirs: dict[str, str] = {}
+                for role, block_module, manifest in blocks:
+                    role_dir = openlane_work_dir / "roles" / block_module
+                    prepare_block_openlane(
+                        work_dir=role_dir,
+                        module=block_module,
+                        block_sv=rtl_dir / f"{block_module}.sv",
+                        manifest=manifest,
+                        clock_period=100.0,
+                        rtl_style=args.rtl_style,
+                        heuristic_diodes=args.openlane_heuristic_diodes,
+                        diode_on_ports=args.openlane_diode_on_ports,
+                        grt_ant_iters=args.openlane_grt_ant_iters,
+                        grt_ant_margin=args.openlane_grt_ant_margin,
+                        core_util=args.openlane_core_util,
+                        placement_density=args.openlane_density,
+                    )
+                    role_dirs[role] = str(role_dir)
+                openlane_work_dir.mkdir(parents=True, exist_ok=True)
+                (openlane_work_dir / "hierarchy_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "design_name": module,
+                            "kind": "hierarchical_role_macro_plan",
+                            "front_end": "artifact -> role RTL -> role/full-wrapper Verilator",
+                            "physical_strategy": "harden each role first, then route the five-role parent wrapper",
+                            "role_dirs": role_dirs,
+                            "parent_wrapper": str(engine_sv),
+                            "status": "role_openlane_dirs_prepared",
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="ascii",
+                )
             print(f"OpenLane work dir: {openlane_work_dir}")
         print()
         print("OpenLane command:")
@@ -1131,6 +1309,8 @@ def main() -> int:
             f"python3 02_scripts/main_flow.py --engine {args.engine} --run-openlane"
             + " --rtl-style "
             + args.rtl_style
+            + " --openlane-hierarchy "
+            + args.openlane_hierarchy
             + " --artifact "
             + rel(artifact)
             + " --openlane-work-dir "
@@ -1153,12 +1333,23 @@ def main() -> int:
             + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
         )
         if args.run_openlane:
-            run_openlane_docker(
-                work_dir=openlane_work_dir,
-                run_tag=openlane_run_tag,
-                cpus=args.openlane_cpus,
-                memory=args.openlane_memory,
-            )
+            if args.openlane_hierarchy == "flat":
+                run_openlane_docker(
+                    work_dir=openlane_work_dir,
+                    run_tag=openlane_run_tag,
+                    cpus=args.openlane_cpus,
+                    memory=args.openlane_memory,
+                )
+            else:
+                for role, block_module, _manifest in blocks:
+                    role_dir = openlane_work_dir / "roles" / block_module
+                    run_openlane_docker(
+                        work_dir=role_dir,
+                        run_tag=f"{openlane_run_tag}_{role}",
+                        cpus=args.openlane_cpus,
+                        memory=args.openlane_memory,
+                    )
+                print("Hierarchical parent routing is staged after role macro hardening.")
 
         print()
         print("Main local engine flow complete.")
