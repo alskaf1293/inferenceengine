@@ -115,6 +115,183 @@ def physical_fixed_roles(meta: dict[str, object], setting: str) -> set[str]:
     return {role.strip() for role in normalized.split(",") if role.strip()}
 
 
+def role_tile_plan(manifest: dict[str, object], *, tile_width: int) -> dict[str, object]:
+    if tile_width <= 0:
+        raise ValueError("tile_width must be positive")
+    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+    pairs = manifest["layer_pairs"]
+    assert isinstance(pairs, list)
+    pair_plans = []
+    total_edges = 0
+    total_tiles = 0
+    for pair_idx, pair in enumerate(pairs):
+        assert isinstance(pair, dict)
+        lower_width = int(pair["lower_width"])
+        upper_width = int(pair["upper_width"])
+        lower_tiles = (lower_width + tile_width - 1) // tile_width
+        upper_tiles = (upper_width + tile_width - 1) // tile_width
+        tile_edges: dict[tuple[int, int], list[dict[str, int]]] = {}
+        edges = pair["edges"]
+        assert isinstance(edges, list)
+        for edge_idx, edge in enumerate(edges):
+            assert isinstance(edge, dict)
+            lower = int(edge["lower"])
+            upper = int(edge["upper"])
+            lower_tile = lower // tile_width
+            upper_tile = upper // tile_width
+            key = (lower_tile, upper_tile)
+            tile_edges.setdefault(key, []).append(
+                {
+                    "edge_index": edge_idx,
+                    "lower": lower,
+                    "upper": upper,
+                    "local_lower": lower % tile_width,
+                    "local_upper": upper % tile_width,
+                    "weight_q": int(edge.get("weight_q", 1024)),
+                }
+            )
+        tiles = []
+        for lower_tile in range(lower_tiles):
+            for upper_tile in range(upper_tiles):
+                edges_here = tile_edges.get((lower_tile, upper_tile), [])
+                if not edges_here:
+                    continue
+                tiles.append(
+                    {
+                        "lower_tile": lower_tile,
+                        "upper_tile": upper_tile,
+                        "lower_range": [
+                            lower_tile * tile_width,
+                            min((lower_tile + 1) * tile_width, lower_width),
+                        ],
+                        "upper_range": [
+                            upper_tile * tile_width,
+                            min((upper_tile + 1) * tile_width, upper_width),
+                        ],
+                        "edge_count": len(edges_here),
+                        "edges": edges_here,
+                    }
+                )
+        covered = sum(int(tile["edge_count"]) for tile in tiles)
+        expected = int(pair["active_edges"])
+        if covered != expected:
+            raise ValueError(f"tile plan coverage mismatch for pair {pair_idx}: {covered} != {expected}")
+        total_edges += covered
+        total_tiles += len(tiles)
+        pair_plans.append(
+            {
+                "pair": pair_idx,
+                "from_layer": int(pair["from_layer"]),
+                "to_layer": int(pair["to_layer"]),
+                "lower_width": lower_width,
+                "upper_width": upper_width,
+                "lower_tiles": lower_tiles,
+                "upper_tiles": upper_tiles,
+                "active_tiles": len(tiles),
+                "active_edges": covered,
+                "tiles": tiles,
+            }
+        )
+    return {
+        "kind": "local_neighbor_k_tile_plan",
+        "tile_width": tile_width,
+        "widths": widths,
+        "layers": len(widths),
+        "active_edges": total_edges,
+        "active_tiles": total_tiles,
+        "source_active_edges": int(manifest["active_edges_per_network"]),
+        "coverage_ok": total_edges == int(manifest["active_edges_per_network"]),
+        "layer_pairs": pair_plans,
+    }
+
+
+def write_role_tile_plan(path: Path, manifest: dict[str, object], *, tile_width: int) -> None:
+    plan = role_tile_plan(manifest, tile_width=tile_width)
+    if plan["coverage_ok"] is not True:
+        raise ValueError(f"tile plan does not cover source graph: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(plan, indent=2) + "\n", encoding="ascii")
+
+
+def write_tile_manifests(
+    *,
+    out_dir: Path,
+    role: str,
+    block_module: str,
+    manifest: dict[str, object],
+    tile_width: int,
+) -> list[tuple[str, Path]]:
+    plan = role_tile_plan(manifest, tile_width=tile_width)
+    act_kinds = [int(v) for v in manifest.get("act_kinds", [1, 1])]  # type: ignore[arg-type]
+    tile_dir = out_dir / "tile_manifests" / block_module
+    tile_dir.mkdir(parents=True, exist_ok=True)
+    emitted: list[tuple[str, Path]] = []
+    for pair in plan["layer_pairs"]:  # type: ignore[index]
+        assert isinstance(pair, dict)
+        pair_idx = int(pair["pair"])
+        pair_act = [act_kinds[pair_idx], act_kinds[pair_idx + 1]]
+        for tile in pair["tiles"]:  # type: ignore[index]
+            assert isinstance(tile, dict)
+            lower_range = [int(v) for v in tile["lower_range"]]  # type: ignore[index]
+            upper_range = [int(v) for v in tile["upper_range"]]  # type: ignore[index]
+            lower_width = lower_range[1] - lower_range[0]
+            upper_width = upper_range[1] - upper_range[0]
+            tile_edges = []
+            for edge in tile["edges"]:  # type: ignore[index]
+                assert isinstance(edge, dict)
+                tile_edges.append(
+                    {
+                        "lower": int(edge["local_lower"]),
+                        "upper": int(edge["local_upper"]),
+                        "weight_q": int(edge["weight_q"]),
+                    }
+                )
+            tile_module = sv_ident(
+                f"{block_module}_p{pair_idx}_lt{int(tile['lower_tile'])}_ut{int(tile['upper_tile'])}"
+            )
+            tile_manifest = {
+                "topology": "local_neighbor_pc",
+                "numeric": "q4_10",
+                "source_role": role,
+                "source_block_module": block_module,
+                "source_pair": pair_idx,
+                "source_lower_tile": int(tile["lower_tile"]),
+                "source_upper_tile": int(tile["upper_tile"]),
+                "tile_width": tile_width,
+                "widths": [lower_width, upper_width],
+                "layers": 2,
+                "networks": 1,
+                "degree": int(manifest["degree"]),
+                "logical_neurons_per_network": lower_width + upper_width,
+                "logical_neurons_total": lower_width + upper_width,
+                "active_edges_per_network": len(tile_edges),
+                "possible_edges_per_network": lower_width * upper_width,
+                "edge_density": len(tile_edges) / (lower_width * upper_width) if lower_width and upper_width else 0.0,
+                "act_kinds": pair_act,
+                "init_bias_q": [
+                    [0 for _ in range(lower_width)],
+                    [0 for _ in range(upper_width)],
+                ],
+                "layer_pairs": [
+                    {
+                        "from_layer": 0,
+                        "to_layer": 1,
+                        "lower_width": lower_width,
+                        "upper_width": upper_width,
+                        "degree": int(manifest["degree"]),
+                        "active_edges": len(tile_edges),
+                        "possible_edges": lower_width * upper_width,
+                        "density": len(tile_edges) / (lower_width * upper_width) if lower_width and upper_width else 0.0,
+                        "edges": tile_edges,
+                    }
+                ],
+            }
+            tile_path = tile_dir / f"{tile_module}.json"
+            tile_path.write_text(json.dumps(tile_manifest, indent=2) + "\n", encoding="ascii")
+            emitted.append((tile_module, tile_path))
+    return emitted
+
+
 def kernel_widths(kernel: str, hidden: int, meta: dict[str, object] | None = None) -> list[int]:
     if meta is not None:
         roles = meta.get("roles")
@@ -766,6 +943,14 @@ def engine_floorplan(total_neurons: int, total_edges: int) -> tuple[str, str, fl
     return "0 0 10000 8000", "200 200 9800 7800", 0.06
 
 
+def block_floorplan(total_neurons: int, total_edges: int) -> tuple[str, str, float]:
+    if total_neurons <= 16 and total_edges <= 64:
+        return "0 0 3000 2200", "100 100 2900 2100", 0.12
+    if total_neurons <= 32 and total_edges <= 128:
+        return "0 0 900 700", "40 40 860 660", 0.16
+    return engine_floorplan(total_neurons, total_edges)
+
+
 def write_openlane_config(
     *,
     work_dir: Path,
@@ -862,9 +1047,12 @@ def write_block_pin_order(path: Path) -> None:
                 "@min_distance=2.0",
                 "tick_o",
                 "final_x_flat_q_o.*",
-                "all_x_flat_q_o.*",
                 "active_edges_per_network_o.*",
                 "logical_neurons_total_o.*",
+                "",
+                "#N",
+                "@min_distance=2.0",
+                "all_x_flat_q_o.*",
                 "",
             ]
         ),
@@ -907,7 +1095,7 @@ def prepare_block_openlane(
     write_block_pin_order(pin_order)
     total_neurons = int(manifest["logical_neurons_total"])
     total_edges = int(manifest["active_edges_per_network"]) * int(manifest["networks"])
-    die_area, core_area, density = engine_floorplan(total_neurons, total_edges)
+    die_area, core_area, density = block_floorplan(total_neurons, total_edges)
     write_openlane_config(
         work_dir=work_dir,
         module=module,
@@ -1083,6 +1271,8 @@ def main() -> int:
     parser.add_argument("--kernel", default="policy")
     parser.add_argument("--engine", choices=["cartpole", "artifact"], default=None)
     parser.add_argument("--degree", type=int, default=4)
+    parser.add_argument("--tile-width", type=int, default=8)
+    parser.add_argument("--emit-tile-rtl", action="store_true")
     parser.add_argument("--networks", type=int, default=1)
     parser.add_argument("--module", default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -1213,6 +1403,36 @@ def main() -> int:
                         env=env,
                     )
             blocks.append((kernel, block_module, load_json(topology_json)))
+            write_role_tile_plan(
+                out_dir / f"{block_module}_tile_plan.json",
+                blocks[-1][2],
+                tile_width=args.tile_width,
+            )
+            if args.emit_tile_rtl:
+                tile_rtl_dir = out_dir / "tile_rtl"
+                for tile_module, tile_manifest in write_tile_manifests(
+                    out_dir=out_dir,
+                    role=kernel,
+                    block_module=block_module,
+                    manifest=blocks[-1][2],
+                    tile_width=args.tile_width,
+                ):
+                    run(
+                        [
+                            sys.executable,
+                            "02_scripts/rtl_gen.py",
+                            "--topology-json",
+                            str(tile_manifest),
+                            "--module",
+                            tile_module,
+                            "--out-dir",
+                            str(tile_rtl_dir),
+                            "--rtl-style",
+                            "sequential",
+                            "--learn-mode",
+                            "none" if kernel in fixed_roles else args.learn_mode,
+                        ]
+                    )
 
         engine_sv = rtl_dir / f"{module}.sv"
         write_engine_top(engine_sv, module=module, blocks=blocks)
@@ -1268,6 +1488,7 @@ def main() -> int:
                 )
             else:
                 role_dirs: dict[str, str] = {}
+                tile_plans: dict[str, str] = {}
                 for role, block_module, manifest in blocks:
                     role_dir = openlane_work_dir / "roles" / block_module
                     prepare_block_openlane(
@@ -1285,6 +1506,7 @@ def main() -> int:
                         placement_density=args.openlane_density,
                     )
                     role_dirs[role] = str(role_dir)
+                    tile_plans[role] = str(out_dir / f"{block_module}_tile_plan.json")
                 openlane_work_dir.mkdir(parents=True, exist_ok=True)
                 (openlane_work_dir / "hierarchy_manifest.json").write_text(
                     json.dumps(
@@ -1293,6 +1515,8 @@ def main() -> int:
                             "kind": "hierarchical_role_macro_plan",
                             "front_end": "artifact -> role RTL -> role/full-wrapper Verilator",
                             "physical_strategy": "harden each role first, then route the five-role parent wrapper",
+                            "tile_width": args.tile_width,
+                            "tile_plans": tile_plans,
                             "role_dirs": role_dirs,
                             "parent_wrapper": str(engine_sv),
                             "status": "role_openlane_dirs_prepared",

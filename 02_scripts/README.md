@@ -65,6 +65,12 @@ Hierarchical physical prep for larger fixed-G artifacts:
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz --rtl-style sequential --prepare-openlane --openlane-hierarchy roles
 ```
 
+Emit artifact-derived K8 tile RTL for larger fixed-G artifacts:
+
+```sh
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz --rtl-style sequential --skip-verilator --emit-tile-rtl
+```
+
 ## Local-Neighbor / Inference-Engine Scripts
 
 ```text

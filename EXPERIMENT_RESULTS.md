@@ -94,6 +94,19 @@ role-level hierarchy probe:
   policy child OpenLane still stalls in Yosys synthesis around techmap/shiftx
   conclusion: whole-role macros are not deep enough for h64. The scalable
               physical export needs K8/layer tiling inside each role.
+K8 tile physical anchor:
+  artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+  generated K8 tile plans cover every local edge for all five h64 roles
+  per-role tile count: 38 active tiles
+  tested tile: policy pair 2, lower tile 0, upper tile 0
+  tile Verilator: PASS
+  tile OpenLane: flow complete
+  GDS: /tmp/ol_pendulum_h64_policy_tile_p2_lt0_ut0_splitpins/runs/tile_route_splitpins/results/signoff/pendulum_v1_engine_local_q4_10_policy_p2_lt0_ut0.klayout.gds
+  DRT violations: 0
+  setup/hold: 0/0
+  antenna: 55 pin / 51 net
+  note: this proves the artifact-derived K8 physical primitive path gets
+        through GDS; next missing piece is composing tile RTL into a full role.
 
 2026-08-26 Pendulum fixed-G h32 attempt
 source policy distillation: FAIL, mean -455.58 / -250
