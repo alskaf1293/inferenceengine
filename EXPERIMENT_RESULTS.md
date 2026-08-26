@@ -1,0 +1,139 @@
+# Experiment Results Ledger
+
+This file preserves the useful outcome history before local `runs/` artifacts
+are purged. Raw checkpoints, CSVs, GIFs, and OpenLane run folders are not source
+of truth.
+
+## Preserved Software Flow
+
+```text
+Python task/artifact
+-> 02_scripts/main_flow.py
+-> generated local Q4.10 RTL
+-> generated Verilator testbench
+-> optional OpenLane/GDS
+```
+
+Keep:
+
+```text
+01_python_rtl/
+02_scripts/
+tools/sv2v
+runs/cartpole_online_ops/cartpole_online_ops.npz
+runs/cartpole_online_ops/cartpole_online_ops.csv
+runs/cartpole_online_ops/cartpole_online_trace.csv
+```
+
+## Hardware Flow Status
+
+```text
+CartPole/Pendulum/MountainCar/Acrobot/LunarLander/Reacher artifacts
+-> five-role local PC RTL
+-> full-engine Verilator equivalence PASS
+```
+
+Small-GDS anchors:
+
+```text
+Pendulum h16: route-clean GDS, DRC/timing clean after wrapper fix.
+Reacher h16: route-clean GDS after wrapper fix.
+```
+
+## Behavioral Results
+
+Paper-shaped CartPole baseline:
+
+```text
+CartPole-v1
+replay + minibatch 200 + target value net
+final_avg50 = 500.0
+PASS
+```
+
+Strict naive batch-1/no-replay CartPole:
+
+```text
+batch 1
+final_avg50 = 57.42
+FAIL
+```
+
+Pendulum source/fixed-G robustness:
+
+```text
+Pendulum-v1 source policy: PASS, mean ~= -130 / -250
+fixed G fit: PASS
+batch1/memory1 fixed-G robustness, action scale 0.9:
+  seed42 ~= -214 / -250 PASS
+  seed7  ~= -165 / -250 PASS
+  seed13 ~= -148 / -250 PASS
+```
+
+Reacher source/fixed-G robustness:
+
+```text
+Reacher-v5 source policy: PASS, mean ~= -3.7 / -10
+fixed G fit: PASS
+batch1/memory1 fixed-G robustness, action scale 0.9:
+  seed42 ~= -3.8 / -10 PASS
+  seed7  ~= -4.0 / -10 PASS
+  seed13 ~= -3.3 / -10 PASS
+```
+
+HalfCheetah:
+
+```text
+PPO-shaped continuous AIF / source policy path produced locomotion.
+fixed G + plastic actor:
+  batch16 / large memory: PASS, final mean ~= 3307 / 1000
+  batch1 / memory1: FAIL in the older direct policy-adaptation setup
+fixed G + preserved policy robustness at 0.9 action scale: PASS across tested seeds
+```
+
+Walker2d:
+
+```text
+fixed G from solved policy: good G exists
+extracted policy solves
+batch1/memory1 online world/sensor learning with policy preserved: PASS
+transition-through-G policy recovery under 0.8 actuator scale:
+  seed42 ~= 345 / 300 PASS
+  seed7  ~= 343 / 300 PASS
+  seed13 ~= 347 / 300 PASS
+```
+
+Humanoid:
+
+```text
+learned policy can produce gait.
+policy preserved + 0.9 actuator scale: PASS across tested seeds.
+online world/sensor learning runs.
+policy-adaptive recovery: FAIL / not seed-stable.
+Do not claim Humanoid adaptive recovery yet.
+```
+
+MountainCarContinuous:
+
+```text
+source policy attempts did not solve cleanly.
+No clean fixed-G-ready checkpoint yet.
+```
+
+LunarLanderContinuous:
+
+```text
+training had a transient solved eval, but direct/source/distilled results were
+not stable enough.
+No clean fixed-G-ready checkpoint yet.
+```
+
+## Do Not Overclaim
+
+```text
+Do not call fixed-G extraction "from-scratch Algorithm 1."
+Do not claim strict reward-only batch1/memory1 solves all tasks.
+Do not claim Humanoid policy-adaptive recovery.
+Do not use raw artifact fitting as behavioral solve evidence.
+```
+
