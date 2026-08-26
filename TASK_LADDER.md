@@ -206,6 +206,111 @@ policy
 value
 ```
 
+## Current Working Software Baseline
+
+Preserve this as the current behavior anchor before shrinking supports:
+
+```text
+Pendulum-v1:
+  replay1/batch1 paper-shaped path passes.
+
+MountainCarContinuous-v0:
+  batch1 with large replay passes.
+
+Acrobot-v1:
+  high replay / batch64 passes.
+
+Reacher-v5:
+  continuous actor + learned G passes.
+
+HalfCheetah-v5:
+  continuous actor + learned G passes.
+  diagnostic rerun:
+    runs/halfcheetah_continuous_aif_highreplay_gdiag_200.json
+    final mean return = 3105.11 / threshold 1000
+    diag_g_abs_td_error = 0.1220
+    diag_g_action_std = 0.1546
+    diag_g_actor_margin = 0.3882
+    diag_g_actor_top_frac = 0.6875
+  batch shrink with replay=100000 and target_tau=0.005:
+    batch 256 -> pass, final mean return 3105.11, actor_top_frac 0.6875
+    batch 128 -> pass, final mean return 5663.18, actor_top_frac 0.7500
+    batch 64  -> pass, final mean return 1970.34, actor_top_frac 0.5313
+    batch 32  -> pass, final mean return 1458.23, actor_top_frac 0.6250
+    batch 16  -> pass, final mean return 1242.11, actor_top_frac 0.5000
+    batch 8   -> fail, final mean return 431.47, actor_top_frac 0.3750
+  current boundary:
+    batch 16 is the smallest passing point for this exact setup.
+    batch 8 is the first failed shrink point.
+  fixed-G hardware-story test:
+    source G:
+      runs/halfcheetah_fixed_g_source.pt
+      trained from the passing continuous actor/G run.
+      final mean return = 5663.18 / threshold 1000
+    frozen G + plastic actor:
+      runs/halfcheetah_fixed_g_plastic_actor_batch16_200.json
+      batch 16, replay 100000
+      final mean return = 3307.22 / threshold 1000
+      actor_top_frac = 0.7500
+      result: locomotion is preserved with G fixed and actor plastic.
+    frozen G + plastic actor, hardware-strict stress:
+      runs/halfcheetah_fixed_g_plastic_actor_batch1_mem1_200.json
+      batch 1, memory 1
+      final mean return = -593.97 / threshold 1000
+      result: fail.
+    frozen G + plastic actor, batch-only stress:
+      runs/halfcheetah_fixed_g_plastic_actor_batch1_mem100k_200.json
+      batch 1, replay 100000
+      final mean return = -593.87 / threshold 1000
+      result: fail.
+  fixed-G boundary:
+    Hardcoding G removes the reward-to-G learning bottleneck.
+    For HalfCheetah, fixed G + plastic policy works at batch 16.
+    Batch 1 policy adaptation still fails, even when replay is large.
+
+Walker2d-v5:
+  PPO-shaped AIF passes.
+
+Humanoid-v5:
+  PPO-shaped AIF passes.
+```
+
+Boundary:
+
+```text
+These prove learned behavior in software.
+They do not by themselves prove the hardware-strict loop.
+The hardware bridge starts by making amortized G reliable enough that action
+selection can be local and online.
+```
+
+## G-Centered Bridge Gate
+
+Before removing replay/minibatch/trajectory supports, check G directly:
+
+```text
+G TD fit:
+  does G(state, action) match the learned reward/future target?
+
+G action sensitivity:
+  does changing action at the same state change G enough to steer control?
+
+Actor follows G:
+  does the actor's chosen action score above random candidate actions?
+```
+
+The continuous runner logs these fields:
+
+```text
+diag_g_abs_td_error
+diag_g_td_std
+diag_g_action_std
+diag_g_actor_margin
+diag_g_actor_top_frac
+```
+
+Only after these look stable should we shrink supports again.
+
 Current status: keep two claims separate. The paper-shaped CartPole baseline
 works with replay, minibatches, and a target value net. The stricter
 batch-size-1/no-replay hardware loop is still experimental and should not be

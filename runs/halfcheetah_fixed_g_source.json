@@ -1,0 +1,84 @@
+{
+  "status": "pass",
+  "env_id": "HalfCheetah-v5",
+  "method": "continuous_action_deep_active_inference_actor_g_replay_minibatch",
+  "bridge_mode": {
+    "batch_size": 128,
+    "memory_size": 100000,
+    "sample_mode": "random",
+    "target_tau": 0.005,
+    "continuous_actor": true,
+    "stochastic_aif": false,
+    "rollout_advantage": false,
+    "rollout_epochs": 4,
+    "normalize_obs": false,
+    "entropy_coef": 0.0,
+    "freeze_actor_after": null,
+    "freeze_g": false,
+    "load_g": null,
+    "save_g": "runs/halfcheetah_fixed_g_source.pt"
+  },
+  "obs_dim": 17,
+  "action_dim": 6,
+  "reward_mode": "env",
+  "normalize_obs": false,
+  "stochastic_aif": false,
+  "rollout_advantage": false,
+  "rollout_epochs": 4,
+  "entropy_coef": 0.0,
+  "freeze_actor_after": null,
+  "freeze_g": false,
+  "load_g": null,
+  "save_g": "runs/halfcheetah_fixed_g_source.pt",
+  "episodes": 200,
+  "batch_size": 128,
+  "memory_size": 100000,
+  "device": "cpu",
+  "solved_return": 1000.0,
+  "final_eval": {
+    "mean_return": 5663.184771888608,
+    "best_return": 5853.2671875319,
+    "worst_return": 5499.2217889655185,
+    "episode": 199
+  },
+  "final_g_diagnostics": {
+    "diag_g_abs_td_error": 0.1379193812608719,
+    "diag_g_td_std": 7.935766696929932,
+    "diag_g_action_std": 0.1513291746377945,
+    "diag_g_actor_margin": 0.37826651334762573,
+    "diag_g_actor_top_frac": 0.75
+  },
+  "eval_history": [
+    {
+      "mean_return": -283.7889894998131,
+      "best_return": -211.2278463892483,
+      "worst_return": -428.3624599459815,
+      "episode": 0
+    },
+    {
+      "mean_return": 406.51132505709813,
+      "best_return": 888.2289556205478,
+      "worst_return": -80.28594033009561,
+      "episode": 49
+    },
+    {
+      "mean_return": 2142.946631878343,
+      "best_return": 2873.4151080108477,
+      "worst_return": 501.0989010838139,
+      "episode": 99
+    },
+    {
+      "mean_return": 3523.5680847303474,
+      "best_return": 4291.2126475924715,
+      "worst_return": 1687.2241289420722,
+      "episode": 149
+    },
+    {
+      "mean_return": 5663.184771888608,
+      "best_return": 5853.2671875319,
+      "worst_return": 5499.2217889655185,
+      "episode": 199
+    }
+  ],
+  "csv": "runs/halfcheetah_fixed_g_source.csv"
+}
