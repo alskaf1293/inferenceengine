@@ -99,9 +99,10 @@ def main() -> int:
     np.random.seed(args.seed)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
-    device = torch.device("cuda" if args.device == "auto" and torch.cuda.is_available() else args.device)
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
 
     env = gym.make(args.env_id)
     if not isinstance(env.action_space, gym.spaces.Box):

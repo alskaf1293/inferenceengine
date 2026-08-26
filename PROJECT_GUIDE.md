@@ -8,15 +8,19 @@ Main Python software simulation:
 
 This is the active adaptive-inference workbench. The current hardware-facing
 story is fixed/pretrained `G` as a preference/reward circuit, with online
-adaptation in the sensor/world/policy side.
+adaptation in the sensor/world side. The current locked path freezes both `G`
+and the policy circuit, while encoder/decoder/transition learn online.
 
 Fixed-G command shape:
 
 ```bash
 python3 01_python_rtl/adaptive_aif_sim.py --fit-g-from-ppo --load-ppo runs/<task_policy>.pt --save-g runs/<task_g>.pt
-python3 01_python_rtl/adaptive_aif_sim.py --extract-policy-from-g --load-g runs/<task_g>.pt --save-ppo runs/<task_policy_from_g>.pt
-python3 01_python_rtl/adaptive_aif_sim.py --fixed-g-robustness --load-g runs/<task_g>.pt --load-policy runs/<task_policy_from_g>.pt
+python3 01_python_rtl/adaptive_aif_sim.py --fixed-g-robustness --freeze-policy --load-g runs/<task_g>.pt --load-policy runs/<task_policy>.pt --export-artifact runs/<task>_fixed_g_online_ops/<task>_fixed_g_online_ops.npz
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/<task>_fixed_g_online_ops/<task>_fixed_g_online_ops.npz --rtl-style sequential
 ```
+
+The first two commands are the software story. The third command checks that
+the exported fixed-G artifact still enters the Python->RTL->Verilator flow.
 
 Current Pendulum batch-size-1 Python anchor:
 

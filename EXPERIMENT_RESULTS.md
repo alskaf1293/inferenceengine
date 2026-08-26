@@ -55,6 +55,30 @@ Pendulum h16: route-clean GDS, DRC/timing clean after wrapper fix.
 Reacher h16: route-clean GDS after wrapper fix.
 ```
 
+Current fixed-G artifact lock:
+
+```text
+2026-08-26 Pendulum fixed-G h128 artifact
+source policy: PASS, mean -120.56 / -250
+fixed G fit: PASS
+fixed-G robustness: PASS with --freeze-policy
+  batch_size = 1
+  memory_size = 1
+  G fixed
+  policy fixed
+  encoder/decoder/transition learn online
+  action_scale_after = 0.9
+  post_perturb_final_mean_return = -128.39 / -250
+artifact: runs/pendulum_fixed_g_online_ops/pendulum_fixed_g_online_ops.npz
+flow: 02_scripts/main_flow.py --engine artifact --rtl-style sequential
+Verilator: all five roles PASS; full five-role engine wrapper PASS
+OpenLane/GDS: not locked for this h128 artifact
+  reason: synthesis reached Yosys opt pass 36, then stopped advancing
+  action: use smaller export or optimize generated RTL before claiming GDS
+caveat: direct policy extraction from fixed G failed on Pendulum; use the
+        solved source policy as the fixed policy circuit for this lock.
+```
+
 ## Behavioral Results
 
 Pendulum source/fixed-G robustness:

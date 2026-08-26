@@ -1172,7 +1172,17 @@ def load_actor_checkpoint(
     if int(checkpoint["hidden"]) != hidden:
         raise SystemExit("policy checkpoint hidden size does not match fixed G checkpoint")
     actor = ContinuousActor(obs_dim, hidden, action_low, action_high).to(device)
-    actor.load_state_dict(checkpoint["actor_state_dict"])
+    state = checkpoint["actor_state_dict"]
+    if any(key.startswith("mean.") for key in state):
+        converted = {
+            "center": state["center"],
+            "radius": state["radius"],
+        }
+        for key, value in state.items():
+            if key.startswith("mean."):
+                converted["net." + key[len("mean.") :]] = value
+        state = converted
+    actor.load_state_dict(state)
     return actor
 
 
@@ -1185,6 +1195,113 @@ def tail_mean(values: list[float], count: int) -> float | None:
 def set_grad_enabled(module: nn.Module, enabled: bool) -> None:
     for parameter in module.parameters():
         parameter.requires_grad_(enabled)
+
+
+def artifact_mask(lower_width: int, upper_width: int, degree: int) -> np.ndarray:
+    mask = np.zeros((lower_width, upper_width), dtype=np.float64)
+    for lower_idx in range(lower_width):
+        center_num = lower_idx * max(upper_width - 1, 0)
+        center_den = max(lower_width - 1, 1)
+        for upper_idx in centered_window(upper_width, center_num, center_den, degree):
+            mask[lower_idx, upper_idx] = 1.0
+    for upper_idx in range(upper_width):
+        center_num = upper_idx * max(lower_width - 1, 0)
+        center_den = max(upper_width - 1, 1)
+        for lower_idx in centered_window(lower_width, center_num, center_den, degree):
+            mask[lower_idx, upper_idx] = 1.0
+    return mask
+
+
+def centered_window(length: int, center_num: int, center_den: int, count: int) -> range:
+    if length <= 0 or count <= 0:
+        return range(0, 0)
+    if count >= length:
+        return range(0, length)
+    center = int(round(center_num / max(center_den, 1)))
+    start = center - (count // 2)
+    start = max(0, min(start, length - count))
+    return range(start, start + count)
+
+
+def mlp_linears(module: MLP) -> list[nn.Linear]:
+    return [layer for layer in module.net if isinstance(layer, nn.Linear)]
+
+
+def add_mlp_role(
+    payload: dict[str, object],
+    roles: dict[str, object],
+    role: str,
+    module: MLP,
+    *,
+    degree: int,
+    source: str,
+) -> None:
+    linears = mlp_linears(module)
+    if not linears:
+        raise ValueError(f"{role} has no linear layers")
+    widths = [int(linears[0].in_features)] + [int(layer.out_features) for layer in linears]
+    roles[role] = {
+        "widths": widths,
+        "act_kinds": [0] + [1 for _ in widths[1:-1]] + [0],
+        "source": source,
+        "local_projection": True,
+    }
+    for idx, layer in enumerate(linears):
+        weight = layer.weight.detach().cpu().numpy().T.astype(np.float64)
+        bias = layer.bias.detach().cpu().numpy().astype(np.float64)
+        mask = artifact_mask(widths[idx], widths[idx + 1], degree)
+        payload[f"{role}_W{idx}"] = (weight * mask).astype(np.float64)
+        payload[f"{role}_b{idx}"] = bias
+        payload[f"{role}_mask{idx}"] = mask
+
+
+def write_fixed_g_artifact(
+    path: Path,
+    *,
+    env_id: str,
+    obs_dim: int,
+    action_dim: int,
+    hidden: int,
+    degree: int,
+    encoder: MLP,
+    decoder: MLP,
+    transition_model: MLP,
+    actor: ContinuousActor,
+    g_value: ContinuousG,
+    summary: dict[str, object],
+) -> None:
+    payload: dict[str, object] = {}
+    roles: dict[str, object] = {}
+    add_mlp_role(payload, roles, "encoder", encoder, degree=degree, source="online_robustness_encoder")
+    add_mlp_role(payload, roles, "decoder", decoder, degree=degree, source="online_robustness_decoder")
+    add_mlp_role(payload, roles, "transition", transition_model, degree=degree, source="online_robustness_transition")
+    add_mlp_role(payload, roles, "policy", actor.net, degree=degree, source="fixed_g_policy_actor_raw_head")
+    add_mlp_role(payload, roles, "value", g_value.net, degree=degree, source="fixed_pretrained_state_action_g")
+    meta = {
+        "format": "fixed_g_adaptive_artifact_v1",
+        "task_name": env_id.lower().replace("-", "_").replace("/", "_"),
+        "artifact_source": "adaptive_aif_sim_fixed_g_robustness",
+        "env_id": env_id,
+        "state_size": obs_dim,
+        "action_size": action_dim,
+        "transition_input_size": obs_dim + action_dim,
+        "hidden": hidden,
+        "locality": {"enabled": True, "degree": degree},
+        "online_learning": {
+            "algorithm": "fixed_g_online_world_policy_adaptation",
+            "batch_size": 1,
+            "memory_size": 1,
+            "fixed_g": True,
+            "online_encoder_decoder_transition": True,
+            "policy_adaptation": "frozen" if summary.get("freeze_policy") else summary.get("robustness_policy_update"),
+        },
+        "roles": roles,
+        "verification": summary,
+        "ops": [],
+    }
+    payload["meta_json"] = np.asarray(json.dumps(meta, indent=2))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, **payload)
 
 
 def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> int:
@@ -1296,7 +1413,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
             ep_reconstruction_losses.append(float(reconstruction_loss.detach().cpu()))
 
             warmup_done = (not perturbed) or (episode >= args.perturb_after_episodes + args.policy_warmup_episodes)
-            if ((not args.adapt_after_perturb_only) or perturbed) and warmup_done:
+            if (not args.freeze_policy) and ((not args.adapt_after_perturb_only) or perturbed) and warmup_done:
                 adapt_policy_now = True
                 if args.policy_adapt_return_floor is not None and perturbed:
                     adapt_policy_now = total < args.policy_adapt_return_floor
@@ -1391,6 +1508,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         "robustness_policy_update": args.robustness_policy_update,
         "robustness_transition_model": args.robustness_transition_model,
         "policy_warmup_episodes": args.policy_warmup_episodes,
+        "freeze_policy": args.freeze_policy,
         "policy_trust_coef": args.policy_trust_coef,
         "policy_adapt_return_floor": args.policy_adapt_return_floor,
         "pre_perturb_mean_return": float(np.mean(pre_returns)) if pre_returns else None,
@@ -1404,6 +1522,23 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         "solved_return": args.solved_return,
         "csv": str(args.out_csv),
     }
+    if args.export_artifact is not None:
+        artifact_path = args.export_artifact if args.export_artifact.is_absolute() else ROOT / args.export_artifact
+        write_fixed_g_artifact(
+            artifact_path,
+            env_id=env_id,
+            obs_dim=obs_dim,
+            action_dim=action_dim,
+            hidden=hidden,
+            degree=args.artifact_degree,
+            encoder=encoder,
+            decoder=decoder,
+            transition_model=transition_model,
+            actor=actor,
+            g_value=g_value,
+            summary=summary,
+        )
+        summary["artifact"] = str(artifact_path)
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
     print(json.dumps(summary, indent=2))
@@ -2034,6 +2169,8 @@ def main() -> int:
     parser.add_argument("--fit-g-from-ppo", action="store_true")
     parser.add_argument("--extract-policy-from-g", action="store_true")
     parser.add_argument("--fixed-g-robustness", action="store_true")
+    parser.add_argument("--export-artifact", type=Path, default=None, help="During --fixed-g-robustness, export the final five-role fixed-G artifact.")
+    parser.add_argument("--artifact-degree", type=int, default=4, help="Local-neighbor degree used when projecting fixed-G sim weights into the artifact.")
     parser.add_argument("--continuous-aif", action="store_true")
     parser.add_argument("--normalize-obs", action="store_true")
     parser.add_argument("--stochastic-aif", action="store_true")
@@ -2059,6 +2196,7 @@ def main() -> int:
     parser.add_argument("--freeze-g", action="store_true", help="Treat continuous G as a fixed supplied objective circuit.")
     parser.add_argument("--load-g", type=Path, default=None, help="Load a continuous G checkpoint before training/evaluation.")
     parser.add_argument("--load-policy", type=Path, default=None, help="Load an extracted continuous policy checkpoint.")
+    parser.add_argument("--freeze-policy", action="store_true", help="During fixed-G robustness, keep the loaded policy fixed and update only sensor/world models.")
     parser.add_argument("--save-g", type=Path, default=None, help="Save the final continuous G checkpoint.")
     parser.add_argument("--save-ppo", type=Path, default=None, help="Save the final PPO-shaped actor/value checkpoint.")
     parser.add_argument("--save-best-ppo", type=Path, default=None, help="Save the best PPO-shaped checkpoint seen at evaluation time.")
@@ -2189,6 +2327,10 @@ def main() -> int:
 
     if args.episodes <= 0 or args.steps <= 0 or args.actions <= 1 or args.batch_size <= 0:
         raise SystemExit("--episodes/--steps/--batch-size must be positive and --actions must be > 1")
+    if args.artifact_degree <= 0:
+        raise SystemExit("--artifact-degree must be positive")
+    if args.export_artifact is not None and not args.fixed_g_robustness:
+        raise SystemExit("--export-artifact is currently supported only with --fixed-g-robustness")
     if args.memory_size < args.batch_size:
         raise SystemExit("--memory-size must be >= --batch-size")
     if args.target_update_every < 0:

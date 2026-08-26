@@ -17,6 +17,7 @@ Core modes:
 --fit-g-from-ppo
 --extract-policy-from-g
 --fixed-g-robustness
+--fixed-g-robustness --freeze-policy --export-artifact runs/<task>_fixed_g_online_ops/<task>_fixed_g_online_ops.npz
 ```
 
 ## Main Flow
