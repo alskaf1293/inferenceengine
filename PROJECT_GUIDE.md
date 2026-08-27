@@ -697,7 +697,7 @@ h64 role
   -> five-role parent wrapper
 ```
 
-Current K8 tile-module OpenLane command:
+Current representative K8 tile-module OpenLane command:
 
 ```bash
 python3 02_scripts/main_flow.py --engine artifact \
@@ -717,6 +717,27 @@ This routes one representative K8 tile from each role. It produces GDS with
 zero detailed-route violations and clean typical setup/hold timing. Antenna is
 reduced but still nonzero, so this is a route-clean tile-macro anchor, not final
 signoff-clean silicon.
+
+Current stronger policy all-tile command:
+
+```bash
+python3 02_scripts/main_flow.py --engine artifact \
+  --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz \
+  --rtl-style sequential \
+  --skip-learn --skip-verilator --emit-tile-module-role-rtl \
+  --run-openlane \
+  --openlane-hierarchy tiles \
+  --openlane-target tilemod \
+  --openlane-roles policy \
+  --openlane-tiles all \
+  --openlane-heuristic-diodes \
+  --openlane-diode-on-ports both
+```
+
+2026-08-26 result: policy role all generated K8 tiles reached GDS, 38/38.
+Detailed-route violations were 0 total, typical setup/hold were clean, and
+antenna remained nonzero up to 5 pin / 5 net. This proves the policy role's K8
+physical boundary scales across all its generated tile variants.
 
 Current connected local-engine route evidence:
 

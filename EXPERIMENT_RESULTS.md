@@ -162,6 +162,28 @@ K8 tile-module OpenLane anchor:
   next: harden tile variants/macros, compose role wrappers from hardened tiles,
         then compose the five-role engine wrapper.
 
+K8 policy all-tile OpenLane anchor:
+  date: 2026-08-26
+  artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+  command shape: 02_scripts/main_flow.py --engine artifact --rtl-style sequential
+                 --skip-learn --skip-verilator --emit-tile-module-role-rtl
+                 --run-openlane --openlane-hierarchy tiles
+                 --openlane-target tilemod --openlane-roles policy --openlane-tiles all
+                 --openlane-heuristic-diodes --openlane-diode-on-ports both
+  result:
+    policy K8 tiles hardened: 38 / 38
+    GDS produced: 38 / 38
+    TritonRoute violations: 0 total
+    typical setup/hold violations: 0 / 0
+    max slew/fanout/cap violations: 0
+    antenna remains nonzero: max 5 pin / 5 net
+  meaning: all generated K8 tile-module variants for the h64 policy role can
+           get through OpenLane as independent physical blocks. This is the
+           stronger evidence that the K8 physical boundary scales beyond one
+           representative tile.
+  next: run all generated K8 tiles for all five roles, then build role and
+        five-role wrappers around hardened tile macros.
+
 2026-08-26 Pendulum fixed-G h32 attempt
 source policy distillation: FAIL, mean -455.58 / -250
 status: too small under the tested distillation settings; do not use as the
