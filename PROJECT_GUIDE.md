@@ -739,6 +739,21 @@ Detailed-route violations were 0 total, typical setup/hold were clean, and
 antenna remained nonzero up to 5 pin / 5 net. This proves the policy role's K8
 physical boundary scales across all its generated tile variants.
 
+Current full all-role tile result:
+
+```text
+artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+roles: encoder, transition, decoder, policy, value
+K8 tile modules: 190 / 190 reached GDS
+TritonRoute violations: 0 total
+typical setup/hold violations: 0 / 0
+antenna: still nonzero, worst role transition at 12 pin / 11 net
+```
+
+This proves the K8 physical boundary scales across the whole five-role h64
+inference-engine artifact. The next physical step is macro composition:
+hardened K8 tiles -> role wrappers -> five-role engine parent.
+
 Current connected local-engine route evidence:
 
 ```text
