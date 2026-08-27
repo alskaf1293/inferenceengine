@@ -139,6 +139,29 @@ K8 tile-module equivalence anchor:
           with learn_enable_i disabled. Weight/bias learning inside tile
           modules is still a later physical-export step.
 
+K8 tile-module OpenLane anchor:
+  date: 2026-08-26
+  artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+  command shape: 02_scripts/main_flow.py --engine artifact --rtl-style sequential
+                 --skip-learn --skip-verilator --emit-tile-module-role-rtl
+                 --run-openlane --openlane-hierarchy tiles
+                 --openlane-target tilemod --openlane-roles all --openlane-tiles first
+                 --openlane-heuristic-diodes --openlane-diode-on-ports both
+  result:
+    encoder representative K8 tile:    OpenLane PASS, GDS produced
+    transition representative K8 tile: OpenLane PASS, GDS produced
+    decoder representative K8 tile:    OpenLane PASS, GDS produced
+    policy representative K8 tile:     OpenLane PASS, GDS produced
+    value representative K8 tile:      OpenLane PASS, GDS produced
+    TritonRoute violations: 0 for all five
+    typical setup/hold violations: 0 for all five
+    antenna remains nonzero:
+      encoder 2/2, transition 4/4, decoder 3/3, policy 5/5, value 5/5
+  meaning: the physical unit should be the K8 edge-compute tile, not the whole
+           h64 role. Whole-role tilemod OpenLane still blows up in Yosys.
+  next: harden tile variants/macros, compose role wrappers from hardened tiles,
+        then compose the five-role engine wrapper.
+
 2026-08-26 Pendulum fixed-G h32 attempt
 source policy distillation: FAIL, mean -455.58 / -250
 status: too small under the tested distillation settings; do not use as the

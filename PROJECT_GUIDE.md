@@ -697,6 +697,27 @@ h64 role
   -> five-role parent wrapper
 ```
 
+Current K8 tile-module OpenLane command:
+
+```bash
+python3 02_scripts/main_flow.py --engine artifact \
+  --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz \
+  --rtl-style sequential \
+  --skip-learn --skip-verilator --emit-tile-module-role-rtl \
+  --run-openlane \
+  --openlane-hierarchy tiles \
+  --openlane-target tilemod \
+  --openlane-roles all \
+  --openlane-tiles first \
+  --openlane-heuristic-diodes \
+  --openlane-diode-on-ports both
+```
+
+This routes one representative K8 tile from each role. It produces GDS with
+zero detailed-route violations and clean typical setup/hold timing. Antenna is
+reduced but still nonzero, so this is a route-clean tile-macro anchor, not final
+signoff-clean silicon.
+
 Current connected local-engine route evidence:
 
 ```text

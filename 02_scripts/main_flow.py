@@ -217,6 +217,16 @@ def write_role_tile_plan(path: Path, manifest: dict[str, object], *, tile_width:
     path.write_text(json.dumps(plan, indent=2) + "\n", encoding="ascii")
 
 
+def tile_openlane_manifest(tile: dict[str, object]) -> dict[str, object]:
+    lower_range = [int(v) for v in tile["lower_range"]]  # type: ignore[index]
+    upper_range = [int(v) for v in tile["upper_range"]]  # type: ignore[index]
+    return {
+        "networks": 1,
+        "logical_neurons_total": (lower_range[1] - lower_range[0]) + (upper_range[1] - upper_range[0]),
+        "active_edges_per_network": int(tile["edge_count"]),
+    }
+
+
 def write_tile_manifests(
     *,
     out_dir: Path,
@@ -376,6 +386,7 @@ def write_tile_module_role_rtl(
             tile_defs.extend(
                 [
                     f"module {tile_module} (",
+                    "    input  logic clk,",
                     f"    input  logic [{pair_addr_w - 1}:0] pair_idx_i,",
                     f"    input  logic [{edge_addr_w - 1}:0] edge_idx_i,",
                     f"    input  logic signed [{max(lower_count, 1) * 14 - 1}:0] lower_x_flat_q_i,",
@@ -384,9 +395,9 @@ def write_tile_module_role_rtl(
                     "    output logic valid_o,",
                     f"    output logic [{idx_addr_w - 1}:0] lower_idx_o,",
                     f"    output logic [{idx_addr_w - 1}:0] upper_idx_o,",
-                    "    output q_t pred_y_o,",
-                    "    output q_t back_y_o,",
-                    "    output q_t wup_y_o",
+                    "    output logic signed [13:0] pred_y_o,",
+                    "    output logic signed [13:0] back_y_o,",
+                    "    output logic signed [13:0] wup_y_o",
                     ");",
                     f"  import {pkg_module}_pkg::*;",
                     "  q_t lower_x_q;",
@@ -466,6 +477,7 @@ def write_tile_module_role_rtl(
             tile_insts.extend(
                 [
                     f"  {tile_module} {inst} (",
+                    "    .clk(clk),",
                     "    .pair_idx_i(pair_idx),",
                     "    .edge_idx_i(edge_idx),",
                     f"    .lower_x_flat_q_i({lower_wire}),",
@@ -1816,11 +1828,47 @@ def write_block_pin_order(path: Path) -> None:
     )
 
 
+def write_tile_pin_order(path: Path) -> None:
+    path.write_text(
+        "\n".join(
+            [
+                "#S",
+                "@min_distance=2.0",
+                "clk",
+                "pair_idx_i.*",
+                "edge_idx_i.*",
+                "learn_delta_q_i.*",
+                "",
+                "#W",
+                "@min_distance=2.0",
+                "lower_x_flat_q_i.*",
+                "",
+                "#E",
+                "@min_distance=2.0",
+                "upper_eps_flat_q_i.*",
+                "",
+                "#N",
+                "@min_distance=2.0",
+                "valid_o",
+                "lower_idx_o.*",
+                "upper_idx_o.*",
+                "pred_y_o.*",
+                "back_y_o.*",
+                "wup_y_o.*",
+                "",
+            ]
+        ),
+        encoding="ascii",
+    )
+
+
 def prepare_block_openlane(
     *,
     work_dir: Path,
     module: str,
     block_sv: Path,
+    support_sv: list[Path] | None = None,
+    pin_order_kind: str = "block",
     manifest: dict[str, object],
     clock_period: float,
     rtl_style: str,
@@ -1833,22 +1881,34 @@ def prepare_block_openlane(
 ) -> None:
     src_dir = work_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
+    copied_sources = []
+    if support_sv is not None:
+        for src in support_sv:
+            dst = src_dir / src.name
+            shutil.copy2(src, dst)
+            copied_sources.append(dst)
     copied = src_dir / block_sv.name
     shutil.copy2(block_sv, copied)
+    copied_sources.append(copied)
     pkg = block_sv.with_name(block_sv.stem + "_pkg.sv")
     if pkg.exists():
-        shutil.copy2(pkg, src_dir / pkg.name)
+        dst = src_dir / pkg.name
+        shutil.copy2(pkg, dst)
+        copied_sources.insert(0, dst)
 
     raw_v = src_dir / f"{module}.sv2v.raw.v"
     lowered_v = src_dir / f"{module}.sv2v.yosys.v"
-    cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", str(copied)]
+    cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", *[str(src) for src in copied_sources]]
     with raw_v.open("w", encoding="utf-8") as handle:
         subprocess.run(cmd, check=True, stdout=handle)
     lowered, rewrites = rewrite_sv2v_for_yosys(raw_v.read_text(encoding="utf-8"))
     lowered_v.write_text(lowered, encoding="utf-8")
 
     pin_order = work_dir / "pin_order.cfg"
-    write_block_pin_order(pin_order)
+    if pin_order_kind == "tile":
+        write_tile_pin_order(pin_order)
+    else:
+        write_block_pin_order(pin_order)
     total_neurons = int(manifest["logical_neurons_total"])
     total_edges = int(manifest["active_edges_per_network"]) * int(manifest["networks"])
     die_area, core_area, density = block_floorplan(total_neurons, total_edges)
@@ -1877,6 +1937,7 @@ def prepare_block_openlane(
                 "logical_neurons_total": total_neurons,
                 "active_edges_total": total_edges,
                 "source_sv": str(block_sv),
+                "support_sv": [str(path) for path in support_sv or []],
                 "lowered_verilog": str(lowered_v),
                 "rewritten_assignment_patterns": rewrites,
                 "status": "prepared",
@@ -2047,7 +2108,10 @@ def main() -> int:
     parser.add_argument("--skip-verilator", action="store_true")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
-    parser.add_argument("--openlane-hierarchy", choices=["flat", "roles"], default="flat")
+    parser.add_argument("--openlane-hierarchy", choices=["flat", "roles", "tiles"], default="flat")
+    parser.add_argument("--openlane-target", choices=["original", "tilemod"], default="original")
+    parser.add_argument("--openlane-roles", default="all")
+    parser.add_argument("--openlane-tiles", choices=["first", "all"], default="first")
     parser.add_argument("--openlane-work-dir", type=Path, default=None)
     parser.add_argument("--openlane-run-tag", default=None)
     parser.add_argument("--openlane-cpus", type=int, default=4)
@@ -2344,13 +2408,22 @@ def main() -> int:
         openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
         openlane_run_tag = args.openlane_run_tag or f"{module}_route"
         if args.prepare_openlane or args.run_openlane:
+            if args.openlane_target == "tilemod" and not args.emit_tile_module_role_rtl:
+                raise SystemExit("--openlane-target tilemod requires --emit-tile-module-role-rtl")
             if args.openlane_hierarchy == "flat":
+                target_module = module
+                target_engine_sv = engine_sv
+                target_block_modules = [block_module for _, block_module, _ in blocks]
+                if args.openlane_target == "tilemod":
+                    target_module = tilemod_engine_module
+                    target_engine_sv = tilemod_engine_sv
+                    target_block_modules = [block_module for _, block_module, _ in tilemod_blocks]
                 prepare_engine_openlane(
                     work_dir=openlane_work_dir,
-                    module=module,
+                    module=target_module,
                     rtl_dir=rtl_dir,
-                    engine_sv=engine_sv,
-                    block_modules=[block_module for _, block_module, _ in blocks],
+                    engine_sv=target_engine_sv,
+                    block_modules=target_block_modules,
                     total_neurons=total_neurons,
                     total_edges=total_edges,
                     clock_period=100.0,
@@ -2364,15 +2437,32 @@ def main() -> int:
                     core_util=args.openlane_core_util,
                     placement_density=args.openlane_density,
                 )
-            else:
+            elif args.openlane_hierarchy == "roles":
                 role_dirs: dict[str, str] = {}
                 tile_plans: dict[str, str] = {}
-                for role, block_module, manifest in blocks:
+                selected_roles = set(kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()])
+                unknown_roles = sorted(selected_roles - set(kernels))
+                if unknown_roles:
+                    raise SystemExit(f"--openlane-roles contains unknown roles: {', '.join(unknown_roles)}")
+                block_lookup = {role: (block_module, manifest) for role, block_module, manifest in blocks}
+                tilemod_lookup = {role: (block_module, manifest) for role, block_module, manifest in tilemod_blocks}
+                for role in kernels:
+                    if role not in selected_roles:
+                        continue
+                    block_module, manifest = block_lookup[role]
+                    block_sv = rtl_dir / f"{block_module}.sv"
+                    support_sv: list[Path] | None = None
+                    prep_module = block_module
+                    if args.openlane_target == "tilemod":
+                        prep_module, manifest = tilemod_lookup[role]
+                        block_sv = rtl_dir / f"{prep_module}.sv"
+                        support_sv = [rtl_dir / f"{block_module}_pkg.sv"]
                     role_dir = openlane_work_dir / "roles" / block_module
                     prepare_block_openlane(
                         work_dir=role_dir,
-                        module=block_module,
-                        block_sv=rtl_dir / f"{block_module}.sv",
+                        module=prep_module,
+                        block_sv=block_sv,
+                        support_sv=support_sv,
                         manifest=manifest,
                         clock_period=100.0,
                         rtl_style=args.rtl_style,
@@ -2404,6 +2494,69 @@ def main() -> int:
                     + "\n",
                     encoding="ascii",
                 )
+            else:
+                tile_dirs: dict[str, str] = {}
+                selected_roles = set(kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()])
+                unknown_roles = sorted(selected_roles - set(kernels))
+                if unknown_roles:
+                    raise SystemExit(f"--openlane-roles contains unknown roles: {', '.join(unknown_roles)}")
+                tilemod_lookup = {role: (block_module, manifest) for role, block_module, manifest in tilemod_blocks}
+                for role in kernels:
+                    if role not in selected_roles:
+                        continue
+                    block_module, manifest = tilemod_lookup[role]
+                    plan = role_tile_plan(manifest, tile_width=args.tile_width)
+                    selected_tiles: list[tuple[int, dict[str, object]]] = []
+                    for pair in plan["layer_pairs"]:  # type: ignore[index]
+                        assert isinstance(pair, dict)
+                        pair_idx = int(pair["pair"])
+                        for tile in pair["tiles"]:  # type: ignore[index]
+                            assert isinstance(tile, dict)
+                            selected_tiles.append((pair_idx, tile))
+                            if args.openlane_tiles == "first":
+                                break
+                        if selected_tiles and args.openlane_tiles == "first":
+                            break
+                    for pair_idx, tile in selected_tiles:
+                        lower_tile = int(tile["lower_tile"])
+                        upper_tile = int(tile["upper_tile"])
+                        tile_module = sv_ident(f"{block_module}_p{pair_idx}_lt{lower_tile}_ut{upper_tile}")
+                        tile_key = f"{role}_p{pair_idx}_lt{lower_tile}_ut{upper_tile}"
+                        tile_dir = openlane_work_dir / "tiles" / tile_module
+                        prepare_block_openlane(
+                            work_dir=tile_dir,
+                            module=tile_module,
+                            block_sv=rtl_dir / f"{block_module}.sv",
+                            support_sv=[rtl_dir / f"{module}_{role}_pkg.sv"],
+                            pin_order_kind="tile",
+                            manifest=tile_openlane_manifest(tile),
+                            clock_period=100.0,
+                            rtl_style=args.rtl_style,
+                            heuristic_diodes=args.openlane_heuristic_diodes,
+                            diode_on_ports=args.openlane_diode_on_ports,
+                            grt_ant_iters=args.openlane_grt_ant_iters,
+                            grt_ant_margin=args.openlane_grt_ant_margin,
+                            core_util=args.openlane_core_util,
+                            placement_density=args.openlane_density,
+                        )
+                        tile_dirs[tile_key] = str(tile_dir)
+                openlane_work_dir.mkdir(parents=True, exist_ok=True)
+                (openlane_work_dir / "hierarchy_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "design_name": module,
+                            "kind": "hierarchical_k8_tile_macro_plan",
+                            "front_end": "artifact -> local role RTL -> K8 tile-module Verilator equivalence",
+                            "physical_strategy": "harden repeated K8 edge-compute tiles before role/engine wrappers",
+                            "tile_width": args.tile_width,
+                            "tile_dirs": tile_dirs,
+                            "status": "tile_openlane_dirs_prepared",
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="ascii",
+                )
             print(f"OpenLane work dir: {openlane_work_dir}")
         print()
         print("OpenLane command:")
@@ -2413,6 +2566,12 @@ def main() -> int:
             + args.rtl_style
             + " --openlane-hierarchy "
             + args.openlane_hierarchy
+            + " --openlane-target "
+            + args.openlane_target
+            + " --openlane-roles "
+            + args.openlane_roles
+            + " --openlane-tiles "
+            + args.openlane_tiles
             + " --artifact "
             + rel(artifact)
             + " --openlane-work-dir "
@@ -2432,6 +2591,7 @@ def main() -> int:
             + str(args.openlane_core_util)
             + " --physical-fixed-roles "
             + args.physical_fixed_roles
+            + (" --emit-tile-module-role-rtl" if args.emit_tile_module_role_rtl else "")
             + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
         )
         if args.run_openlane:
@@ -2442,9 +2602,9 @@ def main() -> int:
                     cpus=args.openlane_cpus,
                     memory=args.openlane_memory,
                 )
-            else:
-                for role, block_module, _manifest in blocks:
-                    role_dir = openlane_work_dir / "roles" / block_module
+            elif args.openlane_hierarchy == "roles":
+                for role, role_dir_text in role_dirs.items():
+                    role_dir = Path(role_dir_text)
                     run_openlane_docker(
                         work_dir=role_dir,
                         run_tag=f"{openlane_run_tag}_{role}",
@@ -2452,6 +2612,16 @@ def main() -> int:
                         memory=args.openlane_memory,
                     )
                 print("Hierarchical parent routing is staged after role macro hardening.")
+            else:
+                for tile_key, tile_dir_text in tile_dirs.items():
+                    tile_dir = Path(tile_dir_text)
+                    run_openlane_docker(
+                        work_dir=tile_dir,
+                        run_tag=f"{openlane_run_tag}_{tile_key}",
+                        cpus=args.openlane_cpus,
+                        memory=args.openlane_memory,
+                    )
+                print("Role and parent routing are staged after K8 tile macro hardening.")
 
         print()
         print("Main local engine flow complete.")
