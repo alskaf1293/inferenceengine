@@ -2286,6 +2286,556 @@ def write_scalar_pair_role_rtl(
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+def write_state_bank_role_rtl(
+    path: Path,
+    *,
+    module: str,
+    pkg_module: str,
+    manifest: dict[str, object],
+) -> None:
+    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+    layers = len(widths)
+    networks = int(manifest["networks"])
+    max_width = max(widths)
+    total_neurons = int(manifest["logical_neurons_total"])
+    active_edges = int(manifest["active_edges_per_network"])
+    pairs = manifest["layer_pairs"]
+    assert isinstance(pairs, list)
+    max_edges = max((int(pair["active_edges"]) for pair in pairs), default=1)  # type: ignore[index]
+    final_flat_bits = networks * max_width * 14
+    all_flat_bits = networks * layers * max_width * 14
+    net_addr_w = clog2_width(networks)
+    layer_addr_w = clog2_width(layers)
+    idx_addr_w = clog2_width(max_width)
+    pair_addr_w = clog2_width(max(layers - 1, 1))
+    edge_addr_w = clog2_width(max_edges)
+    edge_counts = [int(pair["active_edges"]) for pair in pairs]  # type: ignore[index]
+    act_kinds = [int(v) for v in manifest.get("act_kinds", [1 for _ in range(layers)])]  # type: ignore[arg-type]
+
+    pair_defs: list[str] = []
+    pair_wires: list[str] = []
+    pair_cases: list[str] = []
+    for pair_idx, pair in enumerate(pairs):
+        assert isinstance(pair, dict)
+        pair_edges = pair["edges"]
+        assert isinstance(pair_edges, list)
+        pair_edge_count = max(int(pair["active_edges"]), 1)
+        pair_module = sv_ident(f"{module}_p{pair_idx}")
+        weight_init = ", ".join(sv_q(int(edge["weight_q"])) for edge in pair_edges if isinstance(edge, dict))
+        if not weight_init:
+            weight_init = "14'sd0"
+        pair_defs.extend(
+            [
+                f"module {pair_module} (",
+                f"    input  logic [{edge_addr_w - 1}:0] edge_idx_i,",
+                "    input  logic signed [13:0] lower_x_q_i,",
+                "    input  logic signed [13:0] upper_eps_q_i,",
+                "    output logic signed [13:0] pred_y_o,",
+                "    output logic signed [13:0] back_y_o",
+                ");",
+                f"  import {pkg_module}_pkg::*;",
+                f"  localparam int PAIR_EDGES = {pair_edge_count};",
+                f"  localparam q_t PAIR_INIT_WEIGHT_Q [0:{pair_edge_count - 1}] = '{{{weight_init}}};",
+                "  q_t weight_q;",
+                "  always_comb begin",
+                "    weight_q = Q_ZERO;",
+                "    if (int'(edge_idx_i) < PAIR_EDGES) begin",
+                "      weight_q = PAIR_INIT_WEIGHT_Q[edge_idx_i];",
+                "    end",
+                f"    pred_y_o = q_mul(weight_q, q_phi(lower_x_q_i, ACT_KINDS[{pair_idx}]));",
+                "    back_y_o = q_mul(weight_q, upper_eps_q_i);",
+                "  end",
+                "endmodule",
+                "",
+            ]
+        )
+        pred_wire = sv_ident(f"pair{pair_idx}_pred_y")
+        back_wire = sv_ident(f"pair{pair_idx}_back_y")
+        pair_wires.extend(
+            [
+                f"  q_t {pred_wire};",
+                f"  q_t {back_wire};",
+                f"  {pair_module} u_pair{pair_idx} (",
+                "    .edge_idx_i(edge_idx),",
+                "    .lower_x_q_i(pair_lower_x_q),",
+                "    .upper_eps_q_i(pair_upper_eps_q),",
+                f"    .pred_y_o({pred_wire}),",
+                f"    .back_y_o({back_wire})",
+                "  );",
+                "",
+            ]
+        )
+        pair_cases.extend(
+            [
+                f"      {pair_addr_w}'d{pair_idx}: begin",
+                f"        pair_pred_y = {pred_wire};",
+                f"        pair_back_y = {back_wire};",
+                "      end",
+            ]
+        )
+
+    bank_module = sv_ident(f"{module}_state_bank")
+    bank_defs = [
+        f"module {bank_module} #(",
+        "    parameter int LAYER_IDX = 0,",
+        "    parameter int LAYER_WIDTH = 1",
+        ") (",
+        "    input  logic clk,",
+        "    input  logic rst_n,",
+        "    input  logic state_reset_i,",
+        f"    input  logic [{net_addr_w - 1}:0] network_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] read_index_i,",
+        "    input  logic load_x_i,",
+        f"    input  logic [{net_addr_w - 1}:0] load_network_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
+        "    input  logic signed [13:0] load_value_q_i,",
+        "    input  logic init_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] init_index_i,",
+        "    input  logic pred_accum_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] pred_index_i,",
+        "    input  logic signed [13:0] pred_value_q_i,",
+        "    input  logic eps_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] eps_index_i,",
+        "    input  logic back_accum_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] back_index_i,",
+        "    input  logic signed [13:0] back_value_q_i,",
+        "    input  logic state_apply_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] state_index_i,",
+        "    input  logic signed [13:0] state_delta_q_i,",
+        "    output logic signed [13:0] x_state_read_q_o,",
+        "    output logic signed [13:0] x_tick_read_q_o,",
+        "    output logic signed [13:0] eps_read_q_o,",
+        "    output logic signed [13:0] mu_read_q_o,",
+        "    output logic signed [13:0] back_read_q_o,",
+        f"    output logic signed [{networks * max_width * 14 - 1}:0] x_state_flat_q_o",
+        ");",
+        f"  import {pkg_module}_pkg::*;",
+        "  q_t x_state_q [NETWORKS][LAYER_WIDTH];",
+        "  q_t x_tick_q  [NETWORKS][LAYER_WIDTH];",
+        "  q_t eps_q     [NETWORKS][LAYER_WIDTH];",
+        "  q_t mu_q      [NETWORKS][LAYER_WIDTH];",
+        "  q_t back_q    [NETWORKS][LAYER_WIDTH];",
+        "",
+        "  always_comb begin",
+        "    x_state_read_q_o = Q_ZERO;",
+        "    x_tick_read_q_o = Q_ZERO;",
+        "    eps_read_q_o = Q_ZERO;",
+        "    mu_read_q_o = Q_ZERO;",
+        "    back_read_q_o = Q_ZERO;",
+        "    if ((int'(network_i) < NETWORKS) && (int'(read_index_i) < LAYER_WIDTH)) begin",
+        "      x_state_read_q_o = x_state_q[network_i][read_index_i];",
+        "      x_tick_read_q_o = x_tick_q[network_i][read_index_i];",
+        "      eps_read_q_o = eps_q[network_i][read_index_i];",
+        "      mu_read_q_o = mu_q[network_i][read_index_i];",
+        "      back_read_q_o = back_q[network_i][read_index_i];",
+        "    end",
+        "  end",
+        "",
+        "  generate",
+        "    for (genvar flat_n = 0; flat_n < NETWORKS; flat_n++) begin : G_FLAT_N",
+        "      for (genvar flat_i = 0; flat_i < MAX_WIDTH; flat_i++) begin : G_FLAT_I",
+        "        if (flat_i < LAYER_WIDTH) begin : G_ACTIVE",
+        "          assign x_state_flat_q_o[(flat_n*MAX_WIDTH + flat_i)*14 +: 14] = x_state_q[flat_n][flat_i];",
+        "        end else begin : G_UNUSED",
+        "          assign x_state_flat_q_o[(flat_n*MAX_WIDTH + flat_i)*14 +: 14] = Q_ZERO;",
+        "        end",
+        "      end",
+        "    end",
+        "  endgenerate",
+        "",
+        "  always_ff @(posedge clk) begin",
+        "    if (!rst_n || state_reset_i) begin",
+        "      for (int n = 0; n < NETWORKS; n++) begin",
+        "        for (int i = 0; i < LAYER_WIDTH; i++) begin",
+        "          x_state_q[n][i] <= Q_ZERO;",
+        "          x_tick_q[n][i] <= Q_ZERO;",
+        "          eps_q[n][i] <= Q_ZERO;",
+        "          mu_q[n][i] <= Q_ZERO;",
+        "          back_q[n][i] <= Q_ZERO;",
+        "        end",
+        "      end",
+        "    end else begin",
+        "      if (load_x_i && (int'(load_network_i) < NETWORKS) && (int'(load_index_i) < LAYER_WIDTH)) begin",
+        "        x_state_q[load_network_i][load_index_i] <= load_value_q_i;",
+        "      end",
+        "      if (init_i && (int'(init_index_i) < LAYER_WIDTH)) begin",
+        "        x_tick_q[network_i][init_index_i] <= x_state_q[network_i][init_index_i];",
+        "        mu_q[network_i][init_index_i] <= INIT_BIAS_Q[LAYER_IDX][init_index_i];",
+        "        back_q[network_i][init_index_i] <= Q_ZERO;",
+        "      end",
+        "      if (pred_accum_i && (int'(pred_index_i) < LAYER_WIDTH)) begin",
+        "        mu_q[network_i][pred_index_i] <= q_add(mu_q[network_i][pred_index_i], pred_value_q_i);",
+        "      end",
+        "      if (eps_i && (int'(eps_index_i) < LAYER_WIDTH)) begin",
+        "        eps_q[network_i][eps_index_i] <= q_sub(x_tick_q[network_i][eps_index_i], mu_q[network_i][eps_index_i]);",
+        "      end",
+        "      if (back_accum_i && (int'(back_index_i) < LAYER_WIDTH)) begin",
+        "        back_q[network_i][back_index_i] <= q_add(back_q[network_i][back_index_i], back_value_q_i);",
+        "      end",
+        "      if (state_apply_i && (int'(state_index_i) < LAYER_WIDTH)) begin",
+        "        x_state_q[network_i][state_index_i] <= q_add(x_tick_q[network_i][state_index_i], state_delta_q_i);",
+        "      end",
+        "    end",
+        "  end",
+        "endmodule",
+        "",
+    ]
+
+    bank_wires: list[str] = []
+    bank_insts: list[str] = []
+    bank_select_cases: list[str] = []
+    lower_cases: list[str] = []
+    upper_cases: list[str] = []
+    all_assigns: list[str] = []
+    for layer_idx, width in enumerate(widths):
+        read_index = sv_ident(f"l{layer_idx}_read_index")
+        flat_wire = sv_ident(f"l{layer_idx}_x_state_flat_q")
+        x_state_read = sv_ident(f"l{layer_idx}_x_state_read_q")
+        x_tick_read = sv_ident(f"l{layer_idx}_x_tick_read_q")
+        eps_read = sv_ident(f"l{layer_idx}_eps_read_q")
+        mu_read = sv_ident(f"l{layer_idx}_mu_read_q")
+        back_read = sv_ident(f"l{layer_idx}_back_read_q")
+        bank_wires.extend(
+            [
+                f"  logic [{idx_addr_w - 1}:0] {read_index};",
+                f"  logic signed [{networks * max_width * 14 - 1}:0] {flat_wire};",
+                f"  q_t {x_state_read};",
+                f"  q_t {x_tick_read};",
+                f"  q_t {eps_read};",
+                f"  q_t {mu_read};",
+                f"  q_t {back_read};",
+            ]
+        )
+        bank_insts.extend(
+            [
+                f"  always_comb begin",
+                f"    {read_index} = idx;",
+                "    if ((st == S_PRED) || (st == S_BACK) || (st == S_WUP_ALPHA)) begin",
+                f"      if (int'(pair_idx) == {layer_idx}) {read_index} = lower_idx[{idx_addr_w - 1}:0];",
+                f"      if (upper_layer_idx == {layer_idx}) {read_index} = upper_idx[{idx_addr_w - 1}:0];",
+                "    end",
+                "  end",
+                f"  {bank_module} #(.LAYER_IDX({layer_idx}), .LAYER_WIDTH({width})) u_state_l{layer_idx} (",
+                "    .clk(clk),",
+                "    .rst_n(rst_n),",
+                "    .state_reset_i(state_reset_i),",
+                "    .network_i(net_idx),",
+                f"    .read_index_i({read_index}),",
+                f"    .load_x_i(load_x_i && st == S_IDLE && (int'(load_layer_i) == {layer_idx})),",
+                "    .load_network_i(load_network_i),",
+                "    .load_index_i(load_index_i),",
+                "    .load_value_q_i(load_value_q_i),",
+                f"    .init_i(st == S_INIT && int'(layer_idx) == {layer_idx}),",
+                "    .init_index_i(idx),",
+                f"    .pred_accum_i(st == S_PRED && upper_layer_idx == {layer_idx}),",
+                "    .pred_index_i(upper_idx[" + str(idx_addr_w - 1) + ":0]),",
+                "    .pred_value_q_i(pair_pred_y),",
+                f"    .eps_i(st == S_EPS && int'(layer_idx) == {layer_idx}),",
+                "    .eps_index_i(idx),",
+                f"    .back_accum_i(st == S_BACK && int'(pair_idx) == {layer_idx}),",
+                "    .back_index_i(lower_idx[" + str(idx_addr_w - 1) + ":0]),",
+                "    .back_value_q_i(pair_back_y),",
+                f"    .state_apply_i(st == S_STATE_APPLY && int'(layer_idx) == {layer_idx}),",
+                "    .state_index_i(idx),",
+                "    .state_delta_q_i(state_mul_y),",
+                f"    .x_state_read_q_o({x_state_read}),",
+                f"    .x_tick_read_q_o({x_tick_read}),",
+                f"    .eps_read_q_o({eps_read}),",
+                f"    .mu_read_q_o({mu_read}),",
+                f"    .back_read_q_o({back_read}),",
+                f"    .x_state_flat_q_o({flat_wire})",
+                "  );",
+                "",
+            ]
+        )
+        bank_select_cases.extend(
+            [
+                f"      {layer_addr_w}'d{layer_idx}: begin",
+                f"        current_x_tick_q = {x_tick_read};",
+                f"        current_eps_q = {eps_read};",
+                f"        current_mu_q = {mu_read};",
+                f"        current_back_q = {back_read};",
+                "      end",
+            ]
+        )
+        if layer_idx < layers - 1:
+            lower_cases.extend(
+                [
+                    f"      {pair_addr_w}'d{layer_idx}: begin",
+                    f"        pair_lower_x_q = {x_tick_read};",
+                    "      end",
+                ]
+            )
+        if layer_idx > 0:
+            upper_cases.extend(
+                [
+                    f"      {pair_addr_w}'d{layer_idx - 1}: begin",
+                    f"        pair_upper_eps_q = {eps_read};",
+                    "      end",
+                ]
+            )
+        for net_idx in range(networks):
+            for local_idx in range(max_width):
+                dst = (net_idx * layers * max_width + layer_idx * max_width + local_idx) * 14
+                src = (net_idx * max_width + local_idx) * 14
+                all_assigns.append(f"  assign all_x_flat_q_o[{dst} +: 14] = {flat_wire}[{src} +: 14];")
+
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        *pair_defs,
+        *bank_defs,
+        f"module {module} #(",
+        "    parameter int ACT_KIND = 1",
+        ") (",
+        "    input  logic clk,",
+        "    input  logic rst_n,",
+        "    input  logic state_reset_i,",
+        "    input  logic tick_i,",
+        "    input  logic learn_enable_i,",
+        "    input  logic signed [13:0] alpha_q_i,",
+        "    input  logic signed [13:0] gamma_q_i,",
+        "    input  logic load_x_i,",
+        f"    input  logic [{net_addr_w - 1}:0] load_network_i,",
+        f"    input  logic [{layer_addr_w - 1}:0] load_layer_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
+        "    input  logic signed [13:0] load_value_q_i,",
+        "    output logic tick_o,",
+        f"    output logic signed [{final_flat_bits - 1}:0] final_x_flat_q_o,",
+        f"    output logic signed [{all_flat_bits - 1}:0] all_x_flat_q_o,",
+        "    output logic [31:0] active_edges_per_network_o,",
+        "    output logic [31:0] logical_neurons_total_o",
+        ");",
+        f"  import {pkg_module}_pkg::*;",
+        "",
+        "  typedef enum logic [3:0] {",
+        "    S_IDLE, S_INIT, S_PRED, S_EPS, S_BACK, S_STATE_DERIV,",
+        "    S_STATE_APPLY, S_BIAS, S_WUP_ALPHA, S_WUP_APPLY, S_DONE",
+        "  } st_e;",
+        "",
+        f"  localparam int EDGE_COUNTS [0:{layers - 2}] = '{{{', '.join(str(v) for v in edge_counts)}}};",
+        f"  localparam int WIDTHS_LOCAL [0:{layers - 1}] = '{{{', '.join(str(v) for v in widths)}}};",
+        f"  localparam int ACT_KINDS_LOCAL [0:{layers - 1}] = '{{{', '.join(str(v) for v in act_kinds)}}};",
+        "",
+        "  st_e st;",
+        f"  logic [{net_addr_w - 1}:0] net_idx;",
+        f"  logic [{layer_addr_w - 1}:0] layer_idx;",
+        f"  logic [{idx_addr_w - 1}:0] idx;",
+        f"  logic [{pair_addr_w - 1}:0] pair_idx;",
+        f"  logic [{edge_addr_w - 1}:0] edge_idx;",
+        "  int lower_idx;",
+        "  int upper_idx;",
+        "  int upper_layer_idx;",
+        "  q_t state_drive_q;",
+        "  q_t learn_delta_q;",
+        "  q_t pair_lower_x_q;",
+        "  q_t pair_upper_eps_q;",
+        "  q_t pair_pred_y;",
+        "  q_t pair_back_y;",
+        "  q_t current_x_tick_q;",
+        "  q_t current_eps_q;",
+        "  q_t current_mu_q;",
+        "  q_t current_back_q;",
+        "  q_t state_mul_y;",
+        "  q_t state_mul_a;",
+        "  q_t state_mul_b;",
+        "",
+        *bank_wires,
+        "",
+        *pair_wires,
+        *bank_insts,
+        f"  assign active_edges_per_network_o = 32'd{active_edges};",
+        f"  assign logical_neurons_total_o = 32'd{total_neurons};",
+        *all_assigns,
+        "",
+        "  generate",
+        "    for (genvar out_n = 0; out_n < NETWORKS; out_n++) begin : G_FINAL_OUT_N",
+        "      for (genvar out_i = 0; out_i < MAX_WIDTH; out_i++) begin : G_FINAL_OUT_I",
+        "        assign final_x_flat_q_o[(out_n*MAX_WIDTH + out_i)*14 +: 14] = all_x_flat_q_o[((out_n*LAYERS*MAX_WIDTH + (LAYERS-1)*MAX_WIDTH + out_i)*14) +: 14];",
+        "      end",
+        "    end",
+        "  endgenerate",
+        "",
+        "  always_comb begin",
+        "    lower_idx = int'(EDGES[pair_idx][edge_idx].lower);",
+        "    upper_idx = int'(EDGES[pair_idx][edge_idx].upper);",
+        "    upper_layer_idx = int'(pair_idx) + 1;",
+        "  end",
+        "",
+        "  always_comb begin",
+        "    current_x_tick_q = Q_ZERO;",
+        "    current_eps_q = Q_ZERO;",
+        "    current_mu_q = Q_ZERO;",
+        "    current_back_q = Q_ZERO;",
+        "    unique case (layer_idx)",
+        *bank_select_cases,
+        "      default: begin end",
+        "    endcase",
+        "  end",
+        "",
+        "  always_comb begin",
+        "    pair_lower_x_q = Q_ZERO;",
+        "    unique case (pair_idx)",
+        *lower_cases,
+        "      default: begin end",
+        "    endcase",
+        "  end",
+        "",
+        "  always_comb begin",
+        "    pair_upper_eps_q = Q_ZERO;",
+        "    unique case (pair_idx)",
+        *upper_cases,
+        "      default: begin end",
+        "    endcase",
+        "  end",
+        "",
+        "  always_comb begin",
+        "    pair_pred_y = Q_ZERO;",
+        "    pair_back_y = Q_ZERO;",
+        "    unique case (pair_idx)",
+        *pair_cases,
+        "      default: begin end",
+        "    endcase",
+        "  end",
+        "",
+        "  always_comb begin",
+        "    state_mul_a = Q_ZERO;",
+        "    state_mul_b = Q_ZERO;",
+        "    unique case (st)",
+        "      S_STATE_DERIV: begin",
+        "        state_mul_a = q_phi_prime(current_x_tick_q, ACT_KINDS_LOCAL[layer_idx]);",
+        "        state_mul_b = current_back_q;",
+        "      end",
+        "      S_STATE_APPLY: begin",
+        "        state_mul_a = gamma_q_i;",
+        "        state_mul_b = state_drive_q;",
+        "      end",
+        "      S_BIAS: begin",
+        "        state_mul_a = alpha_q_i;",
+        "        state_mul_b = current_eps_q;",
+        "      end",
+        "      S_WUP_ALPHA: begin",
+        "        state_mul_a = alpha_q_i;",
+        "        state_mul_b = pair_upper_eps_q;",
+        "      end",
+        "      default: begin end",
+        "    endcase",
+        "  end",
+        "  assign state_mul_y = q_mul(state_mul_a, state_mul_b);",
+        "",
+        "  task automatic advance_neuron(input st_e next_state);",
+        "    begin",
+        "      if (int'(idx) + 1 < WIDTHS_LOCAL[layer_idx]) begin",
+        "        idx <= idx + 1'b1;",
+        "      end else begin",
+        "        idx <= '0;",
+        "        if (int'(layer_idx) + 1 < LAYERS) begin",
+        "          layer_idx <= layer_idx + 1'b1;",
+        "        end else begin",
+        "          layer_idx <= '0;",
+        "          if (int'(net_idx) + 1 < NETWORKS) begin",
+        "            net_idx <= net_idx + 1'b1;",
+        "          end else begin",
+        "            net_idx <= '0;",
+        "            st <= next_state;",
+        "          end",
+        "        end",
+        "      end",
+        "    end",
+        "  endtask",
+        "",
+        "  task automatic advance_edge(input st_e next_state);",
+        "    begin",
+        "      if (int'(edge_idx) + 1 < EDGE_COUNTS[pair_idx]) begin",
+        "        edge_idx <= edge_idx + 1'b1;",
+        "      end else begin",
+        "        edge_idx <= '0;",
+        "        if (int'(pair_idx) + 1 < LAYERS - 1) begin",
+        "          pair_idx <= pair_idx + 1'b1;",
+        "        end else begin",
+        "          pair_idx <= '0;",
+        "          if (int'(net_idx) + 1 < NETWORKS) begin",
+        "            net_idx <= net_idx + 1'b1;",
+        "          end else begin",
+        "            net_idx <= '0;",
+        "            st <= next_state;",
+        "          end",
+        "        end",
+        "      end",
+        "    end",
+        "  endtask",
+        "",
+        "  always_ff @(posedge clk) begin",
+        "    if (!rst_n || state_reset_i) begin",
+        "      st <= S_IDLE;",
+        "      tick_o <= 1'b0;",
+        "      net_idx <= '0;",
+        "      layer_idx <= '0;",
+        "      idx <= '0;",
+        "      pair_idx <= '0;",
+        "      edge_idx <= '0;",
+        "      state_drive_q <= Q_ZERO;",
+        "      learn_delta_q <= Q_ZERO;",
+        "    end else begin",
+        "      tick_o <= 1'b0;",
+        "      unique case (st)",
+        "        S_IDLE: begin",
+        "          if (tick_i) begin",
+        "            net_idx <= '0;",
+        "            layer_idx <= '0;",
+        "            idx <= '0;",
+        "            pair_idx <= '0;",
+        "            edge_idx <= '0;",
+        "            st <= S_INIT;",
+        "          end",
+        "        end",
+        "        S_INIT: begin",
+        "          advance_neuron(S_PRED);",
+        "        end",
+        "        S_PRED: begin",
+        "          advance_edge(S_EPS);",
+        "        end",
+        "        S_EPS: begin",
+        "          advance_neuron(S_BACK);",
+        "        end",
+        "        S_BACK: begin",
+        "          advance_edge(S_STATE_DERIV);",
+        "        end",
+        "        S_STATE_DERIV: begin",
+        "          state_drive_q <= q_sub(state_mul_y, current_eps_q);",
+        "          st <= S_STATE_APPLY;",
+        "        end",
+        "        S_STATE_APPLY: begin",
+        "          st <= S_STATE_DERIV;",
+        "          advance_neuron(S_DONE);",
+        "        end",
+        "        S_BIAS: begin",
+        "          advance_neuron(S_DONE);",
+        "        end",
+        "        S_WUP_ALPHA: begin",
+        "          learn_delta_q <= state_mul_y;",
+        "          st <= S_WUP_APPLY;",
+        "        end",
+        "        S_WUP_APPLY: begin",
+        "          st <= S_WUP_ALPHA;",
+        "          advance_edge(S_DONE);",
+        "        end",
+        "        S_DONE: begin",
+        "          tick_o <= 1'b1;",
+        "          st <= S_IDLE;",
+        "        end",
+        "        default: st <= S_IDLE;",
+        "      endcase",
+        "    end",
+        "  end",
+        "endmodule",
+        "",
+        "`default_nettype wire",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
 def write_role_compare_tb(
     path: Path,
     *,
@@ -3835,6 +4385,7 @@ def main() -> int:
     parser.add_argument("--emit-tiled-role-rtl", action="store_true")
     parser.add_argument("--emit-tile-module-role-rtl", action="store_true")
     parser.add_argument("--emit-scalar-pair-role-rtl", action="store_true")
+    parser.add_argument("--emit-state-bank-role-rtl", action="store_true")
     parser.add_argument("--networks", type=int, default=1)
     parser.add_argument("--module", default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -3852,7 +4403,7 @@ def main() -> int:
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
     parser.add_argument("--openlane-hierarchy", choices=["flat", "roles", "tiles", "pairs"], default="flat")
-    parser.add_argument("--openlane-target", choices=["original", "tilemod", "pairmod"], default="original")
+    parser.add_argument("--openlane-target", choices=["original", "tilemod", "pairmod", "statebank"], default="original")
     parser.add_argument("--openlane-roles", default="all")
     parser.add_argument("--openlane-tiles", choices=["first", "all"], default="first")
     parser.add_argument("--openlane-work-dir", type=Path, default=None)
@@ -3918,6 +4469,8 @@ def main() -> int:
         tilemod_sources: list[Path] = []
         pairmod_blocks: list[tuple[str, str, dict[str, object]]] = []
         pairmod_sources: list[Path] = []
+        statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
+        statebank_sources: list[Path] = []
         for kernel in kernels:
             block_module = sv_ident(f"{module}_{kernel}")
             topology_json = out_dir / f"{block_module}_topology.json"
@@ -4143,6 +4696,41 @@ def main() -> int:
                         ],
                         env=env,
                     )
+            if args.emit_state_bank_role_rtl:
+                statebank_module_role = sv_ident(f"{block_module}_statebank")
+                statebank_module_role_sv = rtl_dir / f"{statebank_module_role}.sv"
+                write_state_bank_role_rtl(
+                    statebank_module_role_sv,
+                    module=statebank_module_role,
+                    pkg_module=block_module,
+                    manifest=blocks[-1][2],
+                )
+                statebank_blocks.append((kernel, statebank_module_role, blocks[-1][2]))
+                statebank_sources.append(statebank_module_role_sv)
+                compare_tb = tb_dir / f"tb_{block_module}_vs_statebank_equiv.sv"
+                compare_tb_module = f"tb_{block_module}_vs_statebank_equiv"
+                write_role_compare_tb(
+                    compare_tb,
+                    ref_module=block_module,
+                    dut_module=statebank_module_role,
+                    tb_module=compare_tb_module,
+                    manifest=blocks[-1][2],
+                    ticks=args.ticks,
+                )
+                if not args.skip_verilator:
+                    env = os.environ.copy()
+                    env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
+                    run(
+                        [
+                            "./02_scripts/run_test.sh",
+                            rel(compare_tb),
+                            compare_tb_module,
+                            "-I" + rel(rtl_dir),
+                            rel(rtl_dir / f"{block_module}.sv"),
+                            rel(statebank_module_role_sv),
+                        ],
+                        env=env,
+                    )
 
         engine_sv = rtl_dir / f"{module}.sv"
         write_engine_top(engine_sv, module=module, blocks=blocks)
@@ -4241,6 +4829,42 @@ def main() -> int:
                         rel(pairmod_engine_sv),
                         *[rel(path) for path in rtl_sources],
                         *[rel(path) for path in pairmod_sources],
+                    ],
+                    env=env,
+                )
+
+        if args.emit_state_bank_role_rtl:
+            if len(statebank_blocks) != len(blocks):
+                raise SystemExit("state-bank engine compare requires state-bank RTL for every role")
+            statebank_engine_module = sv_ident(f"{module}_statebank")
+            statebank_engine_sv = rtl_dir / f"{statebank_engine_module}.sv"
+            write_engine_top(statebank_engine_sv, module=statebank_engine_module, blocks=statebank_blocks)
+            compare_tb = tb_dir / f"tb_{module}_vs_statebank_engine_equiv.sv"
+            compare_tb_module = f"tb_{module}_vs_statebank_engine_equiv"
+            write_engine_compare_tb(
+                compare_tb,
+                ref_module=module,
+                dut_module=statebank_engine_module,
+                tb_module=compare_tb_module,
+                blocks=blocks,
+                total_edges=total_edges,
+                total_neurons=total_neurons,
+                ticks=args.ticks,
+            )
+            if not args.skip_verilator:
+                env = os.environ.copy()
+                env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
+                rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
+                run(
+                    [
+                        "./02_scripts/run_test.sh",
+                        rel(compare_tb),
+                        compare_tb_module,
+                        "-I" + rel(rtl_dir),
+                        rel(engine_sv),
+                        rel(statebank_engine_sv),
+                        *[rel(path) for path in rtl_sources],
+                        *[rel(path) for path in statebank_sources],
                     ],
                     env=env,
                 )
@@ -4363,6 +4987,8 @@ def main() -> int:
                 raise SystemExit("--openlane-target tilemod requires --emit-tile-module-role-rtl")
             if args.openlane_target == "pairmod" and not args.emit_scalar_pair_role_rtl:
                 raise SystemExit("--openlane-target pairmod requires --emit-scalar-pair-role-rtl")
+            if args.openlane_target == "statebank" and not args.emit_state_bank_role_rtl:
+                raise SystemExit("--openlane-target statebank requires --emit-state-bank-role-rtl")
             if args.openlane_hierarchy == "flat":
                 target_module = module
                 target_engine_sv = engine_sv
@@ -4375,6 +5001,10 @@ def main() -> int:
                     target_module = pairmod_engine_module
                     target_engine_sv = pairmod_engine_sv
                     target_block_modules = [block_module for _, block_module, _ in pairmod_blocks]
+                if args.openlane_target == "statebank":
+                    target_module = statebank_engine_module
+                    target_engine_sv = statebank_engine_sv
+                    target_block_modules = [block_module for _, block_module, _ in statebank_blocks]
                 prepare_engine_openlane(
                     work_dir=openlane_work_dir,
                     module=target_module,
@@ -4404,6 +5034,7 @@ def main() -> int:
                 block_lookup = {role: (block_module, manifest) for role, block_module, manifest in blocks}
                 tilemod_lookup = {role: (block_module, manifest) for role, block_module, manifest in tilemod_blocks}
                 pairmod_lookup = {role: (block_module, manifest) for role, block_module, manifest in pairmod_blocks}
+                statebank_lookup = {role: (block_module, manifest) for role, block_module, manifest in statebank_blocks}
                 for role in kernels:
                     if role not in selected_roles:
                         continue
@@ -4417,6 +5048,10 @@ def main() -> int:
                         support_sv = [rtl_dir / f"{block_module}_pkg.sv"]
                     if args.openlane_target == "pairmod":
                         prep_module, manifest = pairmod_lookup[role]
+                        block_sv = rtl_dir / f"{prep_module}.sv"
+                        support_sv = [rtl_dir / f"{block_module}_pkg.sv"]
+                    if args.openlane_target == "statebank":
+                        prep_module, manifest = statebank_lookup[role]
                         block_sv = rtl_dir / f"{prep_module}.sv"
                         support_sv = [rtl_dir / f"{block_module}_pkg.sv"]
                     role_dir = openlane_work_dir / "roles" / prep_module
