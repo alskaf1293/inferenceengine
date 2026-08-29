@@ -754,6 +754,86 @@ This proves the K8 physical boundary scales across the whole five-role h64
 inference-engine artifact. The next physical step is macro composition:
 hardened K8 tiles -> role wrappers -> five-role engine parent.
 
+Current K8 macro-composition staging:
+
+```text
+command:
+python3 02_scripts/main_flow.py \
+  --engine artifact \
+  --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz \
+  --rtl-style sequential \
+  --out-dir runs/pendulum_fixed_g_h64_tile_openlane \
+  --skip-learn \
+  --skip-verilator \
+  --emit-tile-module-role-rtl \
+  --compose-k8-macros \
+  --macro-tile-work-dirs /tmp/ol_pendulum_h64_k8_policy_all_tiles_diode,/tmp/ol_pendulum_h64_k8_remaining_roles_all_tiles_diode
+
+manifest:
+runs/pendulum_fixed_g_h64_tile_openlane/macro_composition/k8_macro_composition.json
+
+result:
+expected/found/hardened K8 tiles = 190 / 190 / 190
+per role = 38 tiles each
+status = macro_inputs_staged_needs_lef_export
+```
+
+Meaning: the hardened K8 tile outputs are now linked back into the five-role
+engine hierarchy. Parent role routing still needs per-tile macro LEF abstracts.
+
+Current macro-composition lesson:
+
+```text
+LEF export works:
+  OpenROAD write_abstract_lef can export LEFs from hardened K8 tile ODBs.
+
+Old 3000x2200 K8 tile macros are too large for role-parent routing:
+  policy role reached macro placement, but the parent wrapper became huge.
+
+Compact 1200x900 K8 tile hardening works:
+  policy tile smoke reached GDS with DRC/timing clean.
+  policy all-tile compact run reached GDS for 38/38 generated policy K8 tiles.
+  6/38 compact tile synthesis reports contain max slew/fanout warning text.
+  tile OpenLane runs now skip already completed GDS outputs on resume.
+
+Fresh LEF export matters:
+  stale old 3000x2200 LEFs caused the policy role wrapper to fail placement.
+  main_flow.py now overwrites exported LEFs from the selected compact ODBs.
+
+Policy role macro status:
+  38 compact policy K8 hard macros reached synthesis, floorplan, manual macro
+  placement, global placement, and CTS inside the policy role wrapper.
+  Global routing stalled in extra congestion iterations and was stopped.
+  Policy role macro GDS is not complete yet.
+
+Simplified parent LEF attempt:
+  sample tile LEF dropped from 63029 lines to 1950 lines.
+  role routing blockages dropped from 348719 to 252222.
+  global routing still stalled, so the remaining issue is parent-level routing
+  pressure/top-level tile pin traffic, not stale LEFs alone.
+
+Scalar/no-wup K8 tile attempt:
+  tile interface was reduced to current-edge scalar operands:
+    lower_x_q_i
+    upper_eps_q_i
+  dead learn_delta_q_i / wup_y_o tile traffic was removed from tile-module RTL.
+  Verilator equivalence still passes:
+    original five-role engine == scalar/no-wup tile-module five-role engine.
+  updated policy K8 tile hardening reached GDS for 38/38 tiles.
+  policy role macro still stalled in global placement:
+    NumPlaceInstances ~= 113k
+    NumNets ~= 115k
+    NumPins ~= 388k
+    Nesterov overflow stayed near 0.89 after many iterations.
+  Conclusion: 38 tiny K8 macros inside one role still create too much parent
+  glue/placement pressure. More K8 pin trimming is not the main fix.
+
+Next physical step:
+  move to larger physical chunks, probably layer-level or wider grouped macros,
+  so the parent wrapper has fewer hard macros and much less glue routing.
+  Then rerun policy role macro GDS before scaling to all roles.
+```
+
 Current connected local-engine route evidence:
 
 ```text

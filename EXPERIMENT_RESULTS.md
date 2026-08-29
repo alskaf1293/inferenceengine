@@ -210,6 +210,43 @@ K8 all-role all-tile OpenLane anchor:
           work is to compose hardened K8 tiles into role wrappers and compose
           the five role wrappers into the engine parent.
 
+K8 macro-composition staging anchor:
+  date: 2026-08-27
+  artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+  manifest: runs/pendulum_fixed_g_h64_tile_openlane/macro_composition/k8_macro_composition.json
+  inputs:
+    /tmp/ol_pendulum_h64_k8_policy_all_tiles_diode
+    /tmp/ol_pendulum_h64_k8_remaining_roles_all_tiles_diode
+  result:
+    expected K8 tile macros: 190
+    found hardened K8 tile macros: 190
+    hardened GDS/DEF/netlist triplets: 190
+    per role: encoder 38, transition 38, decoder 38, policy 38, value 38
+    status: macro_inputs_staged_needs_lef_export
+  meaning: hardened K8 tile outputs are now mapped into role wrappers and the
+           five-role engine parent.
+  next: export per-tile LEF abstracts so OpenLane can route parent role
+        wrappers with the K8 tiles as hard macros.
+
+K8 policy role macro attempt:
+  date: 2026-08-27
+  compact policy tile inputs: 38/38 hardened GDS/DEF/netlists
+  LEF export: 38/38 compact LEFs produced
+  bug fixed: stale old 3000x2200 LEFs were being reused; export now overwrites
+             LEFs from the selected compact ODBs
+  role wrapper with 38 hard macros:
+    synthesis/STA: reached
+    floorplan/manual macro placement: reached
+    global placement/CTS: reached
+    global routing: stalled in extra congestion iterations; run stopped
+  status: policy role macro GDS not complete yet
+  simplified parent LEF attempt:
+    one sample tile LEF dropped from 63029 lines to 1950 lines
+    routing blockages dropped from 348719 to 252222
+    global routing still stalled in extra congestion iterations; run stopped
+  next: reduce parent-level routing pressure/top-level tile pin traffic, then
+        rerun policy role macro before attempting all roles.
+
 2026-08-26 Pendulum fixed-G h32 attempt
 source policy distillation: FAIL, mean -455.58 / -250
 status: too small under the tested distillation settings; do not use as the
@@ -237,6 +274,31 @@ caveat: direct policy extraction from fixed G failed on Pendulum; use the
 ```
 
 ## Behavioral Results
+
+## Physical Macro Composition
+
+Pendulum h64 fixed-G local engine:
+
+```text
+K8 tile macro inputs:
+  old full set: 190/190 hardened tile GDS/DEF/netlists exist
+  LEF export: works via OpenROAD write_abstract_lef
+
+policy role with old 3000x2200 tiles:
+  got through LEF staging, synthesis/STA, floorplan, and manual macro placement
+  blocked by oversized parent geometry / heavy placement
+
+compact K8 tile setting:
+  tile floorplan: about 1200x900
+  policy tile smoke: GDS PASS, setup/hold PASS
+  policy all-tile compact run: 38/38 GDS PASS
+  6/38 tile synthesis reports contain max slew/fanout warning text
+  tile OpenLane runs are resumable and skip completed GDS outputs
+
+next gate:
+  route policy role using compact K8 hard macros, then repeat for all five
+  roles.
+```
 
 Pendulum source/fixed-G robustness:
 
@@ -305,6 +367,39 @@ LunarLanderContinuous:
 training had a transient solved eval, but direct/source/distilled results were
 not stable enough.
 No clean fixed-G-ready checkpoint yet.
+```
+
+## Physical Macro Composition
+
+```text
+K8 scalar/no-wup policy tile test:
+  date: 2026-08-27
+  artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+  change:
+    K8 tile macros expose only current-edge scalar lower_x/upper_eps operands.
+    dead learn_delta/wup tile ports were removed from the tile-module path.
+
+  RTL equivalence:
+    original five-role engine == scalar/no-wup tile-module five-role engine
+    result: PASS
+
+  tile hardening:
+    policy K8 tiles: 38/38 GDS
+    timing: no setup/hold violations reported per completed tile flow
+
+  role macro attempt:
+    policy role wrapper using 38 hardened K8 tile macros still stalled
+    during OpenLane global placement.
+    observed parent size:
+      NumPlaceInstances ~= 113k
+      NumNets ~= 115k
+      NumPins ~= 388k
+      Nesterov overflow ~= 0.89 after many iterations
+
+  conclusion:
+    K8 tile math is correct and hardens, but 38 tiny macros per role are too
+    fine-grained for this parent wrapper. Next physical structure should use
+    larger grouped/layer macros.
 ```
 
 ## Do Not Overclaim
