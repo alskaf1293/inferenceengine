@@ -372,6 +372,37 @@ No clean fixed-G-ready checkpoint yet.
 ## Physical Macro Composition
 
 ```text
+Pendulum h64 fixed-G five-role role-macro parent:
+  date: 2026-08-30
+  artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+
+  RTL:
+    original role RTL == statebank role RTL: PASS
+    original five-role engine == statebank five-role engine: PASS
+
+  role hardening:
+    encoder/transition/decoder/policy/value: 5/5 GDS/LEF hardened
+
+  parent hardening:
+    5 hardened h64 role macros -> one five-role engine parent
+    OpenLane flow: PASS
+    parent GDS:
+      runs/pendulum_fixed_g_h64_role_parent_origlef_noant/engine_parent/runs/pendulum_fixed_g_h64_parent_origlef_role_macro_parent/results/signoff/pendulum_fixed_g_h64_engine_local_q4_10_statebank.klayout.gds
+
+  final parent metrics:
+    TritonRoute violations: 0
+    short violations: 0
+    metal spacing violations: 0
+    setup violations: 0
+    hold violations: 0
+    remaining antenna: 52 pin / 44 net
+    remaining warning: max fanout
+
+  lesson:
+    use OpenROAD-exported role LEF obstructions and prune unused pins.
+    Do not replace role LEFs with the simplified obstruction model for the
+    role-macro parent; that caused severe detailed-routing shorts.
+
 K8 scalar/no-wup policy tile test:
   date: 2026-08-27
   artifact: runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz

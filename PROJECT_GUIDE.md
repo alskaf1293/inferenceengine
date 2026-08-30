@@ -837,6 +837,23 @@ Next physical step:
 Current connected local-engine route evidence:
 
 ```text
+Current h64 role-macro parent milestone:
+  artifact:
+    runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+  flow:
+    Python artifact
+    -> h64 local/statebank RTL
+    -> role/full-engine Verilator equivalence PASS
+    -> 5/5 role GDS/LEF hardened
+    -> role-macro parent GDS PASS
+  parent result:
+    TritonRoute DRC: 0
+    setup/hold: 0
+    remaining: antenna 52 pin / 44 net, max fanout warning
+  key lesson:
+    keep OpenROAD-exported role LEF obstructions and prune unused pins.
+    The simplified role LEF obstruction model broke parent detailed routing.
+
 command:
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential --run-openlane
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential --run-openlane

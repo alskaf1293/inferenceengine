@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -787,7 +788,6 @@ def export_role_lefs(
             encoding="ascii",
         )
         run_openroad_tcl(tcl_path, cpus=cpus, memory=memory)
-        simplify_macro_lef_for_parent(lef)
         widths = [int(v) for v in spec["widths"]]  # type: ignore[index]
         networks = int(artifact.get("networks", 1))
         final_bits = q_bus_bits(widths[-1] * networks) if str(role) in {"encoder", "policy", "value"} else None
@@ -953,10 +953,24 @@ def write_role_macro_placement_cfg(
     path: Path,
     role_manifest: dict[str, object],
     blocks: list[tuple[str, str, dict[str, object]]],
-    pitch_x: int = 1800,
-    pitch_y: int = 1400,
-    margin: int = 400,
+    channel: int = 500,
+    margin: int = 500,
 ) -> tuple[str, str]:
+    def role_macro_size(role: str) -> tuple[float, float]:
+        roles = role_manifest.get("roles", {})
+        if isinstance(roles, dict):
+            spec = roles.get(role)
+            if isinstance(spec, dict):
+                artifact = spec.get("artifact")
+                if isinstance(artifact, dict):
+                    lef = artifact.get("lef")
+                    if lef is not None:
+                        text = Path(str(lef)).read_text(encoding="ascii", errors="ignore")
+                        match = re.search(r"\bSIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)\s*;", text)
+                        if match:
+                            return float(match.group(1)), float(match.group(2))
+        return 1000.0, 1000.0
+
     lines = []
     positions = {
         "transition": (0, 0),
@@ -967,16 +981,36 @@ def write_role_macro_placement_cfg(
     }
     max_col = 0
     max_row = 0
+    role_sizes: dict[str, tuple[float, float]] = {}
     for idx, (role, _block_module, _manifest) in enumerate(blocks):
         col, row = positions.get(role, (idx % 3, idx // 3))
         max_col = max(max_col, col)
         max_row = max(max_row, row)
-        x = margin + col * pitch_x
-        y = margin + row * pitch_y
+        role_sizes[role] = role_macro_size(role)
+
+    col_widths = [0.0 for _ in range(max_col + 1)]
+    row_heights = [0.0 for _ in range(max_row + 1)]
+    for idx, (role, _block_module, _manifest) in enumerate(blocks):
+        col, row = positions.get(role, (idx % 3, idx // 3))
+        width, height = role_sizes[role]
+        col_widths[col] = max(col_widths[col], width)
+        row_heights[row] = max(row_heights[row], height)
+
+    x_offsets = [float(margin)]
+    for width in col_widths[:-1]:
+        x_offsets.append(x_offsets[-1] + width + channel)
+    y_offsets = [float(margin)]
+    for height in row_heights[:-1]:
+        y_offsets.append(y_offsets[-1] + height + channel)
+
+    for idx, (role, _block_module, _manifest) in enumerate(blocks):
+        col, row = positions.get(role, (idx % 3, idx // 3))
+        x = int(math.ceil(x_offsets[col]))
+        y = int(math.ceil(y_offsets[row]))
         lines.append(f"u_{role} {x} {y} N")
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
-    die_w = margin * 2 + (max_col + 1) * pitch_x
-    die_h = margin * 2 + (max_row + 1) * pitch_y
+    die_w = int(math.ceil(margin * 2 + sum(col_widths) + channel * max_col))
+    die_h = int(math.ceil(margin * 2 + sum(row_heights) + channel * max_row))
     core_margin = max(100, margin // 2)
     return f"0 0 {die_w} {die_h}", f"{core_margin} {core_margin} {die_w - core_margin} {die_h - core_margin}"
 
@@ -1067,12 +1101,13 @@ def prepare_role_macro_parent_openlane(
         macro_placement_cfg=macro_placement,
         extra_config={
             "PL_TARGET_DENSITY": placement_density if placement_density is not None else 0.25,
-            "GRT_ADJUSTMENT": 0.0,
+            "GRT_ADJUSTMENT": 0.30,
             "DRT_OPT_ITERS": 64,
             "FP_PDN_ENABLE_MACROS_GRID": 0,
             "FP_PDN_CHECK_NODES": 0,
+            "PL_MACRO_HALO": "0 0",
             "RUN_TAP_DECAP_INSERTION": 0,
-            "GRT_REPAIR_ANTENNAS": False,
+            "GRT_REPAIR_ANTENNAS": grt_ant_iters > 0,
         },
     )
     (work_dir / "manifest.json").write_text(
@@ -3871,10 +3906,10 @@ def write_openlane_config(
         "DRT_OPT_ITERS": 8,
         "GRT_ALLOW_CONGESTION": True,
         "GRT_ADJUSTMENT": 0.30,
-        "GRT_REPAIR_ANTENNAS": True,
+        "GRT_REPAIR_ANTENNAS": grt_ant_iters > 0,
         "GRT_ANT_ITERS": grt_ant_iters,
         "GRT_ANT_MARGIN": grt_ant_margin,
-        "GRT_MAX_DIODE_INS_ITERS": 8,
+        "GRT_MAX_DIODE_INS_ITERS": grt_ant_iters,
         "RUN_HEURISTIC_DIODE_INSERTION": heuristic_diodes,
         "HEURISTIC_ANTENNA_THRESHOLD": 90,
         "HEURISTIC_ANTENNA_INSERTION_MODE": "balanced",
@@ -4981,6 +5016,7 @@ def main() -> int:
                         grt_ant_margin=args.openlane_grt_ant_margin,
                         core_util=args.openlane_core_util,
                         placement_density=args.openlane_density,
+                        extra_config={"SYNTH_NO_FLAT": True} if args.openlane_target == "statebank" else None,
                     )
                     macro_role_dirs[role] = str(role_dir)
                     if args.run_macro_roles:
@@ -5086,6 +5122,7 @@ def main() -> int:
                         grt_ant_margin=args.openlane_grt_ant_margin,
                         core_util=args.openlane_core_util,
                         placement_density=args.openlane_density,
+                        extra_config={"SYNTH_NO_FLAT": True} if args.openlane_target == "statebank" else None,
                     )
                     role_dirs[role] = str(role_dir)
                     tile_plans[role] = str(out_dir / f"{block_module}_tile_plan.json")
@@ -5271,6 +5308,7 @@ def main() -> int:
             + (" --emit-scalar-pair-role-rtl" if args.emit_scalar_pair_role_rtl else "")
             + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
         )
+        role_dirs: dict[str, str] = {}
         if args.run_openlane or (
             args.openlane_hierarchy == "roles"
             and (args.compose_role_macros or args.export_role_lefs or args.prepare_role_parent or args.run_role_parent)
