@@ -445,6 +445,37 @@ K8 scalar/no-wup policy tile test:
     K8 tile math is correct and hardens, but 38 tiny macros per role are too
     fine-grained for this parent wrapper. Next physical structure should use
     larger grouped/layer macros.
+
+Walker2d h64 fixed-G behavioral source:
+  date: 2026-08-30
+  source policy:
+    env: Walker2d-v5
+    method: SAC source policy distilled to local AIF checkpoint
+    eval mean: 665.33 / threshold 300
+    checkpoint: runs/walker2d_behavior_source/walker2d_source_policy.pt
+
+  fixed G:
+    fit from solved source-policy rollouts
+    source rollout mean: 879.72
+    final G loss: 0.0469
+    checkpoint: runs/walker2d_behavior_source/walker2d_fixed_g.pt
+
+  hardware-style robustness:
+    batch_size = 1
+    memory_size = 1
+    fixed: G and policy
+    plastic online: encoder, decoder, transition/world model
+    perturbation: action_scale_after = 0.8 after episode 20
+    post_perturb_final_mean_return: 612.04 / threshold 300
+    artifact: runs/walker2d_fixed_g_h64_online_ops/walker2d_fixed_g_h64_online_ops.npz
+
+  RTL:
+    original role RTL == statebank role RTL: PASS
+    original five-role engine == statebank five-role engine: PASS
+
+  caveat:
+    fixed G alone did not synthesize a good policy. The current working story
+    is fixed G + fixed source policy + online adaptive world/sensor models.
 ```
 
 ## Do Not Overclaim
