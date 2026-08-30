@@ -398,6 +398,20 @@ Pendulum h64 fixed-G five-role role-macro parent:
     remaining antenna: 52 pin / 44 net
     remaining warning: max fanout
 
+  antenna-repair rerun:
+    run:
+      runs/pendulum_fixed_g_h64_role_parent_origlef_ant32/engine_parent/runs/pendulum_fixed_g_h64_parent_origlef_ant32_role_macro_parent
+    OpenLane flow: PASS
+    TritonRoute violations: 0
+    short violations: 0
+    metal spacing violations: 0
+    setup violations: 0
+    hold violations: 0
+    max fanout violations: 0
+    remaining antenna: 21 pin / 8 net
+    parent GDS:
+      runs/pendulum_fixed_g_h64_role_parent_origlef_ant32/engine_parent/runs/pendulum_fixed_g_h64_parent_origlef_ant32_role_macro_parent/results/signoff/pendulum_fixed_g_h64_engine_local_q4_10_statebank.klayout.gds
+
   lesson:
     use OpenROAD-exported role LEF obstructions and prune unused pins.
     Do not replace role LEFs with the simplified obstruction model for the

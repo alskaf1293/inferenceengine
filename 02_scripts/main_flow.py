@@ -1106,6 +1106,7 @@ def prepare_role_macro_parent_openlane(
             "FP_PDN_ENABLE_MACROS_GRID": 0,
             "FP_PDN_CHECK_NODES": 0,
             "PL_MACRO_HALO": "0 0",
+            "MAX_FANOUT_CONSTRAINT": 16,
             "RUN_TAP_DECAP_INSERTION": 0,
             "GRT_REPAIR_ANTENNAS": grt_ant_iters > 0,
         },
