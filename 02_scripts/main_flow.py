@@ -328,6 +328,29 @@ def newest_run_dir(tile_dir: Path) -> Path | None:
     return max(run_dirs, key=lambda path: path.stat().st_mtime)
 
 
+def role_artifact_from_run(role_dir: Path, role: str, run_dir: Path) -> dict[str, object]:
+    module = role_dir.name
+    gds = one_existing(run_dir / "results" / "signoff" / f"{module}.klayout.gds")
+    final_def = one_existing(run_dir / "results" / "final" / "def" / f"{module}.def")
+    gate_netlist = one_existing(run_dir / "results" / "final" / "verilog" / "gl" / f"{module}.v")
+    nl_netlist = one_existing(run_dir / "results" / "final" / "verilog" / "gl" / f"{module}.nl.v")
+    metrics = one_existing(run_dir / "reports" / "metrics.csv")
+    lef_candidates = sorted(str(path) for path in (run_dir / "results").glob(f"**/{module}*.lef"))
+    return {
+        "module": module,
+        "role": role,
+        "role_dir": str(role_dir),
+        "run_dir": str(run_dir),
+        "gds": gds,
+        "def": final_def,
+        "gate_netlist": gate_netlist,
+        "nl_netlist": nl_netlist,
+        "metrics": metrics,
+        "lef": lef_candidates[0] if lef_candidates else None,
+        "status": "hardened" if gds and final_def and (gate_netlist or nl_netlist) else "incomplete",
+    }
+
+
 def hardened_tile_artifact(tile_dir: Path, roles: list[str]) -> dict[str, object] | None:
     module = tile_dir.name
     parsed = tile_module_role_from_name(module, roles)
@@ -368,7 +391,7 @@ def hardened_tile_artifact(tile_dir: Path, roles: list[str]) -> dict[str, object
 
 def role_from_dir_name(module: str, roles: list[str]) -> str | None:
     for role in roles:
-        if module.endswith(f"_{role}"):
+        if module.endswith(f"_{role}") or module.endswith(f"_{role}_statebank"):
             return role
     return None
 
@@ -378,34 +401,27 @@ def hardened_role_artifact(role_dir: Path, roles: list[str]) -> dict[str, object
     role = role_from_dir_name(module, roles)
     if role is None:
         return None
-    run_dir = newest_run_dir(role_dir)
-    if run_dir is None:
+    runs_dir = role_dir / "runs"
+    if not runs_dir.exists():
         return {
             "module": module,
             "role": role,
             "role_dir": str(role_dir),
             "status": "missing_run_dir",
         }
-
-    gds = one_existing(run_dir / "results" / "signoff" / f"{module}.klayout.gds")
-    final_def = one_existing(run_dir / "results" / "final" / "def" / f"{module}.def")
-    gate_netlist = one_existing(run_dir / "results" / "final" / "verilog" / "gl" / f"{module}.v")
-    nl_netlist = one_existing(run_dir / "results" / "final" / "verilog" / "gl" / f"{module}.nl.v")
-    metrics = one_existing(run_dir / "reports" / "metrics.csv")
-    lef_candidates = sorted(str(path) for path in (run_dir / "results").glob(f"**/{module}*.lef"))
-    return {
-        "module": module,
-        "role": role,
-        "role_dir": str(role_dir),
-        "run_dir": str(run_dir),
-        "gds": gds,
-        "def": final_def,
-        "gate_netlist": gate_netlist,
-        "nl_netlist": nl_netlist,
-        "metrics": metrics,
-        "lef": lef_candidates[0] if lef_candidates else None,
-        "status": "hardened" if gds and final_def and (gate_netlist or nl_netlist) else "incomplete",
-    }
+    run_dirs = sorted((path for path in runs_dir.iterdir() if path.is_dir()), key=lambda path: path.stat().st_mtime, reverse=True)
+    if not run_dirs:
+        return {
+            "module": module,
+            "role": role,
+            "role_dir": str(role_dir),
+            "status": "missing_run_dir",
+        }
+    artifacts = [role_artifact_from_run(role_dir, role, run_dir) for run_dir in run_dirs]
+    for artifact in artifacts:
+        if artifact["status"] == "hardened":
+            return artifact
+    return artifacts[0]
 
 
 def write_role_macro_manifest(
@@ -937,9 +953,9 @@ def write_role_macro_placement_cfg(
     path: Path,
     role_manifest: dict[str, object],
     blocks: list[tuple[str, str, dict[str, object]]],
-    pitch_x: int = 10500,
-    pitch_y: int = 10000,
-    margin: int = 2000,
+    pitch_x: int = 1800,
+    pitch_y: int = 1400,
+    margin: int = 400,
 ) -> tuple[str, str]:
     lines = []
     positions = {
@@ -5297,13 +5313,28 @@ def main() -> int:
                     role_macro_root = role_macro_root if role_macro_root.is_absolute() else ROOT / role_macro_root
                     macro_out_dir = args.macro_out_dir or (out_dir / "role_macro_composition")
                     macro_out_dir = macro_out_dir if macro_out_dir.is_absolute() else ROOT / macro_out_dir
+                    target_parent_module = module
+                    target_parent_engine_sv = engine_sv
+                    target_parent_blocks = blocks
+                    if args.openlane_target == "tilemod":
+                        target_parent_module = tilemod_engine_module
+                        target_parent_engine_sv = tilemod_engine_sv
+                        target_parent_blocks = tilemod_blocks
+                    if args.openlane_target == "pairmod":
+                        target_parent_module = pairmod_engine_module
+                        target_parent_engine_sv = pairmod_engine_sv
+                        target_parent_blocks = pairmod_blocks
+                    if args.openlane_target == "statebank":
+                        target_parent_module = statebank_engine_module
+                        target_parent_engine_sv = statebank_engine_sv
+                        target_parent_blocks = statebank_blocks
                     role_macro_manifest = write_role_macro_manifest(
                         path=macro_out_dir / "role_macro_composition.json",
-                        module=module,
+                        module=target_parent_module,
                         roles=kernels,
                         role_root=role_macro_root,
-                        blocks=blocks,
-                        engine_sv=engine_sv,
+                        blocks=target_parent_blocks,
+                        engine_sv=target_parent_engine_sv,
                     )
                     (macro_out_dir / "README.md").write_text(
                         "\n".join(
@@ -5344,10 +5375,10 @@ def main() -> int:
                         parent_dir = macro_out_dir / "engine_parent"
                         prepare_role_macro_parent_openlane(
                             work_dir=parent_dir,
-                            module=module,
+                            module=target_parent_module,
                             rtl_dir=rtl_dir,
-                            engine_sv=engine_sv,
-                            blocks=blocks,
+                            engine_sv=target_parent_engine_sv,
+                            blocks=target_parent_blocks,
                             role_manifest=role_macro_manifest,
                             total_neurons=total_neurons,
                             total_edges=total_edges,
