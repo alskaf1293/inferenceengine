@@ -501,6 +501,58 @@ Walker2d h64 fixed-G behavioral source:
   caveat:
     fixed G alone did not synthesize a good policy. The current working story
     is fixed G + fixed source policy + online adaptive world/sensor models.
+
+Walker2d slow/gated policy-adaptation check:
+  date: 2026-08-31
+  setup:
+    fixed G: runs/walker2d_behavior_source/walker2d_fixed_g.pt
+    initial policy: runs/walker2d_behavior_source/walker2d_source_policy.pt
+    batch_size = 1
+    memory_size = 1
+    plastic online: encoder, decoder, transition/world model
+    policy update: transition-through-G with state-delta transition
+    perturbation: action_scale_after = 0.8 after episode 20
+
+  bad gate:
+    no gate:
+      seed42 final: 23.64 / threshold 300 FAIL
+    in-episode return floor 300:
+      seed42 final: 20.10 / threshold 300 FAIL
+    lesson:
+      gating on current in-episode return is not safe because every episode
+      starts below the floor, so the policy still updates during good behavior.
+
+  previous-episode collapse gate:
+    policy_adapt_prev_return_floor = 100:
+      seed42 final: 761.24 / threshold 300 PASS
+      seed7 final: 694.91 / threshold 300 PASS
+      seed13 final: 637.40 / threshold 300 PASS
+    interpretation:
+      this avoids damaging the gait, but it mostly keeps policy plasticity off
+      because the fixed policy does not collapse under this perturbation.
+
+  less strict previous-episode gate:
+    policy_adapt_prev_return_floor = 300:
+      seed42 final: 829.76 / threshold 300 PASS
+      seed7 final: 694.91 / threshold 300 PASS
+      seed13 final: 593.65 / threshold 300 PASS
+    interpretation:
+      still passes, but seed13 is worse than frozen policy, so this is not the
+      locked safe default.
+
+  stronger perturbation probe:
+    action_scale_after = 0.5, seed42:
+      frozen policy final: 563.76 / threshold 300 PASS
+      previous-return floor 300 final: 509.70 / threshold 300 PASS
+    interpretation:
+      the fixed policy is already robust here. Policy adaptation did not help.
+
+  current software conclusion:
+    freeze policy by default for the hardware-facing story. If policy
+    plasticity is enabled, gate it on completed previous-episode collapse, not
+    the current partial episode return. Do not claim policy adaptation improves
+    Walker2d yet; claim it can be prevented from damaging behavior under the
+    tested gate.
 ```
 
 ## Do Not Overclaim

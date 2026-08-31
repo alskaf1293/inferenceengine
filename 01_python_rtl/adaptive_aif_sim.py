@@ -1350,6 +1350,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
     reconstruction_losses: list[float] = []
     policy_losses: list[float] = []
     rng = np.random.default_rng(args.seed)
+    previous_episode_return: float | None = None
 
     for episode in range(args.episodes):
         env = gym.make(env_id)
@@ -1417,6 +1418,11 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
                 adapt_policy_now = True
                 if args.policy_adapt_return_floor is not None and perturbed:
                     adapt_policy_now = total < args.policy_adapt_return_floor
+                if args.policy_adapt_prev_return_floor is not None and perturbed:
+                    adapt_policy_now = (
+                        previous_episode_return is not None
+                        and previous_episode_return < args.policy_adapt_prev_return_floor
+                    )
                 for _update in range(max(args.policy_updates_per_step, 1) if adapt_policy_now else 0):
                     proposed_action = actor(state)
                     if args.robustness_policy_update == "direct_g":
@@ -1462,6 +1468,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         mean_reconstruction = float(np.mean(ep_reconstruction_losses)) if ep_reconstruction_losses else 0.0
         mean_policy = float(np.mean(ep_policy_losses)) if ep_policy_losses else 0.0
         returns.append(total)
+        previous_episode_return = total
         transition_losses.append(mean_transition)
         reconstruction_losses.append(mean_reconstruction)
         policy_losses.append(mean_policy)
@@ -1511,6 +1518,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         "freeze_policy": args.freeze_policy,
         "policy_trust_coef": args.policy_trust_coef,
         "policy_adapt_return_floor": args.policy_adapt_return_floor,
+        "policy_adapt_prev_return_floor": args.policy_adapt_prev_return_floor,
         "pre_perturb_mean_return": float(np.mean(pre_returns)) if pre_returns else None,
         "post_perturb_initial_mean_return": float(np.mean(post_initial)) if post_initial else None,
         "post_perturb_final_mean_return": float(np.mean(post_final)) if post_final else None,
@@ -2221,6 +2229,7 @@ def main() -> int:
     parser.add_argument("--policy-warmup-episodes", type=int, default=0)
     parser.add_argument("--policy-trust-coef", type=float, default=0.0)
     parser.add_argument("--policy-adapt-return-floor", type=float, default=None)
+    parser.add_argument("--policy-adapt-prev-return-floor", type=float, default=None)
     parser.add_argument("--reward-scale", type=float, default=0.05)
     parser.add_argument("--value-loss", choices=["mse", "huber"], default="mse")
     parser.add_argument("--ranking-loss-weight", type=float, default=0.0)

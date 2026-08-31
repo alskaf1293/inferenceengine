@@ -105,6 +105,27 @@ adaptive policy is the next research target, but it must be slow/gated and
 must not damage already working behavior.
 ```
 
+Current Walker2d policy-plasticity rule:
+
+```text
+safe default:
+  freeze policy
+  keep encoder/decoder/transition plastic online
+
+if testing policy plasticity:
+  use transition-through-G
+  use state-delta transition
+  use a completed previous-episode collapse gate
+  do not gate on current in-episode return
+
+current result:
+  previous-episode floor 100 passes seeds 42/7/13 at action_scale_after=0.8
+  and does not damage gait, but mostly leaves policy plasticity off.
+
+do not claim:
+  Walker2d policy adaptation improves behavior.
+```
+
 Current Pendulum batch-size-1 Python anchor:
 
 ```text
