@@ -2160,6 +2160,22 @@ def run_continuous_aif(args: argparse.Namespace, device: torch.device) -> int:
             },
             args.save_g,
         )
+    if args.save_ppo is not None:
+        args.save_ppo.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "env_id": args.env_id,
+                "obs_dim": obs_dim,
+                "action_dim": action_dim,
+                "hidden": args.hidden,
+                "normalize_obs": obs_norm is not None,
+                "obs_norm": obs_norm.state_dict() if obs_norm is not None else None,
+                "actor_state_dict": actor.state_dict(),
+                "source_g": str(args.load_g) if args.load_g is not None else None,
+                "eval_result": final_eval,
+            },
+            args.save_ppo,
+        )
     print(json.dumps(summary, indent=2))
     return 0 if summary["status"] == "pass" else 1
 

@@ -708,3 +708,44 @@ Do not claim strict reward-only batch1/memory1 solves all tasks.
 Do not claim Humanoid policy-adaptive recovery.
 Do not use raw artifact fitting as behavioral solve evidence.
 ```
+
+## HalfCheetah H128 Role-Macro GDS
+
+```text
+date: 2026-08-31
+artifact:
+  runs/halfcheetah_fixed_g_h128_online_ops/halfcheetah_fixed_g_h128_online_ops.npz
+
+software source:
+  fixed G source: runs/halfcheetah_fixed_g_source.pt
+  fixed policy source: runs/halfcheetah_fixed_g_policy_batch16.pt
+  exported artifact metadata:
+    fixed_g = true
+    policy_adaptation = frozen
+    online encoder/decoder/transition = true
+    batch_size = 1
+    memory_size = 1
+
+RTL:
+  h128 local/statebank five-role engine
+  role equivalence: PASS
+  original engine vs statebank engine: PASS
+
+physical:
+  5/5 role GDS/LEF hardened
+  role LEFs exported
+  five-role parent OpenLane flow completed with --openlane-memory 64g
+  parent GDS:
+    runs/halfcheetah_v5_engine_local_q4_10_flow/role_macro_composition/engine_parent/runs/halfcheetah_fixed_g_h128_roles_flatten_mem64_role_macro_parent/results/signoff/halfcheetah_v5_engine_local_q4_10_statebank.klayout.gds
+
+signoff snapshot:
+  TritonRoute violations: 0
+  Short/MetSpc/OffGrid/MinHole/Other violations: 0
+  WNS/TNS: 0.0 / 0.0
+  remaining antenna: 10 pin / 5 net
+
+lesson:
+  h128 role macros need the higher parent Docker memory cap.
+  statebank role OpenLane needed --openlane-flatten-statebank because the
+  non-flattened encoder produced malformed Yosys output.
+```

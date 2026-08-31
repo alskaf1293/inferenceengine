@@ -2014,15 +2014,18 @@ def write_scalar_pair_role_rtl(
     pair_defs: list[str] = []
     pair_wires: list[str] = []
     pair_cases: list[str] = []
+    edge_lookup_cases: list[str] = []
     for pair_idx, pair in enumerate(pairs):
         assert isinstance(pair, dict)
         pair_edges = pair["edges"]
         assert isinstance(pair_edges, list)
         pair_edge_count = max(int(pair["active_edges"]), 1)
         pair_module = sv_ident(f"{module}_p{pair_idx}")
-        weight_init = ", ".join(sv_q(int(edge["weight_q"])) for edge in pair_edges if isinstance(edge, dict))
-        if not weight_init:
-            weight_init = "14'sd0"
+        weight_cases = [
+            f"      {edge_idx}: weight_q = {sv_q(int(edge['weight_q']))};"
+            for edge_idx, edge in enumerate(pair_edges)
+            if isinstance(edge, dict)
+        ]
         pair_defs.extend(
             [
                 f"module {pair_module} (",
@@ -2034,13 +2037,13 @@ def write_scalar_pair_role_rtl(
                 ");",
                 f"  import {pkg_module}_pkg::*;",
                 f"  localparam int PAIR_EDGES = {pair_edge_count};",
-                f"  localparam q_t PAIR_INIT_WEIGHT_Q [0:{pair_edge_count - 1}] = '{{{weight_init}}};",
                 "  q_t weight_q;",
                 "  always_comb begin",
                 "    weight_q = Q_ZERO;",
-                "    if (int'(edge_idx_i) < PAIR_EDGES) begin",
-                "      weight_q = PAIR_INIT_WEIGHT_Q[edge_idx_i];",
-                "    end",
+                "    unique case (edge_idx_i)",
+                *weight_cases,
+                "      default: weight_q = Q_ZERO;",
+                "    endcase",
                 f"    pred_y_o = q_mul(weight_q, q_phi(lower_x_q_i, ACT_KINDS[{pair_idx}]));",
                 "    back_y_o = q_mul(weight_q, upper_eps_q_i);",
                 "  end",
@@ -2069,6 +2072,23 @@ def write_scalar_pair_role_rtl(
                 f"      {pair_addr_w}'d{pair_idx}: begin",
                 f"        pair_pred_y = {pred_wire};",
                 f"        pair_back_y = {back_wire};",
+                "      end",
+            ]
+        )
+        edge_lookup_cases.extend(
+            [
+                f"      {pair_addr_w}'d{pair_idx}: begin",
+                "        unique case (edge_idx)",
+                *[
+                    (
+                        f"          {edge_addr_w}'d{edge_idx}: begin "
+                        f"lower_idx = {int(edge['lower'])}; upper_idx = {int(edge['upper'])}; end"
+                    )
+                    for edge_idx, edge in enumerate(pair_edges)
+                    if isinstance(edge, dict)
+                ],
+                "          default: begin end",
+                "        endcase",
                 "      end",
             ]
         )
@@ -2163,8 +2183,12 @@ def write_scalar_pair_role_rtl(
         "  endgenerate",
         "",
         "  always_comb begin",
-        "    lower_idx = int'(EDGES[pair_idx][edge_idx].lower);",
-        "    upper_idx = int'(EDGES[pair_idx][edge_idx].upper);",
+        "    lower_idx = 0;",
+        "    upper_idx = 0;",
+        "    unique case (pair_idx)",
+        *edge_lookup_cases,
+        "      default: begin end",
+        "    endcase",
         "    upper_layer_idx = int'(pair_idx) + 1;",
         "    pair_lower_x_q = x_tick_q[net_idx][pair_idx][lower_idx];",
         "    pair_upper_eps_q = eps_q[net_idx][upper_layer_idx][upper_idx];",
@@ -2367,15 +2391,18 @@ def write_state_bank_role_rtl(
     pair_defs: list[str] = []
     pair_wires: list[str] = []
     pair_cases: list[str] = []
+    edge_lookup_cases: list[str] = []
     for pair_idx, pair in enumerate(pairs):
         assert isinstance(pair, dict)
         pair_edges = pair["edges"]
         assert isinstance(pair_edges, list)
         pair_edge_count = max(int(pair["active_edges"]), 1)
         pair_module = sv_ident(f"{module}_p{pair_idx}")
-        weight_init = ", ".join(sv_q(int(edge["weight_q"])) for edge in pair_edges if isinstance(edge, dict))
-        if not weight_init:
-            weight_init = "14'sd0"
+        weight_cases = [
+            f"      {edge_idx}: weight_q = {sv_q(int(edge['weight_q']))};"
+            for edge_idx, edge in enumerate(pair_edges)
+            if isinstance(edge, dict)
+        ]
         pair_defs.extend(
             [
                 f"module {pair_module} (",
@@ -2387,13 +2414,13 @@ def write_state_bank_role_rtl(
                 ");",
                 f"  import {pkg_module}_pkg::*;",
                 f"  localparam int PAIR_EDGES = {pair_edge_count};",
-                f"  localparam q_t PAIR_INIT_WEIGHT_Q [0:{pair_edge_count - 1}] = '{{{weight_init}}};",
                 "  q_t weight_q;",
                 "  always_comb begin",
                 "    weight_q = Q_ZERO;",
-                "    if (int'(edge_idx_i) < PAIR_EDGES) begin",
-                "      weight_q = PAIR_INIT_WEIGHT_Q[edge_idx_i];",
-                "    end",
+                "    unique case (edge_idx_i)",
+                *weight_cases,
+                "      default: weight_q = Q_ZERO;",
+                "    endcase",
                 f"    pred_y_o = q_mul(weight_q, q_phi(lower_x_q_i, ACT_KINDS[{pair_idx}]));",
                 "    back_y_o = q_mul(weight_q, upper_eps_q_i);",
                 "  end",
@@ -2425,8 +2452,66 @@ def write_state_bank_role_rtl(
                 "      end",
             ]
         )
+        edge_lookup_cases.extend(
+            [
+                f"      {pair_addr_w}'d{pair_idx}: begin",
+                "        unique case (edge_idx)",
+                *[
+                    (
+                        f"          {edge_addr_w}'d{edge_idx}: begin "
+                        f"lower_idx = {int(edge['lower'])}; upper_idx = {int(edge['upper'])}; end"
+                    )
+                    for edge_idx, edge in enumerate(pair_edges)
+                    if isinstance(edge, dict)
+                ],
+                "          default: begin end",
+                "        endcase",
+                "      end",
+            ]
+        )
 
     bank_module = sv_ident(f"{module}_state_bank")
+    bank_read_cases: list[str] = []
+    for read_i in range(max_width):
+        safe_read_i = f"(({read_i} < LAYER_WIDTH) ? {read_i} : 0)"
+        bank_read_cases.append(f"      {idx_addr_w}'d{read_i}: begin")
+        bank_read_cases.append(f"        if ({read_i} < LAYER_WIDTH) begin")
+        if networks == 1:
+            bank_read_cases.extend(
+                [
+                    f"          x_state_read_q_o = x_state_q[0][{safe_read_i}];",
+                    f"          x_tick_read_q_o = x_tick_q[0][{safe_read_i}];",
+                    f"          eps_read_q_o = eps_q[0][{safe_read_i}];",
+                    f"          mu_read_q_o = mu_q[0][{safe_read_i}];",
+                    f"          back_read_q_o = back_q[0][{safe_read_i}];",
+                ]
+            )
+        else:
+            bank_read_cases.append("          unique case (network_i)")
+            for read_n in range(networks):
+                bank_read_cases.extend(
+                    [
+                        f"            {net_addr_w}'d{read_n}: begin",
+                        f"              x_state_read_q_o = x_state_q[{read_n}][{safe_read_i}];",
+                        f"              x_tick_read_q_o = x_tick_q[{read_n}][{safe_read_i}];",
+                        f"              eps_read_q_o = eps_q[{read_n}][{safe_read_i}];",
+                        f"              mu_read_q_o = mu_q[{read_n}][{safe_read_i}];",
+                        f"              back_read_q_o = back_q[{read_n}][{safe_read_i}];",
+                        "            end",
+                    ]
+                )
+            bank_read_cases.extend(
+                [
+                    "            default: begin end",
+                    "          endcase",
+                ]
+            )
+        bank_read_cases.extend(
+            [
+                "        end",
+                "      end",
+            ]
+        )
     bank_defs = [
         f"module {bank_module} #(",
         "    parameter int LAYER_IDX = 0,",
@@ -2474,13 +2559,10 @@ def write_state_bank_role_rtl(
         "    eps_read_q_o = Q_ZERO;",
         "    mu_read_q_o = Q_ZERO;",
         "    back_read_q_o = Q_ZERO;",
-        "    if ((int'(network_i) < NETWORKS) && (int'(read_index_i) < LAYER_WIDTH)) begin",
-        "      x_state_read_q_o = x_state_q[network_i][read_index_i];",
-        "      x_tick_read_q_o = x_tick_q[network_i][read_index_i];",
-        "      eps_read_q_o = eps_q[network_i][read_index_i];",
-        "      mu_read_q_o = mu_q[network_i][read_index_i];",
-        "      back_read_q_o = back_q[network_i][read_index_i];",
-        "    end",
+        "    unique case (read_index_i)",
+        *bank_read_cases,
+        "      default: begin end",
+        "    endcase",
         "  end",
         "",
         "  generate",
@@ -2533,6 +2615,118 @@ def write_state_bank_role_rtl(
         "",
     ]
 
+    def emit_exact_state_bank(layer_idx_value: int, layer_width: int, bank_module_value: str) -> list[str]:
+        if networks != 1:
+            raise ValueError("exact state-bank RTL currently expects one network per role")
+        read_cases: list[str] = []
+        for read_i in range(layer_width):
+            read_cases.extend(
+                [
+                    f"      {idx_addr_w}'d{read_i}: begin",
+                    f"        x_state_read_q_o = x_state_q[0][{read_i}];",
+                    f"        x_tick_read_q_o = x_tick_q[0][{read_i}];",
+                    f"        eps_read_q_o = eps_q[0][{read_i}];",
+                    f"        mu_read_q_o = mu_q[0][{read_i}];",
+                    f"        back_read_q_o = back_q[0][{read_i}];",
+                    "      end",
+                ]
+            )
+        flat_assigns: list[str] = []
+        for flat_i in range(max_width):
+            dst = flat_i * 14
+            if flat_i < layer_width:
+                flat_assigns.append(f"  assign x_state_flat_q_o[{dst} +: 14] = x_state_q[0][{flat_i}];")
+            else:
+                flat_assigns.append(f"  assign x_state_flat_q_o[{dst} +: 14] = Q_ZERO;")
+        return [
+            f"module {bank_module_value} (",
+            "    input  logic clk,",
+            "    input  logic rst_n,",
+            "    input  logic state_reset_i,",
+            f"    input  logic [{net_addr_w - 1}:0] network_i,",
+            f"    input  logic [{idx_addr_w - 1}:0] read_index_i,",
+            "    input  logic load_x_i,",
+            f"    input  logic [{net_addr_w - 1}:0] load_network_i,",
+            f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
+            "    input  logic signed [13:0] load_value_q_i,",
+            "    input  logic init_i,",
+            f"    input  logic [{idx_addr_w - 1}:0] init_index_i,",
+            "    input  logic pred_accum_i,",
+            f"    input  logic [{idx_addr_w - 1}:0] pred_index_i,",
+            "    input  logic signed [13:0] pred_value_q_i,",
+            "    input  logic eps_i,",
+            f"    input  logic [{idx_addr_w - 1}:0] eps_index_i,",
+            "    input  logic back_accum_i,",
+            f"    input  logic [{idx_addr_w - 1}:0] back_index_i,",
+            "    input  logic signed [13:0] back_value_q_i,",
+            "    input  logic state_apply_i,",
+            f"    input  logic [{idx_addr_w - 1}:0] state_index_i,",
+            "    input  logic signed [13:0] state_delta_q_i,",
+            "    output logic signed [13:0] x_state_read_q_o,",
+            "    output logic signed [13:0] x_tick_read_q_o,",
+            "    output logic signed [13:0] eps_read_q_o,",
+            "    output logic signed [13:0] mu_read_q_o,",
+            "    output logic signed [13:0] back_read_q_o,",
+            f"    output logic signed [{networks * max_width * 14 - 1}:0] x_state_flat_q_o",
+            ");",
+            f"  import {pkg_module}_pkg::*;",
+            f"  q_t x_state_q [1][{layer_width}];",
+            f"  q_t x_tick_q  [1][{layer_width}];",
+            f"  q_t eps_q     [1][{layer_width}];",
+            f"  q_t mu_q      [1][{layer_width}];",
+            f"  q_t back_q    [1][{layer_width}];",
+            "",
+            "  always_comb begin",
+            "    x_state_read_q_o = Q_ZERO;",
+            "    x_tick_read_q_o = Q_ZERO;",
+            "    eps_read_q_o = Q_ZERO;",
+            "    mu_read_q_o = Q_ZERO;",
+            "    back_read_q_o = Q_ZERO;",
+            "    unique case (read_index_i)",
+            *read_cases,
+            "      default: begin end",
+            "    endcase",
+            "  end",
+            "",
+            *flat_assigns,
+            "",
+            "  always_ff @(posedge clk) begin",
+            "    if (!rst_n || state_reset_i) begin",
+            f"      for (int i = 0; i < {layer_width}; i++) begin",
+            "        x_state_q[0][i] <= Q_ZERO;",
+            "        x_tick_q[0][i] <= Q_ZERO;",
+            "        eps_q[0][i] <= Q_ZERO;",
+            "        mu_q[0][i] <= Q_ZERO;",
+            "        back_q[0][i] <= Q_ZERO;",
+            "      end",
+            "    end else begin",
+            f"      if (load_x_i && (int'(load_network_i) == 0) && (int'(load_index_i) < {layer_width})) begin",
+            "        x_state_q[0][load_index_i] <= load_value_q_i;",
+            "      end",
+            f"      if (init_i && (int'(init_index_i) < {layer_width})) begin",
+            "        x_tick_q[0][init_index_i] <= x_state_q[0][init_index_i];",
+            f"        mu_q[0][init_index_i] <= INIT_BIAS_Q[{layer_idx_value}][init_index_i];",
+            "        back_q[0][init_index_i] <= Q_ZERO;",
+            "      end",
+            f"      if (pred_accum_i && (int'(pred_index_i) < {layer_width})) begin",
+            "        mu_q[0][pred_index_i] <= q_add(mu_q[0][pred_index_i], pred_value_q_i);",
+            "      end",
+            f"      if (eps_i && (int'(eps_index_i) < {layer_width})) begin",
+            "        eps_q[0][eps_index_i] <= q_sub(x_tick_q[0][eps_index_i], mu_q[0][eps_index_i]);",
+            "      end",
+            f"      if (back_accum_i && (int'(back_index_i) < {layer_width})) begin",
+            "        back_q[0][back_index_i] <= q_add(back_q[0][back_index_i], back_value_q_i);",
+            "      end",
+            f"      if (state_apply_i && (int'(state_index_i) < {layer_width})) begin",
+            "        x_state_q[0][state_index_i] <= q_add(x_tick_q[0][state_index_i], state_delta_q_i);",
+            "      end",
+            "    end",
+            "  end",
+            "endmodule",
+            "",
+        ]
+
+    bank_defs = []
     bank_wires: list[str] = []
     bank_insts: list[str] = []
     bank_select_cases: list[str] = []
@@ -2540,6 +2734,8 @@ def write_state_bank_role_rtl(
     upper_cases: list[str] = []
     all_assigns: list[str] = []
     for layer_idx, width in enumerate(widths):
+        bank_module = sv_ident(f"{module}_state_bank_l{layer_idx}")
+        bank_defs.extend(emit_exact_state_bank(layer_idx, width, bank_module))
         read_index = sv_ident(f"l{layer_idx}_read_index")
         flat_wire = sv_ident(f"l{layer_idx}_x_state_flat_q")
         x_state_read = sv_ident(f"l{layer_idx}_x_state_read_q")
@@ -2567,7 +2763,7 @@ def write_state_bank_role_rtl(
                 f"      if (upper_layer_idx == {layer_idx}) {read_index} = upper_idx[{idx_addr_w - 1}:0];",
                 "    end",
                 "  end",
-                f"  {bank_module} #(.LAYER_IDX({layer_idx}), .LAYER_WIDTH({width})) u_state_l{layer_idx} (",
+                f"  {bank_module} u_state_l{layer_idx} (",
                 "    .clk(clk),",
                 "    .rst_n(rst_n),",
                 "    .state_reset_i(state_reset_i),",
@@ -2710,8 +2906,12 @@ def write_state_bank_role_rtl(
         "  endgenerate",
         "",
         "  always_comb begin",
-        "    lower_idx = int'(EDGES[pair_idx][edge_idx].lower);",
-        "    upper_idx = int'(EDGES[pair_idx][edge_idx].upper);",
+        "    lower_idx = 0;",
+        "    upper_idx = 0;",
+        "    unique case (pair_idx)",
+        *edge_lookup_cases,
+        "      default: begin end",
+        "    endcase",
         "    upper_layer_idx = int'(pair_idx) + 1;",
         "  end",
         "",
@@ -4476,6 +4676,11 @@ def main() -> int:
     parser.add_argument("--openlane-core-area", default=None)
     parser.add_argument("--openlane-core-util", type=int, default=6)
     parser.add_argument("--openlane-density", type=float, default=None)
+    parser.add_argument(
+        "--openlane-flatten-statebank",
+        action="store_true",
+        help="Allow OpenLane/Yosys to flatten statebank role RTL instead of preserving statebank hierarchy.",
+    )
     parser.add_argument("--compose-k8-macros", action="store_true")
     parser.add_argument("--export-k8-lefs", action="store_true")
     parser.add_argument("--prepare-macro-roles", action="store_true")
@@ -5022,7 +5227,11 @@ def main() -> int:
                         grt_ant_margin=args.openlane_grt_ant_margin,
                         core_util=args.openlane_core_util,
                         placement_density=args.openlane_density,
-                        extra_config={"SYNTH_NO_FLAT": True} if args.openlane_target == "statebank" else None,
+                        extra_config=(
+                            {"SYNTH_NO_FLAT": True}
+                            if args.openlane_target == "statebank" and not args.openlane_flatten_statebank
+                            else None
+                        ),
                     )
                     macro_role_dirs[role] = str(role_dir)
                     if args.run_macro_roles:
@@ -5128,7 +5337,11 @@ def main() -> int:
                         grt_ant_margin=args.openlane_grt_ant_margin,
                         core_util=args.openlane_core_util,
                         placement_density=args.openlane_density,
-                        extra_config={"SYNTH_NO_FLAT": True} if args.openlane_target == "statebank" else None,
+                        extra_config=(
+                            {"SYNTH_NO_FLAT": True}
+                            if args.openlane_target == "statebank" and not args.openlane_flatten_statebank
+                            else None
+                        ),
                     )
                     role_dirs[role] = str(role_dir)
                     tile_plans[role] = str(out_dir / f"{block_module}_tile_plan.json")

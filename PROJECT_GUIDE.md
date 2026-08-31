@@ -969,3 +969,27 @@ passes:
 ```bash
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential
 ```
+
+Current HalfCheetah hardware anchor:
+
+```text
+HalfCheetah h128 fixed-G five-role inference engine
+-> h128 local/statebank RTL equivalence PASS
+-> 5/5 role GDS/LEF hardened
+-> role-macro parent GDS PASS
+-> routing/timing clean
+-> remaining antenna: 10 pin / 5 net
+
+artifact:
+  runs/halfcheetah_fixed_g_h128_online_ops/halfcheetah_fixed_g_h128_online_ops.npz
+
+parent GDS:
+  runs/halfcheetah_v5_engine_local_q4_10_flow/role_macro_composition/engine_parent/runs/halfcheetah_fixed_g_h128_roles_flatten_mem64_role_macro_parent/results/signoff/halfcheetah_v5_engine_local_q4_10_statebank.klayout.gds
+
+preserve:
+  fixed G + fixed policy
+  plastic encoder/decoder/transition metadata
+  batch_size = 1, memory_size = 1 in the exported robustness artifact
+  local-neighbor topology
+  role-macro physical hierarchy
+```
