@@ -480,7 +480,9 @@ Walker2d h64 fixed-G behavioral source:
       5 hardened role macros -> one five-role Walker2d engine parent
     OpenLane flow: PASS
     parent GDS:
-      runs/walker2d_fixed_g_h64_statebank_check/role_macro_composition/engine_parent/runs/walker2d_fixed_g_h64_roles_noant_role_macro_parent/results/signoff/walker2d_fixed_g_h64_engine_local_q4_10_statebank.klayout.gds
+      runs/walker2d_fixed_g_h64_gds_milestone/parent_gds/walker2d_fixed_g_h64_engine_local_q4_10_statebank.klayout.gds
+    compact archive:
+      runs/walker2d_fixed_g_h64_gds_milestone/
 
   final parent metrics:
     TritonRoute violations: 0

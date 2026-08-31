@@ -837,6 +837,26 @@ Next physical step:
 Current connected local-engine route evidence:
 
 ```text
+Strongest current hardware milestone:
+  artifact:
+    runs/walker2d_fixed_g_h64_online_ops/walker2d_fixed_g_h64_online_ops.npz
+  behavior:
+    Walker2d fixed-G + fixed-policy source behavior passes perturbation test
+    with online plastic encoder/decoder/transition.
+  flow:
+    Python artifact
+    -> h64 local/statebank RTL
+    -> role/full-engine Verilator equivalence PASS
+    -> 5/5 role GDS/LEF hardened
+    -> role-macro parent GDS PASS
+  compact physical archive:
+    runs/walker2d_fixed_g_h64_gds_milestone/
+  parent result:
+    TritonRoute DRC: 0
+    setup/hold: 0
+    max slew/fanout/cap: 0
+    remaining: antenna 51 pin / 41 net
+
 Current h64 role-macro parent milestone:
   artifact:
     runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
