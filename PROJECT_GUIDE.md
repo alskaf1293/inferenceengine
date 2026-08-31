@@ -89,7 +89,9 @@ This is the flow to preserve and build toward:
 
 7. Scale proof
    Repeat on:
+   - CartPole
    - Pendulum
+   - Reacher
    - HalfCheetah
    - Walker2d
    - then Humanoid
@@ -209,15 +211,23 @@ tolerance. The shared code builds the five role artifacts, trains local masked
 networks one sample at a time, writes the `.npz`, and writes a short Python
 convergence report.
 
-Current tasks in this shared path:
+Current active task ladder:
 
 ```text
 cartpole
 pendulum
+reacher
+halfcheetah
+walker2d
+humanoid
+```
+
+Legacy side tasks, not active ladder targets:
+
+```text
 mountaincar_continuous
 acrobot
 lunarlander_continuous
-reacher
 ```
 
 This is the rule to preserve:
@@ -239,17 +249,15 @@ third:  main_flow  checks generated RTL against the artifact
 
 The current repo demonstrates one shared path from Python task artifacts to
 local-neighbor Q4.10 PC RTL, Verilator equivalence/smoke tests, and OpenLane
-GDS generation. Six lightweight task artifacts fit in Python and pass the
-generated child RTL checks and repeated-timestep five-role engine wrapper
-checks. The non-CartPole task ladder reaches routed GDS with zero TritonRoute
-DRC and clean typical setup/hold timing. Final antenna signoff is still open.
+GDS generation. The active ladder is CartPole, Pendulum, Reacher, HalfCheetah,
+Walker2d, and Humanoid. Older MountainCarContinuous, Acrobot, and
+LunarLanderContinuous files/results are legacy side work, not the ladder to
+optimize around.
 
-The real Gymnasium artifact path covers the six task-ladder environments:
-CartPole-v1, Pendulum-v1, MountainCarContinuous-v0, Acrobot-v1,
-LunarLanderContinuous-v3, and Reacher-v5. The command above emits one `.npz`
-per task under `runs/<task>_online_ops/`, with observations, actions, next
-observations, rewards, dones, role weights/biases, local masks, and verification
-ops. The six lightweight real-Gym Python artifacts currently pass:
+The artifact path emits one `.npz` per task under `runs/<task>_online_ops/`,
+with observations, actions, next observations, rewards, dones, role
+weights/biases, local masks, and verification ops. Lightweight real-Gym Python
+artifacts currently pass:
 
 ```text
 cartpole_gym                    final mean return 200.00
@@ -599,8 +607,10 @@ Pendulum-v1:
   boundary:
     PPO-shaped source policy did not solve, so fixed-G robustness was not run.
 
-MountainCarContinuous-v0 and LunarLanderContinuous-v3:
-  current saved results do not contain a clean solved fixed-G-ready checkpoint.
+Legacy side tasks:
+  MountainCarContinuous-v0 and LunarLanderContinuous-v3 are not active ladder
+  targets. Do not spend cleanup or robustness time on them unless the ladder is
+  explicitly reopened.
 ```
 
 ## Plasticity Policy

@@ -62,12 +62,9 @@ The hardware scale-up path is:
 ```text
 CartPole
 -> Pendulum
--> MountainCarContinuous
--> Acrobot
--> LunarLanderContinuous
 -> Reacher / MuJoCo
--> Walker2d
 -> HalfCheetah
+-> Walker2d
 -> Humanoid
 ```
 
@@ -128,14 +125,11 @@ value
 Preserve this as the current behavior anchor before shrinking supports:
 
 ```text
+CartPole-v1:
+  hardware-flow anchor.
+
 Pendulum-v1:
-  replay1/batch1 paper-shaped path passes.
-
-MountainCarContinuous-v0:
-  batch1 with large replay passes.
-
-Acrobot-v1:
-  high replay / batch64 passes.
+  fixed-G robustness and policy-adaptive recovery pass.
 
 Reacher-v5:
   continuous actor + learned G passes.
@@ -440,14 +434,9 @@ Reacher-v5:
     Needs a stronger seed-stable source policy before claiming duplicated
     fixed-G robustness.
 
-Pendulum-v1:
-  runs/pendulum_ppo_100k_best.pt
-    source policy eval mean = -965.12 / threshold -250
-  boundary:
-    Source policy failed, so fixed-G robustness was not run.
-
-MountainCarContinuous-v0 / LunarLanderContinuous-v3:
-  no clean solved fixed-G-ready checkpoint yet.
+CartPole / Pendulum / Reacher / HalfCheetah / Walker2d / Humanoid are the
+current active ladder. MountainCarContinuous, Acrobot, and
+LunarLanderContinuous are legacy side results, not current ladder targets.
 ```
 ```
 
@@ -607,10 +596,21 @@ clean setup/hold timing.
 Real Gymnasium source anchor:
 
 ```text
-python3 01_python_rtl/task_artifact.py --real-gym --task all --policy-eval-episodes 4
--> pass for CartPole-v1, Pendulum-v1, MountainCarContinuous-v0,
-   Acrobot-v1, LunarLanderContinuous-v3, Reacher-v5
--> emits six real Gym .npz artifacts
+active ladder:
+  CartPole-v1
+  Pendulum-v1
+  Reacher-v5
+  HalfCheetah-v5
+  Walker2d-v5
+  Humanoid-v5
+
+legacy/non-ladder side results:
+  MountainCarContinuous-v0
+  Acrobot-v1
+  LunarLanderContinuous-v3
+
+The active ladder is the one to keep pushing into software robustness and
+hardware export.
 -> each artifact contains five PC roles, local masks, rollout data, and
    verification ops
 -> rollouts use the live five-role AIF loop with task preferences

@@ -28,9 +28,18 @@ runs/cartpole_online_ops/cartpole_online_trace.csv
 ## Hardware Flow Status
 
 ```text
-CartPole/Pendulum/MountainCar/Acrobot/LunarLander/Reacher artifacts
--> five-role local PC RTL
--> full-engine Verilator equivalence PASS
+Active ladder:
+  CartPole
+  Pendulum
+  Reacher
+  HalfCheetah
+  Walker2d
+  Humanoid
+
+Legacy side tasks:
+  MountainCarContinuous
+  Acrobot
+  LunarLanderContinuous
 ```
 
 Current regenerated full-flow lock:
@@ -353,6 +362,8 @@ online world/sensor learning runs.
 policy-adaptive recovery: FAIL / not seed-stable.
 Do not claim Humanoid adaptive recovery yet.
 ```
+
+Legacy non-ladder notes:
 
 MountainCarContinuous:
 
