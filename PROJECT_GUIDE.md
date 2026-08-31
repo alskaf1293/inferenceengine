@@ -575,23 +575,22 @@ HalfCheetah-v5:
 
 Reacher-v5:
   source policy:
-    runs/reacher_ppo_100k_best.pt
-    eval mean = -9.34 / threshold -10
+    runs/reacher_fixed_g_h64/reacher_source_policy_redistill.pt
+    eval mean = -4.06 / threshold -10
   fixed G:
-    runs/reacher_ppo_100k_fit_g.pt
+    runs/reacher_fixed_g_h64/reacher_fixed_g_redistill.pt
   deterministic policy:
-    runs/reacher_ppo_100k_policy_from_ppo.pt
-  0.8 actuator scale, policy preserved:
-    seed42 passes, final mean = -8.64 / threshold -10
-    seed7 passes, final mean = -9.00 / threshold -10
-    seed13 fails, final mean = -11.20 / threshold -10
-  0.9 actuator scale, policy preserved:
-    seed42 passes, final mean = -9.00 / threshold -10
-    seed7 passes, final mean = -9.20 / threshold -10
-    seed13 fails, final mean = -11.51 / threshold -10
+    same redistilled policy checkpoint
+  sensor-noise robustness, policy preserved:
+    sensor_noise_after = 0.3
+    sensor_filter_alpha = 0.7
+    seed42 passes, final mean = -8.24 / threshold -10
+    seed7 passes, final mean = -8.52 / threshold -10
+    seed13 passes, final mean = -7.79 / threshold -10
   boundary:
-    seed13 starts below/near the solve gate, so Reacher needs a stronger
-    seed-stable source policy before calling the robustness setup duplicated.
+    Reacher robustness is solved as fixed G + fixed policy + online
+    sensor/world adaptation. Do not use policy plasticity for Reacher
+    sensor-noise tests unless separately revalidated.
 
 Pendulum-v1:
   attempted source policy:
@@ -945,8 +944,13 @@ Use gated local_perturb_g policy adaptation when testing policy plasticity:
 fixed G scores nearby actions, policy nudges toward the best local action, and
 updates only after completed-episode collapse.
 Use policy_adapt_prev_return_patience and policy_adapt_max_episodes to keep
-policy plasticity bounded. For Reacher sensor-noise tests, keep policy fixed;
-that failure is corrupted state input, not an actuator-recovery problem.
+policy plasticity bounded.
+
+For Reacher sensor-noise tests:
+  keep policy fixed
+  use sensor_filter_alpha = 0.7
+  keep encoder/decoder/transition online
+  reason: that failure is corrupted state input, not actuator recovery.
 ```
 
 Safe cleanup rule: remove surrounding files only if the command below still

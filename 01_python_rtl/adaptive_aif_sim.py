@@ -1363,6 +1363,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         ep_policy_losses: list[float] = []
         policy_adapted_this_episode = False
         perturbed = episode >= args.perturb_after_episodes
+        sensor_filter_state: np.ndarray | None = None
         for _step in range(args.steps):
             encoded = encode_obs(obs, obs_scale)
             if obs_norm is not None:
@@ -1372,6 +1373,15 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
                     encoded
                     + rng.normal(0.0, args.sensor_noise_after, size=encoded.shape).astype(np.float32)
                 ).astype(np.float32)
+            if args.sensor_filter_alpha > 0.0:
+                if sensor_filter_state is None:
+                    sensor_filter_state = encoded.astype(np.float32)
+                else:
+                    sensor_filter_state = (
+                        args.sensor_filter_alpha * sensor_filter_state
+                        + (1.0 - args.sensor_filter_alpha) * encoded
+                    ).astype(np.float32)
+                encoded = sensor_filter_state
             state = torch.as_tensor(encoded[None, :], dtype=torch.float32, device=device)
             with torch.no_grad():
                 action_tensor = actor(state)
@@ -1386,6 +1396,15 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
                     next_encoded
                     + rng.normal(0.0, args.sensor_noise_after, size=next_encoded.shape).astype(np.float32)
                 ).astype(np.float32)
+            if args.sensor_filter_alpha > 0.0:
+                assert sensor_filter_state is not None
+                next_sensor_filter_state = (
+                    args.sensor_filter_alpha * sensor_filter_state
+                    + (1.0 - args.sensor_filter_alpha) * next_encoded
+                ).astype(np.float32)
+                next_encoded = next_sensor_filter_state
+            else:
+                next_sensor_filter_state = None
             next_state = torch.as_tensor(next_encoded[None, :], dtype=torch.float32, device=device)
             action_for_model = torch.as_tensor(action[None, :], dtype=torch.float32, device=device)
 
@@ -1500,6 +1519,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
 
             total += float(reward)
             obs = next_obs
+            sensor_filter_state = next_sensor_filter_state
             if terminated or truncated:
                 break
         env.close()
@@ -1557,6 +1577,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         "perturb_after_episodes": args.perturb_after_episodes,
         "action_scale_after": args.action_scale_after,
         "sensor_noise_after": args.sensor_noise_after,
+        "sensor_filter_alpha": args.sensor_filter_alpha,
         "adapt_after_perturb_only": args.adapt_after_perturb_only,
         "robustness_policy_update": args.robustness_policy_update,
         "robustness_transition_model": args.robustness_transition_model,
@@ -2271,6 +2292,7 @@ def main() -> int:
     parser.add_argument("--perturb-after-episodes", type=int, default=20)
     parser.add_argument("--action-scale-after", type=float, default=0.8)
     parser.add_argument("--sensor-noise-after", type=float, default=0.0)
+    parser.add_argument("--sensor-filter-alpha", type=float, default=0.0)
     parser.add_argument("--robustness-window", type=int, default=5)
     parser.add_argument("--adapt-after-perturb-only", action="store_true")
     parser.add_argument(

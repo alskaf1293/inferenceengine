@@ -663,6 +663,30 @@ Reacher policy-adaptation follow-up:
     Reacher's hard case is observation corruption, not actuator weakening.
     Local policy plasticity is not the right fix for corrupted state input.
     For Reacher, keep policy fixed unless testing an actuator perturbation.
+
+Reacher sensor-filter robustness:
+  date: 2026-08-31
+  change:
+    added hardware-plausible per-state low-pass filtering before policy/model
+    use: --sensor-filter-alpha 0.7
+
+  setup:
+    fixed G: runs/reacher_fixed_g_h64/reacher_fixed_g_redistill.pt
+    fixed policy: runs/reacher_fixed_g_h64/reacher_source_policy_redistill.pt
+    batch_size = 1
+    memory_size = 1
+    sensor_noise_after = 0.3
+    solved_return = -10
+
+  3-seed result:
+    seed42: post_perturb_final_mean_return = -8.24 PASS
+    seed7:  post_perturb_final_mean_return = -8.52 PASS
+    seed13: post_perturb_final_mean_return = -7.79 PASS
+
+  meaning:
+    Reacher now has a seed-stable fixed-G/fixed-policy robustness result under
+    observation noise. Encoder/decoder/transition remain online-adaptive; the
+    policy is preserved because policy plasticity was not the failure mode.
 ```
 
 ## Do Not Overclaim
