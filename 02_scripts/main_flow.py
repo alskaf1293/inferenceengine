@@ -3868,12 +3868,16 @@ def write_openlane_config(
 ) -> None:
     if placement_density is not None:
         density = placement_density
+
+    def abs_text(path: Path) -> str:
+        return str(path if path.is_absolute() else ROOT / path)
+
     config = {
         "DESIGN_NAME": module,
-        "VERILOG_FILES": [str(path) for path in verilog_files],
+        "VERILOG_FILES": [abs_text(path) for path in verilog_files],
         "CLOCK_PORT": "clk",
         "CLOCK_PERIOD": clock_period,
-        "FP_PIN_ORDER_CFG": str(pin_order),
+        "FP_PIN_ORDER_CFG": abs_text(pin_order),
         "FP_IO_HLAYER": "met5",
         "FP_IO_VLAYER": "met4",
         "FP_SIZING": "absolute",
@@ -3923,13 +3927,13 @@ def write_openlane_config(
         "RUN_SPEF_EXTRACTION": False,
     }
     if extra_lefs:
-        config["EXTRA_LEFS"] = [str(path) for path in extra_lefs]
+        config["EXTRA_LEFS"] = [abs_text(path) for path in extra_lefs]
     if extra_gds_files:
-        config["EXTRA_GDS_FILES"] = [str(path) for path in extra_gds_files]
+        config["EXTRA_GDS_FILES"] = [abs_text(path) for path in extra_gds_files]
     if verilog_blackboxes:
-        config["VERILOG_FILES_BLACKBOX"] = [str(path) for path in verilog_blackboxes]
+        config["VERILOG_FILES_BLACKBOX"] = [abs_text(path) for path in verilog_blackboxes]
     if macro_placement_cfg is not None:
-        config["MACRO_PLACEMENT_CFG"] = str(macro_placement_cfg)
+        config["MACRO_PLACEMENT_CFG"] = abs_text(macro_placement_cfg)
     if extra_config:
         config.update(extra_config)
     (work_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="ascii")
@@ -4368,6 +4372,7 @@ def prepare_engine_openlane(
 
 
 def run_openlane_docker(*, work_dir: Path, run_tag: str, cpus: int, memory: str, timeout_min: int | None) -> None:
+    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
     openlane_root = os.environ.get("OPENLANE_ROOT", "/home/gregoryv/Documents/mortalcomputer/OpenLane")
     pdk_root = os.environ.get("PDK_ROOT", "/home/gregoryv/.ciel")
     pdk = os.environ.get("PDK", "sky130A")
@@ -5035,6 +5040,7 @@ def main() -> int:
                 )
                 print(f"K8 macro role dirs:            {macro_role_dirs}")
 
+        role_dirs: dict[str, str] = {}
         if args.prepare_openlane or args.run_openlane:
             if args.openlane_target == "tilemod" and not args.emit_tile_module_role_rtl:
                 raise SystemExit("--openlane-target tilemod requires --emit-tile-module-role-rtl")
@@ -5078,7 +5084,6 @@ def main() -> int:
                     placement_density=args.openlane_density,
                 )
             elif args.openlane_hierarchy == "roles":
-                role_dirs: dict[str, str] = {}
                 tile_plans: dict[str, str] = {}
                 selected_roles = set(kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()])
                 unknown_roles = sorted(selected_roles - set(kernels))
@@ -5309,7 +5314,6 @@ def main() -> int:
             + (" --emit-scalar-pair-role-rtl" if args.emit_scalar_pair_role_rtl else "")
             + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
         )
-        role_dirs: dict[str, str] = {}
         if args.run_openlane or (
             args.openlane_hierarchy == "roles"
             and (args.compose_role_macros or args.export_role_lefs or args.prepare_role_parent or args.run_role_parent)

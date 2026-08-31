@@ -473,6 +473,29 @@ Walker2d h64 fixed-G behavioral source:
     original role RTL == statebank role RTL: PASS
     original five-role engine == statebank five-role engine: PASS
 
+  role-macro physical flow:
+    5/5 h64 role GDS produced:
+      encoder, transition, decoder, policy, value
+    parent composition:
+      5 hardened role macros -> one five-role Walker2d engine parent
+    OpenLane flow: PASS
+    parent GDS:
+      runs/walker2d_fixed_g_h64_statebank_check/role_macro_composition/engine_parent/runs/walker2d_fixed_g_h64_roles_noant_role_macro_parent/results/signoff/walker2d_fixed_g_h64_engine_local_q4_10_statebank.klayout.gds
+
+  final parent metrics:
+    TritonRoute violations: 0
+    short violations: 0
+    metal spacing violations: 0
+    setup violations: 0
+    hold violations: 0
+    max slew/fanout/cap violations: 0
+    remaining antenna: 51 pin / 41 net
+
+  note:
+    value role reached GDS but failed its standalone antenna-check step because
+    OpenLane could not open its CTS SDC during ARC. The routed ODB/GDS existed
+    and was used for role LEF export and parent composition.
+
   caveat:
     fixed G alone did not synthesize a good policy. The current working story
     is fixed G + fixed source policy + online adaptive world/sensor models.
