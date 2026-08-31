@@ -553,6 +553,116 @@ Walker2d slow/gated policy-adaptation check:
     the current partial episode return. Do not claim policy adaptation improves
     Walker2d yet; claim it can be prevented from damaging behavior under the
     tested gate.
+
+Walker2d fixed-G policy-adaptive recovery:
+  date: 2026-08-31
+  setup:
+    fixed G: runs/walker2d_behavior_source/walker2d_fixed_g.pt
+    initial policy: runs/walker2d_behavior_source/walker2d_source_policy.pt
+    batch_size = 1
+    memory_size = 1
+    plastic online: encoder, decoder, transition/world model, gated policy
+    policy update: local_perturb_g
+    perturbation: action_scale_after = 0.3 after episode 20
+    gate: policy_adapt_prev_return_floor = 300
+    score: fixed G scores the actual post-perturbation actuator action
+
+  frozen baseline:
+    seed42 final: 227.39 / threshold 300 FAIL
+
+  adaptive result, 80 episodes:
+    seed42 final: 345.42 / threshold 300 PASS
+    seed7 final: 327.79 / threshold 300 PASS
+    seed13 final: 331.71 / threshold 300 PASS
+
+  lesson:
+    raw G-gradient policy updates damage the gait. Local fixed-G action ranking
+    around the current action gives a bounded policy update that can recover a
+    weakened Walker2d actuator case without replay or minibatches.
+
+Pendulum fixed-G policy-adaptive recovery:
+  date: 2026-08-31
+  setup:
+    fixed G: runs/pendulum_fixed_g_h64/pendulum_fixed_g.pt
+    initial policy: runs/pendulum_fixed_g_h64/pendulum_source_policy.pt
+    batch_size = 1
+    memory_size = 1
+    plastic online: encoder, decoder, transition/world model, gated policy
+    policy update: local_perturb_g
+    perturbation: action_scale_after = 0.7 after episode 20
+    gate: policy_adapt_prev_return_floor = -250
+    trust: policy_trust_coef = 1.0
+    local action perturbation sigma = 0.05
+
+  frozen baseline:
+    seed42 final: -264.12 / threshold -250 FAIL
+
+  adaptive result, 100 episodes:
+    seed42 final: -146.80 / threshold -250 PASS
+    seed7 final: -233.77 / threshold -250 PASS
+    seed13 final: -241.66 / threshold -250 PASS
+
+  lesson:
+    Pendulum can use the same fixed-G local policy-adaptation pattern, but it
+    needs a smaller policy step and stronger trust than Walker2d.
+
+  policy-adaptation implementation note:
+    added scalar safety controls:
+      policy_adapt_prev_return_patience
+      policy_adapt_max_episodes
+    These bound policy plasticity so it can respond to collapse without
+    rewriting a working policy indefinitely.
+
+Reacher fixed-G source refresh and robustness:
+  date: 2026-08-31
+  source policy:
+    command path: 02_scripts/train_sb3_source_policy.py
+    env: Reacher-v5
+    algo: SAC
+    total_timesteps: 100000
+    exported policy: runs/reacher_fixed_g_h64/reacher_source_policy.pt
+    exported source checkpoint: runs/reacher_fixed_g_h64/reacher_source_ppo.pt
+    distilled eval: -5.83 / threshold -10 PASS
+
+  fixed G:
+    checkpoint: runs/reacher_fixed_g_h64/reacher_fixed_g.pt
+    fit samples: 4000
+    source rollout mean: -5.89
+
+  robustness:
+    action scaling does not meaningfully break the source policy; frozen policy
+    passes even at action_scale_after = 0.3.
+    sensor_noise_after = 0.1 passes frozen on seed13.
+    sensor_noise_after = 0.25/0.3 is not seed-stable; seed13 can fail even with
+    policy frozen.
+
+  caveat:
+    Reacher has a good regenerated source policy and fixed G, but policy-
+    adaptive recovery is not locked as a three-seed result. The stable Reacher
+    software story is fixed policy + fixed G + online sensor/world adaptation.
+
+Reacher policy-adaptation follow-up:
+  date: 2026-08-31
+  improved source:
+    redistilled from runs/reacher_fixed_g_h64/reacher_sac_best_selected.zip
+    samples: 50000
+    epochs: 80
+    eval: -4.06 / threshold -10 PASS
+    policy: runs/reacher_fixed_g_h64/reacher_source_policy_redistill.pt
+
+  improved fixed G:
+    checkpoint: runs/reacher_fixed_g_h64/reacher_fixed_g_redistill.pt
+    source rollout mean: -4.03
+    final G loss: 0.012
+
+  result:
+    redistillation improves the clean source policy and G fit, but does not
+    make sensor_noise_after = 0.25/0.3 seed-stable.
+
+  lesson:
+    Reacher's hard case is observation corruption, not actuator weakening.
+    Local policy plasticity is not the right fix for corrupted state input.
+    For Reacher, keep policy fixed unless testing an actuator perturbation.
 ```
 
 ## Do Not Overclaim

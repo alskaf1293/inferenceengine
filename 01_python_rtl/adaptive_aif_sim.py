@@ -1351,6 +1351,8 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
     policy_losses: list[float] = []
     rng = np.random.default_rng(args.seed)
     previous_episode_return: float | None = None
+    previous_episode_below_floor_count = 0
+    policy_adapt_episode_count = 0
 
     for episode in range(args.episodes):
         env = gym.make(env_id)
@@ -1359,6 +1361,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         ep_transition_losses: list[float] = []
         ep_reconstruction_losses: list[float] = []
         ep_policy_losses: list[float] = []
+        policy_adapted_this_episode = False
         perturbed = episode >= args.perturb_after_episodes
         for _step in range(args.steps):
             encoded = encode_obs(obs, obs_scale)
@@ -1421,12 +1424,46 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
                 if args.policy_adapt_prev_return_floor is not None and perturbed:
                     adapt_policy_now = (
                         previous_episode_return is not None
-                        and previous_episode_return < args.policy_adapt_prev_return_floor
+                        and previous_episode_below_floor_count >= args.policy_adapt_prev_return_patience
                     )
+                if args.policy_adapt_max_episodes is not None:
+                    adapt_policy_now = adapt_policy_now and policy_adapt_episode_count < args.policy_adapt_max_episodes
                 for _update in range(max(args.policy_updates_per_step, 1) if adapt_policy_now else 0):
+                    policy_adapted_this_episode = True
                     proposed_action = actor(state)
-                    if args.robustness_policy_update == "direct_g":
-                        policy_score = g_value(state, proposed_action).mean()
+                    score_scale = args.action_scale_after if (args.policy_score_env_action and perturbed) else 1.0
+                    if args.robustness_policy_update == "local_perturb_g":
+                        candidates = proposed_action[:, None, :] + args.policy_perturb_sigma * torch.randn(
+                            proposed_action.shape[0],
+                            args.policy_perturb_candidates,
+                            proposed_action.shape[1],
+                            dtype=proposed_action.dtype,
+                            device=device,
+                        )
+                        low = torch.as_tensor(action_low, dtype=torch.float32, device=device)
+                        high = torch.as_tensor(action_high, dtype=torch.float32, device=device)
+                        candidates = torch.maximum(torch.minimum(candidates, high), low)
+                        flat_candidates = candidates.reshape(-1, proposed_action.shape[1])
+                        tiled_state = state.repeat_interleave(args.policy_perturb_candidates, dim=0)
+                        with torch.no_grad():
+                            if args.robustness_transition_model == "state_delta":
+                                predicted_delta = transition_model(torch.cat([tiled_state, flat_candidates], dim=1))
+                                predicted_state = (tiled_state + predicted_delta).clamp(-5.0, 5.0)
+                            else:
+                                latent_for_policy = encoder(tiled_state)
+                                predicted_latent = transition_model(torch.cat([latent_for_policy, flat_candidates], dim=1))
+                                predicted_state = decoder(predicted_latent)
+                            predicted_action = actor(predicted_state)
+                            scores = g_value(predicted_state, predicted_action * score_scale).reshape(
+                                proposed_action.shape[0],
+                                args.policy_perturb_candidates,
+                            )
+                            best_idx = torch.argmax(scores, dim=1)
+                            best_action = candidates[torch.arange(proposed_action.shape[0], device=device), best_idx]
+                        policy_score = scores.max(dim=1).values.mean()
+                        policy_loss = F.mse_loss(proposed_action, best_action)
+                    elif args.robustness_policy_update == "direct_g":
+                        policy_score = g_value(state, proposed_action * score_scale).mean()
                     elif args.robustness_policy_update == "transition_g":
                         set_grad_enabled(encoder, False)
                         set_grad_enabled(decoder, False)
@@ -1439,7 +1476,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
                             predicted_latent = transition_model(torch.cat([latent_for_policy, proposed_action], dim=1))
                             predicted_state = decoder(predicted_latent)
                         predicted_action = actor(predicted_state)
-                        policy_score = g_value(predicted_state, predicted_action).mean()
+                        policy_score = g_value(predicted_state, predicted_action * score_scale).mean()
                         set_grad_enabled(encoder, True)
                         set_grad_enabled(decoder, True)
                         set_grad_enabled(transition_model, True)
@@ -1450,7 +1487,10 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
                         with torch.no_grad():
                             anchor_action = anchor_actor(state)
                         trust_loss = F.mse_loss(proposed_action, anchor_action)
-                    policy_loss = -args.actor_loss_scale * policy_score + args.policy_trust_coef * trust_loss
+                    if args.robustness_policy_update != "local_perturb_g":
+                        policy_loss = -args.actor_loss_scale * policy_score + args.policy_trust_coef * trust_loss
+                    else:
+                        policy_loss = args.actor_loss_scale * policy_loss + args.policy_trust_coef * trust_loss
                     actor_opt.zero_grad()
                     policy_loss.backward()
                     if args.grad_clip > 0.0:
@@ -1468,7 +1508,13 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         mean_reconstruction = float(np.mean(ep_reconstruction_losses)) if ep_reconstruction_losses else 0.0
         mean_policy = float(np.mean(ep_policy_losses)) if ep_policy_losses else 0.0
         returns.append(total)
+        if policy_adapted_this_episode:
+            policy_adapt_episode_count += 1
         previous_episode_return = total
+        if args.policy_adapt_prev_return_floor is not None and total < args.policy_adapt_prev_return_floor:
+            previous_episode_below_floor_count += 1
+        else:
+            previous_episode_below_floor_count = 0
         transition_losses.append(mean_transition)
         reconstruction_losses.append(mean_reconstruction)
         policy_losses.append(mean_policy)
@@ -1519,6 +1565,9 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         "policy_trust_coef": args.policy_trust_coef,
         "policy_adapt_return_floor": args.policy_adapt_return_floor,
         "policy_adapt_prev_return_floor": args.policy_adapt_prev_return_floor,
+        "policy_adapt_prev_return_patience": args.policy_adapt_prev_return_patience,
+        "policy_adapt_max_episodes": args.policy_adapt_max_episodes,
+        "policy_score_env_action": args.policy_score_env_action,
         "pre_perturb_mean_return": float(np.mean(pre_returns)) if pre_returns else None,
         "post_perturb_initial_mean_return": float(np.mean(post_initial)) if post_initial else None,
         "post_perturb_final_mean_return": float(np.mean(post_final)) if post_final else None,
@@ -2224,12 +2273,23 @@ def main() -> int:
     parser.add_argument("--sensor-noise-after", type=float, default=0.0)
     parser.add_argument("--robustness-window", type=int, default=5)
     parser.add_argument("--adapt-after-perturb-only", action="store_true")
-    parser.add_argument("--robustness-policy-update", choices=["direct_g", "transition_g"], default="direct_g")
+    parser.add_argument(
+        "--robustness-policy-update",
+        choices=["direct_g", "transition_g", "local_perturb_g"],
+        default="direct_g",
+    )
     parser.add_argument("--robustness-transition-model", choices=["latent_absolute", "state_delta"], default="latent_absolute")
     parser.add_argument("--policy-warmup-episodes", type=int, default=0)
     parser.add_argument("--policy-trust-coef", type=float, default=0.0)
     parser.add_argument("--policy-adapt-return-floor", type=float, default=None)
     parser.add_argument("--policy-adapt-prev-return-floor", type=float, default=None)
+    parser.add_argument("--policy-adapt-prev-return-patience", type=int, default=1)
+    parser.add_argument("--policy-adapt-max-episodes", type=int, default=None)
+    parser.add_argument(
+        "--policy-score-env-action",
+        action="store_true",
+        help="Score the post-perturbation actuator action in fixed-G policy updates.",
+    )
     parser.add_argument("--reward-scale", type=float, default=0.05)
     parser.add_argument("--value-loss", choices=["mse", "huber"], default="mse")
     parser.add_argument("--ranking-loss-weight", type=float, default=0.0)

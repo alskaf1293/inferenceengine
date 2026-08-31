@@ -937,6 +937,18 @@ five-block CartPole inference-engine wrapper
 optional RTL-to-GDS path
 ```
 
+Current Walker2d software rule:
+
+```text
+For fixed-G robustness, raw G-gradient policy updates are not the locked path.
+Use gated local_perturb_g policy adaptation when testing policy plasticity:
+fixed G scores nearby actions, policy nudges toward the best local action, and
+updates only after completed-episode collapse.
+Use policy_adapt_prev_return_patience and policy_adapt_max_episodes to keep
+policy plasticity bounded. For Reacher sensor-noise tests, keep policy fixed;
+that failure is corrupted state input, not an actuator-recovery problem.
+```
+
 Safe cleanup rule: remove surrounding files only if the command below still
 passes:
 
