@@ -749,3 +749,34 @@ lesson:
   statebank role OpenLane needed --openlane-flatten-statebank because the
   non-flattened encoder produced malformed Yosys output.
 ```
+
+## CartPole + Reacher Role-Macro Hardware Locks
+
+```text
+date: 2026-08-31
+
+CartPole h8:
+  artifact: runs/cartpole_online_ops/cartpole_online_ops.npz
+  RTL/statebank equivalence: PASS
+  5/5 role GDS/LEF hardened
+  parent GDS PASS:
+    runs/cartpole_h8_role_macro_lock/role_macro_composition/engine_parent/runs/cartpole_h8_role_macro_dens20_role_macro_parent/results/signoff/cartpole_engine_local_q4_10_statebank.klayout.gds
+  routing/timing:
+    TritonRoute violations: 0
+    Short/MetSpc/OffGrid/MinHole/Other violations: 0
+    WNS/TNS: 0.0 / 0.0
+  remaining antenna: 22 pin / 15 net
+  note: first OpenLane attempt needed higher placement density; dens20 passed.
+
+Reacher h64:
+  artifact: runs/reacher_fixed_g_h64_online_ops/reacher_fixed_g_h64_online_ops.npz
+  RTL/statebank equivalence: PASS
+  5/5 role GDS/LEF hardened
+  parent GDS PASS:
+    runs/reacher_h64_role_macro_lock/role_macro_composition/engine_parent/runs/reacher_h64_role_macro_role_macro_parent/results/signoff/reacher_v5_engine_local_q4_10_statebank.klayout.gds
+  routing/timing:
+    TritonRoute violations: 0
+    Short/MetSpc/OffGrid/MinHole/Other violations: 0
+    WNS/TNS: 0.0 / 0.0
+  remaining antenna: 14 pin / 12 net
+```

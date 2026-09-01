@@ -993,3 +993,25 @@ preserve:
   local-neighbor topology
   role-macro physical hierarchy
 ```
+
+Current CartPole/Reacher hardware anchors:
+
+```text
+CartPole h8:
+  artifact -> statebank RTL equivalence PASS
+  5/5 role macros hardened
+  role-macro parent GDS PASS
+  routing/timing clean
+  remaining antenna: 22 pin / 15 net
+
+Reacher h64:
+  artifact -> statebank RTL equivalence PASS
+  5/5 role macros hardened
+  role-macro parent GDS PASS
+  routing/timing clean
+  remaining antenna: 14 pin / 12 net
+
+final GDS:
+  runs/cartpole_h8_role_macro_lock/role_macro_composition/engine_parent/runs/cartpole_h8_role_macro_dens20_role_macro_parent/results/signoff/cartpole_engine_local_q4_10_statebank.klayout.gds
+  runs/reacher_h64_role_macro_lock/role_macro_composition/engine_parent/runs/reacher_h64_role_macro_role_macro_parent/results/signoff/reacher_v5_engine_local_q4_10_statebank.klayout.gds
+```
