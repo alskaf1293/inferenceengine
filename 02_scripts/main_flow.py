@@ -392,7 +392,7 @@ def hardened_tile_artifact(tile_dir: Path, roles: list[str]) -> dict[str, object
 
 def role_from_dir_name(module: str, roles: list[str]) -> str | None:
     for role in roles:
-        if module.endswith(f"_{role}") or module.endswith(f"_{role}_statebank"):
+        if module.endswith(f"_{role}") or module.endswith(f"_{role}_statebank") or f"_{role}_statebank" in module:
             return role
     return None
 
@@ -434,13 +434,34 @@ def write_role_macro_manifest(
     blocks: list[tuple[str, str, dict[str, object]]],
     engine_sv: Path,
 ) -> dict[str, object]:
+    def role_artifact_score(artifact: dict[str, object]) -> tuple[int, int, float]:
+        role_dir = Path(str(artifact.get("role_dir", "")))
+        run_dir = Path(str(artifact.get("run_dir", role_dir)))
+        hardened = 1 if artifact.get("status") == "hardened" else 0
+        physical = 1 if "_phys" in str(artifact.get("module", "")) else 0
+        try:
+            mtime = run_dir.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        return hardened, physical, mtime
+
     found: dict[str, dict[str, object]] = {}
-    for role_dir in sorted((role_root / "roles").glob("*")):
+    role_dirs: list[Path] = []
+    for subdir in ("roles", "hybrid_macro_roles", "statebank_slice_macro_roles"):
+        base = role_root / subdir
+        if base.exists():
+            role_dirs.extend(path for path in base.glob("*") if path.is_dir())
+    role_dirs.extend(path for path in role_root.glob("*/hybrid_macro_roles/*") if path.is_dir())
+    role_dirs.extend(path for path in role_root.glob("*/statebank_slice_macro_roles/*") if path.is_dir())
+    for role_dir in sorted(set(role_dirs)):
         if not role_dir.is_dir():
             continue
         artifact = hardened_role_artifact(role_dir, roles)
         if artifact is not None:
-            found[str(artifact["role"])] = artifact
+            role = str(artifact["role"])
+            previous = found.get(role)
+            if previous is None or role_artifact_score(artifact) > role_artifact_score(previous):
+                found[role] = artifact
 
     missing_roles = []
     incomplete_roles = []
@@ -576,6 +597,7 @@ def write_macro_composition_manifest(
 
 
 def run_openroad_tcl(tcl_path: Path, *, cpus: int, memory: str) -> None:
+    tcl_path = tcl_path.resolve()
     pdk_root = os.environ.get("PDK_ROOT", "/home/gregoryv/.ciel")
     image = os.environ.get(
         "OPENLANE_IMAGE",
@@ -665,7 +687,7 @@ def prune_role_macro_lef_pins_for_parent(lef: Path, role: str, final_bits: int |
         "load_value_q_i",
         "tick_o",
     }
-    if role == "encoder":
+    if role in {"encoder", "decoder", "transition"}:
         allowed_bases.update({"read_index_i", "read_value_q_o"})
     if role in {"policy", "value"}:
         allowed_bases.add("final_x_flat_q_o")
@@ -788,6 +810,7 @@ def export_role_lefs(
             encoding="ascii",
         )
         run_openroad_tcl(tcl_path, cpus=cpus, memory=memory)
+        simplify_macro_lef_for_parent(lef)
         widths = [int(v) for v in spec["widths"]]  # type: ignore[index]
         networks = int(artifact.get("networks", 1))
         final_bits = q_bus_bits(widths[-1] * networks) if str(role) in {"encoder", "policy", "value"} else None
@@ -806,10 +829,20 @@ def write_role_blackboxes(
     *,
     rtl_dir: Path,
     blocks: list[tuple[str, str, dict[str, object]]],
+    role_manifest: dict[str, object] | None = None,
     out_path: Path,
 ) -> Path:
     chunks = ["/// sta-blackbox", "`timescale 1ns/1ps", "`default_nettype none", ""]
     for role, block_module, manifest in blocks:
+        macro_module = block_module
+        if role_manifest is not None:
+            roles = role_manifest.get("roles", {})
+            if isinstance(roles, dict):
+                spec = roles.get(role)
+                if isinstance(spec, dict):
+                    artifact = spec.get("artifact")
+                    if isinstance(artifact, dict):
+                        macro_module = str(artifact.get("module", block_module))
         widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
         networks = int(manifest["networks"])
         max_width = max(widths)
@@ -832,7 +865,7 @@ def write_role_blackboxes(
             "    input  logic signed [13:0] load_value_q_i",
             "    output logic tick_o",
         ]
-        if role == "encoder":
+        if role in {"encoder", "decoder", "transition"}:
             ports.extend(
                 [
                     f"    input  logic [{idx_addr_w - 1}:0] read_index_i",
@@ -844,7 +877,7 @@ def write_role_blackboxes(
         chunks.extend(
             [
                 "(* blackbox *)",
-                f"module {block_module} #(",
+                f"module {macro_module} #(",
                 "    parameter int ACT_KIND = 1",
                 ") (",
                 ",\n".join(ports),
@@ -1015,6 +1048,78 @@ def write_role_macro_placement_cfg(
     return f"0 0 {die_w} {die_h}", f"{core_margin} {core_margin} {die_w - core_margin} {die_h - core_margin}"
 
 
+def macro_lef_size(lef: Path) -> tuple[float, float]:
+    text = lef.read_text(encoding="ascii", errors="ignore")
+    match = re.search(r"\bSIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)\s*;", text)
+    if match is None:
+        return 100.0, 100.0
+    return float(match.group(1)), float(match.group(2))
+
+
+def write_repeated_macro_placement_cfg(
+    *,
+    path: Path,
+    instance_names: list[str],
+    macro_lef: Path,
+    channel: int,
+    margin: int,
+) -> tuple[str, str]:
+    macro_w, macro_h = macro_lef_size(macro_lef)
+    cols = max(1, int(math.ceil(math.sqrt(len(instance_names)))))
+    rows = max(1, int(math.ceil(len(instance_names) / cols)))
+    pitch_x = int(math.ceil(macro_w + channel))
+    pitch_y = int(math.ceil(macro_h + channel))
+    lines = []
+    for idx, name in enumerate(instance_names):
+        col = idx % cols
+        row = idx // cols
+        x = margin + col * pitch_x
+        y = margin + row * pitch_y
+        lines.append(f"{name} {x} {y} N")
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+    die_w = margin * 2 + cols * pitch_x
+    die_h = margin * 2 + rows * pitch_y
+    core_margin = max(100, margin // 2)
+    return f"0 0 {die_w} {die_h}", f"{core_margin} {core_margin} {die_w - core_margin} {die_h - core_margin}"
+
+
+def write_hybrid_macro_placement_cfg(
+    *,
+    path: Path,
+    pair_modules: list[str],
+    pair_lefs: list[Path],
+    state_instance_names: list[str],
+    state_lef: Path,
+    channel: int = 500,
+    margin: int = 800,
+) -> tuple[str, str]:
+    lines: list[str] = []
+    x = margin
+    max_pair_h = 0.0
+    for idx, module in enumerate(pair_modules):
+        macro_w, macro_h = macro_lef_size(pair_lefs[idx])
+        lines.append(f"u_core.u_pair{idx} {int(x)} {margin} N")
+        x += macro_w + channel
+        max_pair_h = max(max_pair_h, macro_h)
+
+    state_w, state_h = macro_lef_size(state_lef)
+    pitch_x = int(math.ceil(state_w + channel))
+    pitch_y = int(math.ceil(state_h + channel))
+    cols = max(1, int(math.ceil(math.sqrt(len(state_instance_names)))))
+    rows = max(1, int(math.ceil(len(state_instance_names) / cols)))
+    state_y0 = int(margin + max_pair_h + channel)
+    for idx, name in enumerate(state_instance_names):
+        col = idx % cols
+        row = idx // cols
+        lines.append(f"{name} {margin + col * pitch_x} {state_y0 + row * pitch_y} N")
+
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+    die_w = max(int(x + margin), margin * 2 + cols * pitch_x)
+    die_h = state_y0 + rows * pitch_y + margin
+    core_margin = max(100, margin // 2)
+    return f"0 0 {die_w} {die_h}", f"{core_margin} {core_margin} {die_w - core_margin} {die_h - core_margin}"
+
+
 def prepare_role_macro_parent_openlane(
     *,
     work_dir: Path,
@@ -1038,11 +1143,23 @@ def prepare_role_macro_parent_openlane(
     src_dir.mkdir(parents=True, exist_ok=True)
     copied_engine = src_dir / engine_sv.name
     shutil.copy2(engine_sv, copied_engine)
-    copied_engine.write_text(
-        prune_engine_parent_rtl_for_physical(copied_engine.read_text(encoding="ascii"), blocks),
-        encoding="ascii",
+    pruned_parent = prune_engine_parent_rtl_for_physical(copied_engine.read_text(encoding="ascii"), blocks)
+    roles = role_manifest["roles"]
+    assert isinstance(roles, dict)
+    for role, block_module, _manifest in blocks:
+        spec = roles[role]
+        assert isinstance(spec, dict)
+        artifact = spec["artifact"]
+        assert isinstance(artifact, dict)
+        macro_module = str(artifact["module"])
+        pruned_parent = re.sub(rf"\b{re.escape(block_module)}\b", macro_module, pruned_parent)
+    copied_engine.write_text(pruned_parent, encoding="ascii")
+    blackboxes = write_role_blackboxes(
+        rtl_dir=rtl_dir,
+        blocks=blocks,
+        role_manifest=role_manifest,
+        out_path=src_dir / f"{module}_role_blackboxes.sv",
     )
-    blackboxes = write_role_blackboxes(rtl_dir=rtl_dir, blocks=blocks, out_path=src_dir / f"{module}_role_blackboxes.sv")
     raw_v = src_dir / f"{module}.sv2v.raw.v"
     lowered_v = src_dir / f"{module}.sv2v.yosys.v"
     cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", str(copied_engine)]
@@ -1057,8 +1174,6 @@ def prepare_role_macro_parent_openlane(
         subprocess.run([str(DEFAULT_SV2V), str(blackboxes)], check=True, stdout=handle)
     bb_lowered_v.write_text("/// sta-blackbox\n" + bb_raw_v.read_text(encoding="utf-8"), encoding="utf-8")
 
-    roles = role_manifest["roles"]
-    assert isinstance(roles, dict)
     lefs = []
     gds_files = []
     for role, _block_module, _manifest in blocks:
@@ -1101,8 +1216,11 @@ def prepare_role_macro_parent_openlane(
         macro_placement_cfg=macro_placement,
         extra_config={
             "PL_TARGET_DENSITY": placement_density if placement_density is not None else 0.25,
-            "GRT_ADJUSTMENT": 0.30,
-            "DRT_OPT_ITERS": 64,
+            "PL_BASIC_PLACEMENT": 1,
+            "PL_ROUTABILITY_DRIVEN": 0,
+            "GRT_ADJUSTMENT": 0.05,
+            "GRT_OVERFLOW_ITERS": 1,
+            "DRT_OPT_ITERS": 96,
             "FP_PDN_ENABLE_MACROS_GRID": 0,
             "FP_PDN_CHECK_NODES": 0,
             "PL_MACRO_HALO": "0 0",
@@ -1182,6 +1300,74 @@ def split_tilemod_role_for_macros(
     return macro_sv, blackbox_sv, tile_modules
 
 
+def remove_sv_module(text: str, module: str) -> str:
+    module_re = re.compile(rf"^module\s+{re.escape(module)}\b", re.M)
+    match = module_re.search(text)
+    if match is None:
+        return text
+    end_match = re.search(r"^endmodule\b", text[match.start() :], re.M)
+    if end_match is None:
+        raise ValueError(f"missing endmodule after {module}")
+    return text[: match.start()] + text[match.start() + end_match.end() :]
+
+
+def statebank_slice_blackbox_sv(path: Path, *, module: str, slice_width: int, emit_flat_output: bool) -> Path:
+    idx_addr_w = clog2_width(slice_width)
+    ports = [
+        "    input  logic clk",
+        "    input  logic rst_n",
+        "    input  logic state_reset_i",
+        "    input  logic [0:0] network_i",
+        f"    input  logic [{idx_addr_w - 1}:0] read_index_i",
+        "    input  logic load_x_i",
+        "    input  logic [0:0] load_network_i",
+        f"    input  logic [{idx_addr_w - 1}:0] load_index_i",
+        "    input  logic signed [13:0] load_value_q_i",
+        "    input  logic init_i",
+        f"    input  logic [{idx_addr_w - 1}:0] init_index_i",
+        "    input  logic signed [13:0] init_bias_q_i",
+        "    input  logic pred_accum_i",
+        f"    input  logic [{idx_addr_w - 1}:0] pred_index_i",
+        "    input  logic signed [13:0] pred_value_q_i",
+        "    input  logic eps_i",
+        f"    input  logic [{idx_addr_w - 1}:0] eps_index_i",
+        "    input  logic back_accum_i",
+        f"    input  logic [{idx_addr_w - 1}:0] back_index_i",
+        "    input  logic signed [13:0] back_value_q_i",
+        "    input  logic state_apply_i",
+        f"    input  logic [{idx_addr_w - 1}:0] state_index_i",
+        "    input  logic signed [13:0] state_delta_q_i",
+        "    output logic signed [13:0] x_state_read_q_o",
+        "    output logic signed [13:0] x_tick_read_q_o",
+        "    output logic signed [13:0] eps_read_q_o",
+        "    output logic signed [13:0] mu_read_q_o",
+        "    output logic signed [13:0] back_read_q_o",
+    ]
+    if emit_flat_output:
+        ports.append(f"    output logic signed [{slice_width * 14 - 1}:0] x_state_flat_q_o")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(
+            [
+                "/// sta-blackbox",
+                "`timescale 1ns/1ps",
+                "`default_nettype none",
+                "",
+                "(* blackbox *)",
+                f"module {module} (",
+                ",\n".join(ports),
+                ");",
+                "endmodule",
+                "",
+                "`default_nettype wire",
+                "",
+            ]
+        ),
+        encoding="ascii",
+    )
+    return path
+
+
 def split_pairmod_role_for_macros(
     *,
     source_sv: Path,
@@ -1229,6 +1415,34 @@ def split_pairmod_role_for_macros(
     return macro_sv, blackbox_sv, pair_modules
 
 
+def pair_blackboxes_from_role(
+    path: Path,
+    *,
+    source_top_module: str,
+    replacement_modules: list[str],
+) -> Path:
+    text = path.read_text(encoding="ascii")
+    chunks = ["/// sta-blackbox", "`timescale 1ns/1ps", "`default_nettype none", ""]
+    for idx, replacement_module in enumerate(replacement_modules):
+        source_module = sv_ident(f"{source_top_module}_p{idx}")
+        module_re = re.compile(rf"^module\s+{re.escape(source_module)}\b", re.M)
+        match = module_re.search(text)
+        if match is None:
+            raise ValueError(f"missing pair module {source_module} in {path}")
+        end_match = re.search(r"^endmodule\b", text[match.start() :], re.M)
+        if end_match is None:
+            raise ValueError(f"missing endmodule after {source_module}")
+        block = text[match.start() : match.start() + end_match.end()]
+        header_end = block.find(");")
+        if header_end < 0:
+            raise ValueError(f"cannot find port header for {source_module}")
+        header = block[: header_end + 2].replace(source_module, replacement_module, 1)
+        chunks.extend(["(* blackbox *)", header, "endmodule", ""])
+    out = path.with_name(f"{source_top_module}_pair_blackboxes.sv")
+    out.write_text("\n".join(chunks), encoding="ascii")
+    return out
+
+
 def export_pair_macro_lefs(
     *,
     pair_dirs: dict[str, str],
@@ -1254,7 +1468,7 @@ def export_pair_macro_lefs(
         if not lef.exists():
             tcl_path = out_dir / f"export_{module}.tcl"
             tcl_path.write_text(
-                "\n".join([f"read_db {odb}", f"write_abstract_lef {lef}", "exit", ""]),
+                "\n".join([f"read_db {odb.resolve()}", f"write_abstract_lef {lef.resolve()}", "exit", ""]),
                 encoding="ascii",
             )
             run_openroad_tcl(tcl_path, cpus=cpus, memory=memory)
@@ -1346,7 +1560,7 @@ def prepare_pair_macro_role_openlane(
         core_util=core_util,
         placement_density=placement_density,
         extra_lefs=lefs,
-        extra_gds_files=[],
+        extra_gds_files=gds_files,
         verilog_blackboxes=[bb_lowered_v],
         macro_placement_cfg=macro_placement,
         die_area_override=die_area,
@@ -1524,6 +1738,321 @@ def prepare_role_macro_openlane(
     )
 
 
+def prepare_statebank_slice_macro_role_openlane(
+    *,
+    work_dir: Path,
+    role: str,
+    role_module: str,
+    role_sv: Path,
+    role_manifest: dict[str, object],
+    rtl_dir: Path,
+    slice_macro_module: str,
+    slice_macro_lef: Path,
+    slice_macro_gds: Path,
+    slice_width: int,
+    clock_period: float,
+    rtl_style: str,
+    heuristic_diodes: bool,
+    diode_on_ports: str,
+    grt_ant_iters: int,
+    grt_ant_margin: int,
+    core_util: int,
+    placement_density: float | None,
+) -> None:
+    src_dir = work_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    private_slice = sv_ident(f"{role_module}_state_bank_slice{slice_width}")
+    role_text = role_sv.read_text(encoding="ascii")
+    role_text = remove_sv_module(role_text, private_slice)
+    role_text = role_text.replace(private_slice, slice_macro_module)
+    core_module = f"{role_module}_core"
+    role_text = re.sub(rf"\bmodule\s+{re.escape(role_module)}\b", f"module {core_module}", role_text, count=1)
+    macro_sv = src_dir / f"{core_module}.sv"
+    macro_sv.write_text(role_text, encoding="ascii")
+    wrapper_sv = src_dir / f"{role_module}.sv"
+    write_slim_role_wrapper(
+        wrapper_sv,
+        module=role_module,
+        core_module=core_module,
+        role=role,
+        manifest=role_manifest,
+    )
+
+    base_role_module = role_module
+    phys_suffix = f"_statebank_slice{slice_width}_phys"
+    slice_suffix = f"_statebank_slice{slice_width}"
+    if base_role_module.endswith(phys_suffix):
+        base_role_module = base_role_module[: -len(phys_suffix)]
+    elif base_role_module.endswith(slice_suffix):
+        base_role_module = base_role_module[: -len(slice_suffix)]
+    pkg = rtl_dir / f"{base_role_module}_pkg.sv"
+    copied_sources = []
+    if pkg.exists():
+        dst = src_dir / pkg.name
+        shutil.copy2(pkg, dst)
+        copied_sources.append(dst)
+    copied_sources.append(macro_sv)
+    copied_sources.append(wrapper_sv)
+
+    raw_v = src_dir / f"{role_module}.sv2v.raw.v"
+    lowered_v = src_dir / f"{role_module}.sv2v.yosys.v"
+    cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={role_module}", *[str(src) for src in copied_sources]]
+    with raw_v.open("w", encoding="utf-8") as handle:
+        subprocess.run(cmd, check=True, stdout=handle)
+    lowered, rewrites = rewrite_sv2v_for_yosys(raw_v.read_text(encoding="utf-8"))
+    lowered_v.write_text(lowered, encoding="utf-8")
+
+    blackbox_sv = statebank_slice_blackbox_sv(
+        src_dir / f"{slice_macro_module}_blackbox.sv",
+        module=slice_macro_module,
+        slice_width=slice_width,
+        emit_flat_output=False,
+    )
+    bb_raw_v = src_dir / f"{slice_macro_module}_blackbox.sv2v.raw.v"
+    bb_lowered_v = src_dir / f"{slice_macro_module}_blackbox.sv2v.yosys.v"
+    with bb_raw_v.open("w", encoding="utf-8") as handle:
+        subprocess.run([str(DEFAULT_SV2V), str(blackbox_sv)], check=True, stdout=handle)
+    bb_lowered_v.write_text("/// sta-blackbox\n" + bb_raw_v.read_text(encoding="utf-8"), encoding="utf-8")
+
+    widths = [int(v) for v in role_manifest["widths"]]  # type: ignore[index]
+    slice_count = sum((width + slice_width - 1) // slice_width for width in widths)
+    macro_placement = work_dir / "macro_placement.cfg"
+    die_area, core_area = write_repeated_macro_placement_cfg(
+        path=macro_placement,
+        instance_names=[
+            f"u_core.u_state_l{layer_idx}_s{slice_idx}"
+            for layer_idx, width in enumerate(widths)
+            for slice_idx in range((width + slice_width - 1) // slice_width)
+        ],
+        macro_lef=slice_macro_lef,
+        channel=650,
+        margin=500,
+    )
+    pin_order = work_dir / "pin_order.cfg"
+    write_role_parent_pin_order(pin_order, role=role, emit_final=role in {"policy", "value"})
+    write_openlane_config(
+        work_dir=work_dir,
+        module=role_module,
+        verilog_files=[lowered_v],
+        pin_order=pin_order,
+        die_area=die_area,
+        core_area=core_area,
+        density=0.28,
+        clock_period=clock_period,
+        core_util=core_util,
+        heuristic_diodes=heuristic_diodes,
+        diode_on_ports=diode_on_ports,
+        grt_ant_iters=grt_ant_iters,
+        grt_ant_margin=grt_ant_margin,
+        placement_density=placement_density,
+        extra_lefs=[slice_macro_lef],
+        extra_gds_files=[slice_macro_gds],
+        verilog_blackboxes=[bb_lowered_v],
+        macro_placement_cfg=macro_placement,
+        extra_config={
+            "PL_TARGET_DENSITY": placement_density if placement_density is not None else 0.28,
+            "GRT_ADJUSTMENT": 0.35,
+            "DRT_OPT_ITERS": 32,
+            "FP_PDN_ENABLE_MACROS_GRID": 0,
+            "FP_PDN_CHECK_NODES": 0,
+            "RUN_TAP_DECAP_INSERTION": 0,
+        },
+    )
+    (work_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "design_name": role_module,
+                "kind": "statebank_slice_macro_role_wrapper",
+                "role": role,
+                "rtl_style": rtl_style,
+                "slice_macro_module": slice_macro_module,
+                "slice_width": slice_width,
+                "slice_count": slice_count,
+                "source_sv": str(role_sv),
+                "core_sv": str(macro_sv),
+                "macro_wrapper_sv": str(wrapper_sv),
+                "lowered_verilog": str(lowered_v),
+                "blackbox_verilog": str(bb_lowered_v),
+                "extra_lefs": [str(slice_macro_lef)],
+                "extra_gds_files": [str(slice_macro_gds)],
+                "macro_placement_cfg": str(macro_placement),
+                "rewritten_assignment_patterns": rewrites,
+                "status": "prepared",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="ascii",
+    )
+
+
+def prepare_hybrid_macro_role_openlane(
+    *,
+    work_dir: Path,
+    role: str,
+    role_module: str,
+    role_sv: Path,
+    role_manifest: dict[str, object],
+    rtl_dir: Path,
+    slice_macro_module: str,
+    slice_macro_lef: Path,
+    slice_macro_gds: Path,
+    slice_width: int,
+    pair_artifacts: dict[str, dict[str, str]],
+    clock_period: float,
+    rtl_style: str,
+    heuristic_diodes: bool,
+    diode_on_ports: str,
+    grt_ant_iters: int,
+    grt_ant_margin: int,
+    core_util: int,
+    placement_density: float | None,
+) -> None:
+    src_dir = work_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    private_slice = sv_ident(f"{role_module}_state_bank_slice{slice_width}")
+    role_text = role_sv.read_text(encoding="ascii")
+    role_text = remove_sv_module(role_text, private_slice)
+    role_text = role_text.replace(private_slice, slice_macro_module)
+
+    pair_list = role_manifest["layer_pairs"]
+    assert isinstance(pair_list, list)
+    pair_modules: list[str] = []
+    pair_lefs: list[Path] = []
+    pair_gds: list[Path] = []
+    for pair in pair_list:
+        assert isinstance(pair, dict)
+        pair_idx = int(pair["from_layer"])
+        pair_key = f"{role}_p{pair_idx}"
+        artifact = pair_artifacts.get(pair_key)
+        if artifact is None:
+            raise ValueError(f"missing hardened pair macro for {pair_key}")
+        old_pair_module = sv_ident(f"{role_module}_p{pair_idx}")
+        new_pair_module = str(artifact["module"])
+        role_text = remove_sv_module(role_text, old_pair_module)
+        role_text = role_text.replace(old_pair_module, new_pair_module)
+        pair_modules.append(new_pair_module)
+        pair_lefs.append(Path(artifact["lef"]))
+        pair_gds.append(Path(artifact["gds"]))
+
+    core_module = f"{role_module}_core"
+    role_text = re.sub(rf"\bmodule\s+{re.escape(role_module)}\b", f"module {core_module}", role_text, count=1)
+    core_sv = src_dir / f"{core_module}.sv"
+    core_sv.write_text(role_text, encoding="ascii")
+    wrapper_sv = src_dir / f"{role_module}.sv"
+    write_slim_role_wrapper(
+        wrapper_sv,
+        module=role_module,
+        core_module=core_module,
+        role=role,
+        manifest=role_manifest,
+    )
+
+    base_role_module = role_module.removesuffix(f"_statebank_slice{slice_width}_phys")
+    pkg = rtl_dir / f"{base_role_module}_pkg.sv"
+    sources = []
+    if pkg.exists():
+        dst = src_dir / pkg.name
+        shutil.copy2(pkg, dst)
+        sources.append(dst)
+    sources.extend([core_sv, wrapper_sv])
+
+    raw_v = src_dir / f"{role_module}.sv2v.raw.v"
+    lowered_v = src_dir / f"{role_module}.sv2v.yosys.v"
+    with raw_v.open("w", encoding="utf-8") as handle:
+        subprocess.run([str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={role_module}", *[str(src) for src in sources]], check=True, stdout=handle)
+    lowered, rewrites = rewrite_sv2v_for_yosys(raw_v.read_text(encoding="utf-8"))
+    lowered_v.write_text(lowered, encoding="utf-8")
+
+    blackboxes: list[Path] = []
+    slice_bb = statebank_slice_blackbox_sv(
+        src_dir / f"{slice_macro_module}_blackbox.sv",
+        module=slice_macro_module,
+        slice_width=slice_width,
+        emit_flat_output=False,
+    )
+    pair_bb_src = pair_blackboxes_from_role(role_sv, source_top_module=role_module, replacement_modules=pair_modules)
+    pair_bb = src_dir / pair_bb_src.name
+    if pair_bb_src != pair_bb:
+        shutil.copy2(pair_bb_src, pair_bb)
+    for bb_sv in (slice_bb, pair_bb):
+        bb_raw_v = src_dir / f"{bb_sv.stem}.sv2v.raw.v"
+        bb_lowered_v = src_dir / f"{bb_sv.stem}.sv2v.yosys.v"
+        with bb_raw_v.open("w", encoding="utf-8") as handle:
+            subprocess.run([str(DEFAULT_SV2V), str(bb_sv)], check=True, stdout=handle)
+        bb_lowered_v.write_text("/// sta-blackbox\n" + bb_raw_v.read_text(encoding="utf-8"), encoding="utf-8")
+        blackboxes.append(bb_lowered_v)
+
+    widths = [int(v) for v in role_manifest["widths"]]  # type: ignore[index]
+    state_instances = [
+        f"u_core.u_state_l{layer_idx}_s{slice_idx}"
+        for layer_idx, width in enumerate(widths)
+        for slice_idx in range((width + slice_width - 1) // slice_width)
+    ]
+    macro_placement = work_dir / "macro_placement.cfg"
+    die_area, core_area = write_hybrid_macro_placement_cfg(
+        path=macro_placement,
+        pair_modules=pair_modules,
+        pair_lefs=pair_lefs,
+        state_instance_names=state_instances,
+        state_lef=slice_macro_lef,
+    )
+    pin_order = work_dir / "pin_order.cfg"
+    write_role_parent_pin_order(pin_order, role=role, emit_final=role in {"policy", "value"})
+    write_openlane_config(
+        work_dir=work_dir,
+        module=role_module,
+        verilog_files=[lowered_v],
+        pin_order=pin_order,
+        die_area=die_area,
+        core_area=core_area,
+        density=0.16,
+        clock_period=clock_period,
+        core_util=core_util,
+        heuristic_diodes=heuristic_diodes,
+        diode_on_ports=diode_on_ports,
+        grt_ant_iters=grt_ant_iters,
+        grt_ant_margin=grt_ant_margin,
+        placement_density=placement_density,
+        extra_lefs=[*pair_lefs, slice_macro_lef],
+        extra_gds_files=[*pair_gds, slice_macro_gds],
+        verilog_blackboxes=blackboxes,
+        macro_placement_cfg=macro_placement,
+        extra_config={
+            "PL_TARGET_DENSITY": placement_density if placement_density is not None else 0.16,
+            "CELL_PAD": 4,
+            "GPL_CELL_PADDING": 4,
+            "DPL_CELL_PADDING": 4,
+            "GRT_ADJUSTMENT": 0.25,
+            "GRT_REPAIR_ANTENNAS": False,
+            "GRT_ANT_ITERS": 0,
+            "GRT_MAX_DIODE_INS_ITERS": 0,
+            "DRT_OPT_ITERS": 64,
+            "FP_PDN_ENABLE_MACROS_GRID": 0,
+            "FP_PDN_CHECK_NODES": 0,
+            "RUN_TAP_DECAP_INSERTION": 0,
+        },
+    )
+    (work_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "design_name": role_module,
+                "kind": "hybrid_pair_statebank_macro_role",
+                "role": role,
+                "pair_macros": pair_modules,
+                "statebank_slice_macro": slice_macro_module,
+                "statebank_slice_instances": len(state_instances),
+                "lowered_verilog": str(lowered_v),
+                "rewritten_assignment_patterns": rewrites,
+                "status": "prepared",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="ascii",
+    )
+
+
 def tiled_role_manifest(manifest: dict[str, object], *, tile_width: int) -> dict[str, object]:
     rebuilt = json.loads(json.dumps(manifest))
     plan = role_tile_plan(manifest, tile_width=tile_width)
@@ -1574,8 +2103,6 @@ def write_tile_module_role_rtl(
     pairs = manifest["layer_pairs"]
     assert isinstance(pairs, list)
     max_edges = max((int(pair["active_edges"]) for pair in pairs), default=1)  # type: ignore[index]
-    final_flat_bits = networks * max_width * 14
-    all_flat_bits = networks * layers * max_width * 14
     net_addr_w = clog2_width(networks)
     layer_addr_w = clog2_width(layers)
     idx_addr_w = clog2_width(max_width)
@@ -1757,7 +2284,8 @@ def write_tile_module_role_rtl(
         "",
         "  typedef enum logic [3:0] {",
         "    S_IDLE, S_INIT, S_PRED, S_EPS, S_BACK, S_STATE_DERIV,",
-        "    S_STATE_APPLY, S_BIAS, S_WUP_ALPHA, S_WUP_APPLY, S_DONE",
+        "    S_STATE_APPLY, S_BIAS, S_WUP_ALPHA, S_WUP_APPLY,",
+        "    S_DONE",
         "  } st_e;",
         "",
         f"  localparam int EDGE_COUNTS [0:{layers - 2}] = '{{{', '.join(str(v) for v in edge_counts)}}};",
@@ -2123,7 +2651,8 @@ def write_scalar_pair_role_rtl(
         "",
         "  typedef enum logic [3:0] {",
         "    S_IDLE, S_INIT, S_PRED, S_EPS, S_BACK, S_STATE_DERIV,",
-        "    S_STATE_APPLY, S_BIAS, S_WUP_ALPHA, S_WUP_APPLY, S_DONE",
+        "    S_STATE_APPLY, S_BIAS, S_WUP_ALPHA, S_WUP_APPLY,",
+        "    S_DONE",
         "  } st_e;",
         "",
         f"  localparam int EDGE_COUNTS [0:{layers - 2}] = '{{{', '.join(str(v) for v in edge_counts)}}};",
@@ -2368,6 +2897,10 @@ def write_state_bank_role_rtl(
     module: str,
     pkg_module: str,
     manifest: dict[str, object],
+    state_bank_slice_width: int | None = None,
+    state_bank_slice_flat_output: bool = True,
+    final_readout_from_state_banks: bool = False,
+    serial_final_readout: bool = False,
 ) -> None:
     widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
     layers = len(widths)
@@ -2387,6 +2920,17 @@ def write_state_bank_role_rtl(
     edge_addr_w = clog2_width(max_edges)
     edge_counts = [int(pair["active_edges"]) for pair in pairs]  # type: ignore[index]
     act_kinds = [int(v) for v in manifest.get("act_kinds", [1 for _ in range(layers)])]  # type: ignore[arg-type]
+    slice_width = int(state_bank_slice_width or 0)
+    use_sliced_state_banks = slice_width > 0
+    use_slice_flat_outputs = use_sliced_state_banks and state_bank_slice_flat_output
+    use_flat_final_readout = use_sliced_state_banks and final_readout_from_state_banks and not serial_final_readout
+    use_serial_final_readout = use_sliced_state_banks and final_readout_from_state_banks and serial_final_readout
+    final_flat_width = widths[-1] if use_flat_final_readout else 1 if use_serial_final_readout else max_width
+    final_flat_bits = networks * final_flat_width * 14
+    all_flat_bits = 1 if (use_flat_final_readout or use_serial_final_readout) else networks * layers * max_width * 14
+    if use_sliced_state_banks and networks != 1:
+        raise ValueError("sliced state-bank RTL currently expects one network per role")
+    slice_addr_w = clog2_width(slice_width) if use_sliced_state_banks else 1
 
     pair_defs: list[str] = []
     pair_wires: list[str] = []
@@ -2726,6 +3270,98 @@ def write_state_bank_role_rtl(
             "",
         ]
 
+    def emit_state_bank_slice(slice_module_value: str) -> list[str]:
+        if not use_sliced_state_banks:
+            return []
+        return [
+            f"module {slice_module_value} (",
+            "    input  logic clk,",
+            "    input  logic rst_n,",
+            "    input  logic state_reset_i,",
+            "    input  logic [0:0] network_i,",
+            f"    input  logic [{slice_addr_w - 1}:0] read_index_i,",
+            "    input  logic load_x_i,",
+            "    input  logic [0:0] load_network_i,",
+            f"    input  logic [{slice_addr_w - 1}:0] load_index_i,",
+            "    input  logic signed [13:0] load_value_q_i,",
+            "    input  logic init_i,",
+            f"    input  logic [{slice_addr_w - 1}:0] init_index_i,",
+            "    input  logic signed [13:0] init_bias_q_i,",
+            "    input  logic pred_accum_i,",
+            f"    input  logic [{slice_addr_w - 1}:0] pred_index_i,",
+            "    input  logic signed [13:0] pred_value_q_i,",
+            "    input  logic eps_i,",
+            f"    input  logic [{slice_addr_w - 1}:0] eps_index_i,",
+            "    input  logic back_accum_i,",
+            f"    input  logic [{slice_addr_w - 1}:0] back_index_i,",
+            "    input  logic signed [13:0] back_value_q_i,",
+            "    input  logic state_apply_i,",
+            f"    input  logic [{slice_addr_w - 1}:0] state_index_i,",
+            "    input  logic signed [13:0] state_delta_q_i,",
+            "    output logic signed [13:0] x_state_read_q_o,",
+            "    output logic signed [13:0] x_tick_read_q_o,",
+            "    output logic signed [13:0] eps_read_q_o,",
+            "    output logic signed [13:0] mu_read_q_o,",
+            "    output logic signed [13:0] back_read_q_o" + ("," if use_slice_flat_outputs else ""),
+            *(
+                [f"    output logic signed [{slice_width * 14 - 1}:0] x_state_flat_q_o"]
+                if use_slice_flat_outputs
+                else []
+            ),
+            ");",
+            f"  import {pkg_module}_pkg::*;",
+            f"  q_t x_state_q [{slice_width}];",
+            f"  q_t x_tick_q  [{slice_width}];",
+            f"  q_t eps_q     [{slice_width}];",
+            f"  q_t mu_q      [{slice_width}];",
+            f"  q_t back_q    [{slice_width}];",
+            "",
+            "  always_comb begin",
+            "    x_state_read_q_o = x_state_q[read_index_i];",
+            "    x_tick_read_q_o = x_tick_q[read_index_i];",
+            "    eps_read_q_o = eps_q[read_index_i];",
+            "    mu_read_q_o = mu_q[read_index_i];",
+            "    back_read_q_o = back_q[read_index_i];",
+            "  end",
+            "",
+            *(
+                [
+                    "  generate",
+                    f"    for (genvar flat_i = 0; flat_i < {slice_width}; flat_i++) begin : G_SLICE_FLAT",
+                    "      assign x_state_flat_q_o[flat_i*14 +: 14] = x_state_q[flat_i];",
+                    "    end",
+                    "  endgenerate",
+                    "",
+                ]
+                if use_slice_flat_outputs
+                else []
+            ),
+            "  always_ff @(posedge clk) begin",
+            "    if (!rst_n || state_reset_i) begin",
+            f"      for (int i = 0; i < {slice_width}; i++) begin",
+            "        x_state_q[i] <= Q_ZERO;",
+            "        x_tick_q[i] <= Q_ZERO;",
+            "        eps_q[i] <= Q_ZERO;",
+            "        mu_q[i] <= Q_ZERO;",
+            "        back_q[i] <= Q_ZERO;",
+            "      end",
+            "    end else if (int'(network_i) == 0) begin",
+            "      if (load_x_i && int'(load_network_i) == 0) x_state_q[load_index_i] <= load_value_q_i;",
+            "      if (init_i) begin",
+            "        x_tick_q[init_index_i] <= x_state_q[init_index_i];",
+            "        mu_q[init_index_i] <= init_bias_q_i;",
+            "        back_q[init_index_i] <= Q_ZERO;",
+            "      end",
+            "      if (pred_accum_i) mu_q[pred_index_i] <= q_add(mu_q[pred_index_i], pred_value_q_i);",
+            "      if (eps_i) eps_q[eps_index_i] <= q_sub(x_tick_q[eps_index_i], mu_q[eps_index_i]);",
+            "      if (back_accum_i) back_q[back_index_i] <= q_add(back_q[back_index_i], back_value_q_i);",
+            "      if (state_apply_i) x_state_q[state_index_i] <= q_add(x_tick_q[state_index_i], state_delta_q_i);",
+            "    end",
+            "  end",
+            "endmodule",
+            "",
+        ]
+
     bank_defs = []
     bank_wires: list[str] = []
     bank_insts: list[str] = []
@@ -2733,9 +3369,11 @@ def write_state_bank_role_rtl(
     lower_cases: list[str] = []
     upper_cases: list[str] = []
     all_assigns: list[str] = []
+    slice_module = sv_ident(f"{module}_state_bank_slice{slice_width}") if use_sliced_state_banks else ""
+    if use_sliced_state_banks:
+        bank_defs.extend(emit_state_bank_slice(slice_module))
     for layer_idx, width in enumerate(widths):
         bank_module = sv_ident(f"{module}_state_bank_l{layer_idx}")
-        bank_defs.extend(emit_exact_state_bank(layer_idx, width, bank_module))
         read_index = sv_ident(f"l{layer_idx}_read_index")
         flat_wire = sv_ident(f"l{layer_idx}_x_state_flat_q")
         x_state_read = sv_ident(f"l{layer_idx}_x_state_read_q")
@@ -2746,7 +3384,6 @@ def write_state_bank_role_rtl(
         bank_wires.extend(
             [
                 f"  logic [{idx_addr_w - 1}:0] {read_index};",
-                f"  logic signed [{networks * max_width * 14 - 1}:0] {flat_wire};",
                 f"  q_t {x_state_read};",
                 f"  q_t {x_tick_read};",
                 f"  q_t {eps_read};",
@@ -2754,48 +3391,185 @@ def write_state_bank_role_rtl(
                 f"  q_t {back_read};",
             ]
         )
+        if not use_sliced_state_banks or use_slice_flat_outputs:
+            bank_wires.append(f"  logic signed [{networks * max_width * 14 - 1}:0] {flat_wire};")
         bank_insts.extend(
             [
                 f"  always_comb begin",
                 f"    {read_index} = idx;",
+                *(
+                    [
+                        "    if ((st == S_IDLE) || (st == S_DONE)) begin",
+                        f"      {read_index} = final_read_index_i;",
+                        "    end",
+                    ]
+                    if use_serial_final_readout and layer_idx == layers - 1
+                    else []
+                ),
                 "    if ((st == S_PRED) || (st == S_BACK) || (st == S_WUP_ALPHA)) begin",
                 f"      if (int'(pair_idx) == {layer_idx}) {read_index} = lower_idx[{idx_addr_w - 1}:0];",
                 f"      if (upper_layer_idx == {layer_idx}) {read_index} = upper_idx[{idx_addr_w - 1}:0];",
                 "    end",
                 "  end",
-                f"  {bank_module} u_state_l{layer_idx} (",
-                "    .clk(clk),",
-                "    .rst_n(rst_n),",
-                "    .state_reset_i(state_reset_i),",
-                "    .network_i(net_idx),",
-                f"    .read_index_i({read_index}),",
-                f"    .load_x_i(load_x_i && st == S_IDLE && (int'(load_layer_i) == {layer_idx})),",
-                "    .load_network_i(load_network_i),",
-                "    .load_index_i(load_index_i),",
-                "    .load_value_q_i(load_value_q_i),",
-                f"    .init_i(st == S_INIT && int'(layer_idx) == {layer_idx}),",
-                "    .init_index_i(idx),",
-                f"    .pred_accum_i(st == S_PRED && upper_layer_idx == {layer_idx}),",
-                "    .pred_index_i(upper_idx[" + str(idx_addr_w - 1) + ":0]),",
-                "    .pred_value_q_i(pair_pred_y),",
-                f"    .eps_i(st == S_EPS && int'(layer_idx) == {layer_idx}),",
-                "    .eps_index_i(idx),",
-                f"    .back_accum_i(st == S_BACK && int'(pair_idx) == {layer_idx}),",
-                "    .back_index_i(lower_idx[" + str(idx_addr_w - 1) + ":0]),",
-                "    .back_value_q_i(pair_back_y),",
-                f"    .state_apply_i(st == S_STATE_APPLY && int'(layer_idx) == {layer_idx}),",
-                "    .state_index_i(idx),",
-                "    .state_delta_q_i(state_mul_y),",
-                f"    .x_state_read_q_o({x_state_read}),",
-                f"    .x_tick_read_q_o({x_tick_read}),",
-                f"    .eps_read_q_o({eps_read}),",
-                f"    .mu_read_q_o({mu_read}),",
-                f"    .back_read_q_o({back_read}),",
-                f"    .x_state_flat_q_o({flat_wire})",
-                "  );",
-                "",
             ]
         )
+        if use_sliced_state_banks:
+            slice_count = (width + slice_width - 1) // slice_width
+            slice_read_terms: dict[str, list[str]] = {
+                "x": [],
+                "tick": [],
+                "eps": [],
+                "mu": [],
+                "back": [],
+            }
+            for slice_idx in range(slice_count):
+                start = slice_idx * slice_width
+                end = min(width, start + slice_width)
+                inst = sv_ident(f"l{layer_idx}_s{slice_idx}")
+                active = sv_ident(f"{inst}_active")
+                local_read = sv_ident(f"{inst}_read_local")
+                init_bias = sv_ident(f"{inst}_init_bias_q")
+                sx = sv_ident(f"{inst}_x_state_read_q")
+                stick = sv_ident(f"{inst}_x_tick_read_q")
+                seps = sv_ident(f"{inst}_eps_read_q")
+                smu = sv_ident(f"{inst}_mu_read_q")
+                sback = sv_ident(f"{inst}_back_read_q")
+                bank_wires.extend(
+                    [
+                        f"  logic {active};",
+                        f"  logic [{slice_addr_w - 1}:0] {local_read};",
+                        f"  q_t {init_bias};",
+                        f"  q_t {sx};",
+                        f"  q_t {stick};",
+                        f"  q_t {seps};",
+                        f"  q_t {smu};",
+                        f"  q_t {sback};",
+                    ]
+                )
+                if use_slice_flat_outputs:
+                    slice_flat = sv_ident(f"{inst}_x_state_flat_q")
+                    bank_wires.append(f"  logic signed [{slice_width * 14 - 1}:0] {slice_flat};")
+                init_cases = [
+                    f"      {idx_addr_w}'d{global_idx}: {init_bias} = INIT_BIAS_Q[{layer_idx}][{global_idx}];"
+                    for global_idx in range(start, end)
+                ]
+                bank_insts.extend(
+                    [
+                        f"  assign {active} = (int'({read_index}) >= {start}) && (int'({read_index}) < {end});",
+                        f"  assign {local_read} = {read_index}[{slice_addr_w - 1}:0];",
+                        f"  always_comb begin",
+                        f"    {init_bias} = Q_ZERO;",
+                        "    unique case (idx)",
+                        *init_cases,
+                        "      default: begin end",
+                        "    endcase",
+                        "  end",
+                        f"  {slice_module} u_state_l{layer_idx}_s{slice_idx} (",
+                        "    .clk(clk),",
+                        "    .rst_n(rst_n),",
+                        "    .state_reset_i(state_reset_i),",
+                        "    .network_i(net_idx),",
+                        f"    .read_index_i({local_read}),",
+                        f"    .load_x_i(load_x_i && st == S_IDLE && (int'(load_layer_i) == {layer_idx}) && (int'(load_index_i) >= {start}) && (int'(load_index_i) < {end})),",
+                        "    .load_network_i(load_network_i),",
+                        f"    .load_index_i(load_index_i[{slice_addr_w - 1}:0]),",
+                        "    .load_value_q_i(load_value_q_i),",
+                        f"    .init_i(st == S_INIT && int'(layer_idx) == {layer_idx} && (int'(idx) >= {start}) && (int'(idx) < {end})),",
+                        f"    .init_index_i(idx[{slice_addr_w - 1}:0]),",
+                        f"    .init_bias_q_i({init_bias}),",
+                        f"    .pred_accum_i(st == S_PRED && upper_layer_idx == {layer_idx} && (upper_idx >= {start}) && (upper_idx < {end})),",
+                        f"    .pred_index_i(upper_idx[{slice_addr_w - 1}:0]),",
+                        "    .pred_value_q_i(pair_pred_y),",
+                        f"    .eps_i(st == S_EPS && int'(layer_idx) == {layer_idx} && (int'(idx) >= {start}) && (int'(idx) < {end})),",
+                        f"    .eps_index_i(idx[{slice_addr_w - 1}:0]),",
+                        f"    .back_accum_i(st == S_BACK && int'(pair_idx) == {layer_idx} && (lower_idx >= {start}) && (lower_idx < {end})),",
+                        f"    .back_index_i(lower_idx[{slice_addr_w - 1}:0]),",
+                        "    .back_value_q_i(pair_back_y),",
+                        f"    .state_apply_i(st == S_STATE_APPLY && int'(layer_idx) == {layer_idx} && (int'(idx) >= {start}) && (int'(idx) < {end})),",
+                        f"    .state_index_i(idx[{slice_addr_w - 1}:0]),",
+                        "    .state_delta_q_i(state_mul_y),",
+                        f"    .x_state_read_q_o({sx}),",
+                        f"    .x_tick_read_q_o({stick}),",
+                        f"    .eps_read_q_o({seps}),",
+                        f"    .mu_read_q_o({smu}),",
+                        f"    .back_read_q_o({sback})" + ("," if use_slice_flat_outputs else ""),
+                        *(
+                            [f"    .x_state_flat_q_o({slice_flat})"]
+                            if use_slice_flat_outputs
+                            else []
+                        ),
+                        "  );",
+                        "",
+                    ]
+                )
+                slice_read_terms["x"].append(f"    if ({active}) {x_state_read} = {sx};")
+                slice_read_terms["tick"].append(f"    if ({active}) {x_tick_read} = {stick};")
+                slice_read_terms["eps"].append(f"    if ({active}) {eps_read} = {seps};")
+                slice_read_terms["mu"].append(f"    if ({active}) {mu_read} = {smu};")
+                slice_read_terms["back"].append(f"    if ({active}) {back_read} = {sback};")
+                if use_slice_flat_outputs:
+                    for global_idx in range(start, end):
+                        local_idx = global_idx - start
+                        bank_insts.append(
+                            f"  assign {flat_wire}[{global_idx * 14} +: 14] = {slice_flat}[{local_idx * 14} +: 14];"
+                        )
+            if use_slice_flat_outputs:
+                for unused_idx in range(width, max_width):
+                    bank_insts.append(f"  assign {flat_wire}[{unused_idx * 14} +: 14] = Q_ZERO;")
+            bank_insts.extend(
+                [
+                    f"  always_comb begin",
+                    f"    {x_state_read} = Q_ZERO;",
+                    f"    {x_tick_read} = Q_ZERO;",
+                    f"    {eps_read} = Q_ZERO;",
+                    f"    {mu_read} = Q_ZERO;",
+                    f"    {back_read} = Q_ZERO;",
+                    *slice_read_terms["x"],
+                    *slice_read_terms["tick"],
+                    *slice_read_terms["eps"],
+                    *slice_read_terms["mu"],
+                    *slice_read_terms["back"],
+                    "  end",
+                    "",
+                ]
+            )
+        else:
+            bank_defs.extend(emit_exact_state_bank(layer_idx, width, bank_module))
+            bank_insts.extend(
+                [
+                    f"  {bank_module} u_state_l{layer_idx} (",
+                    "    .clk(clk),",
+                    "    .rst_n(rst_n),",
+                    "    .state_reset_i(state_reset_i),",
+                    "    .network_i(net_idx),",
+                    f"    .read_index_i({read_index}),",
+                    f"    .load_x_i(load_x_i && st == S_IDLE && (int'(load_layer_i) == {layer_idx})),",
+                    "    .load_network_i(load_network_i),",
+                    "    .load_index_i(load_index_i),",
+                    "    .load_value_q_i(load_value_q_i),",
+                    f"    .init_i(st == S_INIT && int'(layer_idx) == {layer_idx}),",
+                    "    .init_index_i(idx),",
+                    f"    .pred_accum_i(st == S_PRED && upper_layer_idx == {layer_idx}),",
+                    "    .pred_index_i(upper_idx[" + str(idx_addr_w - 1) + ":0]),",
+                    "    .pred_value_q_i(pair_pred_y),",
+                    f"    .eps_i(st == S_EPS && int'(layer_idx) == {layer_idx}),",
+                    "    .eps_index_i(idx),",
+                    f"    .back_accum_i(st == S_BACK && int'(pair_idx) == {layer_idx}),",
+                    "    .back_index_i(lower_idx[" + str(idx_addr_w - 1) + ":0]),",
+                    "    .back_value_q_i(pair_back_y),",
+                    f"    .state_apply_i(st == S_STATE_APPLY && int'(layer_idx) == {layer_idx}),",
+                    "    .state_index_i(idx),",
+                    "    .state_delta_q_i(state_mul_y),",
+                    f"    .x_state_read_q_o({x_state_read}),",
+                    f"    .x_tick_read_q_o({x_tick_read}),",
+                    f"    .eps_read_q_o({eps_read}),",
+                    f"    .mu_read_q_o({mu_read}),",
+                    f"    .back_read_q_o({back_read}),",
+                    f"    .x_state_flat_q_o({flat_wire})",
+                    "  );",
+                    "",
+                ]
+            )
         bank_select_cases.extend(
             [
                 f"      {layer_addr_w}'d{layer_idx}: begin",
@@ -2824,9 +3598,10 @@ def write_state_bank_role_rtl(
             )
         for net_idx in range(networks):
             for local_idx in range(max_width):
-                dst = (net_idx * layers * max_width + layer_idx * max_width + local_idx) * 14
-                src = (net_idx * max_width + local_idx) * 14
-                all_assigns.append(f"  assign all_x_flat_q_o[{dst} +: 14] = {flat_wire}[{src} +: 14];")
+                if not use_sliced_state_banks or use_slice_flat_outputs:
+                    dst = (net_idx * layers * max_width + layer_idx * max_width + local_idx) * 14
+                    src = (net_idx * max_width + local_idx) * 14
+                    all_assigns.append(f"  assign all_x_flat_q_o[{dst} +: 14] = {flat_wire}[{src} +: 14];")
 
     lines = [
         "`timescale 1ns/1ps",
@@ -2851,6 +3626,14 @@ def write_state_bank_role_rtl(
         "    input  logic signed [13:0] load_value_q_i,",
         "    output logic tick_o,",
         f"    output logic signed [{final_flat_bits - 1}:0] final_x_flat_q_o,",
+        *(
+            [
+                f"    input  logic [{idx_addr_w - 1}:0] final_read_index_i,",
+                "    output logic signed [13:0] final_read_value_q_o,",
+            ]
+            if use_serial_final_readout
+            else []
+        ),
         f"    output logic signed [{all_flat_bits - 1}:0] all_x_flat_q_o,",
         "    output logic [31:0] active_edges_per_network_o,",
         "    output logic [31:0] logical_neurons_total_o",
@@ -2859,7 +3642,12 @@ def write_state_bank_role_rtl(
         "",
         "  typedef enum logic [3:0] {",
         "    S_IDLE, S_INIT, S_PRED, S_EPS, S_BACK, S_STATE_DERIV,",
-        "    S_STATE_APPLY, S_BIAS, S_WUP_ALPHA, S_WUP_APPLY, S_DONE",
+        "    S_STATE_APPLY, S_BIAS, S_WUP_ALPHA, S_WUP_APPLY,",
+        *(
+            ["    S_FINAL_READ_SETUP, S_FINAL_READ, S_DONE"]
+            if use_flat_final_readout
+            else ["    S_DONE"]
+        ),
         "  } st_e;",
         "",
         f"  localparam int EDGE_COUNTS [0:{layers - 2}] = '{{{', '.join(str(v) for v in edge_counts)}}};",
@@ -2895,15 +3683,23 @@ def write_state_bank_role_rtl(
         *bank_insts,
         f"  assign active_edges_per_network_o = 32'd{active_edges};",
         f"  assign logical_neurons_total_o = 32'd{total_neurons};",
-        *all_assigns,
+        *(["  assign all_x_flat_q_o = 1'b0;"] if (use_flat_final_readout or use_serial_final_readout) else all_assigns),
+        *(["  assign final_x_flat_q_o = '0;"] if use_serial_final_readout else []),
+        *(["  assign final_read_value_q_o = l" + str(layers - 1) + "_x_tick_read_q;"] if use_serial_final_readout else []),
         "",
-        "  generate",
-        "    for (genvar out_n = 0; out_n < NETWORKS; out_n++) begin : G_FINAL_OUT_N",
-        "      for (genvar out_i = 0; out_i < MAX_WIDTH; out_i++) begin : G_FINAL_OUT_I",
-        "        assign final_x_flat_q_o[(out_n*MAX_WIDTH + out_i)*14 +: 14] = all_x_flat_q_o[((out_n*LAYERS*MAX_WIDTH + (LAYERS-1)*MAX_WIDTH + out_i)*14) +: 14];",
-        "      end",
-        "    end",
-        "  endgenerate",
+        *(
+            [
+                "  generate",
+                "    for (genvar out_n = 0; out_n < NETWORKS; out_n++) begin : G_FINAL_OUT_N",
+                "      for (genvar out_i = 0; out_i < MAX_WIDTH; out_i++) begin : G_FINAL_OUT_I",
+                "        assign final_x_flat_q_o[(out_n*MAX_WIDTH + out_i)*14 +: 14] = all_x_flat_q_o[((out_n*LAYERS*MAX_WIDTH + (LAYERS-1)*MAX_WIDTH + out_i)*14) +: 14];",
+                "      end",
+                "    end",
+                "  endgenerate",
+            ]
+            if not use_flat_final_readout and not use_serial_final_readout
+            else []
+        ),
         "",
         "  always_comb begin",
         "    lower_idx = 0;",
@@ -3029,6 +3825,7 @@ def write_state_bank_role_rtl(
         "      edge_idx <= '0;",
         "      state_drive_q <= Q_ZERO;",
         "      learn_delta_q <= Q_ZERO;",
+        *(["      final_x_flat_q_o <= '0;"] if use_flat_final_readout else []),
         "    end else begin",
         "      tick_o <= 1'b0;",
         "      unique case (st)",
@@ -3060,7 +3857,7 @@ def write_state_bank_role_rtl(
         "        end",
         "        S_STATE_APPLY: begin",
         "          st <= S_STATE_DERIV;",
-        "          advance_neuron(S_DONE);",
+        f"          advance_neuron({'S_FINAL_READ_SETUP' if use_flat_final_readout else 'S_DONE'});",
         "        end",
         "        S_BIAS: begin",
         "          advance_neuron(S_DONE);",
@@ -3073,6 +3870,28 @@ def write_state_bank_role_rtl(
         "          st <= S_WUP_ALPHA;",
         "          advance_edge(S_DONE);",
         "        end",
+        *(
+            [
+                "        S_FINAL_READ_SETUP: begin",
+                "          layer_idx <= LAYERS - 1;",
+                "          idx <= '0;",
+                "          final_x_flat_q_o <= '0;",
+                "          st <= S_FINAL_READ;",
+                "        end",
+                "        S_FINAL_READ: begin",
+                "          final_x_flat_q_o[(idx * 14) +: 14] <= current_x_tick_q;",
+                f"          if (int'(idx) + 1 < {widths[-1]}) begin",
+                "            idx <= idx + 1'b1;",
+                "          end else begin",
+                "            idx <= '0;",
+                "            layer_idx <= '0;",
+                "            st <= S_DONE;",
+                "          end",
+                "        end",
+            ]
+            if use_flat_final_readout
+            else []
+        ),
         "        S_DONE: begin",
         "          tick_o <= 1'b1;",
         "          st <= S_IDLE;",
@@ -3814,8 +4633,10 @@ def write_engine_equiv_tb(
     value_count = role_widths["value"][-1]
     decoder_count = role_widths["decoder"][-1]
     transition_count = role_widths["transition"][-1]
-    obs_q = [128 + 64 * idx for idx in range(obs_count)]
-    transition_context_q = [64 + 32 * idx for idx in range(obs_count)]
+    # Keep smoke-test stimuli inside signed 14-bit Q4.10 range even for wide
+    # Humanoid-scale observation vectors.
+    obs_q = [((idx % 64) - 32) * 16 for idx in range(obs_count)]
+    transition_context_q = [((idx % 64) - 32) * 8 for idx in range(obs_count)]
     role_state: dict[str, list[list[int]] | None] = {role: None for role in role_widths}
 
     def initial_for(role: str, overrides: dict[int, list[int]]) -> dict[int, list[int]]:
@@ -4175,6 +4996,50 @@ def write_block_pin_order(path: Path) -> None:
     )
 
 
+def write_state_bank_pin_order(path: Path) -> None:
+    path.write_text(
+        "\n".join(
+            [
+                "#S",
+                "@min_distance=2.0",
+                "clk",
+                "rst_n",
+                "state_reset_i",
+                "network_i.*",
+                "read_index_i.*",
+                "load_x_i",
+                "load_network_i.*",
+                "load_index_i.*",
+                "load_value_q_i.*",
+                "init_i",
+                "init_index_i.*",
+                "init_bias_q_i.*",
+                "pred_accum_i",
+                "pred_index_i.*",
+                "pred_value_q_i.*",
+                "eps_i",
+                "eps_index_i.*",
+                "back_accum_i",
+                "back_index_i.*",
+                "back_value_q_i.*",
+                "state_apply_i",
+                "state_index_i.*",
+                "state_delta_q_i.*",
+                "",
+                "#E",
+                "@min_distance=2.0",
+                "x_state_read_q_o.*",
+                "x_tick_read_q_o.*",
+                "eps_read_q_o.*",
+                "mu_read_q_o.*",
+                "back_read_q_o.*",
+                "",
+            ]
+        ),
+        encoding="ascii",
+    )
+
+
 def write_tile_pin_order(path: Path) -> None:
     path.write_text(
         "\n".join(
@@ -4237,7 +5102,7 @@ def write_scalar_pair_pin_order(path: Path) -> None:
 def write_role_parent_pin_order(path: Path, *, role: str, emit_final: bool) -> None:
     east_pins = ["tick_o"]
     west_extra = []
-    if role == "encoder":
+    if role in {"encoder", "decoder", "transition"}:
         west_extra.append("read_index_i.*")
         east_pins.append("read_value_q_o.*")
     if emit_final:
@@ -4278,10 +5143,11 @@ def write_slim_role_wrapper(path: Path, *, module: str, core_module: str, role: 
     net_addr_w = clog2_width(networks)
     layer_addr_w = clog2_width(len(widths))
     idx_addr_w = clog2_width(max_width)
-    core_final_bits = q_bus_bits(networks * max_width)
     final_bits = q_bus_bits(networks * widths[-1])
     emit_final = role in {"policy", "value"}
-    emit_readout = role == "encoder"
+    emit_readout = role in {"encoder", "decoder", "transition"}
+    core_final_bits = final_bits if emit_final else 1
+    core_final_conn = "core_final_x_flat_q" if emit_final else "core_final_dummy_q"
     lines = [
         "`timescale 1ns/1ps",
         "`default_nettype none",
@@ -4317,6 +5183,7 @@ def write_slim_role_wrapper(path: Path, *, module: str, core_module: str, role: 
             ");",
             "",
             f"  logic signed [{core_final_bits - 1}:0] core_final_x_flat_q;",
+            "  logic signed [13:0] core_final_dummy_q;",
             "",
             f"  {core_module} #(.ACT_KIND(ACT_KIND)) u_core (",
             "    .clk(clk),",
@@ -4332,24 +5199,20 @@ def write_slim_role_wrapper(path: Path, *, module: str, core_module: str, role: 
             "    .load_index_i(load_index_i),",
             "    .load_value_q_i(load_value_q_i),",
             "    .tick_o(tick_o),",
-            "    .final_x_flat_q_o(core_final_x_flat_q)",
+            f"    .final_x_flat_q_o({core_final_conn})" + ("," if emit_readout else ""),
+            *(
+                [
+                    "    .final_read_index_i(read_index_i),",
+                    "    .final_read_value_q_o(read_value_q_o)",
+                ]
+                if emit_readout
+                else []
+            ),
             "  );",
         ]
     )
     if emit_final:
         lines.append(f"  assign final_x_flat_q_o = core_final_x_flat_q[{final_bits - 1}:0];")
-    if emit_readout:
-        lines.extend(
-            [
-                "",
-                "  always_comb begin",
-                "    read_value_q_o = 14'sd0;",
-                f"    if (read_index_i < {widths[-1]}) begin",
-                "      read_value_q_o = core_final_x_flat_q[(read_index_i * 14) +: 14];",
-                "    end",
-                "  end",
-            ]
-        )
     lines.extend(["endmodule", "", "`default_nettype wire"])
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
@@ -4391,6 +5254,8 @@ def prepare_block_openlane(
     copied = src_dir / block_sv.name
     if block_sv.resolve() != copied.resolve():
         shutil.copy2(block_sv, copied)
+    if pin_order_kind == "state_bank":
+        copied.write_text(narrow_state_bank_openlane_source(copied.read_text(encoding="ascii"), module), encoding="ascii")
     copied_sources.append(copied)
     pkg = block_sv.with_name(block_sv.stem + "_pkg.sv")
     if pkg.exists():
@@ -4429,6 +5294,8 @@ def prepare_block_openlane(
         write_tile_pin_order(pin_order)
     elif pin_order_kind == "scalar_pair":
         write_scalar_pair_pin_order(pin_order)
+    elif pin_order_kind == "state_bank":
+        write_state_bank_pin_order(pin_order)
     elif role_name is not None:
         write_role_parent_pin_order(pin_order, role=role_name, emit_final=role_name in {"policy", "value"})
     else:
@@ -4626,6 +5493,343 @@ def run_openlane_docker(*, work_dir: Path, run_tag: str, cpus: int, memory: str,
         raise SystemExit(f"OpenLane timed out after {timeout_min} minutes: {work_dir}") from exc
 
 
+def extract_sv_module(source: str, module: str) -> str:
+    match = re.search(rf"(?m)^module\s+{re.escape(module)}\b", source)
+    if match is None:
+        raise ValueError(f"module not found in generated RTL: {module}")
+    end = source.find("\nendmodule", match.start())
+    if end < 0:
+        raise ValueError(f"endmodule not found for generated RTL module: {module}")
+    end += len("\nendmodule")
+    return source[match.start() : end] + "\n"
+
+
+def narrow_state_bank_openlane_source(source: str, module: str) -> str:
+    module_text = extract_sv_module(source, module)
+    module_text = re.sub(
+        r"(?m)^(\s*output\s+logic\s+signed\s+\[13:0\]\s+back_read_q_o),\n"
+        r"\s*output\s+logic\s+signed\s+\[[^\n]+\]\s+x_state_flat_q_o\n",
+        r"\1\n",
+        module_text,
+    )
+    module_text = re.sub(r"(?m)^\s*assign\s+x_state_flat_q_o\[[^\n]+\n", "", module_text)
+    if "x_state_flat_q_o" in module_text:
+        raise ValueError(f"failed to narrow state-bank flat output for module: {module}")
+    return "`timescale 1ns/1ps\n`default_nettype none\n\n" + module_text + "\n`default_nettype wire\n"
+
+
+def write_state_bank_slice_openlane_source(
+    path: Path,
+    *,
+    module: str,
+    pkg_module: str,
+    layer_idx: int,
+    layer_width: int,
+    slice_start: int,
+    slice_width: int,
+    idx_addr_w: int,
+    net_addr_w: int,
+) -> None:
+    end = min(layer_width, slice_start + slice_width)
+    count = max(0, end - slice_start)
+    if count <= 0:
+        raise ValueError(f"empty state-bank slice for {module}")
+
+    read_cases: list[str] = []
+    update_cases = {
+        "load": [],
+        "init": [],
+        "pred": [],
+        "eps": [],
+        "back": [],
+        "state": [],
+    }
+    for local_idx, global_idx in enumerate(range(slice_start, end)):
+        read_cases.extend(
+            [
+                f"      {idx_addr_w}'d{global_idx}: begin",
+                f"        x_state_read_q_o = x_state_q[{local_idx}];",
+                f"        x_tick_read_q_o = x_tick_q[{local_idx}];",
+                f"        eps_read_q_o = eps_q[{local_idx}];",
+                f"        mu_read_q_o = mu_q[{local_idx}];",
+                f"        back_read_q_o = back_q[{local_idx}];",
+                "      end",
+            ]
+        )
+        update_cases["load"].extend(
+            [
+                f"          {idx_addr_w}'d{global_idx}: begin",
+                f"            x_state_q[{local_idx}] <= load_value_q_i;",
+                "          end",
+            ]
+        )
+        update_cases["init"].extend(
+            [
+                f"          {idx_addr_w}'d{global_idx}: begin",
+                f"            x_tick_q[{local_idx}] <= x_state_q[{local_idx}];",
+                f"            mu_q[{local_idx}] <= INIT_BIAS_Q[{layer_idx}][{global_idx}];",
+                f"            back_q[{local_idx}] <= Q_ZERO;",
+                "          end",
+            ]
+        )
+        update_cases["pred"].extend(
+            [
+                f"          {idx_addr_w}'d{global_idx}: begin",
+                f"            mu_q[{local_idx}] <= q_add(mu_q[{local_idx}], pred_value_q_i);",
+                "          end",
+            ]
+        )
+        update_cases["eps"].extend(
+            [
+                f"          {idx_addr_w}'d{global_idx}: begin",
+                f"            eps_q[{local_idx}] <= q_sub(x_tick_q[{local_idx}], mu_q[{local_idx}]);",
+                "          end",
+            ]
+        )
+        update_cases["back"].extend(
+            [
+                f"          {idx_addr_w}'d{global_idx}: begin",
+                f"            back_q[{local_idx}] <= q_add(back_q[{local_idx}], back_value_q_i);",
+                "          end",
+            ]
+        )
+        update_cases["state"].extend(
+            [
+                f"          {idx_addr_w}'d{global_idx}: begin",
+                f"            x_state_q[{local_idx}] <= q_add(x_tick_q[{local_idx}], state_delta_q_i);",
+                "          end",
+            ]
+        )
+
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        f"module {module} (",
+        "    input  logic clk,",
+        "    input  logic rst_n,",
+        "    input  logic state_reset_i,",
+        f"    input  logic [{net_addr_w - 1}:0] network_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] read_index_i,",
+        "    input  logic load_x_i,",
+        f"    input  logic [{net_addr_w - 1}:0] load_network_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
+        "    input  logic signed [13:0] load_value_q_i,",
+        "    input  logic init_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] init_index_i,",
+        "    input  logic pred_accum_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] pred_index_i,",
+        "    input  logic signed [13:0] pred_value_q_i,",
+        "    input  logic eps_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] eps_index_i,",
+        "    input  logic back_accum_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] back_index_i,",
+        "    input  logic signed [13:0] back_value_q_i,",
+        "    input  logic state_apply_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] state_index_i,",
+        "    input  logic signed [13:0] state_delta_q_i,",
+        "    output logic signed [13:0] x_state_read_q_o,",
+        "    output logic signed [13:0] x_tick_read_q_o,",
+        "    output logic signed [13:0] eps_read_q_o,",
+        "    output logic signed [13:0] mu_read_q_o,",
+        "    output logic signed [13:0] back_read_q_o" + ("," if emit_flat_output else ""),
+        *(
+            [f"    output logic signed [{slice_width * 14 - 1}:0] x_state_flat_q_o"]
+            if emit_flat_output
+            else []
+        ),
+        ");",
+        f"  import {pkg_module}_pkg::*;",
+        f"  q_t x_state_q [{count}];",
+        f"  q_t x_tick_q  [{count}];",
+        f"  q_t eps_q     [{count}];",
+        f"  q_t mu_q      [{count}];",
+        f"  q_t back_q    [{count}];",
+        "",
+        "  always_comb begin",
+        "    x_state_read_q_o = Q_ZERO;",
+        "    x_tick_read_q_o = Q_ZERO;",
+        "    eps_read_q_o = Q_ZERO;",
+        "    mu_read_q_o = Q_ZERO;",
+        "    back_read_q_o = Q_ZERO;",
+        "    unique case (read_index_i)",
+        *read_cases,
+        "      default: begin end",
+        "    endcase",
+        "  end",
+        "",
+        "  always_ff @(posedge clk) begin",
+        "    if (!rst_n || state_reset_i) begin",
+        f"      for (int i = 0; i < {count}; i++) begin",
+        "        x_state_q[i] <= Q_ZERO;",
+        "        x_tick_q[i] <= Q_ZERO;",
+        "        eps_q[i] <= Q_ZERO;",
+        "        mu_q[i] <= Q_ZERO;",
+        "        back_q[i] <= Q_ZERO;",
+        "      end",
+        "    end else if (int'(network_i) == 0) begin",
+        "      if (load_x_i && int'(load_network_i) == 0) begin",
+        "        unique case (load_index_i)",
+        *update_cases["load"],
+        "          default: begin end",
+        "        endcase",
+        "      end",
+        "      if (init_i) begin",
+        "        unique case (init_index_i)",
+        *update_cases["init"],
+        "          default: begin end",
+        "        endcase",
+        "      end",
+        "      if (pred_accum_i) begin",
+        "        unique case (pred_index_i)",
+        *update_cases["pred"],
+        "          default: begin end",
+        "        endcase",
+        "      end",
+        "      if (eps_i) begin",
+        "        unique case (eps_index_i)",
+        *update_cases["eps"],
+        "          default: begin end",
+        "        endcase",
+        "      end",
+        "      if (back_accum_i) begin",
+        "        unique case (back_index_i)",
+        *update_cases["back"],
+        "          default: begin end",
+        "        endcase",
+        "      end",
+        "      if (state_apply_i) begin",
+        "        unique case (state_index_i)",
+        *update_cases["state"],
+        "          default: begin end",
+        "        endcase",
+        "      end",
+        "    end",
+        "  end",
+        "endmodule",
+        "",
+        "`default_nettype wire",
+        "",
+    ]
+    path.write_text("\n".join(lines), encoding="ascii")
+
+
+def write_generic_state_bank_slice_openlane_source(
+    path: Path,
+    *,
+    module: str,
+    slice_width: int,
+    emit_flat_output: bool = False,
+) -> None:
+    idx_addr_w = clog2_width(slice_width)
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        f"module {module} (",
+        "    input  logic clk,",
+        "    input  logic rst_n,",
+        "    input  logic state_reset_i,",
+        "    input  logic [0:0] network_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] read_index_i,",
+        "    input  logic load_x_i,",
+        "    input  logic [0:0] load_network_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
+        "    input  logic signed [13:0] load_value_q_i,",
+        "    input  logic init_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] init_index_i,",
+        "    input  logic signed [13:0] init_bias_q_i,",
+        "    input  logic pred_accum_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] pred_index_i,",
+        "    input  logic signed [13:0] pred_value_q_i,",
+        "    input  logic eps_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] eps_index_i,",
+        "    input  logic back_accum_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] back_index_i,",
+        "    input  logic signed [13:0] back_value_q_i,",
+        "    input  logic state_apply_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] state_index_i,",
+        "    input  logic signed [13:0] state_delta_q_i,",
+        "    output logic signed [13:0] x_state_read_q_o,",
+        "    output logic signed [13:0] x_tick_read_q_o,",
+        "    output logic signed [13:0] eps_read_q_o,",
+        "    output logic signed [13:0] mu_read_q_o,",
+        "    output logic signed [13:0] back_read_q_o",
+        ");",
+        "  localparam logic signed [13:0] Q_ZERO = 14'sd0;",
+        "  localparam logic signed [13:0] Q_MAX = 14'sd8191;",
+        "  localparam logic signed [13:0] Q_MIN = -14'sd8192;",
+        "",
+        "  function automatic logic signed [13:0] q_sat(input logic signed [27:0] value);",
+        "    if (value > {{14{Q_MAX[13]}}, Q_MAX}) q_sat = Q_MAX;",
+        "    else if (value < {{14{Q_MIN[13]}}, Q_MIN}) q_sat = Q_MIN;",
+        "    else q_sat = value[13:0];",
+        "  endfunction",
+        "",
+        "  function automatic logic signed [13:0] q_add(input logic signed [13:0] a, input logic signed [13:0] b);",
+        "    q_add = q_sat({{14{a[13]}}, a} + {{14{b[13]}}, b});",
+        "  endfunction",
+        "",
+        "  function automatic logic signed [13:0] q_sub(input logic signed [13:0] a, input logic signed [13:0] b);",
+        "    q_sub = q_sat({{14{a[13]}}, a} - {{14{b[13]}}, b});",
+        "  endfunction",
+        "",
+        f"  logic signed [13:0] x_state_q [{slice_width}];",
+        f"  logic signed [13:0] x_tick_q  [{slice_width}];",
+        f"  logic signed [13:0] eps_q     [{slice_width}];",
+        f"  logic signed [13:0] mu_q      [{slice_width}];",
+        f"  logic signed [13:0] back_q    [{slice_width}];",
+        "",
+        "  always_comb begin",
+        "    x_state_read_q_o = x_state_q[read_index_i];",
+        "    x_tick_read_q_o = x_tick_q[read_index_i];",
+        "    eps_read_q_o = eps_q[read_index_i];",
+        "    mu_read_q_o = mu_q[read_index_i];",
+        "    back_read_q_o = back_q[read_index_i];",
+        "  end",
+        "",
+        *(
+            [
+                "  generate",
+                f"    for (genvar flat_i = 0; flat_i < {slice_width}; flat_i++) begin : G_SLICE_FLAT",
+                "      assign x_state_flat_q_o[flat_i*14 +: 14] = x_state_q[flat_i];",
+                "    end",
+                "  endgenerate",
+                "",
+            ]
+            if emit_flat_output
+            else []
+        ),
+        "  always_ff @(posedge clk) begin",
+        "    if (!rst_n || state_reset_i) begin",
+        f"      for (int i = 0; i < {slice_width}; i++) begin",
+        "        x_state_q[i] <= Q_ZERO;",
+        "        x_tick_q[i] <= Q_ZERO;",
+        "        eps_q[i] <= Q_ZERO;",
+        "        mu_q[i] <= Q_ZERO;",
+        "        back_q[i] <= Q_ZERO;",
+        "      end",
+        "    end else if (int'(network_i) == 0) begin",
+        "      if (load_x_i && int'(load_network_i) == 0) x_state_q[load_index_i] <= load_value_q_i;",
+        "      if (init_i) begin",
+        "        x_tick_q[init_index_i] <= x_state_q[init_index_i];",
+        "        mu_q[init_index_i] <= init_bias_q_i;",
+        "        back_q[init_index_i] <= Q_ZERO;",
+        "      end",
+        "      if (pred_accum_i) mu_q[pred_index_i] <= q_add(mu_q[pred_index_i], pred_value_q_i);",
+        "      if (eps_i) eps_q[eps_index_i] <= q_sub(x_tick_q[eps_index_i], mu_q[eps_index_i]);",
+        "      if (back_accum_i) back_q[back_index_i] <= q_add(back_q[back_index_i], back_value_q_i);",
+        "      if (state_apply_i) x_state_q[state_index_i] <= q_add(x_tick_q[state_index_i], state_delta_q_i);",
+        "    end",
+        "  end",
+        "endmodule",
+        "",
+        "`default_nettype wire",
+        "",
+    ]
+    path.write_text("\n".join(lines), encoding="ascii")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -4643,6 +5847,8 @@ def main() -> int:
     parser.add_argument("--emit-tile-module-role-rtl", action="store_true")
     parser.add_argument("--emit-scalar-pair-role-rtl", action="store_true")
     parser.add_argument("--emit-state-bank-role-rtl", action="store_true")
+    parser.add_argument("--emit-sliced-state-bank-role-rtl", action="store_true")
+    parser.add_argument("--emit-physical-sliced-state-bank-role-rtl", action="store_true")
     parser.add_argument("--networks", type=int, default=1)
     parser.add_argument("--module", default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -4659,7 +5865,21 @@ def main() -> int:
     parser.add_argument("--skip-verilator", action="store_true")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
-    parser.add_argument("--openlane-hierarchy", choices=["flat", "roles", "tiles", "pairs"], default="flat")
+    parser.add_argument(
+        "--openlane-hierarchy",
+        choices=[
+            "flat",
+            "roles",
+            "statebanks",
+            "statebank_slices",
+            "statebank_slice_generic",
+            "statebank_slice_macro_roles",
+            "hybrid_macros",
+            "tiles",
+            "pairs",
+        ],
+        default="flat",
+    )
     parser.add_argument("--openlane-target", choices=["original", "tilemod", "pairmod", "statebank"], default="original")
     parser.add_argument("--openlane-roles", default="all")
     parser.add_argument("--openlane-tiles", choices=["first", "all"], default="first")
@@ -4680,6 +5900,23 @@ def main() -> int:
         "--openlane-flatten-statebank",
         action="store_true",
         help="Allow OpenLane/Yosys to flatten statebank role RTL instead of preserving statebank hierarchy.",
+    )
+    parser.add_argument(
+        "--statebank-slice-flat-output",
+        action="store_true",
+        help="For the reusable statebank slice macro, expose the slice state as a flat debug/output bus.",
+    )
+    parser.add_argument(
+        "--statebank-slice-macro-lef",
+        type=Path,
+        default=None,
+        help="LEF for the reusable statebank slice macro used by --openlane-hierarchy statebank_slice_macro_roles.",
+    )
+    parser.add_argument(
+        "--statebank-slice-macro-gds",
+        type=Path,
+        default=None,
+        help="GDS for the reusable statebank slice macro used by --openlane-hierarchy statebank_slice_macro_roles.",
     )
     parser.add_argument("--compose-k8-macros", action="store_true")
     parser.add_argument("--export-k8-lefs", action="store_true")
@@ -4733,6 +5970,10 @@ def main() -> int:
         pairmod_sources: list[Path] = []
         statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
         statebank_sources: list[Path] = []
+        sliced_statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
+        sliced_statebank_sources: list[Path] = []
+        physical_sliced_statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
+        physical_sliced_statebank_sources: list[Path] = []
         for kernel in kernels:
             block_module = sv_ident(f"{module}_{kernel}")
             topology_json = out_dir / f"{block_module}_topology.json"
@@ -4993,6 +6234,57 @@ def main() -> int:
                         ],
                         env=env,
                     )
+            if args.emit_sliced_state_bank_role_rtl:
+                sliced_module_role = sv_ident(f"{block_module}_statebank_slice{args.tile_width}")
+                sliced_module_role_sv = rtl_dir / f"{sliced_module_role}.sv"
+                write_state_bank_role_rtl(
+                    sliced_module_role_sv,
+                    module=sliced_module_role,
+                    pkg_module=block_module,
+                    manifest=blocks[-1][2],
+                    state_bank_slice_width=args.tile_width,
+                )
+                sliced_statebank_blocks.append((kernel, sliced_module_role, blocks[-1][2]))
+                sliced_statebank_sources.append(sliced_module_role_sv)
+                compare_tb = tb_dir / f"tb_{block_module}_vs_statebank_slice{args.tile_width}_equiv.sv"
+                compare_tb_module = f"tb_{block_module}_vs_statebank_slice{args.tile_width}_equiv"
+                write_role_compare_tb(
+                    compare_tb,
+                    ref_module=block_module,
+                    dut_module=sliced_module_role,
+                    tb_module=compare_tb_module,
+                    manifest=blocks[-1][2],
+                    ticks=args.ticks,
+                )
+                if not args.skip_verilator:
+                    env = os.environ.copy()
+                    env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
+                    run(
+                        [
+                            "./02_scripts/run_test.sh",
+                            rel(compare_tb),
+                            compare_tb_module,
+                            "-I" + rel(rtl_dir),
+                            rel(rtl_dir / f"{block_module}.sv"),
+                            rel(sliced_module_role_sv),
+                        ],
+                        env=env,
+                    )
+            if args.emit_physical_sliced_state_bank_role_rtl:
+                physical_module_role = sv_ident(f"{block_module}_statebank_slice{args.tile_width}_phys")
+                physical_module_role_sv = rtl_dir / f"{physical_module_role}.sv"
+                write_state_bank_role_rtl(
+                    physical_module_role_sv,
+                    module=physical_module_role,
+                    pkg_module=block_module,
+                    manifest=blocks[-1][2],
+                    state_bank_slice_width=args.tile_width,
+                    state_bank_slice_flat_output=False,
+                    final_readout_from_state_banks=True,
+                    serial_final_readout=kernel in {"encoder", "decoder", "transition"},
+                )
+                physical_sliced_statebank_blocks.append((kernel, physical_module_role, blocks[-1][2]))
+                physical_sliced_statebank_sources.append(physical_module_role_sv)
 
         engine_sv = rtl_dir / f"{module}.sv"
         write_engine_top(engine_sv, module=module, blocks=blocks)
@@ -5131,6 +6423,42 @@ def main() -> int:
                     env=env,
                 )
 
+        if args.emit_sliced_state_bank_role_rtl:
+            if len(sliced_statebank_blocks) != len(blocks):
+                raise SystemExit("sliced state-bank engine compare requires sliced state-bank RTL for every role")
+            sliced_statebank_engine_module = sv_ident(f"{module}_statebank_slice{args.tile_width}")
+            sliced_statebank_engine_sv = rtl_dir / f"{sliced_statebank_engine_module}.sv"
+            write_engine_top(sliced_statebank_engine_sv, module=sliced_statebank_engine_module, blocks=sliced_statebank_blocks)
+            compare_tb = tb_dir / f"tb_{module}_vs_statebank_slice{args.tile_width}_engine_equiv.sv"
+            compare_tb_module = f"tb_{module}_vs_statebank_slice{args.tile_width}_engine_equiv"
+            write_engine_compare_tb(
+                compare_tb,
+                ref_module=module,
+                dut_module=sliced_statebank_engine_module,
+                tb_module=compare_tb_module,
+                blocks=blocks,
+                total_edges=total_edges,
+                total_neurons=total_neurons,
+                ticks=args.ticks,
+            )
+            if not args.skip_verilator:
+                env = os.environ.copy()
+                env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
+                rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
+                run(
+                    [
+                        "./02_scripts/run_test.sh",
+                        rel(compare_tb),
+                        compare_tb_module,
+                        "-I" + rel(rtl_dir),
+                        rel(engine_sv),
+                        rel(sliced_statebank_engine_sv),
+                        *[rel(path) for path in rtl_sources],
+                        *[rel(path) for path in sliced_statebank_sources],
+                    ],
+                    env=env,
+                )
+
         openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
         openlane_run_tag = args.openlane_run_tag or f"{module}_route"
 
@@ -5249,6 +6577,194 @@ def main() -> int:
                 )
                 print(f"K8 macro role dirs:            {macro_role_dirs}")
 
+        if args.openlane_hierarchy in {"statebank_slice_macro_roles", "hybrid_macros"} and (args.prepare_openlane or args.run_openlane):
+            if not args.emit_physical_sliced_state_bank_role_rtl:
+                raise SystemExit(f"{args.openlane_hierarchy} requires --emit-physical-sliced-state-bank-role-rtl")
+            if args.openlane_hierarchy == "hybrid_macros" and not args.emit_scalar_pair_role_rtl:
+                raise SystemExit("hybrid_macros requires --emit-scalar-pair-role-rtl")
+            if args.statebank_slice_macro_lef is None or args.statebank_slice_macro_gds is None:
+                raise SystemExit(f"{args.openlane_hierarchy} requires --statebank-slice-macro-lef and --statebank-slice-macro-gds")
+            slice_macro_lef = args.statebank_slice_macro_lef
+            slice_macro_gds = args.statebank_slice_macro_gds
+            if not slice_macro_lef.is_absolute():
+                slice_macro_lef = ROOT / slice_macro_lef
+            if not slice_macro_gds.is_absolute():
+                slice_macro_gds = ROOT / slice_macro_gds
+            if not slice_macro_lef.exists():
+                raise SystemExit(f"missing reusable slice LEF: {slice_macro_lef}")
+            if not slice_macro_gds.exists():
+                raise SystemExit(f"missing reusable slice GDS: {slice_macro_gds}")
+            selected_roles = set(
+                kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()]
+            )
+            unknown_roles = sorted(selected_roles - set(kernels))
+            if unknown_roles:
+                raise SystemExit(f"--openlane-roles contains unknown roles: {', '.join(unknown_roles)}")
+            slice_macro_module = slice_macro_lef.stem
+            sliced_lookup = {role: (block_module, manifest) for role, block_module, manifest in physical_sliced_statebank_blocks}
+            role_dirs = {}
+            if args.openlane_hierarchy == "statebank_slice_macro_roles":
+                for role in kernels:
+                    if role not in selected_roles:
+                        continue
+                    role_module, role_manifest = sliced_lookup[role]
+                    role_dir = openlane_work_dir / "statebank_slice_macro_roles" / role_module
+                    prepare_statebank_slice_macro_role_openlane(
+                        work_dir=role_dir,
+                        role=role,
+                        role_module=role_module,
+                        role_sv=rtl_dir / f"{role_module}.sv",
+                        role_manifest=role_manifest,
+                        rtl_dir=rtl_dir,
+                        slice_macro_module=slice_macro_module,
+                        slice_macro_lef=slice_macro_lef,
+                        slice_macro_gds=slice_macro_gds,
+                        slice_width=args.tile_width,
+                        clock_period=100.0,
+                        rtl_style=args.rtl_style,
+                        heuristic_diodes=args.openlane_heuristic_diodes,
+                        diode_on_ports=args.openlane_diode_on_ports,
+                        grt_ant_iters=args.openlane_grt_ant_iters,
+                        grt_ant_margin=args.openlane_grt_ant_margin,
+                        core_util=args.openlane_core_util,
+                        placement_density=args.openlane_density,
+                    )
+                    role_dirs[role] = str(role_dir)
+                    print(f"Statebank slice macro role dir: {role_dir}")
+                    if args.run_openlane:
+                        run_openlane_docker(
+                            work_dir=role_dir,
+                            run_tag=f"{openlane_run_tag}_{role}_statebank_slice_macro_role",
+                            cpus=args.openlane_cpus,
+                            memory=args.openlane_memory,
+                            timeout_min=args.openlane_timeout_min,
+                        )
+                manifest_name = "statebank_slice_macro_roles.json"
+                manifest_kind = "statebank_slice_macro_roles"
+            else:
+                pair_dirs: dict[str, str] = {}
+                block_lookup = {role: (block_module, manifest) for role, block_module, manifest in blocks}
+                pairmod_lookup = {role: (block_module, manifest) for role, block_module, manifest in pairmod_blocks}
+                for role in kernels:
+                    if role not in selected_roles:
+                        continue
+                    block_module, _ = block_lookup[role]
+                    pair_role_module, manifest = pairmod_lookup[role]
+                    pair_list = manifest["layer_pairs"]
+                    assert isinstance(pair_list, list)
+                    selected_pairs = pair_list if args.openlane_tiles == "all" else pair_list[:1]
+                    for pair in selected_pairs:
+                        assert isinstance(pair, dict)
+                        pair_idx = int(pair["from_layer"])
+                        pair_module = sv_ident(f"{pair_role_module}_p{pair_idx}")
+                        pair_key = f"{role}_p{pair_idx}"
+                        pair_dir = openlane_work_dir / "pairs" / pair_module
+                        pair_manifest = {
+                            "logical_neurons_total": int(pair["lower_width"]) + int(pair["upper_width"]),
+                            "active_edges_per_network": int(pair["active_edges"]),
+                            "networks": int(manifest["networks"]),
+                        }
+                        prepare_block_openlane(
+                            work_dir=pair_dir,
+                            module=pair_module,
+                            block_sv=rtl_dir / f"{pair_role_module}.sv",
+                            support_sv=[rtl_dir / f"{block_module}_pkg.sv"],
+                            pin_order_kind="scalar_pair",
+                            manifest=pair_manifest,
+                            clock_period=100.0,
+                            rtl_style=args.rtl_style,
+                            heuristic_diodes=args.openlane_heuristic_diodes,
+                            diode_on_ports=args.openlane_diode_on_ports,
+                            grt_ant_iters=args.openlane_grt_ant_iters,
+                            grt_ant_margin=args.openlane_grt_ant_margin,
+                            core_util=args.openlane_core_util,
+                            placement_density=args.openlane_density,
+                        )
+                        pair_dirs[pair_key] = str(pair_dir)
+                        if args.run_openlane:
+                            completed_gds = (
+                                pair_dir
+                                / "runs"
+                                / f"{openlane_run_tag}_{pair_key}"
+                                / "results"
+                                / "signoff"
+                                / f"{pair_module}.klayout.gds"
+                            )
+                            if completed_gds.exists():
+                                print(f"Skipping completed OpenLane pair: {pair_key}")
+                            else:
+                                run_openlane_docker(
+                                    work_dir=pair_dir,
+                                    run_tag=f"{openlane_run_tag}_{pair_key}",
+                                    cpus=args.openlane_cpus,
+                                    memory=args.openlane_memory,
+                                    timeout_min=args.openlane_timeout_min,
+                                )
+                pair_artifacts = export_pair_macro_lefs(
+                    pair_dirs=pair_dirs,
+                    out_dir=openlane_work_dir,
+                    openlane_run_tag=openlane_run_tag,
+                    cpus=args.openlane_cpus,
+                    memory=args.openlane_memory,
+                )
+                for role in kernels:
+                    if role not in selected_roles:
+                        continue
+                    role_module, role_manifest = sliced_lookup[role]
+                    role_pair_artifacts = {key: value for key, value in pair_artifacts.items() if key.startswith(f"{role}_")}
+                    role_dir = openlane_work_dir / "hybrid_macro_roles" / role_module
+                    prepare_hybrid_macro_role_openlane(
+                        work_dir=role_dir,
+                        role=role,
+                        role_module=role_module,
+                        role_sv=rtl_dir / f"{role_module}.sv",
+                        role_manifest=role_manifest,
+                        rtl_dir=rtl_dir,
+                        slice_macro_module=slice_macro_module,
+                        slice_macro_lef=slice_macro_lef,
+                        slice_macro_gds=slice_macro_gds,
+                        slice_width=args.tile_width,
+                        pair_artifacts=role_pair_artifacts,
+                        clock_period=100.0,
+                        rtl_style=args.rtl_style,
+                        heuristic_diodes=args.openlane_heuristic_diodes,
+                        diode_on_ports=args.openlane_diode_on_ports,
+                        grt_ant_iters=args.openlane_grt_ant_iters,
+                        grt_ant_margin=args.openlane_grt_ant_margin,
+                        core_util=args.openlane_core_util,
+                        placement_density=args.openlane_density,
+                    )
+                    role_dirs[role] = str(role_dir)
+                    print(f"Hybrid macro role dir:          {role_dir}")
+                    if args.run_openlane:
+                        run_openlane_docker(
+                            work_dir=role_dir,
+                            run_tag=f"{openlane_run_tag}_{role}_hybrid_macro_role",
+                            cpus=args.openlane_cpus,
+                            memory=args.openlane_memory,
+                            timeout_min=args.openlane_timeout_min,
+                        )
+                manifest_name = "hybrid_macro_roles.json"
+                manifest_kind = "hybrid_macro_roles"
+            openlane_work_dir.mkdir(parents=True, exist_ok=True)
+            (openlane_work_dir / manifest_name).write_text(
+                json.dumps(
+                    {
+                        "design_name": module,
+                        "kind": manifest_kind,
+                        "slice_macro_module": slice_macro_module,
+                        "slice_macro_lef": str(slice_macro_lef),
+                        "slice_macro_gds": str(slice_macro_gds),
+                        "slice_width": args.tile_width,
+                        "role_dirs": role_dirs,
+                        "status": "prepared",
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="ascii",
+            )
+
         role_dirs: dict[str, str] = {}
         if args.prepare_openlane or args.run_openlane:
             if args.openlane_target == "tilemod" and not args.emit_tile_module_role_rtl:
@@ -5364,6 +6880,200 @@ def main() -> int:
                     + "\n",
                     encoding="ascii",
                 )
+            elif args.openlane_hierarchy == "statebanks":
+                statebank_dirs: dict[str, str] = {}
+                selected_roles = set(kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()])
+                unknown_roles = sorted(selected_roles - set(kernels))
+                if unknown_roles:
+                    raise SystemExit(f"--openlane-roles contains unknown roles: {', '.join(unknown_roles)}")
+                statebank_lookup = {role: (block_module, manifest) for role, block_module, manifest in statebank_blocks}
+                original_lookup = {role: block_module for role, block_module, _ in blocks}
+                for role in kernels:
+                    if role not in selected_roles:
+                        continue
+                    statebank_module, manifest = statebank_lookup[role]
+                    original_module = original_lookup[role]
+                    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+                    selected_layers = range(len(widths)) if args.openlane_tiles == "all" else range(1)
+                    for layer_idx in selected_layers:
+                        layer_module = sv_ident(f"{statebank_module}_state_bank_l{layer_idx}")
+                        layer_key = f"{role}_l{layer_idx}"
+                        layer_dir = openlane_work_dir / "statebanks" / layer_module
+                        layer_manifest = {
+                            "logical_neurons_total": widths[layer_idx],
+                            "active_edges_per_network": 0,
+                            "networks": int(manifest["networks"]),
+                        }
+                        prepare_block_openlane(
+                            work_dir=layer_dir,
+                            module=layer_module,
+                            block_sv=rtl_dir / f"{statebank_module}.sv",
+                            support_sv=[rtl_dir / f"{original_module}_pkg.sv"],
+                            pin_order_kind="state_bank",
+                            manifest=layer_manifest,
+                            clock_period=100.0,
+                            rtl_style=args.rtl_style,
+                            heuristic_diodes=args.openlane_heuristic_diodes,
+                            diode_on_ports=args.openlane_diode_on_ports,
+                            grt_ant_iters=args.openlane_grt_ant_iters,
+                            grt_ant_margin=args.openlane_grt_ant_margin,
+                            core_util=args.openlane_core_util,
+                            placement_density=args.openlane_density,
+                        )
+                        statebank_dirs[layer_key] = str(layer_dir)
+                openlane_work_dir.mkdir(parents=True, exist_ok=True)
+                (openlane_work_dir / "hierarchy_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "design_name": module,
+                            "kind": "hierarchical_state_bank_macro_plan",
+                            "front_end": "artifact -> statebank role RTL -> per-layer state-bank macro OpenLane",
+                            "physical_strategy": "harden one state bank/layer at a time before role composition",
+                            "statebank_dirs": statebank_dirs,
+                            "status": "statebank_openlane_dirs_prepared",
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="ascii",
+                )
+            elif args.openlane_hierarchy == "statebank_slices":
+                statebank_slice_dirs: dict[str, str] = {}
+                selected_roles = set(kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()])
+                unknown_roles = sorted(selected_roles - set(kernels))
+                if unknown_roles:
+                    raise SystemExit(f"--openlane-roles contains unknown roles: {', '.join(unknown_roles)}")
+                statebank_lookup = {role: (block_module, manifest) for role, block_module, manifest in statebank_blocks}
+                original_lookup = {role: block_module for role, block_module, _ in blocks}
+                for role in kernels:
+                    if role not in selected_roles:
+                        continue
+                    statebank_module, manifest = statebank_lookup[role]
+                    original_module = original_lookup[role]
+                    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+                    max_width = max(widths)
+                    idx_addr_w = clog2_width(max_width)
+                    net_addr_w = clog2_width(int(manifest["networks"]))
+                    if args.openlane_tiles == "first":
+                        slice_specs = [(0, 0, min(args.tile_width, widths[0]))]
+                    else:
+                        slice_specs = []
+                        for layer_idx, width in enumerate(widths):
+                            for slice_start in range(0, width, args.tile_width):
+                                slice_specs.append((layer_idx, slice_start, min(args.tile_width, width - slice_start)))
+                    for layer_idx, slice_start, slice_width in slice_specs:
+                        slice_module = sv_ident(
+                            f"{statebank_module}_state_bank_l{layer_idx}_s{slice_start}_{slice_width}"
+                        )
+                        slice_key = f"{role}_l{layer_idx}_s{slice_start}"
+                        slice_dir = openlane_work_dir / "statebank_slices" / slice_module
+                        slice_src_dir = slice_dir / "generated_src"
+                        slice_src_dir.mkdir(parents=True, exist_ok=True)
+                        slice_sv = slice_src_dir / f"{slice_module}.sv"
+                        write_state_bank_slice_openlane_source(
+                            slice_sv,
+                            module=slice_module,
+                            pkg_module=original_module,
+                            layer_idx=layer_idx,
+                            layer_width=widths[layer_idx],
+                            slice_start=slice_start,
+                            slice_width=slice_width,
+                            idx_addr_w=idx_addr_w,
+                            net_addr_w=net_addr_w,
+                        )
+                        slice_manifest = {
+                            "logical_neurons_total": slice_width,
+                            "active_edges_per_network": 0,
+                            "networks": int(manifest["networks"]),
+                        }
+                        prepare_block_openlane(
+                            work_dir=slice_dir,
+                            module=slice_module,
+                            block_sv=slice_sv,
+                            support_sv=[rtl_dir / f"{original_module}_pkg.sv"],
+                            pin_order_kind="state_bank",
+                            manifest=slice_manifest,
+                            clock_period=100.0,
+                            rtl_style=args.rtl_style,
+                            heuristic_diodes=args.openlane_heuristic_diodes,
+                            diode_on_ports=args.openlane_diode_on_ports,
+                            grt_ant_iters=args.openlane_grt_ant_iters,
+                            grt_ant_margin=args.openlane_grt_ant_margin,
+                            core_util=args.openlane_core_util,
+                            placement_density=args.openlane_density,
+                        )
+                        statebank_slice_dirs[slice_key] = str(slice_dir)
+                openlane_work_dir.mkdir(parents=True, exist_ok=True)
+                (openlane_work_dir / "hierarchy_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "design_name": module,
+                            "kind": "hierarchical_state_bank_slice_macro_plan",
+                            "front_end": "artifact -> statebank role RTL -> per-slice state-bank macro OpenLane",
+                            "physical_strategy": "harden small state slices before rebuilding layer/role/engine macros",
+                            "slice_width": args.tile_width,
+                            "statebank_slice_dirs": statebank_slice_dirs,
+                            "status": "statebank_slice_openlane_dirs_prepared",
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="ascii",
+                )
+            elif args.openlane_hierarchy == "statebank_slice_generic":
+                statebank_slice_generic_dirs: dict[str, str] = {}
+                flat_suffix = "_flat" if args.statebank_slice_flat_output else ""
+                slice_module = sv_ident(f"pc_state_bank_slice{args.tile_width}_q4_10{flat_suffix}")
+                slice_dir = openlane_work_dir / "statebank_slices" / slice_module
+                slice_src_dir = slice_dir / "generated_src"
+                slice_src_dir.mkdir(parents=True, exist_ok=True)
+                slice_sv = slice_src_dir / f"{slice_module}.sv"
+                write_generic_state_bank_slice_openlane_source(
+                    slice_sv,
+                    module=slice_module,
+                    slice_width=args.tile_width,
+                    emit_flat_output=args.statebank_slice_flat_output,
+                )
+                prepare_block_openlane(
+                    work_dir=slice_dir,
+                    module=slice_module,
+                    block_sv=slice_sv,
+                    support_sv=[],
+                    pin_order_kind="state_bank",
+                    manifest={
+                        "logical_neurons_total": args.tile_width,
+                        "active_edges_per_network": 0,
+                        "networks": 1,
+                    },
+                    clock_period=100.0,
+                    rtl_style=args.rtl_style,
+                    heuristic_diodes=args.openlane_heuristic_diodes,
+                    diode_on_ports=args.openlane_diode_on_ports,
+                    grt_ant_iters=args.openlane_grt_ant_iters,
+                    grt_ant_margin=args.openlane_grt_ant_margin,
+                    core_util=args.openlane_core_util,
+                    placement_density=args.openlane_density,
+                )
+                statebank_slice_generic_dirs["generic"] = str(slice_dir)
+                openlane_work_dir.mkdir(parents=True, exist_ok=True)
+                (openlane_work_dir / "hierarchy_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "design_name": module,
+                            "kind": "generic_state_bank_slice_macro_plan",
+                            "front_end": "reusable Q4.10 statebank slice macro",
+                            "physical_strategy": "harden one slice macro and stamp it repeatedly in layer/role wrappers",
+                            "slice_width": args.tile_width,
+                            "statebank_slice_dirs": statebank_slice_generic_dirs,
+                            "status": "generic_statebank_slice_openlane_dir_prepared",
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="ascii",
+                )
+            elif args.openlane_hierarchy in {"statebank_slice_macro_roles", "hybrid_macros"}:
+                pass
             elif args.openlane_hierarchy == "pairs":
                 pair_dirs: dict[str, str] = {}
                 selected_roles = set(kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()])
@@ -5525,6 +7235,7 @@ def main() -> int:
             + args.physical_fixed_roles
             + (" --emit-tile-module-role-rtl" if args.emit_tile_module_role_rtl else "")
             + (" --emit-scalar-pair-role-rtl" if args.emit_scalar_pair_role_rtl else "")
+            + (" --emit-state-bank-role-rtl" if args.emit_state_bank_role_rtl else "")
             + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
         )
         if args.run_openlane or (
@@ -5658,6 +7369,74 @@ def main() -> int:
                             )
                 else:
                     print("Hierarchical parent routing is staged after role macro hardening.")
+            elif args.openlane_hierarchy == "statebanks":
+                for statebank_key, statebank_dir_text in statebank_dirs.items():
+                    statebank_dir = Path(statebank_dir_text)
+                    statebank_module = statebank_dir.name
+                    completed_gds = (
+                        statebank_dir
+                        / "runs"
+                        / f"{openlane_run_tag}_{statebank_key}"
+                        / "results"
+                        / "signoff"
+                        / f"{statebank_module}.klayout.gds"
+                    )
+                    if completed_gds.exists():
+                        print(f"Skipping completed OpenLane statebank: {statebank_key}")
+                        continue
+                    run_openlane_docker(
+                        work_dir=statebank_dir,
+                        run_tag=f"{openlane_run_tag}_{statebank_key}",
+                        cpus=args.openlane_cpus,
+                        memory=args.openlane_memory,
+                        timeout_min=args.openlane_timeout_min,
+                    )
+            elif args.openlane_hierarchy == "statebank_slices":
+                for slice_key, slice_dir_text in statebank_slice_dirs.items():
+                    slice_dir = Path(slice_dir_text)
+                    slice_module = slice_dir.name
+                    completed_gds = (
+                        slice_dir
+                        / "runs"
+                        / f"{openlane_run_tag}_{slice_key}"
+                        / "results"
+                        / "signoff"
+                        / f"{slice_module}.klayout.gds"
+                    )
+                    if completed_gds.exists():
+                        print(f"Skipping completed OpenLane statebank slice: {slice_key}")
+                        continue
+                    run_openlane_docker(
+                        work_dir=slice_dir,
+                        run_tag=f"{openlane_run_tag}_{slice_key}",
+                        cpus=args.openlane_cpus,
+                        memory=args.openlane_memory,
+                        timeout_min=args.openlane_timeout_min,
+                    )
+            elif args.openlane_hierarchy == "statebank_slice_generic":
+                for slice_key, slice_dir_text in statebank_slice_generic_dirs.items():
+                    slice_dir = Path(slice_dir_text)
+                    slice_module = slice_dir.name
+                    completed_gds = (
+                        slice_dir
+                        / "runs"
+                        / f"{openlane_run_tag}_{slice_key}"
+                        / "results"
+                        / "signoff"
+                        / f"{slice_module}.klayout.gds"
+                    )
+                    if completed_gds.exists():
+                        print(f"Skipping completed OpenLane generic statebank slice: {slice_key}")
+                        continue
+                    run_openlane_docker(
+                        work_dir=slice_dir,
+                        run_tag=f"{openlane_run_tag}_{slice_key}",
+                        cpus=args.openlane_cpus,
+                        memory=args.openlane_memory,
+                        timeout_min=args.openlane_timeout_min,
+                    )
+            elif args.openlane_hierarchy in {"statebank_slice_macro_roles", "hybrid_macros"}:
+                pass
             elif args.openlane_hierarchy == "pairs":
                 for pair_key, pair_dir_text in pair_dirs.items():
                     pair_dir = Path(pair_dir_text)

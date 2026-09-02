@@ -1015,3 +1015,97 @@ final GDS:
   runs/cartpole_h8_role_macro_lock/role_macro_composition/engine_parent/runs/cartpole_h8_role_macro_dens20_role_macro_parent/results/signoff/cartpole_engine_local_q4_10_statebank.klayout.gds
   runs/reacher_h64_role_macro_lock/role_macro_composition/engine_parent/runs/reacher_h64_role_macro_role_macro_parent/results/signoff/reacher_v5_engine_local_q4_10_statebank.klayout.gds
 ```
+
+Current Humanoid software anchor:
+
+```text
+Humanoid h256:
+  solved source policy best eval: 5867.08
+  fixed G fitted from source rollouts
+  batch1/memory1 fixed-G/fixed-policy robustness PASS on seeds 42, 7, 13
+  perturbation: actuator scale 0.8 after episode 20
+  online encoder/decoder/transition losses improve during the run
+
+artifact:
+  runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz
+
+do not overclaim:
+  policy extracted directly from G failed
+  policy-adaptive Humanoid recovery is not locked
+  Humanoid hardware/GDS is not locked yet
+
+Humanoid h256 hardware attempt:
+  statebank RTL equivalence PASS
+  encoder OpenLane reached CTS/global routing
+  no h256 role GDS/LEF lock yet
+  bottleneck: first h256 encoder role is too large/slow in current physical form
+
+Humanoid h256 physical scaling lesson:
+  16-neuron statebank slice GDS PASS
+  route violations: 0
+  setup/hold: clean
+  remaining: antenna 104 pin / 81 net, max slew warning
+  use this direction next:
+    statebank slices -> layer/role wrappers -> five-role parent
+
+Reusable Humanoid h256 statebank macro:
+  pc_state_bank_slice16_q4_10 GDS PASS
+  route violations: 0
+  setup/hold: clean
+  remaining: antenna 90 pin / 74 net, max fanout warning
+  key lesson:
+    do not harden 341 unique slices
+    harden one reusable slice and stamp it in wrappers
+
+Humanoid h256 sliced-statebank RTL:
+  original role RTL == sliced-statebank role RTL
+  original five-role engine == sliced-statebank five-role engine
+  Verilator: PASS
+  preserve this before physical composition:
+    one reusable statebank slice macro
+    stamped into layer/role wrappers
+    composed into five-role engine parent
+
+Humanoid h256 hybrid physical path:
+  pair-only policy parent timed out in synthesis
+  statebank-slice-only role still left pair-compute logic in parent
+  hybrid policy role with pair macros + reusable statebank slice macro:
+    OpenLane flow PASS
+    timing clean
+    route violations now clean after parent-friendly hybrid role config
+  preserve:
+    hybrid_macros hierarchy in 02_scripts/main_flow.py
+
+Current Humanoid h256 hardware status:
+
+```text
+5/5 hybrid role macros hardened:
+  encoder
+  transition
+  decoder
+  policy
+  value
+
+all five role macros:
+  OpenLane flow PASS
+  TritonRoute violations: 0
+  WNS/TNS: 0.0 / 0.0
+  antenna warnings remain
+
+five-role parent:
+  LEF export PASS
+  parent prep PASS
+  synthesis/floorplan/macro placement/CTS/global route reached
+  final detailed-route GDS not locked yet
+
+preserve these fixes:
+  prefer hardened *_statebank_slice16_phys role artifacts
+  instantiate actual hardened role macro module names in parent
+  simplify exported role LEF OBS before parent routing
+  use lightweight parent placement
+
+do not overclaim:
+  Humanoid h256 role macros are locked.
+  Humanoid h256 final parent GDS is still pending.
+```
+```

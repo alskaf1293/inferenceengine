@@ -709,6 +709,140 @@ Do not claim Humanoid policy-adaptive recovery.
 Do not use raw artifact fitting as behavioral solve evidence.
 ```
 
+## Humanoid H256 Software Lock
+
+```text
+date: 2026-08-31
+
+source policy:
+  runs/humanoid_fixed_g_source_ppo_2m_lr3e4_ent001_best.pt
+  best eval: 5867.08
+
+fixed G:
+  runs/humanoid_fixed_g_h256_g.pt
+  fitted from 40 solved source-policy rollouts
+  mean rollout return: 5894.34
+
+batch1/memory1 robustness:
+  fixed G = true
+  fixed policy = true
+  online encoder/decoder/transition = true
+  perturbation: actuator scale 0.8 after episode 20
+
+3-seed result:
+  seed42 post-final mean: 4841.73 PASS
+  seed7  post-final mean: 4292.74 PASS
+  seed13 post-final mean: 5970.90 PASS
+  gate: 1000
+
+exported artifact:
+  runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz
+
+important negative result:
+  extracting a policy directly from fixed G failed:
+  runs/humanoid_fixed_g_h256_policy_from_g.json
+  final eval: 85.57
+
+claim:
+  Humanoid software side is locked for fixed-G/fixed-policy robustness with
+  online world/sensor adaptation.
+  Do not claim policy recovery from G or policy-adaptive recovery yet.
+```
+
+## Humanoid H256 Hardware Attempt
+
+```text
+date: 2026-09-01
+
+artifact:
+  runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz
+
+RTL:
+  h256 local/statebank five-role engine
+  role equivalence: PASS
+  original engine vs statebank engine: PASS
+
+physical:
+  first role attempted: encoder
+  encoder OpenLane reached CTS/global routing
+  stopped after multi-hour global routing on the first role
+  no Humanoid h256 role GDS/LEF lock yet
+
+lesson:
+  Humanoid h256 is much larger than Walker2d h64/HalfCheetah h128 in this
+  physical form. The current statebank role can verify in RTL, but physical
+  hardening needs a smaller/more hierarchical role implementation before
+  claiming Humanoid h256 GDS.
+```
+
+## Humanoid H256 Statebank Slice Probe
+
+```text
+date: 2026-09-01
+artifact:
+  runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz
+
+change:
+  added physical-only statebank slice hardening mode
+  removed full hidden-state debug bus from physical statebank macro boundary
+
+probe:
+  encoder layer 0, neurons 0..15
+  slice width: 16
+
+physical:
+  OpenLane flow completed
+  GDS:
+    runs/humanoid_h256_statebank_slice16_openlane_probe/statebank_slices/humanoid_v5_engine_local_q4_10_encoder_statebank_state_bank_l0_s0_16/runs/humanoid_h256_statebank_slice16_probe_encoder_l0_s0/results/signoff/humanoid_v5_engine_local_q4_10_encoder_statebank_state_bank_l0_s0_16.klayout.gds
+
+signoff snapshot:
+  runtime: 2m54s
+  TritonRoute violations: 0
+  Short/MetSpc/OffGrid/MinHole/Other violations: 0
+  WNS/TNS: 0.0 / 0.0
+  remaining antenna: 104 pin / 81 net
+  remaining warning: max slew
+
+lesson:
+  Whole h256 roles are too large for useful iteration.
+  Whole 348-neuron statebank layers are still too dense.
+  16-neuron statebank slices route quickly and cleanly, so Humanoid h256
+  physical hierarchy should be built as:
+    statebank slices -> layer/role wrappers -> five-role parent
+```
+
+## Humanoid H256 Reusable Statebank Slice Macro
+
+```text
+date: 2026-09-01
+
+macro:
+  pc_state_bank_slice16_q4_10
+
+change:
+  created one reusable 16-neuron Q4.10 statebank slice macro
+  init bias is supplied through a port instead of baked into the macro
+  this avoids hardening hundreds of unique per-layer/per-offset slices
+
+physical:
+  OpenLane flow completed
+  GDS:
+    runs/humanoid_h256_generic_statebank_slice16_openlane/statebank_slices/pc_state_bank_slice16_q4_10/runs/humanoid_h256_generic_statebank_slice16_generic/results/signoff/pc_state_bank_slice16_q4_10.klayout.gds
+
+signoff snapshot:
+  runtime: 1m41s
+  TritonRoute violations: 0
+  Short/MetSpc/OffGrid/MinHole/Other violations: 0
+  WNS/TNS: 0.0 / 0.0
+  remaining antenna: 90 pin / 74 net
+  remaining warning: max fanout
+
+lesson:
+  Do not harden 341 unique Humanoid statebank slices.
+  Use one hardened reusable slice macro, then compose:
+    reusable statebank slice macro -> layer/role wrappers -> five-role parent
+```
+
 ## HalfCheetah H128 Role-Macro GDS
 
 ```text
@@ -779,4 +913,97 @@ Reacher h64:
     Short/MetSpc/OffGrid/MinHole/Other violations: 0
     WNS/TNS: 0.0 / 0.0
   remaining antenna: 14 pin / 12 net
+```
+
+## Humanoid H256 Sliced Statebank RTL
+
+```text
+date: 2026-09-01
+artifact:
+  runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz
+
+new generated RTL path:
+  original role RTL
+  -> sliced statebank role RTL using 16-neuron reusable statebank slices
+  -> sliced five-role engine wrapper
+
+verification:
+  CartPole h8 sliced-statebank smoke: PASS
+  Humanoid h256 individual role equivalence: PASS
+  Humanoid h256 full five-role engine equivalence: PASS
+
+meaning:
+  The state storage/update part can be split into reusable 16-neuron slices
+  without changing RTL behavior.
+
+next physical step:
+  Use the already hardened pc_state_bank_slice16_q4_10 GDS/LEF as a hard
+  macro inside layer/role wrappers, then compose the five-role Humanoid parent.
+```
+
+## Humanoid H256 Hybrid Policy Role Macro Probe
+
+```text
+date: 2026-09-01
+
+goal:
+  avoid h256 role synthesis/routing blowup by using both macro types:
+  hardened pair-compute macros + reusable statebank slice macro.
+
+policy pair macros:
+  p0/p1/p2 GDS/LEF hardened: PASS
+
+pair-only policy role parent:
+  timed out in synthesis after 20 min.
+  lesson: pair macros alone leave too much state/parameter mux logic in parent.
+
+hybrid policy role parent:
+  statebank slice16 macro + pair p0/p1/p2 macros
+  OpenLane flow completed: PASS
+  GDS:
+    runs/humanoid_h256_pair_macro_policy_openlane/hybrid_macro_roles/humanoid_v5_engine_local_q4_10_policy_statebank_slice16_phys/runs/humanoid_h256_pair_macro_policy_policy_hybrid_macro_role/results/signoff/humanoid_v5_engine_local_q4_10_policy_statebank_slice16_phys.klayout.gds
+
+signoff snapshot:
+  TritonRoute violations: 6
+  WNS/TNS: 0.0 / 0.0
+  antenna: 4003 pin / 3430 net
+  max slew/fanout warnings remain
+
+lesson:
+  hybrid macroization is the right physical direction for Humanoid h256.
+  next: clean routing/antenna, then repeat hybrid role flow for all five roles.
+```
+
+## Humanoid H256 Hybrid Role Macro Status
+
+```text
+date: 2026-09-01
+artifact:
+  runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz
+
+role macro status:
+  encoder:    OpenLane PASS, TritonRoute violations 0, WNS/TNS 0.0/0.0
+  transition: OpenLane PASS, TritonRoute violations 0, WNS/TNS 0.0/0.0
+  decoder:    OpenLane PASS, TritonRoute violations 0, WNS/TNS 0.0/0.0
+  policy:     OpenLane PASS, TritonRoute violations 0, WNS/TNS 0.0/0.0
+  value:      OpenLane PASS, TritonRoute violations 0, WNS/TNS 0.0/0.0
+
+role composition fixes:
+  role macro discovery now prefers hardened *_statebank_slice16_phys artifacts
+  parent RTL now instantiates the actual hardened role macro module names
+  role LEF export now simplifies OBS geometry for parent routing
+  parent OpenLane uses lightweight placement for the mostly-macro wrapper
+
+parent status:
+  5/5 role LEFs exported
+  parent synthesis/floorplan/macro placement/CTS/global route reached
+  detailed parent route is not clean yet
+
+current blocker:
+  Humanoid h256 parent detailed routing still produces very high violation
+  counts with the current five huge role macro placement/guide setup.
+
+do not overclaim:
+  Humanoid h256 has 5 route-clean role GDS/LEF macros.
+  Humanoid h256 final five-role parent GDS is not locked yet.
 ```
