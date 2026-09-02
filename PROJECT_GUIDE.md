@@ -1108,4 +1108,28 @@ do not overclaim:
   Humanoid h256 role macros are locked.
   Humanoid h256 final parent GDS is still pending.
 ```
+
+Humanoid h256 parent routing lesson:
+
+```text
+preserve:
+  serial policy readout in the parent
+    action_read_index_i -> action_value_q_o
+
+known result:
+  policy role reroutes cleanly with serial readout
+  five-role parent still does not route cleanly
+
+tried:
+  antenna repair off
+  3mm parent channels
+  GRT adjustment 0
+  20 global-route overflow iterations
+  12mm parent channels
+
+lesson:
+  the remaining blocker is not solved by waiting or simple spacing.
+  next work should improve role macro pin/LEF abstracts or narrow the parent
+  protocol further before another long parent route.
+```
 ```

@@ -1007,3 +1007,46 @@ do not overclaim:
   Humanoid h256 has 5 route-clean role GDS/LEF macros.
   Humanoid h256 final five-role parent GDS is not locked yet.
 ```
+
+## Humanoid H256 Parent Serial-Policy Routing Probe
+
+```text
+date: 2026-09-01
+
+change:
+  policy role parent interface changed from wide final_x_flat_q_o to serial
+  readout:
+    action_read_index_i -> action_value_q_o
+
+policy role result:
+  OpenLane PASS
+  TritonRoute violations: 0
+  WNS/TNS: 0.0 / 0.0
+  remaining: antenna warnings and max fanout warning
+
+parent attempts:
+  baseline serial-policy parent:
+    reached global route
+    failed/killed during antenna diode repair
+
+  serial-policy parent, antenna repair off:
+    reached detailed route
+    first detailed-route marker: 48659 violations at 10%
+    stopped; too high to wait out
+
+  3mm parent channels, GRT adjustment 0, antenna repair off:
+    global route still overflowed on met4
+    detailed route improved but still high:
+      22624 violations at 10%
+    stopped; still structural routing pressure
+
+  12mm parent channels:
+    killed during detailed placement
+    too large/heavy for this OpenLane setup
+
+lesson:
+  serializing policy readout helps and should be preserved.
+  spacing/router knobs alone do not lock the Humanoid h256 five-role parent.
+  next fix should target role macro pin/LEF abstracts or further parent
+  protocol narrowing before rerunning long parent routes.
+```

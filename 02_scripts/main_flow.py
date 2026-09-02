@@ -687,9 +687,9 @@ def prune_role_macro_lef_pins_for_parent(lef: Path, role: str, final_bits: int |
         "load_value_q_i",
         "tick_o",
     }
-    if role in {"encoder", "decoder", "transition"}:
+    if role in {"encoder", "decoder", "transition", "policy"}:
         allowed_bases.update({"read_index_i", "read_value_q_o"})
-    if role in {"policy", "value"}:
+    if role == "value":
         allowed_bases.add("final_x_flat_q_o")
 
     def allowed(pin_name: str) -> bool:
@@ -865,14 +865,14 @@ def write_role_blackboxes(
             "    input  logic signed [13:0] load_value_q_i",
             "    output logic tick_o",
         ]
-        if role in {"encoder", "decoder", "transition"}:
+        if role in {"encoder", "decoder", "transition", "policy"}:
             ports.extend(
                 [
                     f"    input  logic [{idx_addr_w - 1}:0] read_index_i",
                     "    output logic signed [13:0] read_value_q_o",
                 ]
             )
-        elif role in {"policy", "value"}:
+        elif role == "value":
             ports.append(f"    output logic signed [{final_bits - 1}:0] final_x_flat_q_o")
         chunks.extend(
             [
@@ -893,6 +893,12 @@ def write_role_blackboxes(
 
 def prune_engine_parent_rtl_for_physical(text: str, blocks: list[tuple[str, str, dict[str, object]]]) -> str:
     """Drop unused wide observability buses from the physical macro parent."""
+    role_meta: dict[str, dict[str, int]] = {}
+    for role, _block_module, manifest in blocks:
+        widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+        role_meta[role] = {"top": widths[-1], "max_width": max(widths)}
+
+    policy_idx_bits = clog2_width(role_meta["policy"]["max_width"]) if "policy" in role_meta else 1
     text = re.sub(
         r"input\s+logic\s+signed\s+\[[0-9]+:0\]\s+observation_q_i,",
         "input  logic signed [13:0] observation_value_q_i,",
@@ -924,6 +930,12 @@ def prune_engine_parent_rtl_for_physical(text: str, blocks: list[tuple[str, str,
         text = re.sub(rf"\n\s*output\s+logic\s+signed\s+\[[0-9]+:0\]\s+{port},?", "", text)
         text = re.sub(rf"\n\s*output\s+logic\s+\[[0-9]+:0\]\s+{port},?", "", text)
         text = re.sub(rf"\n\s*assign\s+{port}\s*=.*?;", "", text)
+    text = re.sub(
+        r"output\s+logic\s+signed\s+\[[0-9]+:0\]\s+action_q_o,",
+        f"input  logic [{policy_idx_bits - 1}:0] action_read_index_i,\n    output logic signed [13:0] action_value_q_o,",
+        text,
+    )
+    text = re.sub(r"\n\s*assign\s+action_q_o\s*=.*?;", "\n  assign action_value_q_o = policy_read_value_q;", text)
     text = re.sub(r"\n\s*logic\s+signed\s+\[[0-9]+:0\]\s+latent_shift_q;", "", text)
     text = re.sub(r"\n\s*latent_shift_q\s*<=\s*'0;", "", text)
     text = re.sub(r"\n\s*latent_shift_q\s*<=\s*latent_shift_q\s*>>>\s*14;", "", text)
@@ -956,7 +968,22 @@ def prune_engine_parent_rtl_for_physical(text: str, blocks: list[tuple[str, str,
         if role in {"decoder", "transition"}:
             text = re.sub(rf"\n\s*logic\s+signed\s+\[[0-9]+:0\]\s+{role}_final_x_flat_q;", "", text)
             text = re.sub(rf",\n\s*\.final_x_flat_q_o\({role}_final_x_flat_q\)", "", text)
-        elif role in {"policy", "value"}:
+        elif role == "policy":
+            idx_bits = clog2_width(widths[-1])
+            text = re.sub(
+                rf"logic signed \[[0-9]+:0\] {role}_final_x_flat_q;",
+                f"logic [{idx_bits - 1}:0] {role}_read_index;\n  logic signed [13:0] {role}_read_value_q;",
+                text,
+            )
+            text = text.replace(
+                f"    .final_x_flat_q_o({role}_final_x_flat_q)",
+                f"    .read_index_i({role}_read_index),\n    .read_value_q_o({role}_read_value_q)",
+            )
+            text = text.replace(
+                f"    {role}_load_value_q = 14'sd0;",
+                f"    {role}_load_value_q = 14'sd0;\n    {role}_read_index = action_read_index_i;",
+            )
+        elif role == "value":
             text = re.sub(
                 rf"logic signed \[[0-9]+:0\] {role}_final_x_flat_q;",
                 f"logic signed [{final_bits - 1}:0] {role}_final_x_flat_q;",
@@ -970,6 +997,8 @@ def prune_engine_parent_pin_order_for_physical(path: Path) -> None:
     text = path.read_text(encoding="ascii")
     text = text.replace("observation_q_i.*", "observation_value_q_i.*")
     text = text.replace("transition_context_q_i.*", "transition_context_value_q_i.*")
+    text = text.replace("transition_context_value_q_i.*\n", "transition_context_value_q_i.*\naction_read_index_i.*\n")
+    text = text.replace("action_q_o.*", "action_value_q_o.*")
     for port in (
         "latent_state_q_o.*",
         "decoder_recon_q_o.*",
@@ -986,8 +1015,8 @@ def write_role_macro_placement_cfg(
     path: Path,
     role_manifest: dict[str, object],
     blocks: list[tuple[str, str, dict[str, object]]],
-    channel: int = 500,
-    margin: int = 500,
+    channel: int = 3000,
+    margin: int = 1000,
 ) -> tuple[str, str]:
     def role_macro_size(role: str) -> tuple[float, float]:
         roles = role_manifest.get("roles", {})
@@ -1218,8 +1247,8 @@ def prepare_role_macro_parent_openlane(
             "PL_TARGET_DENSITY": placement_density if placement_density is not None else 0.25,
             "PL_BASIC_PLACEMENT": 1,
             "PL_ROUTABILITY_DRIVEN": 0,
-            "GRT_ADJUSTMENT": 0.05,
-            "GRT_OVERFLOW_ITERS": 1,
+            "GRT_ADJUSTMENT": 0.0,
+            "GRT_OVERFLOW_ITERS": 20,
             "DRT_OPT_ITERS": 96,
             "FP_PDN_ENABLE_MACROS_GRID": 0,
             "FP_PDN_CHECK_NODES": 0,
@@ -1776,6 +1805,7 @@ def prepare_statebank_slice_macro_role_openlane(
         core_module=core_module,
         role=role,
         manifest=role_manifest,
+        serial_final_readout=role in {"encoder", "decoder", "transition", "policy"},
     )
 
     base_role_module = role_module
@@ -1829,7 +1859,7 @@ def prepare_statebank_slice_macro_role_openlane(
         margin=500,
     )
     pin_order = work_dir / "pin_order.cfg"
-    write_role_parent_pin_order(pin_order, role=role, emit_final=role in {"policy", "value"})
+    write_role_parent_pin_order(pin_order, role=role, emit_final=role == "value")
     write_openlane_config(
         work_dir=work_dir,
         module=role_module,
@@ -1946,6 +1976,7 @@ def prepare_hybrid_macro_role_openlane(
         core_module=core_module,
         role=role,
         manifest=role_manifest,
+        serial_final_readout=role in {"encoder", "decoder", "transition", "policy"},
     )
 
     base_role_module = role_module.removesuffix(f"_statebank_slice{slice_width}_phys")
@@ -1998,7 +2029,7 @@ def prepare_hybrid_macro_role_openlane(
         state_lef=slice_macro_lef,
     )
     pin_order = work_dir / "pin_order.cfg"
-    write_role_parent_pin_order(pin_order, role=role, emit_final=role in {"policy", "value"})
+    write_role_parent_pin_order(pin_order, role=role, emit_final=role == "value")
     write_openlane_config(
         work_dir=work_dir,
         module=role_module,
@@ -5102,7 +5133,7 @@ def write_scalar_pair_pin_order(path: Path) -> None:
 def write_role_parent_pin_order(path: Path, *, role: str, emit_final: bool) -> None:
     east_pins = ["tick_o"]
     west_extra = []
-    if role in {"encoder", "decoder", "transition"}:
+    if role in {"encoder", "decoder", "transition", "policy"}:
         west_extra.append("read_index_i.*")
         east_pins.append("read_value_q_o.*")
     if emit_final:
@@ -5136,7 +5167,15 @@ def write_role_parent_pin_order(path: Path, *, role: str, emit_final: bool) -> N
     )
 
 
-def write_slim_role_wrapper(path: Path, *, module: str, core_module: str, role: str, manifest: dict[str, object]) -> None:
+def write_slim_role_wrapper(
+    path: Path,
+    *,
+    module: str,
+    core_module: str,
+    role: str,
+    manifest: dict[str, object],
+    serial_final_readout: bool = False,
+) -> None:
     widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
     networks = int(manifest["networks"])
     max_width = max(widths)
@@ -5144,8 +5183,8 @@ def write_slim_role_wrapper(path: Path, *, module: str, core_module: str, role: 
     layer_addr_w = clog2_width(len(widths))
     idx_addr_w = clog2_width(max_width)
     final_bits = q_bus_bits(networks * widths[-1])
-    emit_final = role in {"policy", "value"}
-    emit_readout = role in {"encoder", "decoder", "transition"}
+    emit_final = role in {"policy", "value"} and not (serial_final_readout and role == "policy")
+    emit_readout = serial_final_readout
     core_final_bits = final_bits if emit_final else 1
     core_final_conn = "core_final_x_flat_q" if emit_final else "core_final_dummy_q"
     lines = [
@@ -5297,7 +5336,7 @@ def prepare_block_openlane(
     elif pin_order_kind == "state_bank":
         write_state_bank_pin_order(pin_order)
     elif role_name is not None:
-        write_role_parent_pin_order(pin_order, role=role_name, emit_final=role_name in {"policy", "value"})
+        write_role_parent_pin_order(pin_order, role=role_name, emit_final=role_name == "value")
     else:
         write_block_pin_order(pin_order)
     total_neurons = int(manifest["logical_neurons_total"])
@@ -6281,7 +6320,7 @@ def main() -> int:
                     state_bank_slice_width=args.tile_width,
                     state_bank_slice_flat_output=False,
                     final_readout_from_state_banks=True,
-                    serial_final_readout=kernel in {"encoder", "decoder", "transition"},
+                    serial_final_readout=kernel in {"encoder", "decoder", "transition", "policy"},
                 )
                 physical_sliced_statebank_blocks.append((kernel, physical_module_role, blocks[-1][2]))
                 physical_sliced_statebank_sources.append(physical_module_role_sv)
