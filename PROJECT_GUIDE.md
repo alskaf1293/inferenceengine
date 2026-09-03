@@ -94,6 +94,41 @@ Humanoid h256: software artifact + role macros + parent GDS, antenna remains
 
 Exact metrics and caveats live in `EXPERIMENT_RESULTS.md`.
 
+## Good Local Artifacts
+
+These are the compact files to preserve. Bulky OpenLane directories can be
+regenerated from them.
+
+```text
+CartPole:
+  runs/cartpole_online_ops/cartpole_online_ops.npz
+
+Pendulum:
+  runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
+  runs/pendulum_fixed_g_h64/pendulum_fixed_g.pt
+  runs/pendulum_fixed_g_h64/pendulum_source_policy.pt
+
+Reacher:
+  runs/reacher_fixed_g_h64_online_ops/reacher_fixed_g_h64_online_ops.npz
+  runs/reacher_fixed_g_h64/reacher_fixed_g.pt
+  runs/reacher_fixed_g_h64/reacher_source_policy.pt
+
+HalfCheetah:
+  runs/halfcheetah_fixed_g_h128_online_ops/halfcheetah_fixed_g_h128_online_ops.npz
+  runs/halfcheetah_fixed_g_source.pt
+  runs/halfcheetah_fixed_g_policy_from_g.pt
+
+Walker2d:
+  runs/walker2d_fixed_g_h64_online_ops/walker2d_fixed_g_h64_online_ops.npz
+  runs/walker2d_behavior_source/walker2d_fixed_g.pt
+  runs/walker2d_behavior_source/walker2d_source_policy.pt
+
+Humanoid:
+  runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz
+  runs/humanoid_fixed_g_h256_g.pt
+  runs/humanoid_fixed_g_h256_policy_from_g.pt
+```
+
 ## Commands
 
 Generate a task artifact:
