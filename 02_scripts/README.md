@@ -23,18 +23,29 @@ Core modes:
 ## Main Flow
 
 ```text
-01_python_rtl/task_artifact.py
-  -> Python .npz artifact
+01_python_rtl/adaptive_aif_sim.py or task_artifact.py
+  -> .npz artifact
+  -> main_flow.py
   -> manifest.py
-  -> rtl_gen.py --rtl-style sequential
+  -> rtl_gen.py
   -> tb_gen.py
   -> run_test.sh
   -> optional OpenLane/GDS
 ```
 
-This is the flow to study first. It keeps locality in the network description
-and uses the same manifest for RTL generation, testbench generation, and the
-OpenLane target.
+This is the flow to study first. It keeps locality in the artifact/manifest and
+uses the same manifest for RTL generation, testbench generation, and OpenLane.
+
+Current large-design physical path:
+
+```text
+.npz artifact
+  -> role-local RTL
+  -> Verilator equivalence
+  -> role macros
+  -> role-macro parent
+  -> GDS
+```
 
 Fast verification command:
 
@@ -43,32 +54,22 @@ python3 01_python_rtl/task_artifact.py --task cartpole
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential
 ```
 
-Task artifact command:
-
-```sh
-python3 01_python_rtl/task_artifact.py --task cartpole
-python3 01_python_rtl/task_artifact.py --task pendulum
-python3 01_python_rtl/task_artifact.py --task all --solve
-python3 01_python_rtl/task_artifact.py --task all
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_online_ops/pendulum_online_ops.npz --rtl-style sequential
-```
-
 Physical command:
 
 ```sh
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential --run-openlane
 ```
 
-Hierarchical physical prep for larger fixed-G artifacts:
+Role-macro physical flow for larger fixed-G artifacts:
 
 ```sh
 python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz --rtl-style sequential --prepare-openlane --openlane-hierarchy roles
 ```
 
-Emit artifact-derived K8 tile RTL for larger fixed-G artifacts:
+Humanoid parent route fallback:
 
 ```sh
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz --rtl-style sequential --skip-verilator --emit-tile-rtl
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz --rtl-style sequential --reuse-role-macros --run-role-parent --role-local-parent --orfs-direct-droute-parent
 ```
 
 ## Local-Neighbor / Inference-Engine Scripts
