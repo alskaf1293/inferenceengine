@@ -4,6 +4,16 @@ This file preserves the useful outcome history before local `runs/` artifacts
 are purged. Raw checkpoints, CSVs, GIFs, and OpenLane run folders are not source
 of truth.
 
+## Cleanup Notes
+
+```text
+2026-09-03 cleanup:
+  removed Verilator obj dirs under runs/
+  removed OpenLane tmp/log/object/non-signoff result stages where writable
+  kept final signoff GDS, LEF, metrics, manifests, source checkpoints, and .npz artifacts
+  runs/ reduced from about 46G to about 9G
+```
+
 ## Preserved Software Flow
 
 ```text
