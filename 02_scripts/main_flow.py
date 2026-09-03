@@ -51,7 +51,10 @@ def rewrite_sv2v_for_yosys(text: str) -> tuple[str, int]:
 
 
 def rel(path: Path) -> str:
-    return str(path.relative_to(ROOT))
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 def clog2_width(value: int) -> int:
@@ -76,14 +79,6 @@ def artifact_keys(path: Path) -> set[str]:
 
     data = np.load(path, allow_pickle=False)
     return set(data.files)
-
-
-def artifact_hidden(path: Path) -> int:
-    import numpy as np
-
-    data = np.load(path, allow_pickle=False)
-    meta = json.loads(str(data["meta_json"]))
-    return int(meta["hidden"])
 
 
 def artifact_meta(path: Path) -> dict[str, object]:
@@ -1145,125 +1140,6 @@ def write_role_local_access_parent(
         lines.extend(["  );", ""])
     lines.extend(["endmodule", "`default_nettype wire", ""])
     out_path.write_text("\n".join(lines), encoding="ascii")
-
-
-def prune_engine_parent_rtl_for_physical(text: str, blocks: list[tuple[str, str, dict[str, object]]]) -> str:
-    """Drop unused wide observability buses from the physical macro parent."""
-    role_meta: dict[str, dict[str, int]] = {}
-    for role, _block_module, manifest in blocks:
-        widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
-        role_meta[role] = {"top": widths[-1], "max_width": max(widths)}
-
-    policy_idx_bits = clog2_width(role_meta["policy"]["max_width"]) if "policy" in role_meta else 1
-    text = re.sub(
-        r"input\s+logic\s+signed\s+\[[0-9]+:0\]\s+observation_q_i,",
-        "input  logic signed [13:0] observation_value_q_i,",
-        text,
-    )
-    text = re.sub(
-        r"input\s+logic\s+signed\s+\[[0-9]+:0\]\s+transition_context_q_i,",
-        "input  logic signed [13:0] transition_context_value_q_i,",
-        text,
-    )
-    for signal in ("observation_shift_q", "transition_context_shift_q"):
-        text = re.sub(rf"\n\s*logic\s+signed\s+\[[0-9]+:0\]\s+{signal};", "", text)
-        text = re.sub(rf"\n\s*{signal}\s*<=\s*'0;", "", text)
-        text = re.sub(rf"\n\s*{signal}\s*<=\s*[a-zA-Z0-9_]+;", "", text)
-        text = re.sub(rf"\n\s*{signal}\s*<=\s*{signal}\s*>>>\s*14;", "", text)
-    text = text.replace("encoder_load_value_q = observation_shift_q[13:0];", "encoder_load_value_q = observation_value_q_i;")
-    text = text.replace(
-        "transition_load_value_q = transition_context_shift_q[13:0];",
-        "transition_load_value_q = transition_context_value_q_i;",
-    )
-
-    for port in (
-        "latent_state_q_o",
-        "decoder_recon_q_o",
-        "transition_prediction_q_o",
-        "active_edges_per_engine_o",
-        "logical_neurons_total_o",
-    ):
-        text = re.sub(rf"\n\s*output\s+logic\s+signed\s+\[[0-9]+:0\]\s+{port},?", "", text)
-        text = re.sub(rf"\n\s*output\s+logic\s+\[[0-9]+:0\]\s+{port},?", "", text)
-        text = re.sub(rf"\n\s*assign\s+{port}\s*=.*?;", "", text)
-    text = re.sub(
-        r"output\s+logic\s+signed\s+\[[0-9]+:0\]\s+action_q_o,",
-        f"input  logic [{policy_idx_bits - 1}:0] action_read_index_i,\n    output logic signed [13:0] action_value_q_o,",
-        text,
-    )
-    text = re.sub(r"\n\s*assign\s+action_q_o\s*=.*?;", "\n  assign action_value_q_o = policy_read_value_q;", text)
-    text = re.sub(r"\n\s*logic\s+signed\s+\[[0-9]+:0\]\s+latent_shift_q;", "", text)
-    text = re.sub(r"\n\s*latent_shift_q\s*<=\s*'0;", "", text)
-    text = re.sub(r"\n\s*latent_shift_q\s*<=\s*latent_shift_q\s*>>>\s*14;", "", text)
-    text = re.sub(r",(\s*\);)", r"\1", text, count=1)
-
-    for role, _block_module, manifest in blocks:
-        widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
-        networks = int(manifest["networks"])
-        final_bits = q_bus_bits(widths[-1] * networks)
-        if role == "encoder":
-            idx_bits = clog2_width(widths[-1])
-            text = re.sub(
-                rf"logic signed \[[0-9]+:0\] {role}_final_x_flat_q;",
-                f"logic [{idx_bits - 1}:0] {role}_read_index;\n  logic signed [13:0] {role}_read_value_q;",
-                text,
-            )
-            text = text.replace(
-                f"    .final_x_flat_q_o({role}_final_x_flat_q)",
-                f"    .read_index_i({role}_read_index),\n    .read_value_q_o({role}_read_value_q)",
-            )
-            text = text.replace(
-                f"    {role}_load_value_q = 14'sd0;",
-                f"    {role}_load_value_q = 14'sd0;\n    {role}_read_index = load_idx_q[{idx_bits - 1}:0];",
-            )
-            text = text.replace("policy_load_value_q = latent_shift_q[13:0];", "policy_load_value_q = encoder_read_value_q;")
-            text = text.replace("value_load_value_q = latent_shift_q[13:0];", "value_load_value_q = encoder_read_value_q;")
-            text = text.replace("decoder_load_value_q = latent_shift_q[13:0];", "decoder_load_value_q = encoder_read_value_q;")
-            text = re.sub(r"\n\s*latent_shift_q <= encoder_final_x_flat_q\[[0-9]+:0\];", "", text)
-            continue
-        if role in {"decoder", "transition"}:
-            text = re.sub(rf"\n\s*logic\s+signed\s+\[[0-9]+:0\]\s+{role}_final_x_flat_q;", "", text)
-            text = re.sub(rf",\n\s*\.final_x_flat_q_o\({role}_final_x_flat_q\)", "", text)
-        elif role == "policy":
-            idx_bits = clog2_width(widths[-1])
-            text = re.sub(
-                rf"logic signed \[[0-9]+:0\] {role}_final_x_flat_q;",
-                f"logic [{idx_bits - 1}:0] {role}_read_index;\n  logic signed [13:0] {role}_read_value_q;",
-                text,
-            )
-            text = text.replace(
-                f"    .final_x_flat_q_o({role}_final_x_flat_q)",
-                f"    .read_index_i({role}_read_index),\n    .read_value_q_o({role}_read_value_q)",
-            )
-            text = text.replace(
-                f"    {role}_load_value_q = 14'sd0;",
-                f"    {role}_load_value_q = 14'sd0;\n    {role}_read_index = action_read_index_i;",
-            )
-        elif role == "value":
-            text = re.sub(
-                rf"logic signed \[[0-9]+:0\] {role}_final_x_flat_q;",
-                f"logic signed [{final_bits - 1}:0] {role}_final_x_flat_q;",
-                text,
-            )
-    return text
-
-
-def prune_engine_parent_pin_order_for_physical(path: Path) -> None:
-    """Keep the OpenLane pin order aligned with the pruned physical parent."""
-    text = path.read_text(encoding="ascii")
-    text = text.replace("observation_q_i.*", "observation_value_q_i.*")
-    text = text.replace("transition_context_q_i.*", "transition_context_value_q_i.*")
-    text = text.replace("transition_context_value_q_i.*\n", "transition_context_value_q_i.*\naction_read_index_i.*\n")
-    text = text.replace("action_q_o.*", "action_value_q_o.*")
-    for port in (
-        "latent_state_q_o.*",
-        "decoder_recon_q_o.*",
-        "transition_prediction_q_o.*",
-        "active_edges_per_engine_o.*",
-        "logical_neurons_total_o.*",
-    ):
-        text = text.replace(f"{port}\n", "")
-    path.write_text(text, encoding="ascii")
 
 
 def write_serial_role_access_parent_pin_order(path: Path) -> None:
@@ -4458,10 +4334,6 @@ def q_bus_decl(width: int) -> str:
     return f"[{q_bus_bits(width) - 1}:0]"
 
 
-def q_slice(signal: str, idx: str = "load_idx_q") -> str:
-    return f"{signal}[({idx}*14) +: 14]"
-
-
 def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, dict[str, object]]]) -> None:
     total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
     total_edges = sum(int(block[2]["active_edges_per_network"]) * int(block[2]["networks"]) for block in blocks)
@@ -4746,101 +4618,6 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
         ]
     )
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
-
-
-def write_engine_smoke_tb(
-    path: Path,
-    *,
-    module: str,
-    blocks: list[tuple[str, str, dict[str, object]]],
-    total_edges: int,
-    total_neurons: int,
-) -> str:
-    role_widths = {
-        role: [int(v) for v in manifest["widths"]]  # type: ignore[index]
-        for role, _block_module, manifest in blocks
-    }
-    obs_count = max(role_widths["encoder"][0], role_widths["transition"][0])
-    latent_count = role_widths["encoder"][-1]
-    action_count = role_widths["policy"][-1]
-    value_count = role_widths["value"][-1]
-    decoder_count = role_widths["decoder"][-1]
-    transition_count = role_widths["transition"][-1]
-    tb_module = f"tb_{module}_smoke"
-    lines = [
-        "`timescale 1ns/1ps",
-        "`default_nettype none",
-        "",
-        f"module {tb_module};",
-        "  logic clk = 1'b0;",
-        "  logic rst_n = 1'b0;",
-        "  logic state_reset_i = 1'b0;",
-        "  logic tick_i = 1'b0;",
-        "  logic learn_enable_i = 1'b0;",
-        "  logic signed [13:0] alpha_q_i = 14'sd102;",
-        "  logic signed [13:0] gamma_q_i = 14'sd102;",
-        f"  logic signed {q_bus_decl(obs_count)} observation_q_i = '0;",
-        f"  logic signed {q_bus_decl(obs_count)} transition_context_q_i = '0;",
-        "  logic tick_o;",
-        f"  logic signed {q_bus_decl(action_count)} action_q_o;",
-        f"  logic signed {q_bus_decl(value_count)} value_q_o;",
-        f"  logic signed {q_bus_decl(latent_count)} latent_state_q_o;",
-        f"  logic signed {q_bus_decl(decoder_count)} decoder_recon_q_o;",
-        f"  logic signed {q_bus_decl(transition_count)} transition_prediction_q_o;",
-        "  logic [31:0] active_edges_per_engine_o;",
-        "  logic [31:0] logical_neurons_total_o;",
-        "",
-        "  always #5 clk = ~clk;",
-        "",
-        f"  {module} dut (",
-        "    .clk(clk),",
-        "    .rst_n(rst_n),",
-        "    .state_reset_i(state_reset_i),",
-        "    .tick_i(tick_i),",
-        "    .learn_enable_i(learn_enable_i),",
-        "    .alpha_q_i(alpha_q_i),",
-        "    .gamma_q_i(gamma_q_i),",
-        "    .observation_q_i(observation_q_i),",
-        "    .transition_context_q_i(transition_context_q_i),",
-        "    .tick_o(tick_o),",
-        "    .action_q_o(action_q_o),",
-        "    .value_q_o(value_q_o),",
-        "    .latent_state_q_o(latent_state_q_o),",
-        "    .decoder_recon_q_o(decoder_recon_q_o),",
-        "    .transition_prediction_q_o(transition_prediction_q_o),",
-        "    .active_edges_per_engine_o(active_edges_per_engine_o),",
-        "    .logical_neurons_total_o(logical_neurons_total_o)",
-        "  );",
-        "",
-        "  initial begin",
-        f"    for (int i = 0; i < {obs_count}; i++) begin",
-        "      observation_q_i[(i*14) +: 14] = 14'sd128 + 14'sd64 * i;",
-        "      transition_context_q_i[(i*14) +: 14] = 14'sd64 + 14'sd32 * i;",
-        "    end",
-        "    repeat (2) @(posedge clk);",
-        "    rst_n = 1'b1;",
-        "    repeat (1) @(posedge clk);",
-        f"    if (active_edges_per_engine_o !== 32'd{total_edges}) $fatal(1, \"engine edge count mismatch\");",
-        f"    if (logical_neurons_total_o !== 32'd{total_neurons}) $fatal(1, \"engine neuron count mismatch\");",
-        "    @(negedge clk);",
-        "    tick_i = 1'b1;",
-        "    @(posedge clk);",
-        "    @(negedge clk);",
-        "    tick_i = 1'b0;",
-        "    for (int wait_cycle = 0; wait_cycle < 100000; wait_cycle++) begin",
-        "      @(posedge clk);",
-        "      if (tick_o) break;",
-        "    end",
-        "    if (!tick_o) $fatal(1, \"engine tick_o did not rise\");",
-        f"    $display(\"PASS {tb_module}\");",
-        "    $finish;",
-        "  end",
-        "endmodule",
-        "",
-        "`default_nettype wire",
-    ]
-    path.write_text("\n".join(lines) + "\n", encoding="ascii")
-    return tb_module
 
 
 def write_engine_compare_tb(

@@ -35,6 +35,12 @@ g++ --version | head -n 1
 
 cd "$ROOT"
 
+if [[ "$TB" = /* ]]; then
+  TB_PATH="$TB"
+else
+  TB_PATH="$ROOT/$TB"
+fi
+
 MDIR="${VERILATOR_MDIR:-obj_dir}"
 if [[ "$MDIR" = /* ]]; then
   MDIR_PATH="$MDIR"
@@ -95,7 +101,7 @@ DPI="$ROOT/02_scripts/dpi_casts.cc"
 if [[ "${VERILATOR_REUSE_BINARY:-0}" != "1" || ! -x "$BIN" ]]; then
   verilator "${COMMON_FLAGS[@]}" \
     "${VERILATOR_EXTRA[@]}" \
-    "$ROOT/$TB" \
+    "$TB_PATH" \
     --top-module "$TOP" \
     --exe "$DPI"
 fi

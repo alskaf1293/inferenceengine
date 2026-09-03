@@ -2254,7 +2254,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--preset",
-        choices=["pendulum_mem1_lr2x", "mountaincar_batch1"],
+        choices=["pendulum_mem1_lr2x"],
         default=None,
         help="Known-good restored configurations.",
     )
@@ -2397,41 +2397,6 @@ def main() -> int:
             args.out_csv = ROOT / "runs" / "pendulum_millidge_online_mem1_actor_value_lr2x_500.csv"
         if args.out_json == ROOT / "runs" / "adaptive_aif_sim.json":
             args.out_json = ROOT / "runs" / "pendulum_millidge_online_mem1_actor_value_lr2x_500.json"
-    elif args.preset == "mountaincar_batch1":
-        args.env_id = "MountainCarContinuous-v0"
-        args.episodes = 300
-        args.steps = 999
-        args.hidden = 128
-        args.actions = 31
-        args.batch_size = 1
-        args.memory_size = 100000
-        args.sample_mode = "random"
-        args.gamma = 0.995
-        args.lr_value = 0.0005
-        args.lr_policy = 0.001
-        args.lr_decay_start = 150
-        args.lr_decay_factor = 0.001
-        args.reward_scale = 0.05
-        args.reward_mode = "shaped"
-        args.ranking_loss_weight = 0.025
-        args.ranking_margin = 0.05
-        args.temperature = 1.0
-        args.policy_loss = "expectation"
-        args.actor = "value"
-        args.select_mode = "argmax"
-        args.epsilon_start = 1.0
-        args.epsilon_end = 0.15
-        args.target_update_every = 200
-        args.updates_per_step = 1
-        args.policy_updates_per_step = 0
-        args.eval_every = 50
-        args.eval_episodes = 5
-        args.solved_return = 90.0
-        if args.out_csv == ROOT / "runs" / "adaptive_aif_sim.csv":
-            args.out_csv = ROOT / "runs" / "mountaincarcontinuous_rank0025_batch1_eps15_t200_nopol_lrdecay150x0001_300.csv"
-        if args.out_json == ROOT / "runs" / "adaptive_aif_sim.json":
-            args.out_json = ROOT / "runs" / "mountaincarcontinuous_rank0025_batch1_eps15_t200_nopol_lrdecay150x0001_300.json"
-
     if args.episodes <= 0 or args.steps <= 0 or args.actions <= 1 or args.batch_size <= 0:
         raise SystemExit("--episodes/--steps/--batch-size must be positive and --actions must be > 1")
     if args.artifact_degree <= 0:

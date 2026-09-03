@@ -260,34 +260,6 @@ def pendulum_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: fl
     return gym_pendulum_controller(obs, rng, noise)
 
 
-def mountaincar_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
-    _position, velocity = np.asarray(obs, dtype=np.float64)
-    action = (1.0 if velocity >= 0.0 else -1.0) + rng.normal(0.0, noise)
-    return np.asarray([np.clip(action, -1.0, 1.0)], dtype=np.float64)
-
-
-def acrobot_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
-    c1, s1, c2, s2, d1, d2 = np.asarray(obs, dtype=np.float64)
-    tip_height = -c1 - (c1 * c2 - s1 * s2)
-    swing = d1 + d2
-    torque = 1 if swing >= 0.0 or tip_height > -0.75 else -1
-    logits = np.asarray([-1.0, -0.25, -1.0], dtype=np.float64)
-    logits[torque + 1] = 1.0
-    logits = logits + rng.normal(0.0, noise, size=3)
-    action = np.zeros(3, dtype=np.float64)
-    action[int(np.argmax(logits))] = 1.0
-    return action
-
-
-def lunarlander_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
-    x, y, vx, vy, angle, angular_v, _left_contact, _right_contact = np.asarray(obs, dtype=np.float64)
-    main = np.clip(0.55 + 0.75 * max(0.0, -vy) + 0.25 * max(0.0, y - 0.15), 0.0, 1.0)
-    side = np.clip(-0.9 * x - 0.35 * vx - 0.55 * angle - 0.18 * angular_v, -1.0, 1.0)
-    action = np.asarray([main, side], dtype=np.float64)
-    action = action + rng.normal(0.0, noise, size=2)
-    return np.clip(action, -1.0, 1.0)
-
-
 def reacher_gym_controller(obs: np.ndarray, rng: np.random.Generator, noise: float) -> np.ndarray:
     raw = np.asarray(obs, dtype=np.float64)
     action = np.clip(2.0 * raw[-2:], -1.0, 1.0)
@@ -360,185 +332,6 @@ def cartpole_success(rows: list[dict[str, float]]) -> dict[str, float]:
         "final_abs_position": abs(rows[-1]["raw_x"]),
         "final_abs_angle": abs(rows[-1]["raw_theta"]),
         "mean_reward": float(np.mean([row["reward"] for row in rows])),
-    }
-
-
-def mountaincar_initial(rng: np.random.Generator) -> tuple[float, float]:
-    return float(rng.uniform(-0.6, -0.4)), 0.0
-
-
-def mountaincar_encode(state: object) -> np.ndarray:
-    position, velocity = state  # type: ignore[misc]
-    return np.asarray([position / 1.2, velocity / 0.07], dtype=np.float64)
-
-
-def mountaincar_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
-    _position, velocity = state  # type: ignore[misc]
-    action = (1.0 if velocity >= 0.0 else -1.0) + rng.normal(0.0, noise)
-    return np.asarray([np.clip(action, -1.0, 1.0)], dtype=np.float64)
-
-
-def mountaincar_step(state: object, action_vec: np.ndarray) -> tuple[object, float, bool]:
-    position, velocity = state  # type: ignore[misc]
-    action = float(np.clip(action_vec[0], -1.0, 1.0))
-    velocity += action * 0.0015 - 0.0025 * math.cos(3.0 * position)
-    velocity = float(np.clip(velocity, -0.07, 0.07))
-    position += velocity
-    position = float(np.clip(position, -1.2, 0.6))
-    if position <= -1.2 and velocity < 0.0:
-        velocity = 0.0
-    done = position >= 0.45
-    reward = (100.0 if done else 0.0) - 0.1 * action * action
-    return (position, velocity), float(reward), done
-
-
-def mountaincar_success(rows: list[dict[str, float]]) -> dict[str, float]:
-    return {
-        "final_position": rows[-1]["raw_position"],
-        "max_position": max(row["raw_position"] for row in rows),
-        "mean_reward": float(np.mean([row["reward"] for row in rows])),
-        "reached_goal": float(any(row["done"] > 0.5 for row in rows)),
-    }
-
-
-def acrobot_initial(rng: np.random.Generator) -> tuple[float, float, float, float]:
-    return (
-        float(rng.uniform(-0.1, 0.1)),
-        float(rng.uniform(-0.1, 0.1)),
-        float(rng.uniform(-0.05, 0.05)),
-        float(rng.uniform(-0.05, 0.05)),
-    )
-
-
-def acrobot_encode(state: object) -> np.ndarray:
-    theta1, theta2, dtheta1, dtheta2 = state  # type: ignore[misc]
-    return np.asarray(
-        [
-            math.cos(theta1),
-            math.sin(theta1),
-            math.cos(theta2),
-            math.sin(theta2),
-            np.clip(dtheta1 / 4.0, -1.0, 1.0),
-            np.clip(dtheta2 / 9.0, -1.0, 1.0),
-        ],
-        dtype=np.float64,
-    )
-
-
-def acrobot_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
-    _theta1, _theta2, dtheta1, dtheta2 = state  # type: ignore[misc]
-    score = dtheta1 + dtheta2 + rng.normal(0.0, noise)
-    action_idx = 2 if score >= 0.15 else 0 if score <= -0.15 else 1
-    action = np.zeros(3, dtype=np.float64)
-    action[action_idx] = 1.0
-    return action
-
-
-def acrobot_step(state: object, action_vec: np.ndarray) -> tuple[object, float, bool]:
-    theta1, theta2, dtheta1, dtheta2 = state  # type: ignore[misc]
-    torque = float(int(np.argmax(action_vec)) - 1)
-    dt = 0.05
-    dtheta2 += dt * (torque - 0.25 * math.sin(theta2) - 0.05 * dtheta2)
-    dtheta1 += dt * (-0.45 * math.sin(theta1) + 0.12 * dtheta2 - 0.04 * dtheta1)
-    dtheta1 = float(np.clip(dtheta1, -4.0, 4.0))
-    dtheta2 = float(np.clip(dtheta2, -9.0, 9.0))
-    theta1 = angle_normalize(theta1 + dt * dtheta1)
-    theta2 = angle_normalize(theta2 + dt * dtheta2)
-    tip_height = -math.cos(theta1) - math.cos(theta1 + theta2)
-    done = tip_height > 1.0
-    reward = 0.0 if done else -1.0
-    return (theta1, theta2, dtheta1, dtheta2), reward, done
-
-
-def acrobot_success(rows: list[dict[str, float]]) -> dict[str, float]:
-    tip_heights = [
-        -row["state_0"] - (row["state_0"] * row["state_2"] - row["state_1"] * row["state_3"])
-        for row in rows
-    ]
-    return {
-        "max_tip_height": float(max(tip_heights)),
-        "mean_reward": float(np.mean([row["reward"] for row in rows])),
-        "reached_height": float(any(row["done"] > 0.5 for row in rows)),
-    }
-
-
-def lunar_initial(rng: np.random.Generator) -> tuple[float, float, float, float, float, float, float, float]:
-    return (
-        float(rng.uniform(-0.2, 0.2)),
-        float(rng.uniform(0.8, 1.2)),
-        float(rng.uniform(-0.1, 0.1)),
-        float(rng.uniform(-0.15, 0.0)),
-        float(rng.uniform(-0.08, 0.08)),
-        float(rng.uniform(-0.05, 0.05)),
-        0.0,
-        0.0,
-    )
-
-
-def lunar_encode(state: object) -> np.ndarray:
-    x, y, vx, vy, angle, angular_v, left_contact, right_contact = state  # type: ignore[misc]
-    return np.asarray(
-        [
-            np.clip(x, -1.0, 1.0),
-            np.clip(y, -1.0, 1.0),
-            np.clip(vx, -1.0, 1.0),
-            np.clip(vy, -1.0, 1.0),
-            np.clip(angle, -1.0, 1.0),
-            np.clip(angular_v, -1.0, 1.0),
-            left_contact,
-            right_contact,
-        ],
-        dtype=np.float64,
-    )
-
-
-def lunar_controller(state: object, rng: np.random.Generator, noise: float) -> np.ndarray:
-    x, y, vx, vy, angle, angular_v, _left_contact, _right_contact = state  # type: ignore[misc]
-    main = 0.55 + 0.75 * max(0.0, -vy) + 0.25 * max(0.0, y - 0.15)
-    side = -0.9 * x - 0.35 * vx - 0.55 * angle - 0.18 * angular_v
-    action = np.asarray([main, side], dtype=np.float64) + rng.normal(0.0, noise, size=2)
-    return np.clip(action, -1.0, 1.0)
-
-
-def lunar_step(state: object, action_vec: np.ndarray) -> tuple[object, float, bool]:
-    x, y, vx, vy, angle, angular_v, _left_contact, _right_contact = state  # type: ignore[misc]
-    main = float(np.clip(action_vec[0], 0.0, 1.0))
-    side = float(np.clip(action_vec[1], -1.0, 1.0))
-    dt = 0.05
-    vx += dt * (0.22 * side - 0.05 * vx)
-    vy += dt * (0.55 * main - 0.35 - 0.04 * vy)
-    angular_v += dt * (-0.35 * side - 0.18 * angle - 0.05 * angular_v)
-    x += dt * vx
-    y += dt * vy
-    angle += dt * angular_v
-    landed = y <= 0.0 and abs(x) < 0.12 and abs(vx) < 0.12 and abs(vy) < 0.18 and abs(angle) < 0.15
-    crashed = y <= -0.1 or abs(x) > 1.2 or abs(angle) > 1.2
-    left_contact = 1.0 if y <= 0.0 and abs(angle) < 0.25 else 0.0
-    right_contact = left_contact
-    reward = -(abs(x) + abs(y) + 0.3 * abs(vx) + 0.3 * abs(vy) + 0.2 * abs(angle))
-    if landed:
-        reward += 10.0
-    if crashed:
-        reward -= 10.0
-    done = landed or crashed
-    return (
-        float(x),
-        float(max(y, -0.2)),
-        float(np.clip(vx, -1.0, 1.0)),
-        float(np.clip(vy, -1.0, 1.0)),
-        float(np.clip(angle, -1.5, 1.5)),
-        float(np.clip(angular_v, -1.5, 1.5)),
-        left_contact,
-        right_contact,
-    ), float(reward), bool(done)
-
-
-def lunar_success(rows: list[dict[str, float]]) -> dict[str, float]:
-    return {
-        "final_height": rows[-1]["state_1"],
-        "final_abs_x": abs(rows[-1]["state_0"]),
-        "mean_reward": float(np.mean([row["reward"] for row in rows])),
-        "landed_or_terminal": float(any(row["done"] > 0.5 for row in rows)),
     }
 
 
@@ -619,17 +412,6 @@ def reacher_success(rows: list[dict[str, float]]) -> dict[str, float]:
 
 
 TASKS: dict[str, TaskSpec] = {
-    "acrobot": TaskSpec(
-        name="acrobot",
-        state_size=6,
-        action_size=3,
-        initial_state=acrobot_initial,
-        encode_state=acrobot_encode,
-        controller=acrobot_controller,
-        step=acrobot_step,
-        success_metric=acrobot_success,
-        fit_tolerance=0.8,
-    ),
     "cartpole": TaskSpec(
         name="cartpole",
         state_size=4,
@@ -663,28 +445,6 @@ TASKS: dict[str, TaskSpec] = {
         success_metric=gym_pendulum_success,
         fit_tolerance=0.75,
     ),
-    "mountaincar_continuous": TaskSpec(
-        name="mountaincar_continuous",
-        state_size=2,
-        action_size=1,
-        initial_state=mountaincar_initial,
-        encode_state=mountaincar_encode,
-        controller=mountaincar_controller,
-        step=mountaincar_step,
-        success_metric=mountaincar_success,
-        fit_tolerance=0.45,
-    ),
-    "lunarlander_continuous": TaskSpec(
-        name="lunarlander_continuous",
-        state_size=8,
-        action_size=2,
-        initial_state=lunar_initial,
-        encode_state=lunar_encode,
-        controller=lunar_controller,
-        step=lunar_step,
-        success_metric=lunar_success,
-        fit_tolerance=0.8,
-    ),
     "reacher": TaskSpec(
         name="reacher",
         state_size=6,
@@ -702,9 +462,6 @@ TASK_ORDER = [
     "cartpole",
     "pendulum",
     "pendulum_gym",
-    "mountaincar_continuous",
-    "acrobot",
-    "lunarlander_continuous",
     "reacher",
 ]
 
@@ -746,42 +503,6 @@ REAL_GYM_TASKS: dict[str, RealGymSpec] = {
         fit_tolerance=0.75,
         solved_return=-250.0,
         min_improvement=50.0,
-    ),
-    "mountaincar_continuous": RealGymSpec(
-        name="mountaincar_continuous_gym",
-        env_id="MountainCarContinuous-v0",
-        state_size=2,
-        action_size=1,
-        discrete=False,
-        obs_scale=(1.2, 0.07),
-        controller=mountaincar_gym_controller,
-        fit_tolerance=0.5,
-        solved_return=90.0,
-        min_improvement=20.0,
-    ),
-    "acrobot": RealGymSpec(
-        name="acrobot_gym",
-        env_id="Acrobot-v1",
-        state_size=6,
-        action_size=3,
-        discrete=True,
-        obs_scale=(1.0, 1.0, 1.0, 1.0, 4.0, 9.0),
-        controller=acrobot_gym_controller,
-        fit_tolerance=0.85,
-        solved_return=-105.0,
-        min_improvement=25.0,
-    ),
-    "lunarlander_continuous": RealGymSpec(
-        name="lunarlander_continuous_gym",
-        env_id="LunarLanderContinuous-v3",
-        state_size=8,
-        action_size=2,
-        discrete=False,
-        obs_scale=(1.5, 1.5, 2.0, 2.0, 3.14, 5.0, 1.0, 1.0),
-        controller=lunarlander_gym_controller,
-        fit_tolerance=0.85,
-        solved_return=200.0,
-        min_improvement=25.0,
     ),
     "reacher": RealGymSpec(
         name="reacher_gym",
@@ -836,9 +557,6 @@ REAL_GYM_TASKS: dict[str, RealGymSpec] = {
 REAL_GYM_TASK_ORDER = [
     "cartpole",
     "pendulum",
-    "mountaincar_continuous",
-    "acrobot",
-    "lunarlander_continuous",
     "reacher",
     "walker2d",
     "halfcheetah",
@@ -851,21 +569,6 @@ REAL_GYM_DEFAULTS = {
         "steps": 200,
         "online_episodes": 80,
         "hidden": 32,
-        "online_lr": 0.01,
-        "policy_updates": 8,
-    },
-    "mountaincar_continuous_gym": {"steps": 999, "online_episodes": 20, "online_lr": 0.01, "policy_updates": 8},
-    "acrobot_gym": {
-        "steps": 500,
-        "online_episodes": 40,
-        "hidden": 16,
-        "online_lr": 0.01,
-        "policy_updates": 8,
-    },
-    "lunarlander_continuous_gym": {
-        "steps": 500,
-        "online_episodes": 48,
-        "hidden": 16,
         "online_lr": 0.01,
         "policy_updates": 8,
     },
@@ -942,9 +645,6 @@ def rollout(task: TaskSpec, steps: int, seed: int, noise: float) -> tuple[list[d
             row["raw_x_dot"] = float(next_state[1])  # type: ignore[index]
             row["raw_theta"] = float(next_state[2])  # type: ignore[index]
             row["raw_theta_dot"] = float(next_state[3])  # type: ignore[index]
-        if task.name == "mountaincar_continuous":
-            row["raw_position"] = float(next_state[0])  # type: ignore[index]
-            row["raw_velocity"] = float(next_state[1])  # type: ignore[index]
         rows.append(row)
         states.append(encoded)
         actions.append(action)
@@ -999,7 +699,7 @@ def action_from_policy_vector(task: TaskSpec, state: object, theta: np.ndarray) 
     features = np.append(task.encode_state(state), 1.0)
     weights = theta.reshape(task.action_size, task.state_size + 1)
     raw = weights @ features
-    if task.name in {"cartpole", "acrobot"}:
+    if task.name == "cartpole":
         action = np.zeros(task.action_size, dtype=np.float64)
         action[int(np.argmax(raw))] = 1.0
         return action
@@ -1024,8 +724,6 @@ def policy_episode(task: TaskSpec, theta: np.ndarray, steps: int, seed: int) -> 
         if task.name == "cartpole":
             row["raw_x"] = float(next_state[0])  # type: ignore[index]
             row["raw_theta"] = float(next_state[2])  # type: ignore[index]
-        if task.name == "mountaincar_continuous":
-            row["raw_position"] = float(next_state[0])  # type: ignore[index]
         rows.append(row)
         state = next_state
         if done:
@@ -1070,15 +768,10 @@ def seed_policy_from_controller(task: TaskSpec, samples: int, seed: int) -> np.n
 SOLVE_THRESHOLDS = {
     "cartpole": 0.95,
     "pendulum": 0.35,
-    "mountaincar_continuous": 1.0,
-    "acrobot": 1.0,
-    "lunarlander_continuous": -0.75,
     "reacher": 0.08,
 }
 
 SOLVE_DEFAULTS = {
-    "mountaincar_continuous": {"steps": 300, "iters": 30, "population": 48, "sigma": 0.8},
-    "acrobot": {"steps": 300, "iters": 30, "population": 48, "sigma": 0.8},
     "reacher": {"steps": 150, "iters": 30, "population": 48, "sigma": 0.8},
 }
 
@@ -1086,24 +779,16 @@ SOLVE_DEFAULTS = {
 def solve_policy_dim(task: TaskSpec) -> int:
     if task.name == "pendulum":
         return 3
-    if task.name == "lunarlander_continuous":
-        return 7
     if task.name == "reacher":
         return 4
-    if task.name == "mountaincar_continuous":
-        return 1
     return task.action_size * (task.state_size + 1)
 
 
 def solve_seed_policy(task: TaskSpec, seed: int, population: int) -> np.ndarray:
     if task.name == "pendulum":
         return np.asarray([5.0, 5.0, 0.0], dtype=np.float64)
-    if task.name == "lunarlander_continuous":
-        return np.asarray([0.6, -0.5, 1.3, -0.9, -0.35, -0.55, -0.18], dtype=np.float64)
     if task.name == "reacher":
         return np.asarray([0.7, 0.45, 0.15, 0.12], dtype=np.float64)
-    if task.name == "mountaincar_continuous":
-        return np.asarray([0.0], dtype=np.float64)
     return seed_policy_from_controller(task, samples=max(32, population), seed=seed)
 
 
@@ -1114,12 +799,6 @@ def solve_action(task: TaskSpec, state: object, theta: np.ndarray) -> np.ndarray
         energy = 0.5 * velocity**2 + 9.8 * (1.0 - math.cos(angle))
         torque = -k_energy * velocity * math.cos(angle) * energy - k_angle * angle_normalize(angle) - k_vel * velocity
         return np.asarray([np.clip(torque / 2.0, -1.0, 1.0)], dtype=np.float64)
-    if task.name == "lunarlander_continuous":
-        x, y, vx, vy, angle, angular_v, _left_contact, _right_contact = state  # type: ignore[misc]
-        base, ky, kvy, sx, svx, sangle, sav = theta
-        main = base + ky * y + kvy * (-vy)
-        side = sx * x + svx * vx + sangle * angle + sav * angular_v
-        return np.asarray([np.clip(main, -1.0, 1.0), np.clip(side, -1.0, 1.0)], dtype=np.float64)
     if task.name == "reacher":
         theta1, theta2, dtheta1, dtheta2, target_x, target_y = state  # type: ignore[misc]
         k1, k2, d1, d2 = theta
@@ -1132,9 +811,6 @@ def solve_action(task: TaskSpec, state: object, theta: np.ndarray) -> np.ndarray
             ],
             dtype=np.float64,
         )
-    if task.name == "mountaincar_continuous":
-        _position, velocity = state  # type: ignore[misc]
-        return np.asarray([1.0 if velocity >= float(theta[0]) else -1.0], dtype=np.float64)
     return action_from_policy_vector(task, state, theta)
 
 
@@ -1147,15 +823,6 @@ def solve_status(task: TaskSpec, final: dict[str, object]) -> tuple[str, str, fl
     if task.name == "pendulum":
         value = float(metric["final_abs_angle"])
         return ("pass" if value <= SOLVE_THRESHOLDS[task.name] else "fail", "final_abs_angle", value, SOLVE_THRESHOLDS[task.name])
-    if task.name == "mountaincar_continuous":
-        value = float(metric["reached_goal"])
-        return ("pass" if value >= SOLVE_THRESHOLDS[task.name] else "fail", "reached_goal", value, SOLVE_THRESHOLDS[task.name])
-    if task.name == "acrobot":
-        value = float(metric["reached_height"])
-        return ("pass" if value >= SOLVE_THRESHOLDS[task.name] else "fail", "reached_height", value, SOLVE_THRESHOLDS[task.name])
-    if task.name == "lunarlander_continuous":
-        value = float(metric["mean_reward"])
-        return ("pass" if value >= SOLVE_THRESHOLDS[task.name] else "fail", "mean_return_per_step", value, SOLVE_THRESHOLDS[task.name])
     if task.name == "reacher":
         value = float(metric["min_distance"])
         return ("pass" if value <= SOLVE_THRESHOLDS[task.name] else "fail", "min_distance", value, SOLVE_THRESHOLDS[task.name])
@@ -1576,30 +1243,6 @@ def pendulum_reward_from_features(state: np.ndarray, action: float) -> float:
     theta_dot = float(state[2]) * 8.0
     torque = float(np.clip(action * 2.0, -2.0, 2.0))
     return -(angle_normalize(theta) ** 2 + 0.1 * theta_dot**2 + 0.001 * torque**2)
-
-
-def pendulum_reward_grad_action(action: float) -> float:
-    torque = float(np.clip(action * 2.0, -2.0, 2.0))
-    return -0.004 * torque
-
-
-def pendulum_state_cost(state: np.ndarray) -> float:
-    theta = math.atan2(float(state[1]), float(state[0]))
-    theta_dot = float(state[2]) * 8.0
-    return angle_normalize(theta) ** 2 + 0.1 * theta_dot**2
-
-
-def pendulum_state_cost_grad(state: np.ndarray) -> np.ndarray:
-    state = np.asarray(state, dtype=np.float64)
-    grad = np.zeros_like(state)
-    c = float(state[0])
-    s = float(state[1])
-    denom = max(c * c + s * s, 1e-6)
-    theta = angle_normalize(math.atan2(s, c))
-    grad[0] = 2.0 * theta * (-s / denom)
-    grad[1] = 2.0 * theta * (c / denom)
-    grad[2] = 12.8 * float(state[2])
-    return grad
 
 
 def model_objective(obs: np.ndarray, state: np.ndarray, action: float, transition: OnlineRole, value: OnlineRole, discount: float) -> float:
@@ -2428,14 +2071,6 @@ def real_gym_proxy_target_action(
     state = np.asarray(state, dtype=np.float64)
     if preference_model is not None:
         return preference_action_from_model(preference_model, state, spec, raw_obs, step_idx=step_idx)
-    if spec.name == "mountaincar_continuous_gym":
-        velocity = float(state[1] * spec.obs_scale[1])
-        return np.asarray([0.2 if velocity >= 0.0 else -0.2], dtype=np.float64)
-    if spec.name == "lunarlander_continuous_gym":
-        x, y, vx, vy, angle, angular_v, _left_contact, _right_contact = state * np.asarray(spec.obs_scale, dtype=np.float64)
-        main = np.tanh(1.2 * (-0.39 * y - 2.10 * vy + 0.50 * angle + 0.14 * angular_v) - 0.36)
-        side = np.tanh(1.2 * (-0.90 * x + 0.58 * y - 1.00 * vx + 0.57 * vy + 2.06 * angle + 1.14 * angular_v) - 0.06)
-        return np.asarray([main, side], dtype=np.float64)
     if spec.name == "reacher_gym":
         return np.clip(-state[-2:], -1.0, 1.0)
     if spec.name == "walker2d_gym":
@@ -2484,44 +2119,6 @@ def real_gym_reward_proxy(state: np.ndarray, action: np.ndarray, spec: RealGymSp
         return float(force * balance_score - 0.02 * abs(raw_x) - 0.02 * abs(raw_theta))
     if spec.name == "pendulum_gym":
         return float(pendulum_reward_from_features(state, float(action[0])) / 16.0)
-    if spec.name == "mountaincar_continuous_gym":
-        position = float(state[0] * spec.obs_scale[0])
-        velocity = float(state[1] * spec.obs_scale[1])
-        act = float(action[0])
-        velocity_next = np.clip(velocity + act * 0.0015 - 0.0025 * math.cos(3.0 * position), -0.07, 0.07)
-        position_next = np.clip(position + velocity_next, -1.2, 0.6)
-        direction = 1.0 if velocity >= 0.0 else -1.0
-        pump = act * direction
-        target = 0.2 * direction
-        return float(100.0 * (position_next >= 0.45) + 6.0 * position_next + 15.0 * velocity_next + 1.5 * pump - 4.0 * (act - target) ** 2)
-    if spec.name == "acrobot_gym":
-        torque = float(int(np.argmax(action)) - 1)
-        c1, s1, c2, s2, d1, d2 = state * np.asarray(spec.obs_scale, dtype=np.float64)
-        tip_height = -c1 - (c1 * c2 - s1 * s2)
-        swing = float(d1 + d2)
-        return float(4.0 * tip_height + 3.0 * torque * swing + 0.4 * abs(swing) - 0.02 * torque * torque)
-    if spec.name == "lunarlander_continuous_gym":
-        raw = state * np.asarray(spec.obs_scale, dtype=np.float64)
-        x, y, vx, vy, angle, angular_v, left_contact, right_contact = raw
-        main = float(np.clip(action[0], 0.0, 1.0))
-        side = float(np.clip(action[1], -1.0, 1.0))
-        target_main = np.tanh(1.2 * (-0.39 * y - 2.10 * vy + 0.50 * angle + 0.14 * angular_v) - 0.36)
-        target_side = np.tanh(1.2 * (-0.90 * x + 0.58 * y - 1.00 * vx + 0.57 * vy + 2.06 * angle + 1.14 * angular_v) - 0.06)
-        x_next = x + 0.08 * (vx + 0.18 * side)
-        y_next = y + 0.08 * (vy + 0.35 * main - 0.20)
-        angle_next = angle + 0.08 * (angular_v - 0.25 * side)
-        contact_bonus = 0.4 * (left_contact + right_contact)
-        return float(
-            contact_bonus
-            - 1.6 * abs(x_next)
-            - 0.9 * abs(y_next)
-            - 0.7 * abs(vx)
-            - 0.7 * abs(vy)
-            - 1.2 * abs(angle_next)
-            - 8.0 * abs(main - target_main)
-            - 8.0 * abs(side - target_side)
-            - 0.08 * (main * main + side * side)
-        )
     if spec.name == "reacher_gym":
         dist_x = float(state[-2])
         dist_y = float(state[-1])
@@ -3258,86 +2855,6 @@ def learn_reward_preference(spec: RealGymSpec, args: argparse.Namespace, *, step
             "history": history,
         },
     )
-
-
-def install_pendulum_feature_policy(policy: OnlineRole) -> None:
-    if policy.widths[0] != 16 or policy.widths[2] != 1 or policy.widths[1] < 32:
-        raise ValueError("Pendulum feature policy projection requires widths [16, >=32, 1]")
-    policy.w0.fill(0.0)
-    policy.b0.fill(0.0)
-    policy.w1.fill(0.0)
-    policy.b1.fill(0.0)
-    policy.mask0.fill(0.0)
-    policy.mask1.fill(0.0)
-    for idx, theta in enumerate(GYM_PENDULUM_POLICY_THETA):
-        policy.w0[idx, idx] = 1.0
-        policy.w0[idx, 16 + idx] = -1.0
-        policy.w1[idx, 0] = float(theta)
-        policy.w1[16 + idx, 0] = float(-theta)
-        policy.mask0[idx, idx] = 1.0
-        policy.mask0[idx, 16 + idx] = 1.0
-        policy.mask1[idx, 0] = 1.0
-        policy.mask1[16 + idx, 0] = 1.0
-
-
-def install_linear_obs_policy(policy: OnlineRole, weights_with_bias: np.ndarray, obs_scale: tuple[float, ...]) -> None:
-    weights = np.asarray(weights_with_bias, dtype=np.float64)
-    state_size = len(obs_scale)
-    action_size = weights.shape[0]
-    if policy.widths[0] != state_size or policy.widths[2] != action_size or policy.widths[1] < 2 * state_size:
-        raise ValueError(f"linear policy projection requires widths [{state_size}, >={2 * state_size}, {action_size}]")
-    coeffs = weights[:, :state_size] * np.asarray(obs_scale, dtype=np.float64)
-    bias = weights[:, state_size]
-    policy.w0.fill(0.0)
-    policy.b0.fill(0.0)
-    policy.w1.fill(0.0)
-    policy.b1[:] = bias
-    policy.mask0.fill(0.0)
-    policy.mask1.fill(0.0)
-    for idx in range(state_size):
-        policy.w0[idx, idx] = 1.0
-        policy.w0[idx, state_size + idx] = -1.0
-        policy.mask0[idx, idx] = 1.0
-        policy.mask0[idx, state_size + idx] = 1.0
-        for out_idx in range(action_size):
-            policy.w1[idx, out_idx] = coeffs[out_idx, idx]
-            policy.w1[state_size + idx, out_idx] = -coeffs[out_idx, idx]
-            policy.mask1[idx, out_idx] = 1.0
-            policy.mask1[state_size + idx, out_idx] = 1.0
-
-
-def real_gym_eval_controller(spec: RealGymSpec, *, episodes: int, steps: int, seed: int) -> dict[str, object]:
-    try:
-        import gymnasium as gym
-    except ImportError as exc:
-        raise SystemExit("real Gym controller evaluation requires gymnasium.") from exc
-
-    rng = np.random.default_rng(seed)
-    returns = []
-    lengths = []
-    for episode in range(episodes):
-        env = gym.make(spec.env_id)
-        obs, _info = env.reset(seed=seed + episode)
-        total = 0.0
-        length = 0
-        for _step in range(steps):
-            action = spec.controller(np.asarray(obs, dtype=np.float64), rng, 0.0)
-            obs, reward, terminated, truncated, _info = env.step(real_gym_action_for_env(action, spec))
-            total += float(reward)
-            length += 1
-            if terminated or truncated:
-                break
-        env.close()
-        returns.append(total)
-        lengths.append(length)
-    return {
-        "episodes": episodes,
-        "steps": steps,
-        "mean_return": float(np.mean(returns)),
-        "best_return": float(np.max(returns)),
-        "worst_return": float(np.min(returns)),
-        "mean_length": float(np.mean(lengths)),
-    }
 
 
 def real_gym_state_from_obs(obs: np.ndarray, spec: RealGymSpec) -> np.ndarray:
