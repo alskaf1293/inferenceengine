@@ -1132,4 +1132,95 @@ lesson:
   next work should improve role macro pin/LEF abstracts or narrow the parent
   protocol further before another long parent route.
 ```
+
+Humanoid h256 failed parent attempts to avoid repeating:
+
+```text
+date: 2026-09-02
+
+keep:
+  serialized role-access parent
+  policy LEF pin pruning
+  bottom-row FS macro orientation
+  wider role LEF routing ring
+
+failed / not enough:
+  value-only parent narrowing
+  one-row macro placement
+  4mm/6mm channel widening
+  breakout/direct per-role top-level pins
+  west-side role input pins on policy macro
+  waiting longer on high-violation detailed route
+  pin-inset parent LEF abstracts
+
+best observed parent global route:
+  serialized role access + wider role LEF ring
+  total overflow: 85288
+  detailed route still failed to converge
+
+west-side role input pin result:
+  policy role global route overflow: 0
+  detailed route reached 7604 violations by 80% of first pass
+  stopped; do not repeat as-is
+
+next useful work:
+  improve role macro pin access/abstracts more selectively.
+```
+
+Humanoid h256 current parent best:
+
+```text
+role-local parent interface
+  separate narrow pin group per role
+  no shared role_sel_i bus
+
+parent physical config
+  role LEFs expose only needed pins
+  met4/met5 open over role macros
+  parent CTS disabled
+  boundary pin abstracts widened
+  boundary pin abstracts inset by 1um was tried and did not fix droute
+  parent routing restricted to top metals
+
+best achieved:
+  parent synthesis/floorplan/macro placement PASS
+  parent detailed placement PASS
+  parent global route PASS
+  global-route overflow: 0
+  routed nets: 380
+  pin-inset retry: also global-route overflow 0, routed nets 380
+
+not solved yet:
+  pinned OpenLane detailed route crashes inside TritonRoute:
+    Wrong number of arguments :utl::warn tool id msg argument 2
+  pinned OpenLane full-flow final Humanoid parent GDS is not locked.
+```
+
+Humanoid h256 direct ORFS route lock:
+
+```text
+date: 2026-09-02
+
+what worked:
+  use pinned OpenLane through clean global route
+  then run detailed_route directly with openroad/orfs:latest
+
+new OpenROAD:
+  26Q3-1860-g0b54bb3203
+
+result:
+  detailed route: PASS
+  direct-route DRC: 0 lines
+  final detailed-route violations: 0
+  parent GDS exists:
+    runs/humanoid_h256_rolelocal_droute_novrb_role_parent/role_macro_composition/engine_parent/runs/humanoid_h256_rolelocal_droute_novrb_role_macro_parent/results/signoff/humanoid_v5_engine_local_q4_10.direct_orfs.klayout.gds
+
+preserve:
+  Humanoid h256 role-local parent interface
+  five hardened role macros
+  ORFS direct detailed-route workaround
+
+automation:
+  main_flow.py now supports --orfs-direct-droute-parent to run this workaround
+  after parent global routing and stream out the final GDS.
 ```

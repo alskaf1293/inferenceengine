@@ -644,7 +644,42 @@ def simplify_macro_lef_for_parent(lef: Path) -> int:
     out: list[str] = []
     idx = 0
     replaced = 0
-    edge = min(8.0, max(1.0, min(width, height) * 0.02))
+    in_pin_port = False
+    pin_rect_widened = 0
+
+    def widen_boundary_rect(match: re.Match[str]) -> str:
+        nonlocal pin_rect_widened
+        prefix = match.group(1)
+        x1 = float(match.group(2))
+        y1 = float(match.group(3))
+        x2 = float(match.group(4))
+        y2 = float(match.group(5))
+        eps = 1e-3
+        min_span = 8.0
+        changed = False
+        if y1 <= eps:
+            y2 = max(y2, min_span)
+            changed = True
+        if y2 >= height - eps:
+            y1 = min(y1, height - min_span)
+            changed = True
+        if x1 <= eps:
+            x2 = max(x2, min_span)
+            changed = True
+        if x2 >= width - eps:
+            x1 = min(x1, width - min_span)
+            changed = True
+        if changed:
+            cx = (x1 + x2) * 0.5
+            cy = (y1 + y2) * 0.5
+            x1 = min(max(0.0, min(x1, cx - min_span * 0.5)), width)
+            x2 = max(min(width, max(x2, cx + min_span * 0.5)), 0.0)
+            y1 = min(max(0.0, min(y1, cy - min_span * 0.5)), height)
+            y2 = max(min(height, max(y2, cy + min_span * 0.5)), 0.0)
+            pin_rect_widened += 1
+            return f"{prefix}RECT  {x1:g} {y1:g} {x2:g} {y2:g} ;"
+        return match.group(0)
+
     while idx < len(lines):
         line = lines[idx]
         if line == "  OBS":
@@ -652,9 +687,6 @@ def simplify_macro_lef_for_parent(lef: Path) -> int:
             for layer in ("li1", "met1", "met2", "met3"):
                 out.append(f"    LAYER {layer} ;")
                 out.append(f"      RECT 0 0 {width:g} {height:g} ;")
-            for layer in ("met4", "met5"):
-                out.append(f"    LAYER {layer} ;")
-                out.append(f"      RECT {edge:g} {edge:g} {width - edge:g} {height - edge:g} ;")
             out.append("  END")
             replaced += 1
             idx += 1
@@ -663,11 +695,19 @@ def simplify_macro_lef_for_parent(lef: Path) -> int:
             if idx < len(lines):
                 idx += 1
             continue
+        if line.strip() == "PORT":
+            in_pin_port = True
+        elif in_pin_port and line.strip() == "END":
+            in_pin_port = False
+        elif in_pin_port:
+            rect_match = re.match(r"(\s*)RECT\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+;", line)
+            if rect_match:
+                line = widen_boundary_rect(rect_match)
         out.append(line)
         idx += 1
     if replaced:
         lef.write_text("\n".join(out) + "\n", encoding="ascii")
-    return replaced
+    return replaced + pin_rect_widened
 
 
 def prune_role_macro_lef_pins_for_parent(lef: Path, role: str, final_bits: int | None) -> int:
@@ -813,7 +853,7 @@ def export_role_lefs(
         simplify_macro_lef_for_parent(lef)
         widths = [int(v) for v in spec["widths"]]  # type: ignore[index]
         networks = int(artifact.get("networks", 1))
-        final_bits = q_bus_bits(widths[-1] * networks) if str(role) in {"encoder", "policy", "value"} else None
+        final_bits = q_bus_bits(widths[-1] * networks) if str(role) == "value" else None
         prune_role_macro_lef_pins_for_parent(lef, str(role), final_bits)
         exported += 1
     role_manifest["missing_lef_roles"] = missing
@@ -889,6 +929,222 @@ def write_role_blackboxes(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(chunks), encoding="ascii")
     return out_path
+
+
+def write_serial_role_access_parent(
+    *,
+    module: str,
+    blocks: list[tuple[str, str, dict[str, object]]],
+    out_path: Path,
+) -> None:
+    """Write a narrow physical parent that serially accesses one role at a time."""
+    role_sel_w = clog2_width(max(len(blocks), 1))
+    max_idx_w = 1
+    role_dims: dict[str, dict[str, int]] = {}
+    for role, _block_module, manifest in blocks:
+        widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+        networks = int(manifest["networks"])
+        role_dims[role] = {
+            "networks": networks,
+            "layers": len(widths),
+            "max_width": max(widths),
+            "final_width": widths[-1],
+        }
+        max_idx_w = max(max_idx_w, clog2_width(max(widths)))
+
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        f"module {module} (",
+        "    input  logic clk,",
+        "    input  logic rst_n,",
+        "    input  logic state_reset_i,",
+        "    input  logic learn_enable_i,",
+        "    input  logic signed [13:0] alpha_q_i,",
+        "    input  logic signed [13:0] gamma_q_i,",
+        f"    input  logic [{role_sel_w - 1}:0] role_sel_i,",
+        "    input  logic role_tick_i,",
+        "    input  logic role_load_x_i,",
+        "    input  logic role_load_network_i,",
+        "    input  logic [1:0] role_load_layer_i,",
+        f"    input  logic [{max_idx_w - 1}:0] role_load_index_i,",
+        "    input  logic signed [13:0] role_load_value_q_i,",
+        f"    input  logic [{max_idx_w - 1}:0] role_read_index_i,",
+        "    output logic role_tick_o,",
+        "    output logic signed [13:0] role_read_value_q_o",
+        ");",
+        "",
+    ]
+
+    for idx, (role, block_module, manifest) in enumerate(blocks):
+        dims = role_dims[role]
+        net_w = clog2_width(dims["networks"])
+        layer_w = clog2_width(dims["layers"])
+        idx_w = clog2_width(dims["max_width"])
+        lines.extend(
+            [
+                f"  localparam logic [{role_sel_w - 1}:0] ROLE_{role.upper()} = {role_sel_w}'d{idx};",
+                f"  logic {role}_selected;",
+                f"  logic {role}_tick_o;",
+                f"  assign {role}_selected = (role_sel_i == ROLE_{role.upper()});",
+            ]
+        )
+        if role in {"encoder", "decoder", "transition", "policy"}:
+            lines.append(f"  logic signed [13:0] {role}_read_value_q;")
+        if role == "value":
+            final_bits = q_bus_bits(dims["final_width"] * dims["networks"])
+            lines.append(f"  logic signed [{final_bits - 1}:0] {role}_final_x_flat_q;")
+        lines.extend(
+            [
+                "",
+                f"  {block_module} u_{role} (",
+                "    .clk(clk),",
+                "    .rst_n(rst_n),",
+                "    .state_reset_i(state_reset_i),",
+                f"    .tick_i(role_tick_i && {role}_selected),",
+                "    .learn_enable_i(learn_enable_i),",
+                "    .alpha_q_i(alpha_q_i),",
+                "    .gamma_q_i(gamma_q_i),",
+                f"    .load_x_i(role_load_x_i && {role}_selected),",
+                f"    .load_network_i({net_w}'(role_load_network_i)),",
+                f"    .load_layer_i({layer_w}'(role_load_layer_i)),",
+                f"    .load_index_i({idx_w}'(role_load_index_i)),",
+                "    .load_value_q_i(role_load_value_q_i),",
+                f"    .tick_o({role}_tick_o)" + ("," if role in {"encoder", "decoder", "transition", "policy", "value"} else ""),
+            ]
+        )
+        if role in {"encoder", "decoder", "transition", "policy"}:
+            lines.extend(
+                [
+                    f"    .read_index_i({idx_w}'(role_read_index_i)),",
+                    f"    .read_value_q_o({role}_read_value_q)",
+                ]
+            )
+        elif role == "value":
+            lines.append(f"    .final_x_flat_q_o({role}_final_x_flat_q)")
+        lines.extend(["  );", ""])
+
+    lines.extend(
+        [
+            "  always_comb begin",
+            "    role_tick_o = 1'b0;",
+            "    role_read_value_q_o = 14'sd0;",
+            "    unique case (role_sel_i)",
+        ]
+    )
+    for idx, (role, _block_module, _manifest) in enumerate(blocks):
+        lines.append(f"      {role_sel_w}'d{idx}: begin")
+        lines.append(f"        role_tick_o = {role}_tick_o;")
+        if role in {"encoder", "decoder", "transition", "policy"}:
+            lines.append(f"        role_read_value_q_o = {role}_read_value_q;")
+        elif role == "value":
+            lines.append(f"        role_read_value_q_o = {role}_final_x_flat_q[13:0];")
+        lines.append("      end")
+    lines.extend(
+        [
+            "      default: begin",
+            "      end",
+            "    endcase",
+            "  end",
+            "",
+            "endmodule",
+            "`default_nettype wire",
+            "",
+        ]
+    )
+    out_path.write_text("\n".join(lines), encoding="ascii")
+
+
+def role_port_widths(manifest: dict[str, object]) -> tuple[int, int, int]:
+    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+    networks = int(manifest["networks"])
+    return clog2_width(networks), clog2_width(len(widths)), clog2_width(max(widths))
+
+
+def write_role_local_access_parent(
+    *,
+    module: str,
+    blocks: list[tuple[str, str, dict[str, object]]],
+    out_path: Path,
+) -> None:
+    """Write a physical parent with one external access port group per role."""
+    ports = [
+        "    input  logic clk",
+        "    input  logic rst_n",
+    ]
+    role_dims: dict[str, tuple[int, int, int, int]] = {}
+    for role, _block_module, manifest in blocks:
+        net_w, layer_w, idx_w = role_port_widths(manifest)
+        widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+        final_bits = q_bus_bits(widths[-1] * int(manifest["networks"]))
+        role_dims[role] = (net_w, layer_w, idx_w, final_bits)
+        ports.extend(
+            [
+                f"    input  logic {role}_state_reset_i",
+                f"    input  logic {role}_tick_i",
+                f"    input  logic {role}_learn_enable_i",
+                f"    input  logic signed [13:0] {role}_alpha_q_i",
+                f"    input  logic signed [13:0] {role}_gamma_q_i",
+                f"    input  logic {role}_load_x_i",
+                f"    input  logic [{net_w - 1}:0] {role}_load_network_i",
+                f"    input  logic [{layer_w - 1}:0] {role}_load_layer_i",
+                f"    input  logic [{idx_w - 1}:0] {role}_load_index_i",
+                f"    input  logic signed [13:0] {role}_load_value_q_i",
+                f"    output logic {role}_tick_o",
+            ]
+        )
+        if role in {"encoder", "decoder", "transition", "policy"}:
+            ports.extend(
+                [
+                    f"    input  logic [{idx_w - 1}:0] {role}_read_index_i",
+                    f"    output logic signed [13:0] {role}_read_value_q_o",
+                ]
+            )
+        elif role == "value":
+            ports.append(f"    output logic signed [{final_bits - 1}:0] {role}_final_x_flat_q_o")
+
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        f"module {module} (",
+        ",\n".join(ports),
+        ");",
+        "",
+    ]
+    for role, block_module, _manifest in blocks:
+        _net_w, _layer_w, _idx_w, _final_bits = role_dims[role]
+        lines.extend(
+            [
+                f"  {block_module} u_{role} (",
+                "    .clk(clk),",
+                "    .rst_n(rst_n),",
+                f"    .state_reset_i({role}_state_reset_i),",
+                f"    .tick_i({role}_tick_i),",
+                f"    .learn_enable_i({role}_learn_enable_i),",
+                f"    .alpha_q_i({role}_alpha_q_i),",
+                f"    .gamma_q_i({role}_gamma_q_i),",
+                f"    .load_x_i({role}_load_x_i),",
+                f"    .load_network_i({role}_load_network_i),",
+                f"    .load_layer_i({role}_load_layer_i),",
+                f"    .load_index_i({role}_load_index_i),",
+                f"    .load_value_q_i({role}_load_value_q_i),",
+                f"    .tick_o({role}_tick_o)" + ("," if role in {"encoder", "decoder", "transition", "policy", "value"} else ""),
+            ]
+        )
+        if role in {"encoder", "decoder", "transition", "policy"}:
+            lines.extend(
+                [
+                    f"    .read_index_i({role}_read_index_i),",
+                    f"    .read_value_q_o({role}_read_value_q_o)",
+                ]
+            )
+        elif role == "value":
+            lines.append(f"    .final_x_flat_q_o({role}_final_x_flat_q_o)")
+        lines.extend(["  );", ""])
+    lines.extend(["endmodule", "`default_nettype wire", ""])
+    out_path.write_text("\n".join(lines), encoding="ascii")
 
 
 def prune_engine_parent_rtl_for_physical(text: str, blocks: list[tuple[str, str, dict[str, object]]]) -> str:
@@ -1010,6 +1266,75 @@ def prune_engine_parent_pin_order_for_physical(path: Path) -> None:
     path.write_text(text, encoding="ascii")
 
 
+def write_serial_role_access_parent_pin_order(path: Path) -> None:
+    path.write_text(
+        "\n".join(
+            [
+                "#S",
+                "@min_distance=2.0",
+                "clk",
+                "rst_n",
+                "state_reset_i",
+                "learn_enable_i",
+                "alpha_q_i.*",
+                "gamma_q_i.*",
+                "role_sel_i.*",
+                "role_tick_i",
+                "role_load_x_i",
+                "role_load_network_i",
+                "role_load_layer_i.*",
+                "role_load_index_i.*",
+                "role_load_value_q_i.*",
+                "role_read_index_i.*",
+                "",
+                "#E",
+                "@min_distance=2.0",
+                "role_tick_o",
+                "role_read_value_q_o.*",
+                "",
+            ]
+        ),
+        encoding="ascii",
+    )
+
+
+def write_role_local_access_parent_pin_order(path: Path, blocks: list[tuple[str, str, dict[str, object]]]) -> None:
+    groups: dict[str, list[str]] = {"#S": ["clk", "rst_n"], "#N": [], "#W": [], "#E": []}
+    side_by_role = {
+        "transition": "#S",
+        "encoder": "#S",
+        "decoder": "#N",
+        "policy": "#N",
+        "value": "#E",
+    }
+    for role, _block_module, _manifest in blocks:
+        pins = [
+            f"{role}_state_reset_i",
+            f"{role}_tick_i",
+            f"{role}_learn_enable_i",
+            f"{role}_alpha_q_i.*",
+            f"{role}_gamma_q_i.*",
+            f"{role}_load_x_i",
+            f"{role}_load_network_i.*",
+            f"{role}_load_layer_i.*",
+            f"{role}_load_index_i.*",
+            f"{role}_load_value_q_i.*",
+            f"{role}_tick_o",
+        ]
+        if role in {"encoder", "decoder", "transition", "policy"}:
+            pins.extend([f"{role}_read_index_i.*", f"{role}_read_value_q_o.*"])
+        elif role == "value":
+            pins.append(f"{role}_final_x_flat_q_o.*")
+        groups[side_by_role.get(role, "#S")].extend(pins)
+
+    lines: list[str] = []
+    for side in ("#S", "#N", "#W", "#E"):
+        if not groups[side]:
+            continue
+        lines.extend([side, "@min_distance=2.0", *groups[side], ""])
+    path.write_text("\n".join(lines), encoding="ascii")
+
+
 def write_role_macro_placement_cfg(
     *,
     path: Path,
@@ -1017,6 +1342,7 @@ def write_role_macro_placement_cfg(
     blocks: list[tuple[str, str, dict[str, object]]],
     channel: int = 3000,
     margin: int = 1000,
+    outer_io: bool = False,
 ) -> tuple[str, str]:
     def role_macro_size(role: str) -> tuple[float, float]:
         roles = role_manifest.get("roles", {})
@@ -1069,7 +1395,8 @@ def write_role_macro_placement_cfg(
         col, row = positions.get(role, (idx % 3, idx // 3))
         x = int(math.ceil(x_offsets[col]))
         y = int(math.ceil(y_offsets[row]))
-        lines.append(f"u_{role} {x} {y} N")
+        orient = ("N" if row == 0 else "FS") if outer_io else ("FS" if row == 0 else "N")
+        lines.append(f"u_{role} {x} {y} {orient}")
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
     die_w = int(math.ceil(margin * 2 + sum(col_widths) + channel * max_col))
     die_h = int(math.ceil(margin * 2 + sum(row_heights) + channel * max_row))
@@ -1167,22 +1494,25 @@ def prepare_role_macro_parent_openlane(
     grt_ant_margin: int,
     core_util: int,
     placement_density: float | None,
+    role_local_parent: bool = False,
 ) -> None:
     src_dir = work_dir / "src"
     src_dir.mkdir(parents=True, exist_ok=True)
     copied_engine = src_dir / engine_sv.name
-    shutil.copy2(engine_sv, copied_engine)
-    pruned_parent = prune_engine_parent_rtl_for_physical(copied_engine.read_text(encoding="ascii"), blocks)
     roles = role_manifest["roles"]
     assert isinstance(roles, dict)
+    parent_blocks: list[tuple[str, str, dict[str, object]]] = []
     for role, block_module, _manifest in blocks:
         spec = roles[role]
         assert isinstance(spec, dict)
         artifact = spec["artifact"]
         assert isinstance(artifact, dict)
         macro_module = str(artifact["module"])
-        pruned_parent = re.sub(rf"\b{re.escape(block_module)}\b", macro_module, pruned_parent)
-    copied_engine.write_text(pruned_parent, encoding="ascii")
+        parent_blocks.append((role, macro_module, _manifest))
+    if role_local_parent:
+        write_role_local_access_parent(module=module, blocks=parent_blocks, out_path=copied_engine)
+    else:
+        write_serial_role_access_parent(module=module, blocks=parent_blocks, out_path=copied_engine)
     blackboxes = write_role_blackboxes(
         rtl_dir=rtl_dir,
         blocks=blocks,
@@ -1220,10 +1550,17 @@ def prepare_role_macro_parent_openlane(
         gds_files.append(gds)
 
     macro_placement = work_dir / "macro_placement.cfg"
-    die_area, core_area = write_role_macro_placement_cfg(path=macro_placement, role_manifest=role_manifest, blocks=blocks)
+    die_area, core_area = write_role_macro_placement_cfg(
+        path=macro_placement,
+        role_manifest=role_manifest,
+        blocks=blocks,
+        outer_io=role_local_parent,
+    )
     pin_order = work_dir / "pin_order.cfg"
-    write_engine_pin_order(pin_order)
-    prune_engine_parent_pin_order_for_physical(pin_order)
+    if role_local_parent:
+        write_role_local_access_parent_pin_order(pin_order, blocks)
+    else:
+        write_serial_role_access_parent_pin_order(pin_order)
     write_openlane_config(
         work_dir=work_dir,
         module=module,
@@ -1256,6 +1593,9 @@ def prepare_role_macro_parent_openlane(
             "MAX_FANOUT_CONSTRAINT": 16,
             "RUN_TAP_DECAP_INSERTION": 0,
             "GRT_REPAIR_ANTENNAS": grt_ant_iters > 0,
+            "RUN_CTS": not role_local_parent,
+            "RT_MIN_LAYER": "met4" if role_local_parent else "met1",
+            "DRT_MIN_LAYER": "met4" if role_local_parent else "met1",
         },
     )
     (work_dir / "manifest.json").write_text(
@@ -1275,6 +1615,7 @@ def prepare_role_macro_parent_openlane(
                 "macro_placement_cfg": str(macro_placement),
                 "rewritten_assignment_patterns": rewrites,
                 "status": "prepared",
+                "role_local_parent": role_local_parent,
             },
             indent=2,
         )
@@ -5477,7 +5818,15 @@ def prepare_engine_openlane(
     )
 
 
-def run_openlane_docker(*, work_dir: Path, run_tag: str, cpus: int, memory: str, timeout_min: int | None) -> None:
+def run_openlane_docker(
+    *,
+    work_dir: Path,
+    run_tag: str,
+    cpus: int,
+    memory: str,
+    timeout_min: int | None,
+    allow_failure: bool = False,
+) -> bool:
     work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
     openlane_root = os.environ.get("OPENLANE_ROOT", "/home/gregoryv/Documents/mortalcomputer/OpenLane")
     pdk_root = os.environ.get("PDK_ROOT", "/home/gregoryv/.ciel")
@@ -5527,9 +5876,142 @@ def run_openlane_docker(*, work_dir: Path, run_tag: str, cpus: int, memory: str,
             check=True,
             timeout=None if timeout_min is None else timeout_min * 60,
         )
+        return True
+    except subprocess.CalledProcessError:
+        if allow_failure:
+            return False
+        raise
     except subprocess.TimeoutExpired as exc:
         subprocess.run(["docker", "rm", "-f", container], cwd=ROOT, check=False)
         raise SystemExit(f"OpenLane timed out after {timeout_min} minutes: {work_dir}") from exc
+
+
+def parse_openlane_config_tcl(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("set ::env(") or '"' not in line:
+            continue
+        key = line.split("set ::env(", 1)[1].split(")", 1)[0]
+        out[key] = line.split('"', 1)[1].rsplit('"', 1)[0]
+    return out
+
+
+def run_orfs_direct_droute_parent(
+    *,
+    work_dir: Path,
+    run_tag: str,
+    cpus: int,
+    memory: str,
+    timeout_min: int | None,
+) -> Path:
+    """Finish a clean parent global route with newer ORFS detailed routing."""
+    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
+    run_dir = work_dir / "runs" / run_tag
+    config_tcl = run_dir / "config.tcl"
+    route_dir = run_dir / "tmp" / "routing"
+    merged_lef = run_dir / "tmp" / "merged.nom.lef"
+    global_def = route_dir / "11-global.def"
+    global_guide = route_dir / "11-global.guide"
+    for path in (config_tcl, merged_lef, global_def, global_guide):
+        if not path.exists():
+            raise SystemExit(f"missing ORFS direct-route input: {path}")
+
+    routed_def = route_dir / "direct_orfs.def"
+    routed_odb = route_dir / "direct_orfs.odb"
+    routed_drc = route_dir / "direct_orfs.drc"
+    direct_tcl = work_dir / "direct_orfs_droute.tcl"
+    direct_tcl.write_text(
+        "\n".join(
+            [
+                f'set run_dir "{run_dir}"',
+                'read_lef "$run_dir/tmp/merged.nom.lef"',
+                'read_def "$run_dir/tmp/routing/11-global.def"',
+                'read_guides "$run_dir/tmp/routing/11-global.guide"',
+                f"set_thread_count {cpus}",
+                "set_routing_layers -signal met3-met5 -clock met3-met5",
+                "detailed_route \\",
+                '  -output_drc "$run_dir/tmp/routing/direct_orfs.drc" \\',
+                "  -droute_end_iter 64 \\",
+                "  -or_seed 42",
+                'write_db "$run_dir/tmp/routing/direct_orfs.odb"',
+                'write_def "$run_dir/tmp/routing/direct_orfs.def"',
+                "",
+            ]
+        ),
+        encoding="ascii",
+    )
+    pdk_root = os.environ.get("PDK_ROOT", "/home/gregoryv/.ciel")
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--memory",
+        memory,
+        "--cpus",
+        str(cpus),
+        "-v",
+        "/tmp:/tmp",
+        "-v",
+        f"{ROOT}:{ROOT}",
+        "-v",
+        f"{pdk_root}:{pdk_root}",
+        "--entrypoint",
+        "/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad",
+        os.environ.get("ORFS_IMAGE", "openroad/orfs:latest"),
+        "-no_init",
+        str(direct_tcl),
+    ]
+    print("+ " + " ".join(cmd), flush=True)
+    subprocess.run(cmd, cwd=ROOT, check=True, timeout=None if timeout_min is None else timeout_min * 60)
+    if not routed_def.exists() or not routed_odb.exists() or not routed_drc.exists():
+        raise SystemExit("ORFS detailed route did not produce expected direct_orfs outputs")
+    if routed_drc.read_text(encoding="utf-8").strip():
+        raise SystemExit(f"ORFS detailed route produced DRC output: {routed_drc}")
+
+    config = parse_openlane_config_tcl(config_tcl)
+    signoff = run_dir / "results" / "signoff"
+    signoff.mkdir(parents=True, exist_ok=True)
+    gds = signoff / f"{config['DESIGN_NAME']}.direct_orfs.klayout.gds"
+    openlane_root = os.environ.get("OPENLANE_ROOT", "/home/gregoryv/Documents/mortalcomputer/OpenLane")
+    stream_cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "-v",
+        "/tmp:/tmp",
+        "-v",
+        f"{ROOT}:{ROOT}",
+        "-v",
+        f"{pdk_root}:{pdk_root}",
+        "-v",
+        f"{openlane_root}:/openlane",
+        os.environ.get(
+            "OPENLANE_IMAGE",
+            "ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d5336495ab1718987ff69-amd64",
+        ),
+        "python3",
+        "/openlane/scripts/klayout/stream_out.py",
+        "--output",
+        str(gds),
+        "--lyt",
+        config["KLAYOUT_TECH"],
+        "--lym",
+        config["KLAYOUT_DEF_LAYER_MAP"],
+        "--lyp",
+        config["KLAYOUT_PROPERTIES"],
+        "--top",
+        config["DESIGN_NAME"],
+        "--with-gds-file",
+        config["GDS_FILES"],
+    ]
+    for macro_gds in config.get("EXTRA_GDS_FILES", "").split():
+        stream_cmd.extend(["--with-gds-file", macro_gds])
+    stream_cmd.extend(["--input-lef", str(merged_lef), str(routed_def)])
+    print("+ " + " ".join(stream_cmd), flush=True)
+    subprocess.run(stream_cmd, cwd=ROOT, check=True, timeout=None if timeout_min is None else timeout_min * 60)
+    if not gds.exists():
+        raise SystemExit(f"ORFS stream-out did not produce GDS: {gds}")
+    return gds
 
 
 def extract_sv_module(source: str, module: str) -> str:
@@ -5972,6 +6454,21 @@ def main() -> int:
     parser.add_argument("--export-role-lefs", action="store_true")
     parser.add_argument("--prepare-role-parent", action="store_true")
     parser.add_argument("--run-role-parent", action="store_true")
+    parser.add_argument(
+        "--reuse-role-macros",
+        action="store_true",
+        help="Skip role hardening and reuse existing hardened role macro artifacts for parent composition.",
+    )
+    parser.add_argument(
+        "--role-local-parent",
+        action="store_true",
+        help="Expose one external access port group per role instead of a shared serialized parent bus.",
+    )
+    parser.add_argument(
+        "--orfs-direct-droute-parent",
+        action="store_true",
+        help="After parent global routing, finish detailed route with openroad/orfs:latest and stream out GDS.",
+    )
     parser.add_argument("--prepare-pair-role-parent", action="store_true")
     parser.add_argument("--run-pair-role-parent", action="store_true")
     parser.add_argument(
@@ -6616,7 +7113,11 @@ def main() -> int:
                 )
                 print(f"K8 macro role dirs:            {macro_role_dirs}")
 
-        if args.openlane_hierarchy in {"statebank_slice_macro_roles", "hybrid_macros"} and (args.prepare_openlane or args.run_openlane):
+        if (
+            args.openlane_hierarchy in {"statebank_slice_macro_roles", "hybrid_macros"}
+            and (args.prepare_openlane or args.run_openlane)
+            and not args.reuse_role_macros
+        ):
             if not args.emit_physical_sliced_state_bank_role_rtl:
                 raise SystemExit(f"{args.openlane_hierarchy} requires --emit-physical-sliced-state-bank-role-rtl")
             if args.openlane_hierarchy == "hybrid_macros" and not args.emit_scalar_pair_role_rtl:
@@ -6718,6 +7219,7 @@ def main() -> int:
                             grt_ant_margin=args.openlane_grt_ant_margin,
                             core_util=args.openlane_core_util,
                             placement_density=args.openlane_density,
+                            role_local_parent=args.role_local_parent,
                         )
                         pair_dirs[pair_key] = str(pair_dir)
                         if args.run_openlane:
@@ -6958,6 +7460,7 @@ def main() -> int:
                             grt_ant_margin=args.openlane_grt_ant_margin,
                             core_util=args.openlane_core_util,
                             placement_density=args.openlane_density,
+                            role_local_parent=args.role_local_parent,
                         )
                         statebank_dirs[layer_key] = str(layer_dir)
                 openlane_work_dir.mkdir(parents=True, exist_ok=True)
@@ -7040,6 +7543,7 @@ def main() -> int:
                             grt_ant_margin=args.openlane_grt_ant_margin,
                             core_util=args.openlane_core_util,
                             placement_density=args.openlane_density,
+                            role_local_parent=args.role_local_parent,
                         )
                         statebank_slice_dirs[slice_key] = str(slice_dir)
                 openlane_work_dir.mkdir(parents=True, exist_ok=True)
@@ -7155,6 +7659,7 @@ def main() -> int:
                             grt_ant_margin=args.openlane_grt_ant_margin,
                             core_util=args.openlane_core_util,
                             placement_density=args.openlane_density,
+                            role_local_parent=args.role_local_parent,
                         )
                         pair_dirs[pair_key] = str(pair_dir)
                 openlane_work_dir.mkdir(parents=True, exist_ok=True)
@@ -7217,6 +7722,7 @@ def main() -> int:
                             grt_ant_margin=args.openlane_grt_ant_margin,
                             core_util=args.openlane_core_util,
                             placement_density=args.openlane_density,
+                            role_local_parent=args.role_local_parent,
                         )
                         tile_dirs[tile_key] = str(tile_dir)
                 openlane_work_dir.mkdir(parents=True, exist_ok=True)
@@ -7278,7 +7784,7 @@ def main() -> int:
             + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
         )
         if args.run_openlane or (
-            args.openlane_hierarchy == "roles"
+            args.openlane_hierarchy in {"roles", "hybrid_macros"}
             and (args.compose_role_macros or args.export_role_lefs or args.prepare_role_parent or args.run_role_parent)
         ) or (args.openlane_hierarchy == "pairs" and (args.prepare_pair_role_parent or args.run_pair_role_parent)):
             if args.openlane_hierarchy == "flat":
@@ -7291,7 +7797,7 @@ def main() -> int:
                     memory=args.openlane_memory,
                     timeout_min=args.openlane_timeout_min,
                 )
-            elif args.openlane_hierarchy == "roles":
+            elif args.openlane_hierarchy in {"roles", "hybrid_macros"}:
                 for role, role_dir_text in role_dirs.items():
                     role_dir = Path(role_dir_text)
                     completed_gds = (
@@ -7322,6 +7828,8 @@ def main() -> int:
                     target_parent_module = module
                     target_parent_engine_sv = engine_sv
                     target_parent_blocks = blocks
+                    if args.openlane_hierarchy == "hybrid_macros":
+                        target_parent_blocks = physical_sliced_statebank_blocks
                     if args.openlane_target == "tilemod":
                         target_parent_module = tilemod_engine_module
                         target_parent_engine_sv = tilemod_engine_sv
@@ -7396,16 +7904,30 @@ def main() -> int:
                             grt_ant_margin=args.openlane_grt_ant_margin,
                             core_util=args.openlane_core_util,
                             placement_density=args.openlane_density,
+                            role_local_parent=args.role_local_parent,
                         )
                         print(f"Role macro engine parent dir:    {parent_dir}")
                         if args.run_role_parent:
-                            run_openlane_docker(
+                            parent_run_tag = f"{openlane_run_tag}_role_macro_parent"
+                            parent_ok = run_openlane_docker(
                                 work_dir=parent_dir,
-                                run_tag=f"{openlane_run_tag}_role_macro_parent",
+                                run_tag=parent_run_tag,
                                 cpus=args.openlane_cpus,
                                 memory=args.openlane_memory,
                                 timeout_min=args.openlane_timeout_min,
+                                allow_failure=args.orfs_direct_droute_parent,
                             )
+                            if args.orfs_direct_droute_parent:
+                                if parent_ok:
+                                    print("Parent OpenLane completed before ORFS direct-route fallback was needed.")
+                                gds = run_orfs_direct_droute_parent(
+                                    work_dir=parent_dir,
+                                    run_tag=parent_run_tag,
+                                    cpus=args.openlane_cpus,
+                                    memory=args.openlane_memory,
+                                    timeout_min=args.openlane_timeout_min,
+                                )
+                                print(f"ORFS direct-route parent GDS:     {gds}")
                 else:
                     print("Hierarchical parent routing is staged after role macro hardening.")
             elif args.openlane_hierarchy == "statebanks":

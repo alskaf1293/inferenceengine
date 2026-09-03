@@ -1050,3 +1050,140 @@ lesson:
   next fix should target role macro pin/LEF abstracts or further parent
   protocol narrowing before rerunning long parent routes.
 ```
+
+## Humanoid H256 Parent Routing Attempts
+
+```text
+date: 2026-09-02
+
+preserve:
+  serialized role-access parent
+  policy LEF pin pruning fix
+  bottom-row FS macro orientation
+
+attempts:
+  serialized role access, 3mm channels:
+    global route overflow: 96898
+    detailed route: 19324 violations at 10%
+    stopped
+
+  value-only narrowed parent:
+    global route overflow: 156804
+    worse than serialized role access
+
+  one-row placement:
+    global route overflow: 331990
+    worse than two-row placement
+
+  4mm two-row channels:
+    killed during detailed placement
+
+  wider macro LEF routing ring:
+    global route overflow: 85288
+    detailed route: 16728 violations at 10%, 48830 at 20%
+    best global-route result, but detailed route did not converge
+
+  breakout/direct role pins:
+    max net degree improved to 6
+    global routing stalled in overflow removal
+    stopped
+
+  west-side role input pin order, policy role probe:
+    pair macros p0/p1/p2 routed
+    policy role global route overflow: 0
+    detailed route climbed to 7604 violations by 80% of first pass
+    stopped; not a good direction
+
+current best direction:
+  keep serialized role-access parent
+  keep wider role LEF abstract
+  next fix should target cleaner role macro pin abstracts/pin access, not just
+  moving all role inputs to the west side.
+```
+
+## Humanoid H256 Role-Local Parent Routing
+
+```text
+date: 2026-09-02
+
+preserve:
+  role-local parent interface
+    each role has its own narrow load/read/tick pins
+    old shared role_sel_i parent bus is removed
+  parent LEF pruning
+    only value exposes final_x_flat_q_o
+  parent LEF top-layer routing abstract
+    li1/met1/met2/met3 blocked over role macros
+    met4/met5 left open for parent routing
+  parent CTS disabled
+    clock tree dropped from 101 routed clock nets to 1 clock net
+  widened parent abstract pins
+    skinny boundary pins expanded for parent pin access
+  pin-inset retry
+    widened boundary pins were moved 1um inside the parent LEF abstract
+
+best result:
+  run: runs/humanoid_h256_rolelocal_topmetal_role_parent
+  parent synthesis/floorplan/macro placement: PASS
+  detailed placement: PASS
+  global routing: PASS
+    overflow: 0
+    routed nets: 380
+    max net degree: 6
+    blockages: 0
+  pin-inset retry:
+    run: runs/humanoid_h256_rolelocal_pininset_role_parent
+    global routing: PASS
+    overflow: 0
+    routed nets: 380
+    detailed routing: same TritonRoute crash
+  latest-image retry:
+    run: runs/humanoid_h256_rolelocal_latest_role_parent
+    image: ghcr.io/the-openroad-project/openlane:latest
+    actual OpenLane: v1.0.2 ff5509f65b17bfa4068d5336495ab1718987ff69
+    global routing: PASS
+    overflow: 0
+    routed nets: 380
+    detailed routing: same TritonRoute crash
+
+remaining blocker:
+  pinned OpenLane TritonRoute detailed routing crashes before DRC:
+    Wrong number of arguments :utl::warn tool id msg argument 2
+  This is not a normal congestion failure. No detailed-route DRC is emitted.
+
+do not overclaim:
+  pinned OpenLane full-flow final detailed-routed parent GDS is not locked.
+```
+
+## Humanoid H256 Direct ORFS Parent Route
+
+```text
+date: 2026-09-02
+
+input:
+  same Humanoid h256 role-local parent
+  same 5 hardened role macros
+  same clean global-route DEF/guide from pinned OpenLane
+
+tool workaround:
+  detailed route was run directly with openroad/orfs:latest
+  OpenROAD version: 26Q3-1860-g0b54bb3203
+  direct route reads:
+    tmp/merged.nom.lef
+    tmp/routing/11-global.def
+    tmp/routing/11-global.guide
+
+result:
+  detailed routing: PASS
+  detailed-route DRC file: empty
+  final detailed-route violations: 0
+  routed DEF:
+    runs/humanoid_h256_rolelocal_droute_novrb_role_parent/role_macro_composition/engine_parent/runs/humanoid_h256_rolelocal_droute_novrb_role_macro_parent/tmp/routing/direct_orfs.def
+  streamed GDS:
+    runs/humanoid_h256_rolelocal_droute_novrb_role_parent/role_macro_composition/engine_parent/runs/humanoid_h256_rolelocal_droute_novrb_role_macro_parent/results/signoff/humanoid_v5_engine_local_q4_10.direct_orfs.klayout.gds
+
+status:
+  Humanoid h256 role-macro parent GDS exists.
+  main_flow.py now supports --orfs-direct-droute-parent to run this workaround
+  after parent global routing and stream out the final GDS.
+```
