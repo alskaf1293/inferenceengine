@@ -819,13 +819,6 @@ def write_role_macro_placement_cfg(
     core_margin = max(100, margin // 2)
     return f"0 0 {die_w} {die_h}", f"{core_margin} {core_margin} {die_w - core_margin} {die_h - core_margin}"
 
-def macro_lef_size(lef: Path) -> tuple[float, float]:
-    text = lef.read_text(encoding="ascii", errors="ignore")
-    match = re.search(r"\bSIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)\s*;", text)
-    if match is None:
-        return 100.0, 100.0
-    return float(match.group(1)), float(match.group(2))
-
 def prepare_role_macro_parent_openlane(
     *,
     work_dir: Path,
@@ -972,17 +965,6 @@ def prepare_role_macro_parent_openlane(
         + "\n",
         encoding="ascii",
     )
-
-def remove_sv_module(text: str, module: str) -> str:
-    module_re = re.compile(rf"^module\s+{re.escape(module)}\b", re.M)
-    match = module_re.search(text)
-    if match is None:
-        return text
-    end_match = re.search(r"^endmodule\b", text[match.start() :], re.M)
-    if end_match is None:
-        raise ValueError(f"missing endmodule after {module}")
-    return text[: match.start()] + text[match.start() + end_match.end() :]
-
 
 def write_engine_pin_order(path: Path) -> None:
     path.write_text(
@@ -1749,6 +1731,5 @@ def narrow_state_bank_openlane_source(source: str, module: str) -> str:
     if "x_state_flat_q_o" in module_text:
         raise ValueError(f"failed to narrow state-bank flat output for module: {module}")
     return "`timescale 1ns/1ps\n`default_nettype none\n\n" + module_text + "\n`default_nettype wire\n"
-
 
 

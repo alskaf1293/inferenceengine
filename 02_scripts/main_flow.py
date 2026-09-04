@@ -28,10 +28,6 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ARTIFACT = ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz"
 DEFAULT_SV2V = ROOT / "tools" / "sv2v"
 ENGINE_KERNELS = ["encoder", "transition", "decoder", "policy", "value"]
-SV2V_ASSIGN_PATTERN = re.compile(
-    r"(localparam\s+\[[^\n]+?\]\s+\w+\s*=\s*)'\{\n(.*?)\n\s*\};",
-    re.S,
-)
 
 
 def sv_ident(value: str) -> str:
@@ -44,20 +40,6 @@ def sv_ident(value: str) -> str:
 def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
     print("+ " + " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
-
-
-def rewrite_sv2v_for_yosys(text: str) -> tuple[str, int]:
-    count = 0
-
-    def repl(match: re.Match[str]) -> str:
-        nonlocal count
-        values = re.findall(r"\d+:\s*([^,\n]+)", match.group(2))
-        if not values:
-            return match.group(0)
-        count += 1
-        return match.group(1) + "{" + ", ".join(reversed(values)) + "};"
-
-    return SV2V_ASSIGN_PATTERN.sub(repl, text), count
 
 
 def rel(path: Path) -> str:
@@ -2093,8 +2075,6 @@ def main() -> int:
     parser.add_argument("--degree", type=int, default=4)
     parser.add_argument("--tile-width", type=int, default=8)
     parser.add_argument("--emit-state-bank-role-rtl", action="store_true", help="Emit the current role RTL used by the role-macro GDS flow.")
-    parser.add_argument("--emit-sliced-state-bank-role-rtl", action="store_true", help=legacy_help)
-    parser.add_argument("--emit-physical-sliced-state-bank-role-rtl", action="store_true", help=legacy_help)
     parser.add_argument("--networks", type=int, default=1)
     parser.add_argument("--module", default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -2116,15 +2096,13 @@ def main() -> int:
         choices=[
             "flat",
             "roles",
-            "statebanks",
         ],
         default="flat",
-        metavar="{flat,roles,statebanks}",
+        metavar="{flat,roles}",
         help="OpenLane mode for the current flow. Use roles + role parent for full inference-engine GDS.",
     )
     parser.add_argument("--openlane-target", choices=["original", "statebank"], default="original", help=legacy_help)
     parser.add_argument("--openlane-roles", default="all")
-    parser.add_argument("--openlane-tiles", choices=["first", "all"], default="first", help=legacy_help)
     parser.add_argument("--openlane-work-dir", type=Path, default=None)
     parser.add_argument("--openlane-run-tag", default=None)
     parser.add_argument("--openlane-cpus", type=int, default=4)
@@ -2143,23 +2121,6 @@ def main() -> int:
         action="store_true",
         help="Allow OpenLane/Yosys to flatten statebank role RTL instead of preserving statebank hierarchy.",
     )
-    parser.add_argument(
-        "--statebank-slice-flat-output",
-        action="store_true",
-        help=legacy_help,
-    )
-    parser.add_argument(
-        "--statebank-slice-macro-lef",
-        type=Path,
-        default=None,
-        help=legacy_help,
-    )
-    parser.add_argument(
-        "--statebank-slice-macro-gds",
-        type=Path,
-        default=None,
-        help=legacy_help,
-    )
     parser.add_argument("--prepare-role-parent", action="store_true")
     parser.add_argument("--run-role-parent", action="store_true")
     parser.add_argument(
@@ -2177,8 +2138,6 @@ def main() -> int:
         action="store_true",
         help="After parent global routing, finish detailed route with openroad/orfs:latest and stream out GDS.",
     )
-    parser.add_argument("--prepare-pair-role-parent", action="store_true", help=legacy_help)
-    parser.add_argument("--run-pair-role-parent", action="store_true", help=legacy_help)
     parser.add_argument(
         "--role-macro-work-dir",
         type=Path,
@@ -2209,10 +2168,6 @@ def main() -> int:
         blocks: list[tuple[str, str, dict[str, object]]] = []
         statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
         statebank_sources: list[Path] = []
-        sliced_statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
-        sliced_statebank_sources: list[Path] = []
-        physical_sliced_statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
-        physical_sliced_statebank_sources: list[Path] = []
         for kernel in kernels:
             block_module = sv_ident(f"{module}_{kernel}")
             topology_json = out_dir / f"{block_module}_topology.json"
@@ -2326,58 +2281,6 @@ def main() -> int:
                         ],
                         env=env,
                     )
-            if args.emit_sliced_state_bank_role_rtl:
-                sliced_module_role = sv_ident(f"{block_module}_statebank_slice{args.tile_width}")
-                sliced_module_role_sv = rtl_dir / f"{sliced_module_role}.sv"
-                write_state_bank_role_rtl(
-                    sliced_module_role_sv,
-                    module=sliced_module_role,
-                    pkg_module=block_module,
-                    manifest=blocks[-1][2],
-                    state_bank_slice_width=args.tile_width,
-                )
-                sliced_statebank_blocks.append((kernel, sliced_module_role, blocks[-1][2]))
-                sliced_statebank_sources.append(sliced_module_role_sv)
-                compare_tb = tb_dir / f"tb_{block_module}_vs_statebank_slice{args.tile_width}_equiv.sv"
-                compare_tb_module = f"tb_{block_module}_vs_statebank_slice{args.tile_width}_equiv"
-                write_role_compare_tb(
-                    compare_tb,
-                    ref_module=block_module,
-                    dut_module=sliced_module_role,
-                    tb_module=compare_tb_module,
-                    manifest=blocks[-1][2],
-                    ticks=args.ticks,
-                )
-                if not args.skip_verilator:
-                    env = os.environ.copy()
-                    env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
-                    run(
-                        [
-                            "./02_scripts/run_test.sh",
-                            rel(compare_tb),
-                            compare_tb_module,
-                            "-I" + rel(rtl_dir),
-                            rel(rtl_dir / f"{block_module}.sv"),
-                            rel(sliced_module_role_sv),
-                        ],
-                        env=env,
-                    )
-            if args.emit_physical_sliced_state_bank_role_rtl:
-                physical_module_role = sv_ident(f"{block_module}_statebank_slice{args.tile_width}_phys")
-                physical_module_role_sv = rtl_dir / f"{physical_module_role}.sv"
-                write_state_bank_role_rtl(
-                    physical_module_role_sv,
-                    module=physical_module_role,
-                    pkg_module=block_module,
-                    manifest=blocks[-1][2],
-                    state_bank_slice_width=args.tile_width,
-                    state_bank_slice_flat_output=False,
-                    final_readout_from_state_banks=True,
-                    serial_final_readout=kernel in {"encoder", "decoder", "transition", "policy"},
-                )
-                physical_sliced_statebank_blocks.append((kernel, physical_module_role, blocks[-1][2]))
-                physical_sliced_statebank_sources.append(physical_module_role_sv)
-
         engine_sv = rtl_dir / f"{module}.sv"
         write_engine_top(engine_sv, module=module, blocks=blocks)
         total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
@@ -2439,42 +2342,6 @@ def main() -> int:
                         rel(statebank_engine_sv),
                         *[rel(path) for path in rtl_sources],
                         *[rel(path) for path in statebank_sources],
-                    ],
-                    env=env,
-                )
-
-        if args.emit_sliced_state_bank_role_rtl:
-            if len(sliced_statebank_blocks) != len(blocks):
-                raise SystemExit("sliced state-bank engine compare requires sliced state-bank RTL for every role")
-            sliced_statebank_engine_module = sv_ident(f"{module}_statebank_slice{args.tile_width}")
-            sliced_statebank_engine_sv = rtl_dir / f"{sliced_statebank_engine_module}.sv"
-            write_engine_top(sliced_statebank_engine_sv, module=sliced_statebank_engine_module, blocks=sliced_statebank_blocks)
-            compare_tb = tb_dir / f"tb_{module}_vs_statebank_slice{args.tile_width}_engine_equiv.sv"
-            compare_tb_module = f"tb_{module}_vs_statebank_slice{args.tile_width}_engine_equiv"
-            write_engine_compare_tb(
-                compare_tb,
-                ref_module=module,
-                dut_module=sliced_statebank_engine_module,
-                tb_module=compare_tb_module,
-                blocks=blocks,
-                total_edges=total_edges,
-                total_neurons=total_neurons,
-                ticks=args.ticks,
-            )
-            if not args.skip_verilator:
-                env = os.environ.copy()
-                env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
-                rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
-                run(
-                    [
-                        "./02_scripts/run_test.sh",
-                        rel(compare_tb),
-                        compare_tb_module,
-                        "-I" + rel(rtl_dir),
-                        rel(engine_sv),
-                        rel(sliced_statebank_engine_sv),
-                        *[rel(path) for path in rtl_sources],
-                        *[rel(path) for path in sliced_statebank_sources],
                     ],
                     env=env,
                 )
@@ -2571,64 +2438,6 @@ def main() -> int:
                     + "\n",
                     encoding="ascii",
                 )
-            elif args.openlane_hierarchy == "statebanks":
-                statebank_dirs: dict[str, str] = {}
-                selected_roles = set(kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()])
-                unknown_roles = sorted(selected_roles - set(kernels))
-                if unknown_roles:
-                    raise SystemExit(f"--openlane-roles contains unknown roles: {', '.join(unknown_roles)}")
-                statebank_lookup = {role: (block_module, manifest) for role, block_module, manifest in statebank_blocks}
-                original_lookup = {role: block_module for role, block_module, _ in blocks}
-                for role in kernels:
-                    if role not in selected_roles:
-                        continue
-                    statebank_module, manifest = statebank_lookup[role]
-                    original_module = original_lookup[role]
-                    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
-                    selected_layers = range(len(widths)) if args.openlane_tiles == "all" else range(1)
-                    for layer_idx in selected_layers:
-                        layer_module = sv_ident(f"{statebank_module}_state_bank_l{layer_idx}")
-                        layer_key = f"{role}_l{layer_idx}"
-                        layer_dir = openlane_work_dir / "statebanks" / layer_module
-                        layer_manifest = {
-                            "logical_neurons_total": widths[layer_idx],
-                            "active_edges_per_network": 0,
-                            "networks": int(manifest["networks"]),
-                        }
-                        prepare_block_openlane(
-                            work_dir=layer_dir,
-                            module=layer_module,
-                            block_sv=rtl_dir / f"{statebank_module}.sv",
-                            support_sv=[rtl_dir / f"{original_module}_pkg.sv"],
-                            pin_order_kind="state_bank",
-                            manifest=layer_manifest,
-                            clock_period=100.0,
-                            rtl_style=args.rtl_style,
-                            heuristic_diodes=args.openlane_heuristic_diodes,
-                            diode_on_ports=args.openlane_diode_on_ports,
-                            grt_ant_iters=args.openlane_grt_ant_iters,
-                            grt_ant_margin=args.openlane_grt_ant_margin,
-                            core_util=args.openlane_core_util,
-                            placement_density=args.openlane_density,
-                            role_local_parent=args.role_local_parent,
-                        )
-                        statebank_dirs[layer_key] = str(layer_dir)
-                openlane_work_dir.mkdir(parents=True, exist_ok=True)
-                (openlane_work_dir / "hierarchy_manifest.json").write_text(
-                    json.dumps(
-                        {
-                            "design_name": module,
-                            "kind": "hierarchical_state_bank_macro_plan",
-                            "front_end": "artifact -> statebank role RTL -> per-layer state-bank macro OpenLane",
-                            "physical_strategy": "harden one state bank/layer at a time before role composition",
-                            "statebank_dirs": statebank_dirs,
-                            "status": "statebank_openlane_dirs_prepared",
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="ascii",
-                )
         print("OpenLane command:")
         print(
             f"python3 02_scripts/main_flow.py --engine {args.engine} --run-openlane"
@@ -2640,8 +2449,6 @@ def main() -> int:
             + args.openlane_target
             + " --openlane-roles "
             + args.openlane_roles
-            + " --openlane-tiles "
-            + args.openlane_tiles
             + " --artifact "
             + rel(artifact)
             + " --openlane-work-dir "
@@ -2801,28 +2608,6 @@ def main() -> int:
                                 print(f"ORFS direct-route parent GDS:     {gds}")
                 else:
                     print("Hierarchical parent routing is staged after role macro hardening.")
-            elif args.openlane_hierarchy == "statebanks":
-                for statebank_key, statebank_dir_text in statebank_dirs.items():
-                    statebank_dir = Path(statebank_dir_text)
-                    statebank_module = statebank_dir.name
-                    completed_gds = (
-                        statebank_dir
-                        / "runs"
-                        / f"{openlane_run_tag}_{statebank_key}"
-                        / "results"
-                        / "signoff"
-                        / f"{statebank_module}.klayout.gds"
-                    )
-                    if completed_gds.exists():
-                        print(f"Skipping completed OpenLane statebank: {statebank_key}")
-                        continue
-                    run_openlane_docker(
-                        work_dir=statebank_dir,
-                        run_tag=f"{openlane_run_tag}_{statebank_key}",
-                        cpus=args.openlane_cpus,
-                        memory=args.openlane_memory,
-                        timeout_min=args.openlane_timeout_min,
-                    )
         print("Main local engine flow complete.")
         print(f"Engine RTL: {engine_sv}")
         print(f"Tests:      {tb_dir}")

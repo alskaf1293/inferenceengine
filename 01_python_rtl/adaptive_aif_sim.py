@@ -12,9 +12,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import random
-from collections import deque
-from dataclasses import dataclass
 from pathlib import Path
 
 import gymnasium as gym
@@ -41,21 +38,6 @@ class MLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
-
-
-
-
-@dataclass
-
-
-@dataclass
-class ContinuousTransition:
-    state: np.ndarray
-    action: np.ndarray
-    reward: float
-    next_state: np.ndarray
-    done: bool
-
 
 class ContinuousActor(nn.Module):
     def __init__(self, in_dim: int, hidden: int, action_low: np.ndarray, action_high: np.ndarray) -> None:
@@ -186,141 +168,6 @@ def obs_scale_for(space: gym.Space) -> np.ndarray:
     return span.astype(np.float32)
 
 
-def action_table_for(space: gym.Space, actions: int, seed: int) -> tuple[list[object], str]:
-    if isinstance(space, gym.spaces.Discrete):
-        return list(range(int(space.n))), "discrete"
-    if not isinstance(space, gym.spaces.Box):
-        raise ValueError("only Discrete and Box action spaces are supported")
-    low = np.asarray(space.low, dtype=np.float32).reshape(-1)
-    high = np.asarray(space.high, dtype=np.float32).reshape(-1)
-    action_dim = int(low.shape[0])
-    if action_dim == 1:
-        return [np.asarray([value], dtype=np.float32) for value in np.linspace(float(low[0]), float(high[0]), actions)], "scalar_box"
-
-    rng = np.random.default_rng(seed)
-    table: list[np.ndarray] = [np.zeros(action_dim, dtype=np.float32)]
-    center = (low + high) * 0.5
-    radius = (high - low) * 0.5
-    for dim in range(action_dim):
-        plus = center.copy()
-        minus = center.copy()
-        plus[dim] = high[dim]
-        minus[dim] = low[dim]
-        table.extend([plus.astype(np.float32), minus.astype(np.float32)])
-        if len(table) >= actions:
-            return table[:actions], "vector_box_codebook"
-    while len(table) < actions:
-        table.append(rng.uniform(low, high).astype(np.float32))
-    return table, "vector_box_codebook"
-
-
-def evaluate(
-    env_id: str,
-    policy: MLP,
-    value: MLP,
-    transition_model: MLP,
-    reward_model: MLP,
-    action_table: list[object],
-    obs_scale: np.ndarray,
-    *,
-    actor: str,
-    episodes: int,
-    steps: int,
-    seed: int,
-    gamma: float,
-    plan_horizon: int,
-    plan_candidates: int,
-    device: torch.device,
-) -> dict[str, float]:
-    returns = []
-    policy.eval()
-    value.eval()
-    transition_model.eval()
-    reward_model.eval()
-    for episode in range(episodes):
-        env = gym.make(env_id)
-        obs, _info = env.reset(seed=seed + episode)
-        total = 0.0
-        for _step in range(steps):
-            state = torch.as_tensor(encode_obs(obs, obs_scale)[None, :], device=device)
-            with torch.no_grad():
-                if actor == "model_value":
-                    action_idx = model_value_action(
-                        encode_obs(obs, obs_scale),
-                        transition_model,
-                        reward_model,
-                        value,
-                        action_count=len(action_table),
-                        gamma=gamma,
-                        device=device,
-                    )
-                elif actor == "model_rollout":
-                    action_idx = model_rollout_action(
-                        encode_obs(obs, obs_scale),
-                        transition_model,
-                        reward_model,
-                        value,
-                        action_count=len(action_table),
-                        gamma=gamma,
-                        horizon=plan_horizon,
-                        candidates=plan_candidates,
-                        device=device,
-                    )
-                else:
-                    actor_net = value if actor == "value" else policy
-                    action_idx = int(torch.argmax(actor_net(state), dim=1).item())
-            action = action_table[action_idx]
-            obs, reward, terminated, truncated, _info = env.step(action)
-            total += float(reward)
-            if terminated or truncated:
-                break
-        env.close()
-        returns.append(total)
-    policy.train()
-    value.train()
-    transition_model.train()
-    reward_model.train()
-    return {
-        "mean_return": float(np.mean(returns)),
-        "best_return": float(np.max(returns)),
-        "worst_return": float(np.min(returns)),
-    }
-
-
-def sample_batch(memory: deque[Transition], batch_size: int, mode: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    size = min(batch_size, len(memory))
-    if mode == "random":
-        batch = random.sample(memory, size)
-    elif mode == "recent":
-        batch = list(memory)[-size:]
-    else:
-        raise ValueError(f"unknown sample mode: {mode}")
-    states = np.stack([item.state for item in batch]).astype(np.float32)
-    actions = np.asarray([item.action_idx for item in batch], dtype=np.int64)
-    rewards = np.asarray([item.reward for item in batch], dtype=np.float32)
-    next_states = np.stack([item.next_state for item in batch]).astype(np.float32)
-    dones = np.asarray([item.done for item in batch], dtype=np.float32)
-    return states, actions, rewards, next_states, dones
-
-
-def sample_continuous_batch(
-    memory: deque[ContinuousTransition], batch_size: int, mode: str
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    size = min(batch_size, len(memory))
-    if mode == "random":
-        batch = random.sample(memory, size)
-    elif mode == "recent":
-        batch = list(memory)[-size:]
-    else:
-        raise ValueError(f"unknown sample mode: {mode}")
-    states = np.stack([item.state for item in batch]).astype(np.float32)
-    actions = np.stack([item.action for item in batch]).astype(np.float32)
-    rewards = np.asarray([item.reward for item in batch], dtype=np.float32)
-    next_states = np.stack([item.next_state for item in batch]).astype(np.float32)
-    dones = np.asarray([item.done for item in batch], dtype=np.float32)
-    return states, actions, rewards, next_states, dones
-
-
 def evaluate_continuous(
     env_id: str,
     actor: ContinuousActor | StochasticContinuousActor,
@@ -357,301 +204,6 @@ def evaluate_continuous(
         "best_return": float(np.max(returns)),
         "worst_return": float(np.min(returns)),
     }
-
-
-def continuous_aif_update(
-    memory: deque[ContinuousTransition],
-    actor: ContinuousActor,
-    target_actor: ContinuousActor,
-    g_value: ContinuousG,
-    target_g: ContinuousG,
-    actor_opt: torch.optim.Optimizer,
-    g_opt: torch.optim.Optimizer,
-    *,
-    batch_size: int,
-    sample_mode: str,
-    gamma: float,
-    reward_scale: float,
-    actor_loss_scale: float,
-    grad_clip: float,
-    freeze_g: bool,
-    device: torch.device,
-) -> tuple[float, float]:
-    states, actions, rewards, next_states, dones = sample_continuous_batch(memory, batch_size, sample_mode)
-    s = torch.as_tensor(states, device=device)
-    a = torch.as_tensor(actions, device=device)
-    r = torch.as_tensor(rewards * reward_scale, device=device)
-    ns = torch.as_tensor(next_states, device=device)
-    d = torch.as_tensor(dones, device=device)
-    with torch.no_grad():
-        next_action = target_actor(ns)
-        target = r + gamma * target_g(ns, next_action) * (1.0 - d)
-    pred = g_value(s, a)
-    g_loss = F.smooth_l1_loss(pred, target)
-    if not freeze_g:
-        g_opt.zero_grad()
-        g_loss.backward()
-        if grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(g_value.parameters(), grad_clip)
-        g_opt.step()
-
-    actor_action = actor(s)
-    actor_loss = -actor_loss_scale * g_value(s, actor_action).mean()
-    actor_opt.zero_grad()
-    actor_loss.backward()
-    if grad_clip > 0.0:
-        torch.nn.utils.clip_grad_norm_(actor.parameters(), grad_clip)
-    actor_opt.step()
-    return float(g_loss.detach().cpu()), float(actor_loss.detach().cpu())
-
-
-def stochastic_continuous_aif_update(
-    memory: deque[ContinuousTransition],
-    actor: StochasticContinuousActor,
-    target_actor: StochasticContinuousActor,
-    g_value: ContinuousG,
-    target_g: ContinuousG,
-    baseline: MLP,
-    actor_opt: torch.optim.Optimizer,
-    g_opt: torch.optim.Optimizer,
-    baseline_opt: torch.optim.Optimizer,
-    *,
-    batch_size: int,
-    sample_mode: str,
-    gamma: float,
-    reward_scale: float,
-    entropy_coef: float,
-    grad_clip: float,
-    freeze_g: bool,
-    device: torch.device,
-) -> tuple[float, float, float]:
-    states, actions, rewards, next_states, dones = sample_continuous_batch(memory, batch_size, sample_mode)
-    s = torch.as_tensor(states, device=device)
-    a = torch.as_tensor(actions, device=device)
-    r = torch.as_tensor(rewards * reward_scale, device=device)
-    ns = torch.as_tensor(next_states, device=device)
-    d = torch.as_tensor(dones, device=device)
-
-    with torch.no_grad():
-        next_action = target_actor(ns)
-        target = r + gamma * target_g(ns, next_action) * (1.0 - d)
-
-    pred = g_value(s, a)
-    g_loss = F.smooth_l1_loss(pred, target)
-    if not freeze_g:
-        g_opt.zero_grad()
-        g_loss.backward()
-        if grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(g_value.parameters(), grad_clip)
-        g_opt.step()
-
-    base = baseline(s).squeeze(1)
-    baseline_loss = F.smooth_l1_loss(base, target.detach())
-    baseline_opt.zero_grad()
-    baseline_loss.backward()
-    if grad_clip > 0.0:
-        torch.nn.utils.clip_grad_norm_(baseline.parameters(), grad_clip)
-    baseline_opt.step()
-
-    sampled_action, log_prob = actor.sample(s)
-    q_sampled = g_value(s, sampled_action)
-    advantage = q_sampled - baseline(s).squeeze(1).detach()
-    actor_loss = -(advantage - entropy_coef * log_prob).mean()
-    actor_opt.zero_grad()
-    actor_loss.backward()
-    if grad_clip > 0.0:
-        torch.nn.utils.clip_grad_norm_(actor.parameters(), grad_clip)
-    actor_opt.step()
-    return float(g_loss.detach().cpu()), float(actor_loss.detach().cpu()), float(baseline_loss.detach().cpu())
-
-
-def fixed_g_perturb_policy_update(
-    memory: deque[ContinuousTransition],
-    actor: ContinuousActor,
-    g_value: ContinuousG,
-    actor_opt: torch.optim.Optimizer,
-    action_low: np.ndarray,
-    action_high: np.ndarray,
-    *,
-    batch_size: int,
-    sample_mode: str,
-    candidates: int,
-    sigma: float,
-    min_improvement: float,
-    grad_clip: float,
-    device: torch.device,
-) -> tuple[float, float]:
-    states, _actions, _rewards, _next_states, _dones = sample_continuous_batch(memory, batch_size, sample_mode)
-    s = torch.as_tensor(states, device=device)
-    low = torch.as_tensor(action_low, dtype=torch.float32, device=device)
-    high = torch.as_tensor(action_high, dtype=torch.float32, device=device)
-    action_radius = (high - low) * 0.5
-
-    with torch.no_grad():
-        current_action = actor(s)
-        current_score = g_value(s, current_action)
-        candidate_count = max(candidates, 1)
-        noise = torch.randn((s.shape[0], candidate_count, action_low.shape[0]), device=device)
-        candidate_actions = current_action[:, None, :] + sigma * action_radius * noise
-        candidate_actions = torch.maximum(torch.minimum(candidate_actions, high), low)
-        tiled_states = s[:, None, :].expand(-1, candidate_count, -1).reshape(-1, s.shape[1])
-        candidate_scores = g_value(
-            tiled_states,
-            candidate_actions.reshape(-1, action_low.shape[0]),
-        ).reshape(s.shape[0], candidate_count)
-        best_score, best_idx = torch.max(candidate_scores, dim=1)
-        best_action = candidate_actions[torch.arange(s.shape[0], device=device), best_idx]
-        improved = best_score > current_score + min_improvement
-        target_action = torch.where(improved[:, None], best_action, current_action)
-
-    actor_action = actor(s)
-    actor_loss = F.mse_loss(actor_action, target_action)
-    actor_opt.zero_grad()
-    actor_loss.backward()
-    if grad_clip > 0.0:
-        torch.nn.utils.clip_grad_norm_(actor.parameters(), grad_clip)
-    actor_opt.step()
-    score_gain = torch.where(improved, best_score - current_score, torch.zeros_like(current_score))
-    return float(score_gain.mean().detach().cpu()), float(actor_loss.detach().cpu())
-
-
-def continuous_g_diagnostics(
-    memory: deque[ContinuousTransition],
-    actor: ContinuousActor | StochasticContinuousActor,
-    g_value: ContinuousG,
-    target_actor: ContinuousActor | StochasticContinuousActor,
-    target_g: ContinuousG,
-    action_low: np.ndarray,
-    action_high: np.ndarray,
-    *,
-    batch_size: int,
-    sample_mode: str,
-    gamma: float,
-    reward_scale: float,
-    candidate_actions: int,
-    device: torch.device,
-) -> dict[str, float]:
-    random_state = random.getstate()
-    try:
-        states, actions, rewards, next_states, dones = sample_continuous_batch(memory, batch_size, sample_mode)
-    finally:
-        random.setstate(random_state)
-
-    s = torch.as_tensor(states, device=device)
-    a = torch.as_tensor(actions, device=device)
-    r = torch.as_tensor(rewards * reward_scale, device=device)
-    ns = torch.as_tensor(next_states, device=device)
-    d = torch.as_tensor(dones, device=device)
-    low = torch.as_tensor(action_low, dtype=torch.float32, device=device)
-    high = torch.as_tensor(action_high, dtype=torch.float32, device=device)
-
-    with torch.no_grad():
-        pred = g_value(s, a)
-        target = r + gamma * target_g(ns, target_actor(ns)) * (1.0 - d)
-        td_error = target - pred
-
-        actor_action = actor(s)
-        actor_score = g_value(s, actor_action)
-        sample_count = max(candidate_actions, 2)
-        tiled_states = s[:, None, :].expand(-1, sample_count, -1).reshape(-1, s.shape[1])
-        random_actions = low + (high - low) * torch.rand(
-            (s.shape[0], sample_count, action_low.shape[0]), device=device
-        )
-        random_scores = g_value(tiled_states, random_actions.reshape(-1, action_low.shape[0])).reshape(s.shape[0], sample_count)
-        random_mean = random_scores.mean(dim=1)
-        random_max = random_scores.max(dim=1).values
-        random_std = random_scores.std(dim=1, unbiased=False)
-        actor_margin = actor_score - random_mean
-        actor_top_frac = (actor_score >= random_max).to(torch.float32).mean()
-
-    return {
-        "diag_g_abs_td_error": float(td_error.abs().mean().detach().cpu()),
-        "diag_g_td_std": float(target.std(unbiased=False).detach().cpu()),
-        "diag_g_action_std": float(random_std.mean().detach().cpu()),
-        "diag_g_actor_margin": float(actor_margin.mean().detach().cpu()),
-        "diag_g_actor_top_frac": float(actor_top_frac.detach().cpu()),
-    }
-
-
-def discounted_returns(rewards: list[float], gamma: float, reward_scale: float) -> np.ndarray:
-    out = np.zeros(len(rewards), dtype=np.float32)
-    running = 0.0
-    for idx in range(len(rewards) - 1, -1, -1):
-        running = float(rewards[idx]) * reward_scale + gamma * running
-        out[idx] = running
-    return out
-
-
-def rollout_advantage_update(
-    trajectory: list[ContinuousTransition],
-    actor: StochasticContinuousActor,
-    g_value: ContinuousG,
-    baseline: MLP,
-    actor_opt: torch.optim.Optimizer,
-    g_opt: torch.optim.Optimizer,
-    baseline_opt: torch.optim.Optimizer,
-    *,
-    gamma: float,
-    reward_scale: float,
-    entropy_coef: float,
-    grad_clip: float,
-    epochs: int,
-    minibatch_size: int,
-    device: torch.device,
-) -> tuple[float, float, float]:
-    if not trajectory:
-        return 0.0, 0.0, 0.0
-    states = np.stack([item.state for item in trajectory]).astype(np.float32)
-    actions = np.stack([item.action for item in trajectory]).astype(np.float32)
-    returns = discounted_returns([item.reward for item in trajectory], gamma, reward_scale)
-    s_all = torch.as_tensor(states, device=device)
-    a_all = torch.as_tensor(actions, device=device)
-    ret_all = torch.as_tensor(returns, device=device)
-    g_losses: list[float] = []
-    actor_losses: list[float] = []
-    baseline_losses: list[float] = []
-    count = s_all.shape[0]
-    batch = min(max(minibatch_size, 1), count)
-    for _epoch in range(max(epochs, 1)):
-        order = torch.randperm(count, device=device)
-        for start in range(0, count, batch):
-            idx = order[start : start + batch]
-            s = s_all[idx]
-            a = a_all[idx]
-            ret = ret_all[idx]
-
-            pred = g_value(s, a)
-            g_loss = F.smooth_l1_loss(pred, ret)
-            g_opt.zero_grad()
-            g_loss.backward()
-            if grad_clip > 0.0:
-                torch.nn.utils.clip_grad_norm_(g_value.parameters(), grad_clip)
-            g_opt.step()
-
-            base = baseline(s).squeeze(1)
-            baseline_loss = F.smooth_l1_loss(base, ret)
-            baseline_opt.zero_grad()
-            baseline_loss.backward()
-            if grad_clip > 0.0:
-                torch.nn.utils.clip_grad_norm_(baseline.parameters(), grad_clip)
-            baseline_opt.step()
-
-            advantage = (ret - baseline(s).squeeze(1).detach())
-            if advantage.numel() > 1:
-                advantage = (advantage - advantage.mean()) / advantage.std(unbiased=False).clamp_min(1e-6)
-            _sampled_action, log_prob = actor.sample(s)
-            actor_loss = -(advantage.detach() * log_prob + entropy_coef * log_prob).mean()
-            actor_opt.zero_grad()
-            actor_loss.backward()
-            if grad_clip > 0.0:
-                torch.nn.utils.clip_grad_norm_(actor.parameters(), grad_clip)
-            actor_opt.step()
-
-            g_losses.append(float(g_loss.detach().cpu()))
-            actor_losses.append(float(actor_loss.detach().cpu()))
-            baseline_losses.append(float(baseline_loss.detach().cpu()))
-    return float(np.mean(g_losses)), float(np.mean(actor_losses)), float(np.mean(baseline_losses))
-
 
 def run_ppo_aif(args: argparse.Namespace, device: torch.device) -> int:
     env_probe = gym.make(args.env_id)
@@ -1592,22 +1144,6 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
     return 0 if summary["status"] == "pass" else 1
 
 
-
-
-def soft_update(target: MLP, source: MLP, tau: float) -> None:
-    with torch.no_grad():
-        for target_param, source_param in zip(target.parameters(), source.parameters()):
-            target_param.mul_(1.0 - tau).add_(source_param, alpha=tau)
-
-
-
-
-
-
-
-
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     legacy_help = argparse.SUPPRESS
@@ -1630,14 +1166,11 @@ def main() -> int:
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--hidden", type=int, default=128)
-    parser.add_argument("--actions", type=int, default=31)
     parser.add_argument("--batch-size", type=int, default=200)
-    parser.add_argument("--memory-size", type=int, default=100000)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--lr-value", type=float, default=1e-3)
     parser.add_argument("--lr-policy", type=float, default=1e-3)
     parser.add_argument("--lr-model", type=float, default=1e-3)
-    parser.add_argument("--freeze-g", action="store_true", help="Treat continuous G as a fixed supplied objective circuit.")
     parser.add_argument("--load-g", type=Path, default=None, help="Load a continuous G checkpoint before training/evaluation.")
     parser.add_argument("--load-policy", type=Path, default=None, help="Load an extracted continuous policy checkpoint.")
     parser.add_argument("--freeze-policy", action="store_true", help="During fixed-G robustness, keep the loaded policy fixed and update only sensor/world models.")
@@ -1674,19 +1207,17 @@ def main() -> int:
         action="store_true",
         help=legacy_help,
     )
-    parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--eval-every-steps", type=int, default=25000)
     parser.add_argument("--eval-episodes", type=int, default=5)
     parser.add_argument("--log-every", type=int, default=0)
-    parser.add_argument("--g-diagnostic-actions", type=int, default=64)
     parser.add_argument("--solved-return", type=float, default=-250.0)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--out-csv", type=Path, default=ROOT / "runs" / "adaptive_aif_sim.csv")
     parser.add_argument("--out-json", type=Path, default=ROOT / "runs" / "adaptive_aif_sim.json")
     args = parser.parse_args()
 
-    if args.episodes <= 0 or args.steps <= 0 or args.actions <= 1 or args.batch_size <= 0:
-        raise SystemExit("--episodes/--steps/--batch-size must be positive and --actions must be > 1")
+    if args.episodes <= 0 or args.steps <= 0 or args.batch_size <= 0:
+        raise SystemExit("--episodes/--steps/--batch-size must be positive")
     if args.artifact_degree <= 0:
         raise SystemExit("--artifact-degree must be positive")
     if args.export_artifact is not None and not args.fixed_g_robustness:
