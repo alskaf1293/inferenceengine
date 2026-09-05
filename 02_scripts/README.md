@@ -51,25 +51,25 @@ Fast verification command:
 
 ```sh
 python3 01_python_rtl/task_artifact.py --task cartpole
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
 ```
 
 Physical command:
 
 ```sh
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --rtl-style sequential --run-openlane
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --run-openlane
 ```
 
 Role-macro physical flow for larger fixed-G artifacts:
 
 ```sh
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz --rtl-style sequential --prepare-openlane --openlane-hierarchy roles
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz --prepare-openlane
 ```
 
 Humanoid parent route fallback:
 
 ```sh
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz --rtl-style sequential --reuse-role-macros --run-role-parent --role-local-parent --orfs-direct-droute-parent
+python3 02_scripts/main_flow.py --engine artifact --artifact runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz --reuse-role-macros --run-role-parent --role-local-parent --orfs-direct-droute-parent
 ```
 
 ## Local-Neighbor / Inference-Engine Scripts

@@ -141,8 +141,7 @@ Run RTL equivalence:
 
 ```bash
 python3 02_scripts/main_flow.py --engine artifact \
-  --artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
-  --rtl-style sequential
+  --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
 ```
 
 Run physical flow:
@@ -150,7 +149,28 @@ Run physical flow:
 ```bash
 python3 02_scripts/main_flow.py --engine artifact \
   --artifact runs/<task>_online_ops/<task>_online_ops.npz \
-  --rtl-style sequential --run-openlane
+  --prepare-openlane --run-openlane --prepare-role-parent --run-role-parent
+```
+
+## Removed Paths
+
+These were deleted to keep the repo centered on the current flow:
+
+```text
+single-role main_flow.py mode: old debug path for one role at a time
+flat OpenLane mode: old whole-engine-at-once physical path
+PCNet3Layer: unused 3-layer Python reference
+```
+
+The preserved path is:
+
+```text
+.npz artifact
+-> five role manifests
+-> role RTL + Verilator
+-> statebank role RTL + equivalence
+-> role-macro OpenLane
+-> five-role parent GDS
 ```
 
 ## Preserve

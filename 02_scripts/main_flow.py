@@ -16,7 +16,6 @@ from pathlib import Path
 from openlane_flow import (
     export_role_lefs,
     prepare_block_openlane,
-    prepare_engine_openlane,
     prepare_role_macro_parent_openlane,
     run_openlane_docker,
     run_orfs_direct_droute_parent,
@@ -26,7 +25,6 @@ from openlane_flow import (
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ARTIFACT = ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz"
-DEFAULT_SV2V = ROOT / "tools" / "sv2v"
 ENGINE_KERNELS = ["encoder", "transition", "decoder", "policy", "value"]
 
 
@@ -106,95 +104,23 @@ def physical_fixed_roles(meta: dict[str, object], setting: str) -> set[str]:
         return set()
     return {role.strip() for role in normalized.split(",") if role.strip()}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+"""
+manifest is a hardware recipe for one PC network/role
+.npz artifact
+-> manifest.py
+-> manifest JSON
+
+tells RTL generation:
+how many layers
+how many neurons per layer
+which actiation each layer uses
+which local-neighbor edges exist
+what each edge weight is
+what each bias is
+which roles are fixed/plastic
+
+write_state_bank_role_rtl() writes one role's hardware RTL in a more physical-friendly form.
+"""
 def write_state_bank_role_rtl(
     path: Path,
     *,
@@ -1389,7 +1315,11 @@ def q_bus_bits(width: int) -> int:
 def q_bus_decl(width: int) -> str:
     return f"[{q_bus_bits(width) - 1}:0]"
 
-
+"""
+Creates the five-role inference engine RTL wrapper
+Writes a SystemVerilog file that instantiates:
+encoder, transition, decoder, policy, and value networks
+"""
 def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, dict[str, object]]]) -> None:
     total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
     total_edges = sum(int(block[2]["active_edges_per_network"]) * int(block[2]["networks"]) for block in blocks)
@@ -1675,7 +1605,14 @@ def write_engine_top(path: Path, *, module: str, blocks: list[tuple[str, str, di
     )
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
+"""
+RTL version A vs RTL version B
 
+In this repo, it is used for:
+original engine RTL
+vs
+statebank engine RTL
+"""
 def write_engine_compare_tb(
     path: Path,
     *,
@@ -1815,7 +1752,11 @@ def write_engine_compare_tb(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
-
+"""
+Given the five role manifests,
+compute expected engine outputs in Python,
+then write a SystemVerilog testbench that checks the RTL engine matches them
+"""
 def write_engine_equiv_tb(
     path: Path,
     *,
@@ -2022,45 +1963,6 @@ def write_engine_equiv_tb(
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
     return tb_module
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -2070,15 +1972,11 @@ def main() -> int:
     )
     legacy_help = argparse.SUPPRESS
     parser.add_argument("--artifact", type=Path, default=DEFAULT_ARTIFACT)
-    parser.add_argument("--kernel", default="policy")
-    parser.add_argument("--engine", choices=["cartpole", "artifact"], default=None)
+    parser.add_argument("--engine", choices=["cartpole", "artifact"], default="artifact")
     parser.add_argument("--degree", type=int, default=4)
-    parser.add_argument("--tile-width", type=int, default=8)
     parser.add_argument("--emit-state-bank-role-rtl", action="store_true", help="Emit the current role RTL used by the role-macro GDS flow.")
-    parser.add_argument("--networks", type=int, default=1)
     parser.add_argument("--module", default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
-    parser.add_argument("--rtl-style", choices=["flat", "sequential"], default="flat")
     parser.add_argument("--learn-mode", choices=["full", "bias-only", "none"], default="full")
     parser.add_argument(
         "--physical-fixed-roles",
@@ -2091,17 +1989,6 @@ def main() -> int:
     parser.add_argument("--skip-verilator", action="store_true")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
-    parser.add_argument(
-        "--openlane-hierarchy",
-        choices=[
-            "flat",
-            "roles",
-        ],
-        default="flat",
-        metavar="{flat,roles}",
-        help="OpenLane mode for the current flow. Use roles + role parent for full inference-engine GDS.",
-    )
-    parser.add_argument("--openlane-target", choices=["original", "statebank"], default="original", help=legacy_help)
     parser.add_argument("--openlane-roles", default="all")
     parser.add_argument("--openlane-work-dir", type=Path, default=None)
     parser.add_argument("--openlane-run-tag", default=None)
@@ -2112,8 +1999,6 @@ def main() -> int:
     parser.add_argument("--openlane-diode-on-ports", choices=["none", "in", "out", "both"], default="none", help=legacy_help)
     parser.add_argument("--openlane-grt-ant-iters", type=int, default=8, help=legacy_help)
     parser.add_argument("--openlane-grt-ant-margin", type=int, default=10, help=legacy_help)
-    parser.add_argument("--openlane-die-area", default=None)
-    parser.add_argument("--openlane-core-area", default=None)
     parser.add_argument("--openlane-core-util", type=int, default=6)
     parser.add_argument("--openlane-density", type=float, default=None)
     parser.add_argument(
@@ -2142,153 +2027,186 @@ def main() -> int:
         "--role-macro-work-dir",
         type=Path,
         default=None,
-        help="OpenLane work dir containing hardened whole-role runs from --openlane-hierarchy roles.",
+        help="OpenLane work dir containing hardened whole-role runs.",
     )
     args = parser.parse_args()
+    if args.prepare_openlane or args.run_openlane or args.prepare_role_parent or args.run_role_parent:
+        args.emit_state_bank_role_rtl = True
     artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
     if not artifact.exists():
         raise SystemExit(f"artifact not found: {artifact}")
 
     meta = artifact_meta(artifact)
     task_name = sv_ident(str(meta.get("task_name", args.engine or "cartpole")))
-    module = sv_ident(args.module or (f"{task_name}_engine_local_q4_10" if args.engine else f"cartpole_{args.kernel}_local_q4_10"))
+    module = sv_ident(args.module or f"{task_name}_engine_local_q4_10")
     out_dir = args.out_dir if args.out_dir is not None else Path("runs") / f"{module}_flow"
     out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
     rtl_dir = out_dir / "generated"
     tb_dir = out_dir / "tb"
 
-    if args.engine:
-        keys = artifact_keys(artifact)
-        hidden = int(meta["hidden"])
-        kernels = artifact_engine_kernels(meta)
-        fixed_roles = physical_fixed_roles(meta, args.physical_fixed_roles)
-        unknown_fixed = sorted(fixed_roles - set(kernels))
-        if unknown_fixed:
-            raise SystemExit(f"--physical-fixed-roles contains roles not in artifact: {', '.join(unknown_fixed)}")
-        blocks: list[tuple[str, str, dict[str, object]]] = []
-        statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
-        statebank_sources: list[Path] = []
-        for kernel in kernels:
-            block_module = sv_ident(f"{module}_{kernel}")
-            topology_json = out_dir / f"{block_module}_topology.json"
-            topology_md = out_dir / f"{block_module}_topology.md"
+    keys = artifact_keys(artifact)
+    hidden = int(meta["hidden"])
+    kernels = artifact_engine_kernels(meta)
+    fixed_roles = physical_fixed_roles(meta, args.physical_fixed_roles)
+    unknown_fixed = sorted(fixed_roles - set(kernels))
+    if unknown_fixed:
+        raise SystemExit(f"--physical-fixed-roles contains roles not in artifact: {', '.join(unknown_fixed)}")
+    blocks: list[tuple[str, str, dict[str, object]]] = []
+    statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
+    statebank_sources: list[Path] = []
+    for kernel in kernels:
+        block_module = sv_ident(f"{module}_{kernel}")
+        topology_json = out_dir / f"{block_module}_topology.json"
+        topology_md = out_dir / f"{block_module}_topology.md"
+        cmd = [
+            sys.executable,
+            "02_scripts/manifest.py",
+            "--degree",
+            str(args.degree),
+            "--networks",
+            "1",
+            "--out-json",
+            str(topology_json),
+            "--out-md",
+            str(topology_md),
+        ]
+        if f"{kernel}_W0" in keys:
+            cmd.extend(["--artifact", str(artifact), "--kernel", kernel])
+        else:
+            widths = ",".join(str(width) for width in kernel_widths(kernel, hidden, meta))
+            cmd.extend(["--widths", widths])
+        run(cmd)
+        role_is_fixed = kernel in fixed_roles
+        role_learn_mode = "none" if role_is_fixed else args.learn_mode
+        rtl_cmd = [
+            sys.executable,
+            "02_scripts/rtl_gen.py",
+            "--topology-json",
+            str(topology_json),
+            "--module",
+            block_module,
+            "--out-dir",
+            str(rtl_dir),
+            "--learn-mode",
+            role_learn_mode,
+        ]
+        if role_is_fixed:
+            rtl_cmd.append("--frozen-params")
+        run(
+            rtl_cmd
+        )
+
+        tests = [(f"tb_{block_module}_equiv", False)]
+        if not args.skip_learn and not role_is_fixed:
+            tests.append((f"tb_{block_module}_learn_equiv", True))
+        for tb_module, learn in tests:
+            tb_sv = tb_dir / f"{tb_module}.sv"
             cmd = [
                 sys.executable,
-                "02_scripts/manifest.py",
-                "--degree",
-                str(args.degree),
-                "--networks",
-                "1",
-                "--out-json",
-                str(topology_json),
-                "--out-md",
-                str(topology_md),
-            ]
-            if f"{kernel}_W0" in keys:
-                cmd.extend(["--artifact", str(artifact), "--kernel", kernel])
-            else:
-                widths = ",".join(str(width) for width in kernel_widths(kernel, hidden, meta))
-                cmd.extend(["--widths", widths])
-            run(cmd)
-            role_is_fixed = kernel in fixed_roles
-            role_learn_mode = "none" if role_is_fixed else args.learn_mode
-            rtl_cmd = [
-                sys.executable,
-                "02_scripts/rtl_gen.py",
+                "02_scripts/tb_gen.py",
                 "--topology-json",
                 str(topology_json),
                 "--module",
                 block_module,
-                "--out-dir",
-                str(rtl_dir),
-                "--rtl-style",
-                args.rtl_style,
-                "--learn-mode",
-                role_learn_mode,
+                "--out-sv",
+                str(tb_sv),
+                "--ticks",
+                str(args.ticks),
             ]
-            if role_is_fixed:
-                rtl_cmd.append("--frozen-params")
-            run(
-                rtl_cmd
+            if learn:
+                cmd.append("--learn")
+            run(cmd)
+            if not args.skip_verilator:
+                env = os.environ.copy()
+                env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
+                run(
+                    [
+                        "./02_scripts/run_test.sh",
+                        rel(tb_sv),
+                        tb_module,
+                        "-I" + rel(rtl_dir),
+                        rel(rtl_dir / f"{block_module}.sv"),
+                    ],
+                    env=env,
+                )
+        blocks.append((kernel, block_module, load_json(topology_json)))
+        if args.emit_state_bank_role_rtl:
+            statebank_module_role = sv_ident(f"{block_module}_statebank")
+            statebank_module_role_sv = rtl_dir / f"{statebank_module_role}.sv"
+            write_state_bank_role_rtl(
+                statebank_module_role_sv,
+                module=statebank_module_role,
+                pkg_module=block_module,
+                manifest=blocks[-1][2],
             )
+            statebank_blocks.append((kernel, statebank_module_role, blocks[-1][2]))
+            statebank_sources.append(statebank_module_role_sv)
+            compare_tb = tb_dir / f"tb_{block_module}_vs_statebank_equiv.sv"
+            compare_tb_module = f"tb_{block_module}_vs_statebank_equiv"
+            write_role_compare_tb(
+                compare_tb,
+                ref_module=block_module,
+                dut_module=statebank_module_role,
+                tb_module=compare_tb_module,
+                manifest=blocks[-1][2],
+                ticks=args.ticks,
+            )
+            if not args.skip_verilator:
+                env = os.environ.copy()
+                env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
+                run(
+                    [
+                        "./02_scripts/run_test.sh",
+                        rel(compare_tb),
+                        compare_tb_module,
+                        "-I" + rel(rtl_dir),
+                        rel(rtl_dir / f"{block_module}.sv"),
+                        rel(statebank_module_role_sv),
+                    ],
+                    env=env,
+                )
+    engine_sv = rtl_dir / f"{module}.sv"
+    write_engine_top(engine_sv, module=module, blocks=blocks)
+    total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
+    total_edges = sum(int(block[2]["active_edges_per_network"]) * int(block[2]["networks"]) for block in blocks)
+    tb_sv = tb_dir / f"tb_{module}_engine_equiv.sv"
+    tb_module = write_engine_equiv_tb(
+        tb_sv,
+        module=module,
+        blocks=blocks,
+        total_edges=total_edges,
+        total_neurons=total_neurons,
+        ticks=args.ticks,
+    )
+    if not args.skip_verilator:
+        env = os.environ.copy()
+        env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
+        rtl_sources = [rel(rtl_dir / f"{block_module}.sv") for _, block_module, _ in blocks]
+        run(
+            [
+                "./02_scripts/run_test.sh",
+                rel(tb_sv),
+                tb_module,
+                "-I" + rel(rtl_dir),
+                rel(engine_sv),
+                *rtl_sources,
+            ],
+            env=env,
+        )
 
-            tests = [(f"tb_{block_module}_equiv", False)]
-            if not args.skip_learn and not role_is_fixed:
-                tests.append((f"tb_{block_module}_learn_equiv", True))
-            for tb_module, learn in tests:
-                tb_sv = tb_dir / f"{tb_module}.sv"
-                cmd = [
-                    sys.executable,
-                    "02_scripts/tb_gen.py",
-                    "--topology-json",
-                    str(topology_json),
-                    "--module",
-                    block_module,
-                    "--out-sv",
-                    str(tb_sv),
-                    "--ticks",
-                    str(args.ticks),
-                ]
-                if learn:
-                    cmd.append("--learn")
-                run(cmd)
-                if not args.skip_verilator:
-                    env = os.environ.copy()
-                    env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-                    run(
-                        [
-                            "./02_scripts/run_test.sh",
-                            rel(tb_sv),
-                            tb_module,
-                            "-I" + rel(rtl_dir),
-                            rel(rtl_dir / f"{block_module}.sv"),
-                        ],
-                        env=env,
-                    )
-            blocks.append((kernel, block_module, load_json(topology_json)))
-            if args.emit_state_bank_role_rtl:
-                statebank_module_role = sv_ident(f"{block_module}_statebank")
-                statebank_module_role_sv = rtl_dir / f"{statebank_module_role}.sv"
-                write_state_bank_role_rtl(
-                    statebank_module_role_sv,
-                    module=statebank_module_role,
-                    pkg_module=block_module,
-                    manifest=blocks[-1][2],
-                )
-                statebank_blocks.append((kernel, statebank_module_role, blocks[-1][2]))
-                statebank_sources.append(statebank_module_role_sv)
-                compare_tb = tb_dir / f"tb_{block_module}_vs_statebank_equiv.sv"
-                compare_tb_module = f"tb_{block_module}_vs_statebank_equiv"
-                write_role_compare_tb(
-                    compare_tb,
-                    ref_module=block_module,
-                    dut_module=statebank_module_role,
-                    tb_module=compare_tb_module,
-                    manifest=blocks[-1][2],
-                    ticks=args.ticks,
-                )
-                if not args.skip_verilator:
-                    env = os.environ.copy()
-                    env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
-                    run(
-                        [
-                            "./02_scripts/run_test.sh",
-                            rel(compare_tb),
-                            compare_tb_module,
-                            "-I" + rel(rtl_dir),
-                            rel(rtl_dir / f"{block_module}.sv"),
-                            rel(statebank_module_role_sv),
-                        ],
-                        env=env,
-                    )
-        engine_sv = rtl_dir / f"{module}.sv"
-        write_engine_top(engine_sv, module=module, blocks=blocks)
-        total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
-        total_edges = sum(int(block[2]["active_edges_per_network"]) * int(block[2]["networks"]) for block in blocks)
-        tb_sv = tb_dir / f"tb_{module}_engine_equiv.sv"
-        tb_module = write_engine_equiv_tb(
-            tb_sv,
-            module=module,
+    if args.emit_state_bank_role_rtl:
+        if len(statebank_blocks) != len(blocks):
+            raise SystemExit("state-bank engine compare requires state-bank RTL for every role")
+        statebank_engine_module = sv_ident(f"{module}_statebank")
+        statebank_engine_sv = rtl_dir / f"{statebank_engine_module}.sv"
+        write_engine_top(statebank_engine_sv, module=statebank_engine_module, blocks=statebank_blocks)
+        compare_tb = tb_dir / f"tb_{module}_vs_statebank_engine_equiv.sv"
+        compare_tb_module = f"tb_{module}_vs_statebank_engine_equiv"
+        write_engine_compare_tb(
+            compare_tb,
+            ref_module=module,
+            dut_module=statebank_engine_module,
+            tb_module=compare_tb_module,
             blocks=blocks,
             total_edges=total_edges,
             total_neurons=total_neurons,
@@ -2296,405 +2214,218 @@ def main() -> int:
         )
         if not args.skip_verilator:
             env = os.environ.copy()
-            env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-            rtl_sources = [rel(rtl_dir / f"{block_module}.sv") for _, block_module, _ in blocks]
+            env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
+            rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
             run(
                 [
                     "./02_scripts/run_test.sh",
-                    rel(tb_sv),
-                    tb_module,
+                    rel(compare_tb),
+                    compare_tb_module,
                     "-I" + rel(rtl_dir),
                     rel(engine_sv),
-                    *rtl_sources,
+                    rel(statebank_engine_sv),
+                    *[rel(path) for path in rtl_sources],
+                    *[rel(path) for path in statebank_sources],
                 ],
                 env=env,
             )
 
-        if args.emit_state_bank_role_rtl:
-            if len(statebank_blocks) != len(blocks):
-                raise SystemExit("state-bank engine compare requires state-bank RTL for every role")
-            statebank_engine_module = sv_ident(f"{module}_statebank")
-            statebank_engine_sv = rtl_dir / f"{statebank_engine_module}.sv"
-            write_engine_top(statebank_engine_sv, module=statebank_engine_module, blocks=statebank_blocks)
-            compare_tb = tb_dir / f"tb_{module}_vs_statebank_engine_equiv.sv"
-            compare_tb_module = f"tb_{module}_vs_statebank_engine_equiv"
-            write_engine_compare_tb(
-                compare_tb,
-                ref_module=module,
-                dut_module=statebank_engine_module,
-                tb_module=compare_tb_module,
-                blocks=blocks,
-                total_edges=total_edges,
-                total_neurons=total_neurons,
-                ticks=args.ticks,
+    openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
+    openlane_run_tag = args.openlane_run_tag or f"{module}_route"
+
+    role_dirs: dict[str, str] = {}
+    if args.prepare_openlane or args.run_openlane:
+        selected_roles = set(kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()])
+        unknown_roles = sorted(selected_roles - set(kernels))
+        if unknown_roles:
+            raise SystemExit(f"--openlane-roles contains unknown roles: {', '.join(unknown_roles)}")
+        statebank_lookup = {role: (block_module, manifest) for role, block_module, manifest in statebank_blocks}
+        for role in kernels:
+            if role not in selected_roles:
+                continue
+            prep_module, manifest = statebank_lookup[role]
+            base_module = prep_module.removesuffix("_statebank")
+            block_sv = rtl_dir / f"{prep_module}.sv"
+            support_sv = [rtl_dir / f"{base_module}_pkg.sv"]
+            role_dir = openlane_work_dir / "roles" / prep_module
+            prepare_block_openlane(
+                work_dir=role_dir,
+                module=prep_module,
+                block_sv=block_sv,
+                support_sv=support_sv,
+                role_name=role,
+                manifest=manifest,
+                clock_period=100.0,
+                heuristic_diodes=args.openlane_heuristic_diodes,
+                diode_on_ports=args.openlane_diode_on_ports,
+                grt_ant_iters=args.openlane_grt_ant_iters,
+                grt_ant_margin=args.openlane_grt_ant_margin,
+                core_util=args.openlane_core_util,
+                placement_density=args.openlane_density,
+                extra_config={"SYNTH_NO_FLAT": True} if not args.openlane_flatten_statebank else None,
             )
-            if not args.skip_verilator:
-                env = os.environ.copy()
-                env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
-                rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
-                run(
-                    [
-                        "./02_scripts/run_test.sh",
-                        rel(compare_tb),
-                        compare_tb_module,
-                        "-I" + rel(rtl_dir),
-                        rel(engine_sv),
-                        rel(statebank_engine_sv),
-                        *[rel(path) for path in rtl_sources],
-                        *[rel(path) for path in statebank_sources],
-                    ],
-                    env=env,
-                )
-
-        openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
-        openlane_run_tag = args.openlane_run_tag or f"{module}_route"
-
-        role_dirs: dict[str, str] = {}
-        if args.prepare_openlane or args.run_openlane:
-            if args.openlane_target == "statebank" and not args.emit_state_bank_role_rtl:
-                raise SystemExit("--openlane-target statebank requires --emit-state-bank-role-rtl")
-            if args.openlane_hierarchy == "flat":
-                target_module = module
-                target_engine_sv = engine_sv
-                target_block_modules = [block_module for _, block_module, _ in blocks]
-                if args.openlane_target == "statebank":
-                    target_module = statebank_engine_module
-                    target_engine_sv = statebank_engine_sv
-                    target_block_modules = [block_module for _, block_module, _ in statebank_blocks]
-                prepare_engine_openlane(
-                    work_dir=openlane_work_dir,
-                    module=target_module,
-                    rtl_dir=rtl_dir,
-                    engine_sv=target_engine_sv,
-                    block_modules=target_block_modules,
-                    total_neurons=total_neurons,
-                    total_edges=total_edges,
-                    clock_period=100.0,
-                    rtl_style=args.rtl_style,
-                    heuristic_diodes=args.openlane_heuristic_diodes,
-                    diode_on_ports=args.openlane_diode_on_ports,
-                    grt_ant_iters=args.openlane_grt_ant_iters,
-                    grt_ant_margin=args.openlane_grt_ant_margin,
-                    die_area_override=args.openlane_die_area,
-                    core_area_override=args.openlane_core_area,
-                    core_util=args.openlane_core_util,
-                    placement_density=args.openlane_density,
-                )
-            elif args.openlane_hierarchy == "roles":
-                selected_roles = set(kernels if args.openlane_roles == "all" else [role.strip() for role in args.openlane_roles.split(",") if role.strip()])
-                unknown_roles = sorted(selected_roles - set(kernels))
-                if unknown_roles:
-                    raise SystemExit(f"--openlane-roles contains unknown roles: {', '.join(unknown_roles)}")
-                block_lookup = {role: (block_module, manifest) for role, block_module, manifest in blocks}
-                statebank_lookup = {role: (block_module, manifest) for role, block_module, manifest in statebank_blocks}
-                for role in kernels:
-                    if role not in selected_roles:
-                        continue
-                    block_module, manifest = block_lookup[role]
-                    block_sv = rtl_dir / f"{block_module}.sv"
-                    support_sv: list[Path] | None = None
-                    prep_module = block_module
-                    if args.openlane_target == "statebank":
-                        prep_module, manifest = statebank_lookup[role]
-                        block_sv = rtl_dir / f"{prep_module}.sv"
-                        support_sv = [rtl_dir / f"{block_module}_pkg.sv"]
-                    role_dir = openlane_work_dir / "roles" / prep_module
-                    prepare_block_openlane(
-                        work_dir=role_dir,
-                        module=prep_module,
-                        block_sv=block_sv,
-                        support_sv=support_sv,
-                        role_name=role,
-                        manifest=manifest,
-                        clock_period=100.0,
-                        rtl_style=args.rtl_style,
-                        heuristic_diodes=args.openlane_heuristic_diodes,
-                        diode_on_ports=args.openlane_diode_on_ports,
-                        grt_ant_iters=args.openlane_grt_ant_iters,
-                        grt_ant_margin=args.openlane_grt_ant_margin,
-                        core_util=args.openlane_core_util,
-                        placement_density=args.openlane_density,
-                        extra_config=(
-                            {"SYNTH_NO_FLAT": True}
-                            if args.openlane_target == "statebank" and not args.openlane_flatten_statebank
-                            else None
-                        ),
-                    )
-                    role_dirs[role] = str(role_dir)
-                openlane_work_dir.mkdir(parents=True, exist_ok=True)
-                (openlane_work_dir / "hierarchy_manifest.json").write_text(
-                    json.dumps(
-                        {
-                            "design_name": module,
-                            "kind": "hierarchical_role_macro_plan",
-                            "front_end": "artifact -> role RTL -> role/full-wrapper Verilator",
-                            "physical_strategy": "harden each role first, then route the five-role parent wrapper",
-                            "role_dirs": role_dirs,
-                            "parent_wrapper": str(engine_sv),
-                            "status": "role_openlane_dirs_prepared",
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="ascii",
-                )
-        print("OpenLane command:")
-        print(
-            f"python3 02_scripts/main_flow.py --engine {args.engine} --run-openlane"
-            + " --rtl-style "
-            + args.rtl_style
-            + " --openlane-hierarchy "
-            + args.openlane_hierarchy
-            + " --openlane-target "
-            + args.openlane_target
-            + " --openlane-roles "
-            + args.openlane_roles
-            + " --artifact "
-            + rel(artifact)
-            + " --openlane-work-dir "
-            + str(openlane_work_dir)
-            + " --openlane-run-tag "
-            + openlane_run_tag
-            + " --openlane-timeout-min "
-            + str(args.openlane_timeout_min)
-            + (" --openlane-heuristic-diodes" if args.openlane_heuristic_diodes else "")
-            + " --openlane-diode-on-ports "
-            + args.openlane_diode_on_ports
-            + " --openlane-grt-ant-iters "
-            + str(args.openlane_grt_ant_iters)
-            + " --openlane-grt-ant-margin "
-            + str(args.openlane_grt_ant_margin)
-            + ((" --openlane-die-area " + repr(args.openlane_die_area)) if args.openlane_die_area else "")
-            + ((" --openlane-core-area " + repr(args.openlane_core_area)) if args.openlane_core_area else "")
-            + " --openlane-core-util "
-            + str(args.openlane_core_util)
-            + " --physical-fixed-roles "
-            + args.physical_fixed_roles
-            + (" --emit-state-bank-role-rtl" if args.emit_state_bank_role_rtl else "")
-            + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
+            role_dirs[role] = str(role_dir)
+        openlane_work_dir.mkdir(parents=True, exist_ok=True)
+        (openlane_work_dir / "hierarchy_manifest.json").write_text(
+            json.dumps(
+                {
+                    "design_name": module,
+                    "kind": "hierarchical_role_macro_plan",
+                    "front_end": "artifact -> role RTL -> role/full-wrapper Verilator",
+                    "physical_strategy": "harden each role first, then route the five-role parent wrapper",
+                    "role_dirs": role_dirs,
+                    "parent_wrapper": str(engine_sv),
+                    "status": "role_openlane_dirs_prepared",
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="ascii",
         )
-        if args.run_openlane or (
-            args.openlane_hierarchy == "roles" and (args.prepare_role_parent or args.run_role_parent)
-        ):
-            if args.openlane_hierarchy == "flat":
-                if not args.run_openlane:
-                    return 0
+    print("OpenLane command:")
+    print(
+        f"python3 02_scripts/main_flow.py --engine {args.engine} --run-openlane"
+        + " --openlane-roles "
+        + args.openlane_roles
+        + " --artifact "
+        + rel(artifact)
+        + " --openlane-work-dir "
+        + str(openlane_work_dir)
+        + " --openlane-run-tag "
+        + openlane_run_tag
+        + " --openlane-timeout-min "
+        + str(args.openlane_timeout_min)
+        + (" --openlane-heuristic-diodes" if args.openlane_heuristic_diodes else "")
+        + " --openlane-diode-on-ports "
+        + args.openlane_diode_on_ports
+        + " --openlane-grt-ant-iters "
+        + str(args.openlane_grt_ant_iters)
+        + " --openlane-grt-ant-margin "
+        + str(args.openlane_grt_ant_margin)
+        + " --openlane-core-util "
+        + str(args.openlane_core_util)
+        + " --physical-fixed-roles "
+        + args.physical_fixed_roles
+        + (" --emit-state-bank-role-rtl" if args.emit_state_bank_role_rtl else "")
+        + ((" --openlane-density " + str(args.openlane_density)) if args.openlane_density is not None else "")
+    )
+    if args.run_openlane or args.prepare_role_parent or args.run_role_parent:
+        for role, role_dir_text in role_dirs.items():
+            role_dir = Path(role_dir_text)
+            completed_gds = (
+                role_dir
+                / "runs"
+                / f"{openlane_run_tag}_{role}"
+                / "results"
+                / "signoff"
+                / f"{role_dir.name}.klayout.gds"
+            )
+            if completed_gds.exists():
+                print(f"Skipping completed OpenLane role: {role}")
+                continue
+            if args.run_openlane:
                 run_openlane_docker(
-                    work_dir=openlane_work_dir,
-                    run_tag=openlane_run_tag,
+                    work_dir=role_dir,
+                    run_tag=f"{openlane_run_tag}_{role}",
                     cpus=args.openlane_cpus,
                     memory=args.openlane_memory,
                     timeout_min=args.openlane_timeout_min,
                 )
-            elif args.openlane_hierarchy == "roles":
-                for role, role_dir_text in role_dirs.items():
-                    role_dir = Path(role_dir_text)
-                    completed_gds = (
-                        role_dir
-                        / "runs"
-                        / f"{openlane_run_tag}_{role}"
-                        / "results"
-                        / "signoff"
-                        / f"{role_dir.name}.klayout.gds"
-                    )
-                    if completed_gds.exists():
-                        print(f"Skipping completed OpenLane role: {role}")
-                        continue
-                    if not args.run_openlane:
-                        continue
-                    run_openlane_docker(
-                        work_dir=role_dir,
-                        run_tag=f"{openlane_run_tag}_{role}",
+        if args.prepare_role_parent or args.run_role_parent:
+            role_macro_root = args.role_macro_work_dir or openlane_work_dir
+            role_macro_root = role_macro_root if role_macro_root.is_absolute() else ROOT / role_macro_root
+            macro_out_dir = out_dir / "role_macro_composition"
+            target_parent_module = statebank_engine_module
+            target_parent_engine_sv = statebank_engine_sv
+            target_parent_blocks = statebank_blocks
+            role_macro_manifest = write_role_macro_manifest(
+                path=macro_out_dir / "role_macro_composition.json",
+                module=target_parent_module,
+                roles=kernels,
+                role_root=role_macro_root,
+                blocks=target_parent_blocks,
+                engine_sv=target_parent_engine_sv,
+            )
+            (macro_out_dir / "README.md").write_text(
+                "\n".join(
+                    [
+                        "# Role Macro Composition",
+                        "",
+                        "This directory records the fast physical hierarchy:",
+                        "",
+                        "```text",
+                        "whole role GDS/LEF -> five-role inference engine parent",
+                        "```",
+                        "",
+                        f"Status: `{role_macro_manifest['status']}`",
+                        "",
+                    ]
+                ),
+                encoding="ascii",
+            )
+            print(f"Role macro composition manifest: {macro_out_dir / 'role_macro_composition.json'}")
+            print(
+                "Role expected/found/hardened:    "
+                f"{role_macro_manifest['expected_roles']}/{role_macro_manifest['found_roles']}/{role_macro_manifest['hardened_roles']}"
+            )
+            role_macro_manifest = export_role_lefs(
+                role_manifest=role_macro_manifest,
+                out_dir=macro_out_dir,
+                cpus=args.openlane_cpus,
+                memory=args.openlane_memory,
+            )
+            (macro_out_dir / "role_macro_composition.json").write_text(
+                json.dumps(role_macro_manifest, indent=2) + "\n",
+                encoding="ascii",
+            )
+            print(f"Role LEF export status:          {role_macro_manifest['status']}")
+            print(f"Role missing LEFs:               {len(role_macro_manifest['last_lef_export']['missing_lefs'])}")
+            parent_dir = macro_out_dir / "engine_parent"
+            prepare_role_macro_parent_openlane(
+                work_dir=parent_dir,
+                module=target_parent_module,
+                rtl_dir=rtl_dir,
+                engine_sv=target_parent_engine_sv,
+                blocks=target_parent_blocks,
+                role_manifest=role_macro_manifest,
+                total_neurons=total_neurons,
+                total_edges=total_edges,
+                clock_period=100.0,
+                rtl_style="sequential",
+                heuristic_diodes=args.openlane_heuristic_diodes,
+                diode_on_ports=args.openlane_diode_on_ports,
+                grt_ant_iters=args.openlane_grt_ant_iters,
+                grt_ant_margin=args.openlane_grt_ant_margin,
+                core_util=args.openlane_core_util,
+                placement_density=args.openlane_density,
+                role_local_parent=args.role_local_parent,
+            )
+            print(f"Role macro engine parent dir:    {parent_dir}")
+            if args.run_role_parent:
+                parent_run_tag = f"{openlane_run_tag}_role_macro_parent"
+                parent_ok = run_openlane_docker(
+                    work_dir=parent_dir,
+                    run_tag=parent_run_tag,
+                    cpus=args.openlane_cpus,
+                    memory=args.openlane_memory,
+                    timeout_min=args.openlane_timeout_min,
+                    allow_failure=args.orfs_direct_droute_parent,
+                )
+                if args.orfs_direct_droute_parent:
+                    if parent_ok:
+                        print("Parent OpenLane completed before ORFS direct-route fallback was needed.")
+                    gds = run_orfs_direct_droute_parent(
+                        work_dir=parent_dir,
+                        run_tag=parent_run_tag,
                         cpus=args.openlane_cpus,
                         memory=args.openlane_memory,
                         timeout_min=args.openlane_timeout_min,
                     )
-                if args.prepare_role_parent or args.run_role_parent:
-                    role_macro_root = args.role_macro_work_dir or openlane_work_dir
-                    role_macro_root = role_macro_root if role_macro_root.is_absolute() else ROOT / role_macro_root
-                    macro_out_dir = out_dir / "role_macro_composition"
-                    target_parent_module = module
-                    target_parent_engine_sv = engine_sv
-                    target_parent_blocks = blocks
-                    if args.openlane_target == "statebank":
-                        target_parent_module = statebank_engine_module
-                        target_parent_engine_sv = statebank_engine_sv
-                        target_parent_blocks = statebank_blocks
-                    role_macro_manifest = write_role_macro_manifest(
-                        path=macro_out_dir / "role_macro_composition.json",
-                        module=target_parent_module,
-                        roles=kernels,
-                        role_root=role_macro_root,
-                        blocks=target_parent_blocks,
-                        engine_sv=target_parent_engine_sv,
-                    )
-                    (macro_out_dir / "README.md").write_text(
-                        "\n".join(
-                            [
-                                "# Role Macro Composition",
-                                "",
-                                "This directory records the fast physical hierarchy:",
-                                "",
-                                "```text",
-                                "whole role GDS/LEF -> five-role inference engine parent",
-                                "```",
-                                "",
-                                f"Status: `{role_macro_manifest['status']}`",
-                                "",
-                            ]
-                        ),
-                        encoding="ascii",
-                    )
-                    print(f"Role macro composition manifest: {macro_out_dir / 'role_macro_composition.json'}")
-                    print(
-                        "Role expected/found/hardened:    "
-                        f"{role_macro_manifest['expected_roles']}/{role_macro_manifest['found_roles']}/{role_macro_manifest['hardened_roles']}"
-                    )
-                    if args.prepare_role_parent or args.run_role_parent:
-                        role_macro_manifest = export_role_lefs(
-                            role_manifest=role_macro_manifest,
-                            out_dir=macro_out_dir,
-                            cpus=args.openlane_cpus,
-                            memory=args.openlane_memory,
-                        )
-                        (macro_out_dir / "role_macro_composition.json").write_text(
-                            json.dumps(role_macro_manifest, indent=2) + "\n",
-                            encoding="ascii",
-                        )
-                        print(f"Role LEF export status:          {role_macro_manifest['status']}")
-                        print(f"Role missing LEFs:               {len(role_macro_manifest['last_lef_export']['missing_lefs'])}")
-                    if args.prepare_role_parent or args.run_role_parent:
-                        parent_dir = macro_out_dir / "engine_parent"
-                        prepare_role_macro_parent_openlane(
-                            work_dir=parent_dir,
-                            module=target_parent_module,
-                            rtl_dir=rtl_dir,
-                            engine_sv=target_parent_engine_sv,
-                            blocks=target_parent_blocks,
-                            role_manifest=role_macro_manifest,
-                            total_neurons=total_neurons,
-                            total_edges=total_edges,
-                            clock_period=100.0,
-                            rtl_style=args.rtl_style,
-                            heuristic_diodes=args.openlane_heuristic_diodes,
-                            diode_on_ports=args.openlane_diode_on_ports,
-                            grt_ant_iters=args.openlane_grt_ant_iters,
-                            grt_ant_margin=args.openlane_grt_ant_margin,
-                            core_util=args.openlane_core_util,
-                            placement_density=args.openlane_density,
-                            role_local_parent=args.role_local_parent,
-                        )
-                        print(f"Role macro engine parent dir:    {parent_dir}")
-                        if args.run_role_parent:
-                            parent_run_tag = f"{openlane_run_tag}_role_macro_parent"
-                            parent_ok = run_openlane_docker(
-                                work_dir=parent_dir,
-                                run_tag=parent_run_tag,
-                                cpus=args.openlane_cpus,
-                                memory=args.openlane_memory,
-                                timeout_min=args.openlane_timeout_min,
-                                allow_failure=args.orfs_direct_droute_parent,
-                            )
-                            if args.orfs_direct_droute_parent:
-                                if parent_ok:
-                                    print("Parent OpenLane completed before ORFS direct-route fallback was needed.")
-                                gds = run_orfs_direct_droute_parent(
-                                    work_dir=parent_dir,
-                                    run_tag=parent_run_tag,
-                                    cpus=args.openlane_cpus,
-                                    memory=args.openlane_memory,
-                                    timeout_min=args.openlane_timeout_min,
-                                )
-                                print(f"ORFS direct-route parent GDS:     {gds}")
-                else:
-                    print("Hierarchical parent routing is staged after role macro hardening.")
-        print("Main local engine flow complete.")
-        print(f"Engine RTL: {engine_sv}")
-        print(f"Tests:      {tb_dir}")
-        return 0
+                    print(f"ORFS direct-route parent GDS:     {gds}")
 
-    topology_json = out_dir / f"{module}_topology.json"
-    topology_md = out_dir / f"{module}_topology.md"
-    rtl_sv = rtl_dir / f"{module}.sv"
-
-    run(
-        [
-            sys.executable,
-            "02_scripts/manifest.py",
-            "--artifact",
-            str(artifact),
-            "--kernel",
-            args.kernel,
-            "--degree",
-            str(args.degree),
-            "--networks",
-            str(args.networks),
-            "--out-json",
-            str(topology_json),
-            "--out-md",
-            str(topology_md),
-        ]
-    )
-    run(
-        [
-            sys.executable,
-            "02_scripts/rtl_gen.py",
-            "--topology-json",
-            str(topology_json),
-            "--module",
-            module,
-            "--out-dir",
-            str(rtl_dir),
-            "--rtl-style",
-            args.rtl_style,
-            "--learn-mode",
-            args.learn_mode,
-        ]
-    )
-
-    tests = [(f"tb_{module}_equiv", False)]
-    if not args.skip_learn:
-        tests.append((f"tb_{module}_learn_equiv", True))
-
-    for tb_module, learn in tests:
-        tb_sv = tb_dir / f"{tb_module}.sv"
-        cmd = [
-            sys.executable,
-            "02_scripts/tb_gen.py",
-            "--topology-json",
-            str(topology_json),
-            "--module",
-            module,
-            "--out-sv",
-            str(tb_sv),
-            "--ticks",
-            str(args.ticks),
-        ]
-        if learn:
-            cmd.append("--learn")
-        run(cmd)
-
-        if not args.skip_verilator:
-            env = os.environ.copy()
-            env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-            run(
-                [
-                    "./02_scripts/run_test.sh",
-                    rel(tb_sv),
-                    tb_module,
-                    "-I" + rel(rtl_dir),
-                    rel(rtl_sv),
-                ],
-                env=env,
-            )
-
-    print()
-    print("Main local flow complete.")
-    print(f"Topology: {topology_json}")
-    print(f"RTL:      {rtl_sv}")
-    print(f"Tests:    {tb_dir}")
-    if args.run_openlane:
-        raise SystemExit("OpenLane/GDS is supported through --engine.")
+    print("Main local engine flow complete.")
+    print(f"Engine RTL: {engine_sv}")
+    print(f"Tests:      {tb_dir}")
     return 0
 
 

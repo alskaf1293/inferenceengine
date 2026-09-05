@@ -8,10 +8,7 @@ rates and clamp conditions.
 """
 from __future__ import annotations
 
-import argparse
-import csv
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Sequence
 
 import numpy as np
@@ -161,80 +158,3 @@ def add_matrix(row: dict[str, object], prefix: str, values: np.ndarray) -> None:
     for i in range(arr.shape[0]):
         for j in range(arr.shape[1]):
             row[f"{prefix}_{i}_{j}"] = float(arr[i, j])
-
-
-def deterministic_ops(suite: str) -> list[OnlinePCOp]:
-    query = OnlinePCOp(
-        name="query",
-        ticks=5,
-        alpha=0.0,
-        gamma=0.1,
-        top=(0.25, -0.5),
-        clamp_top=True,
-        clamp_bottom=False,
-        reset_state=True,
-    )
-    learn = OnlinePCOp(
-        name="learn",
-        ticks=5,
-        alpha=0.05,
-        gamma=0.1,
-        top=(0.25, -0.5),
-        bottom=(0.4, -0.2),
-        clamp_top=True,
-        clamp_bottom=True,
-        reset_state=True,
-    )
-    alternating = [
-        OnlinePCOp("query_a", 3, 0.0, 0.1, top=(0.25, -0.5), clamp_top=True, reset_state=True),
-        OnlinePCOp("learn_a", 3, 0.05, 0.1, top=(0.25, -0.5), bottom=(0.4, -0.2), clamp_top=True, clamp_bottom=True),
-        OnlinePCOp("query_b", 3, 0.0, 0.1, top=(-0.1, 0.35), clamp_top=True),
-        OnlinePCOp("learn_b", 3, 0.05, 0.1, top=(-0.1, 0.35), bottom=(-0.3, 0.15), clamp_top=True, clamp_bottom=True),
-        OnlinePCOp("query_after_learn", 3, 0.0, 0.1, top=(0.25, -0.5), clamp_top=True),
-    ]
-    suites = {
-        "query-only": [query],
-        "clamped-learn": [learn],
-        "alternating": alternating,
-    }
-    if suite not in suites:
-        raise ValueError(f"unknown suite '{suite}'")
-    return suites[suite]
-
-
-def run_deterministic_trace(suite: str) -> list[dict[str, object]]:
-    engine = OnlinePCEngine(gen_k_lut=DEFAULT_K_LUT)
-    return engine.run_ops(deterministic_ops(suite))
-
-
-def write_trace_csv(path: Path, rows: Sequence[dict[str, object]]) -> None:
-    if not rows:
-        raise ValueError("cannot write an empty trace")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = list(rows[0].keys())
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Generate deterministic online PC engine traces.")
-    parser.add_argument("--suite", choices=["query-only", "clamped-learn", "alternating", "all"], default="all")
-    parser.add_argument("--out-dir", type=Path, default=Path("runs/online_engine"))
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    suites = ["query-only", "clamped-learn", "alternating"] if args.suite == "all" else [args.suite]
-    for suite in suites:
-        rows = run_deterministic_trace(suite)
-        out_path = args.out_dir / f"{suite}.csv"
-        write_trace_csv(out_path, rows)
-        final = rows[-1]
-        print(f"{suite}: rows={len(rows)} final_out={[final['out_0'], final['out_1']]} csv={out_path}")
-
-
-if __name__ == "__main__":
-    main()

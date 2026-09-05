@@ -966,38 +966,6 @@ def prepare_role_macro_parent_openlane(
         encoding="ascii",
     )
 
-def write_engine_pin_order(path: Path) -> None:
-    path.write_text(
-        "\n".join(
-            [
-                "#S",
-                "@min_distance=1.0",
-                "clk",
-                "rst_n",
-                "state_reset_i",
-                "tick_i",
-                "learn_enable_i",
-                "alpha_q_i.*",
-                "gamma_q_i.*",
-                "observation_q_i.*",
-                "transition_context_q_i.*",
-                "",
-                "#E",
-                "@min_distance=1.0",
-                "tick_o",
-                "action_q_o.*",
-                "value_q_o.*",
-                "latent_state_q_o.*",
-                "decoder_recon_q_o.*",
-                "transition_prediction_q_o.*",
-                "active_edges_per_engine_o.*",
-                "logical_neurons_total_o.*",
-                "",
-            ]
-        ),
-        encoding="ascii",
-    )
-
 def engine_floorplan(total_neurons: int, total_edges: int) -> tuple[str, str, float]:
     if total_neurons <= 100 and total_edges <= 400:
         return "0 0 7000 5500", "150 150 6850 5350", 0.08
@@ -1103,84 +1071,6 @@ def write_openlane_config(
     if extra_config:
         config.update(extra_config)
     (work_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="ascii")
-
-def write_block_pin_order(path: Path) -> None:
-    path.write_text(
-        "\n".join(
-            [
-                "#S",
-                "@min_distance=2.0",
-                "clk",
-                "rst_n",
-                "state_reset_i",
-                "tick_i",
-                "learn_enable_i",
-                "alpha_q_i.*",
-                "gamma_q_i.*",
-                "load_x_i",
-                "load_network_i.*",
-                "load_layer_i.*",
-                "load_index_i.*",
-                "load_value_q_i.*",
-                "",
-                "#E",
-                "@min_distance=2.0",
-                "tick_o",
-                "final_x_flat_q_o.*",
-                "active_edges_per_network_o.*",
-                "logical_neurons_total_o.*",
-                "",
-                "#N",
-                "@min_distance=1.0",
-                "all_x_flat_q_o.*",
-                "",
-            ]
-        ),
-        encoding="ascii",
-    )
-
-def write_state_bank_pin_order(path: Path) -> None:
-    path.write_text(
-        "\n".join(
-            [
-                "#S",
-                "@min_distance=2.0",
-                "clk",
-                "rst_n",
-                "state_reset_i",
-                "network_i.*",
-                "read_index_i.*",
-                "load_x_i",
-                "load_network_i.*",
-                "load_index_i.*",
-                "load_value_q_i.*",
-                "init_i",
-                "init_index_i.*",
-                "init_bias_q_i.*",
-                "pred_accum_i",
-                "pred_index_i.*",
-                "pred_value_q_i.*",
-                "eps_i",
-                "eps_index_i.*",
-                "back_accum_i",
-                "back_index_i.*",
-                "back_value_q_i.*",
-                "state_apply_i",
-                "state_index_i.*",
-                "state_delta_q_i.*",
-                "",
-                "#E",
-                "@min_distance=2.0",
-                "x_state_read_q_o.*",
-                "x_tick_read_q_o.*",
-                "eps_read_q_o.*",
-                "mu_read_q_o.*",
-                "back_read_q_o.*",
-                "",
-            ]
-        ),
-        encoding="ascii",
-    )
 
 def write_role_parent_pin_order(path: Path, *, role: str, emit_final: bool) -> None:
     east_pins = ["tick_o"]
@@ -1312,23 +1202,15 @@ def prepare_block_openlane(
     module: str,
     block_sv: Path,
     support_sv: list[Path] | None = None,
-    pin_order_kind: str = "block",
-    role_name: str | None = None,
+    role_name: str,
     manifest: dict[str, object],
     clock_period: float,
-    rtl_style: str,
     heuristic_diodes: bool,
     diode_on_ports: str,
     grt_ant_iters: int,
     grt_ant_margin: int,
     core_util: int,
     placement_density: float | None,
-    extra_lefs: list[Path] | None = None,
-    extra_gds_files: list[Path] | None = None,
-    verilog_blackboxes: list[Path] | None = None,
-    macro_placement_cfg: Path | None = None,
-    die_area_override: str | None = None,
-    core_area_override: str | None = None,
     extra_config: dict[str, object] | None = None,
 ) -> None:
     src_dir = work_dir / "src"
@@ -1343,32 +1225,29 @@ def prepare_block_openlane(
     copied = src_dir / block_sv.name
     if block_sv.resolve() != copied.resolve():
         shutil.copy2(block_sv, copied)
-    if pin_order_kind == "state_bank":
-        copied.write_text(narrow_state_bank_openlane_source(copied.read_text(encoding="ascii"), module), encoding="ascii")
     copied_sources.append(copied)
     pkg = block_sv.with_name(block_sv.stem + "_pkg.sv")
     if pkg.exists():
         dst = src_dir / pkg.name
         shutil.copy2(pkg, dst)
         copied_sources.insert(0, dst)
-    if role_name is not None and pin_order_kind == "block":
-        core_module = f"{module}_core"
-        original_text = copied.read_text(encoding="ascii")
-        original_text = re.sub(rf"\bmodule\s+{re.escape(module)}\b", f"module {core_module}", original_text, count=1)
-        core_path = src_dir / f"{core_module}.sv"
-        core_path.write_text(original_text, encoding="ascii")
-        copied.unlink()
-        wrapper_path = src_dir / f"{module}.sv"
-        write_slim_role_wrapper(
-            wrapper_path,
-            module=module,
-            core_module=core_module,
-            role=role_name,
-            manifest=manifest,
-        )
-        copied_sources = [src for src in copied_sources if src != copied]
-        copied_sources.append(core_path)
-        copied_sources.append(wrapper_path)
+    core_module = f"{module}_core"
+    original_text = copied.read_text(encoding="ascii")
+    original_text = re.sub(rf"\bmodule\s+{re.escape(module)}\b", f"module {core_module}", original_text, count=1)
+    core_path = src_dir / f"{core_module}.sv"
+    core_path.write_text(original_text, encoding="ascii")
+    copied.unlink()
+    wrapper_path = src_dir / f"{module}.sv"
+    write_slim_role_wrapper(
+        wrapper_path,
+        module=module,
+        core_module=core_module,
+        role=role_name,
+        manifest=manifest,
+    )
+    copied_sources = [src for src in copied_sources if src != copied]
+    copied_sources.append(core_path)
+    copied_sources.append(wrapper_path)
 
     raw_v = src_dir / f"{module}.sv2v.raw.v"
     lowered_v = src_dir / f"{module}.sv2v.yosys.v"
@@ -1379,19 +1258,10 @@ def prepare_block_openlane(
     lowered_v.write_text(lowered, encoding="utf-8")
 
     pin_order = work_dir / "pin_order.cfg"
-    if pin_order_kind == "state_bank":
-        write_state_bank_pin_order(pin_order)
-    elif role_name is not None:
-        write_role_parent_pin_order(pin_order, role=role_name, emit_final=role_name == "value")
-    else:
-        write_block_pin_order(pin_order)
+    write_role_parent_pin_order(pin_order, role=role_name, emit_final=role_name == "value")
     total_neurons = int(manifest["logical_neurons_total"])
     total_edges = int(manifest["active_edges_per_network"]) * int(manifest["networks"])
     die_area, core_area, density = block_floorplan(total_neurons, total_edges)
-    if die_area_override is not None:
-        die_area = die_area_override
-    if core_area_override is not None:
-        core_area = core_area_override
     write_openlane_config(
         work_dir=work_dir,
         module=module,
@@ -1407,10 +1277,6 @@ def prepare_block_openlane(
         grt_ant_iters=grt_ant_iters,
         grt_ant_margin=grt_ant_margin,
         placement_density=placement_density,
-        extra_lefs=extra_lefs,
-        extra_gds_files=extra_gds_files,
-        verilog_blackboxes=verilog_blackboxes,
-        macro_placement_cfg=macro_placement_cfg,
         extra_config=extra_config,
     )
     (work_dir / "manifest.json").write_text(
@@ -1418,94 +1284,10 @@ def prepare_block_openlane(
             {
                 "design_name": module,
                 "kind": "role_macro_local_q4_10",
-                "rtl_style": rtl_style,
                 "logical_neurons_total": total_neurons,
                 "active_edges_total": total_edges,
                 "source_sv": str(block_sv),
                 "support_sv": [str(path) for path in support_sv or []],
-                "lowered_verilog": str(lowered_v),
-                "rewritten_assignment_patterns": rewrites,
-                "status": "prepared",
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="ascii",
-    )
-
-def prepare_engine_openlane(
-    *,
-    work_dir: Path,
-    module: str,
-    rtl_dir: Path,
-    engine_sv: Path,
-    block_modules: list[str],
-    total_neurons: int,
-    total_edges: int,
-    clock_period: float,
-    rtl_style: str,
-    heuristic_diodes: bool,
-    diode_on_ports: str,
-    grt_ant_iters: int,
-    grt_ant_margin: int,
-    die_area_override: str | None,
-    core_area_override: str | None,
-    core_util: int,
-    placement_density: float | None,
-) -> None:
-    src_dir = work_dir / "src"
-    src_dir.mkdir(parents=True, exist_ok=True)
-    sv_sources = [engine_sv] + [rtl_dir / f"{block}.sv" for block in block_modules]
-    copied_sources = []
-    for src in sv_sources:
-        dst = src_dir / src.name
-        shutil.copy2(src, dst)
-        copied_sources.append(dst)
-        pkg = src.with_name(src.stem + "_pkg.sv")
-        if pkg.exists():
-            shutil.copy2(pkg, src_dir / pkg.name)
-
-    raw_v = src_dir / f"{module}.sv2v.raw.v"
-    lowered_v = src_dir / f"{module}.sv2v.yosys.v"
-    cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", *[str(src) for src in copied_sources]]
-    with raw_v.open("w", encoding="utf-8") as handle:
-        subprocess.run(cmd, check=True, stdout=handle)
-    lowered, rewrites = rewrite_sv2v_for_yosys(raw_v.read_text(encoding="utf-8"))
-    lowered_v.write_text(lowered, encoding="utf-8")
-
-    pin_order = work_dir / "pin_order.cfg"
-    write_engine_pin_order(pin_order)
-    die_area, core_area, density = engine_floorplan(total_neurons, total_edges)
-    if die_area_override is not None:
-        die_area = die_area_override
-    if core_area_override is not None:
-        core_area = core_area_override
-    write_openlane_config(
-        work_dir=work_dir,
-        module=module,
-        verilog_files=[lowered_v],
-        pin_order=pin_order,
-        die_area=die_area,
-        core_area=core_area,
-        density=density,
-        clock_period=clock_period,
-        core_util=core_util,
-        heuristic_diodes=heuristic_diodes,
-        diode_on_ports=diode_on_ports,
-        grt_ant_iters=grt_ant_iters,
-        grt_ant_margin=grt_ant_margin,
-        placement_density=placement_density,
-    )
-    (work_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "design_name": module,
-                "kind": "cartpole_engine_local_q4_10",
-                "blocks": block_modules,
-                "rtl_style": rtl_style,
-                "logical_neurons_total": total_neurons,
-                "active_edges_total": total_edges,
-                "engine_sv": str(engine_sv),
                 "lowered_verilog": str(lowered_v),
                 "rewritten_assignment_patterns": rewrites,
                 "status": "prepared",
@@ -1708,28 +1490,3 @@ def run_orfs_direct_droute_parent(
     if not gds.exists():
         raise SystemExit(f"ORFS stream-out did not produce GDS: {gds}")
     return gds
-
-def extract_sv_module(source: str, module: str) -> str:
-    match = re.search(rf"(?m)^module\s+{re.escape(module)}\b", source)
-    if match is None:
-        raise ValueError(f"module not found in generated RTL: {module}")
-    end = source.find("\nendmodule", match.start())
-    if end < 0:
-        raise ValueError(f"endmodule not found for generated RTL module: {module}")
-    end += len("\nendmodule")
-    return source[match.start() : end] + "\n"
-
-def narrow_state_bank_openlane_source(source: str, module: str) -> str:
-    module_text = extract_sv_module(source, module)
-    module_text = re.sub(
-        r"(?m)^(\s*output\s+logic\s+signed\s+\[13:0\]\s+back_read_q_o),\n"
-        r"\s*output\s+logic\s+signed\s+\[[^\n]+\]\s+x_state_flat_q_o\n",
-        r"\1\n",
-        module_text,
-    )
-    module_text = re.sub(r"(?m)^\s*assign\s+x_state_flat_q_o\[[^\n]+\n", "", module_text)
-    if "x_state_flat_q_o" in module_text:
-        raise ValueError(f"failed to narrow state-bank flat output for module: {module}")
-    return "`timescale 1ns/1ps\n`default_nettype none\n\n" + module_text + "\n`default_nettype wire\n"
-
-

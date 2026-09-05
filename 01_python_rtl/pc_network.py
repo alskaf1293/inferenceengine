@@ -1,13 +1,12 @@
 """
 pc_network.py — RTL-faithful predictive-coding network classes.
 
-Extracted from pendulum_active_inference.py and generalised for arbitrary
-3-layer architectures.  Serves as the shared base for testbench reproductions.
+RTL-faithful arbitrary-depth predictive-coding reference used by the online
+engine and artifact replay path.
 
 RTL correspondence:
   Neuron      → neuron_core_single_back   (states: PRED→ERR→BACKSUM→BACKVEC→WUP→STATE)
   Layer       → pc_layer                  (vectorised across k neurons)
-  PCNet3Layer → pc_network_nlayer (3-layer specialisation)
   PCNetNLayer → pc_network_nlayer (general bottom-to-top stack)
 
 Key design notes:
@@ -19,10 +18,8 @@ Key design notes:
     RNG ordering for legacy RTL comparisons.
   • bias_lr_scale=1.0 matches RTL BIAS_LR_SCALE default.
   • Layer.tick() is fully vectorised (numpy matrix ops) for performance.
-  • PCNet3Layer.tick_parallel() snapshots inter-layer state/backflow before
-    committing each layer, matching pc_network_nlayer's simultaneous start_tick.
-  • PCNetNLayer is the N-layer reference path; PCNet3Layer remains unchanged
-    for existing experiments.
+  • PCNetNLayer snapshots inter-layer state/backflow before committing each
+    layer, matching pc_network_nlayer's simultaneous start_tick.
   • Arithmetic is float64 (RTL uses float32 recFN); results are qualitatively
     faithful but not bit-exact.
 """
@@ -237,199 +234,6 @@ class Layer:
         return self.back_kn.T
 
 
-# ── 3-layer PC network for testbench-style supervised learning ────────────────
-
-class PCNet3Layer:
-    """
-    pc_network_nlayer with NUM_LAYERS=3.
-
-    Layer numbering (matches RTL K_LUT / ACT_LUT indexing):
-      layer 0 : bottom / output    — clamped to target y during training
-      layer 1 : hidden             — free state; learns internal representation
-      layer 2 : top / input        — clamped to input x
-
-    Information flow:
-      Forward  (top-down prediction):  2 → 1 → 0
-      Backward (bottom-up error):      0 → 1 → 2  (via back_nk)
-
-    Parameters
-    ----------
-    k_lut    : [k0, k1, k2]  neurons per layer, bottom to top.
-    act_lut  : ['linear'|'relu'|'tanh'|'sigmoid'] per layer, bottom to top.
-    wclip    : weight clip magnitude (RTL default 20.0).
-    gamma    : state inference rate.
-    alpha    : weight learning rate.
-    bias_lr_scale : bias update multiplier (RTL default 1.0).
-    seed     : RNG seed for weight initialisation.
-    """
-    def __init__(self, k_lut: list[int], act_lut: list[str],
-                 wclip: float = 20.0,
-                 xclip_lut: Optional[list[Optional[float]]] = None,
-                 eps_clip_lut: Optional[list[Optional[float]]] = None,
-                 gamma: float = 0.1,
-                 alpha: float = 0.05,
-                 bias_lr_scale: float = 1.0,
-                 seed: Optional[int] = None,
-                 rtl_init: bool = True,
-                 gen_k_lut: Optional[list[int]] = None,
-                 bias_init_scale: float = 0.0):
-        """
-        Parameters
-        ----------
-        rtl_init  : use float32-cast Gaussian weights for RTL-shaped comparisons.
-        gen_k_lut : generation K_LUT used to draw the full weight block before
-                    slicing to k_lut. Set this to the package prefix for the
-                    topology under test to reproduce legacy RTL weight ordering.
-                    If None, draws exactly (k0,k1) and (k1,k2) — different RNG
-                    samples, different dynamics.
-        """
-        assert len(k_lut) == 3 and len(act_lut) == 3
-        k0, k1, k2 = k_lut
-        self.k_lut = k_lut
-        xclip_lut = [None, None, None] if xclip_lut is None else list(xclip_lut)
-        eps_clip_lut = [None, None, None] if eps_clip_lut is None else list(eps_clip_lut)
-        assert len(xclip_lut) == 3 and len(eps_clip_lut) == 3
-
-        rng = np.random.default_rng(seed if seed is not None else 0)
-        gk = gen_k_lut if gen_k_lut is not None else k_lut
-
-        def rinit(layer_idx: int) -> np.ndarray:
-            """Draw full gen block then slice to actual dimensions."""
-            gk0, gk1, gk2 = gk[0], gk[1], gk[2]
-            if layer_idx == 0:
-                gK, gN, aK, aN = gk0, gk1, k0, k1
-            else:  # layer 1
-                gK, gN, aK, aN = gk1, gk2, k1, k2
-            raw = rng.standard_normal((gK, gN))
-            if rtl_init:
-                full = (raw.astype(np.float32) * np.float32(0.1)).astype(np.float64)
-            else:
-                full = raw * 0.1
-            return full[:aK, :aN]
-
-        # RTL initialises all neuron states to 32'h3A83126F = 0.001 exactly
-        # (prevents dead ReLU neurons at start; x>0 → phi'=1 immediately)
-        import struct as _struct
-        x_init = float(_struct.unpack('>f', _struct.pack('>I', 0x3A83126F))[0])
-
-        def binit(k: int) -> Optional[np.ndarray]:
-            if bias_init_scale == 0.0:
-                return None
-            raw = rng.standard_normal(k)
-            if rtl_init:
-                return (raw.astype(np.float32) * np.float32(bias_init_scale)).astype(np.float64)
-            return raw * bias_init_scale
-
-        # layer 0: bottom (k0 neurons, n=k1 presynaptic from layer 1, m=0)
-        self.layer0 = Layer(k0, k1, 0,  rinit(0),  act_lut[0],
-                            wclip, xclip_lut[0], eps_clip_lut[0],
-                            gamma, alpha, bias_lr_scale, x_init=float(x_init),
-                            bias_init=binit(k0))
-        # layer 1: hidden (k1 neurons, n=k2 presynaptic from layer 2, m=k0 back from layer 0)
-        self.layer1 = Layer(k1, k2, k0, rinit(1),  act_lut[1],
-                            wclip, xclip_lut[1], eps_clip_lut[1],
-                            gamma, alpha, bias_lr_scale, x_init=float(x_init),
-                            bias_init=binit(k1))
-        # layer 2: top (k2 neurons, n=0 no presynaptic above, m=k1 back from layer 1)
-        self.layer2 = Layer(k2, 0,  k1, np.zeros((k2, 0)), act_lut[2],
-                            wclip, xclip_lut[2], eps_clip_lut[2],
-                            gamma, alpha, bias_lr_scale, x_init=float(x_init))
-
-    def set_rates(self, alpha: float, gamma: float) -> None:
-        for layer in (self.layer0, self.layer1, self.layer2):
-            layer.set_rates(alpha, gamma)
-
-    def reset_state(self) -> None:
-        for layer in (self.layer0, self.layer1, self.layer2):
-            layer.reset_state()
-
-    def tick(self,
-             x_top:        np.ndarray,           # input, shape (k2,)
-             y_bottom:     Optional[np.ndarray],  # target, shape (k0,) or None
-             clamp_top:    bool = True,
-             clamp_bottom: bool = False,
-             ) -> None:
-        """One PC inference/learning tick — sequential (Gauss-Seidel) update."""
-        k0, k1, k2 = self.k_lut
-
-        # Layer 2 (top): x_up=zeros, back_from_down from layer 1
-        # back_from_down shape must be (k2, k1) for row-indexed access
-        self.layer2.tick(
-            x_up           = np.zeros(0),
-            back_from_down = self.layer1.back_nk,              # (k2, k1)
-            clamp_vec      = np.ones(k2, dtype=bool) if clamp_top else np.zeros(k2, dtype=bool),
-            obs_vec        = np.asarray(x_top, dtype=np.float64),
-        )
-
-        # Layer 1 (hidden): x_up from layer 2, back_from_down from layer 0
-        # back_from_down shape: (k1, k0) — layer0.back_nk = layer0.back_kn.T
-        self.layer1.tick(
-            x_up           = self.layer2.x_state,              # (k2,)
-            back_from_down = self.layer0.back_nk,              # (k1, k0)
-            clamp_vec      = np.zeros(k1, dtype=bool),
-            obs_vec        = np.zeros(k1),
-        )
-
-        # Layer 0 (bottom): x_up from layer 1, no back below
-        obs0 = np.asarray(y_bottom, dtype=np.float64) if y_bottom is not None else np.zeros(k0)
-        self.layer0.tick(
-            x_up           = self.layer1.x_state,              # (k1,)
-            back_from_down = np.zeros((k0, 0)),                 # no layer below
-            clamp_vec      = np.ones(k0, dtype=bool) if clamp_bottom and y_bottom is not None
-                             else np.zeros(k0, dtype=bool),
-            obs_vec        = obs0,
-        )
-
-    def tick_parallel(self,
-                      x_top:        np.ndarray,
-                      y_bottom:     Optional[np.ndarray],
-                      clamp_top:    bool = True,
-                      clamp_bottom: bool = False,
-                      ) -> None:
-        """One PC tick with RTL network-level boundary timing.
-
-        The RTL broadcasts start_tick to all layers. Each neuron snapshots its
-        presynaptic x_vec at the start of the tick, while the back vectors wired
-        from lower layers are the vectors visible at that tick boundary. This
-        method preserves that simultaneous boundary by copying layer states and
-        back matrices before committing any layer's update.
-        """
-        k0, k1, k2 = self.k_lut
-        x1_prev = self.layer1.x_state.copy()
-        x2_prev = np.asarray(x_top, dtype=np.float64) if clamp_top else self.layer2.x_state.copy()
-        back0_prev = self.layer0.back_nk.copy()
-        back1_prev = self.layer1.back_nk.copy()
-
-        obs0 = np.asarray(y_bottom, dtype=np.float64) if y_bottom is not None else np.zeros(k0)
-
-        self.layer0.tick(
-            x_up           = x1_prev,
-            back_from_down = np.zeros((k0, 0)),
-            clamp_vec      = np.ones(k0, dtype=bool) if clamp_bottom and y_bottom is not None
-                             else np.zeros(k0, dtype=bool),
-            obs_vec        = obs0,
-        )
-
-        self.layer1.tick(
-            x_up           = x2_prev,
-            back_from_down = back0_prev,
-            clamp_vec      = np.zeros(k1, dtype=bool),
-            obs_vec        = np.zeros(k1),
-        )
-
-        self.layer2.tick(
-            x_up           = np.zeros(0),
-            back_from_down = back1_prev,
-            clamp_vec      = np.ones(k2, dtype=bool) if clamp_top else np.zeros(k2, dtype=bool),
-            obs_vec        = np.asarray(x_top, dtype=np.float64),
-        )
-
-    @property
-    def x0(self) -> np.ndarray:
-        """Bottom-layer state — the network's output prediction."""
-        return self.layer0.x_state.copy()
-
-
 # ── General N-layer PC network for RTL-aligned traces ─────────────────────────
 
 class PCNetNLayer:
@@ -440,10 +244,8 @@ class PCNetNLayer:
       layer 0      : bottom / output
       layer L - 1  : top / input
 
-    This class is intentionally separate from PCNet3Layer so existing 3-layer
-    experiments keep their current semantics.  Use tick_parallel() for RTL
-    boundary timing: every layer sees states and back vectors from the tick
-    boundary before any layer commits its update.
+    Use tick_parallel() for RTL boundary timing: every layer sees states and
+    back vectors from the tick boundary before any layer commits its update.
     """
     def __init__(self, k_lut: list[int], act_lut: list[str],
                  wclip: float = 20.0,
