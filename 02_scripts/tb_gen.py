@@ -155,13 +155,7 @@ def simulate(
 
         for layer_idx, width in enumerate(widths):
             for idx in range(width):
-                next_x[layer_idx][idx] = q_add(
-                    x[layer_idx][idx],
-                    q_mul(
-                        gamma_q,
-                        q_sub(q_mul(q_phi_prime(x[layer_idx][idx], act_kinds[layer_idx]), back[layer_idx][idx]), next_eps[layer_idx][idx]),
-                    ),
-                )
+                next_x[layer_idx][idx] = q_add(x[layer_idx][idx], q_mul(gamma_q, q_sub(q_mul(q_phi_prime(x[layer_idx][idx], act_kinds[layer_idx]), back[layer_idx][idx]), next_eps[layer_idx][idx])))
 
         if learn:
             for layer_idx, width in enumerate(widths):
@@ -358,16 +352,7 @@ def main() -> None:
 
     manifest = json.loads(args.topology_json.read_text(encoding="ascii"))
     args.out_sv.parent.mkdir(parents=True, exist_ok=True)
-    write_tb(
-        args.out_sv,
-        module=args.module,
-        manifest=manifest,
-        ticks=args.ticks,
-        act_kind=args.act_kind,
-        gamma_q=args.gamma_q,
-        alpha_q=args.alpha_q,
-        learn=args.learn,
-    )
+    write_tb(args.out_sv, module=args.module, manifest=manifest, ticks=args.ticks, act_kind=args.act_kind, gamma_q=args.gamma_q, alpha_q=args.alpha_q, learn=args.learn)
     print(f"Wrote {args.out_sv}")
 
 

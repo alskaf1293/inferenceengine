@@ -27,7 +27,6 @@ Core modes:
   -> .npz artifact
   -> main_flow.py
   -> manifest.py
-  -> rtl_gen.py
   -> tb_gen.py
   -> run_test.sh
   -> optional OpenLane/GDS
@@ -78,11 +77,9 @@ python3 02_scripts/main_flow.py --engine artifact --artifact runs/humanoid_fixed
 ../01_python_rtl/task_artifact.py shared task artifact generator
 main_flow.py                    main flow driver
 manifest.py                     widths/degree or .npz artifact -> local manifest
-rtl_gen.py                      local manifest -> sequential local RTL
 tb_gen.py                       local manifest -> Python-equivalence testbench
 run_test.sh                     compile/run the generated RTL testbench
 dpi_casts.cc                    tiny DPI helper used by Verilator tests
 ```
 
-OpenLane/GDS for the current engine flow is driven directly by
-`main_flow.py`.
+RTL generation and OpenLane/GDS are driven directly by `main_flow.py`.

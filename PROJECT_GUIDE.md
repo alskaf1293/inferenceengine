@@ -36,7 +36,6 @@ LunarLanderContinuous work. They were removed from the active ladder.
 
 02_scripts/main_flow.py             main Python -> RTL -> GDS driver
 02_scripts/manifest.py              artifact/widths -> local graph manifest
-02_scripts/rtl_gen.py               manifest -> SystemVerilog
 02_scripts/tb_gen.py                manifest -> equivalence testbench
 02_scripts/run_test.sh              Verilator wrapper
 ```

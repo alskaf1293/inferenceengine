@@ -201,33 +201,8 @@ def write_role_macro_manifest(
 def run_openroad_tcl(tcl_path: Path, *, cpus: int, memory: str) -> None:
     tcl_path = tcl_path.resolve()
     pdk_root = os.environ.get("PDK_ROOT", "/home/gregoryv/.ciel")
-    image = os.environ.get(
-        "OPENLANE_IMAGE",
-        "ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d5336495ab1718987ff69-amd64",
-    )
-    run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--memory",
-            memory,
-            "--cpus",
-            str(cpus),
-            "-u",
-            f"{os.getuid()}:{os.getgid()}",
-            "-v",
-            "/tmp:/tmp",
-            "-v",
-            f"{ROOT}:{ROOT}",
-            "-v",
-            f"{pdk_root}:{pdk_root}",
-            image,
-            "openroad",
-            "-no_init",
-            str(tcl_path),
-        ]
-    )
+    image = os.environ.get("OPENLANE_IMAGE", "ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d5336495ab1718987ff69-amd64")
+    run(["docker", "run", "--rm", "--memory", memory, "--cpus", str(cpus), "-u", f"{os.getuid()}:{os.getgid()}", "-v", "/tmp:/tmp", "-v", f"{ROOT}:{ROOT}", "-v", f"{pdk_root}:{pdk_root}", image, "openroad", "-no_init", str(tcl_path)])
 
 def simplify_macro_lef_for_parent(lef: Path) -> int:
     """Replace detailed macro OBS geometry with a small parent-routing abstract."""
@@ -856,12 +831,7 @@ def prepare_role_macro_parent_openlane(
         write_role_local_access_parent(module=module, blocks=parent_blocks, out_path=copied_engine)
     else:
         write_serial_role_access_parent(module=module, blocks=parent_blocks, out_path=copied_engine)
-    blackboxes = write_role_blackboxes(
-        rtl_dir=rtl_dir,
-        blocks=blocks,
-        role_manifest=role_manifest,
-        out_path=src_dir / f"{module}_role_blackboxes.sv",
-    )
+    blackboxes = write_role_blackboxes(rtl_dir=rtl_dir, blocks=blocks, role_manifest=role_manifest, out_path=src_dir / f"{module}_role_blackboxes.sv")
     raw_v = src_dir / f"{module}.sv2v.raw.v"
     lowered_v = src_dir / f"{module}.sv2v.yosys.v"
     cmd = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", str(copied_engine)]
@@ -893,37 +863,13 @@ def prepare_role_macro_parent_openlane(
         gds_files.append(gds)
 
     macro_placement = work_dir / "macro_placement.cfg"
-    die_area, core_area = write_role_macro_placement_cfg(
-        path=macro_placement,
-        role_manifest=role_manifest,
-        blocks=blocks,
-        outer_io=role_local_parent,
-    )
+    die_area, core_area = write_role_macro_placement_cfg(path=macro_placement, role_manifest=role_manifest, blocks=blocks, outer_io=role_local_parent)
     pin_order = work_dir / "pin_order.cfg"
     if role_local_parent:
         write_role_local_access_parent_pin_order(pin_order, blocks)
     else:
         write_serial_role_access_parent_pin_order(pin_order)
-    write_openlane_config(
-        work_dir=work_dir,
-        module=module,
-        verilog_files=[lowered_v],
-        pin_order=pin_order,
-        die_area=die_area,
-        core_area=core_area,
-        density=0.25,
-        clock_period=clock_period,
-        core_util=core_util,
-        heuristic_diodes=heuristic_diodes,
-        diode_on_ports=diode_on_ports,
-        grt_ant_iters=grt_ant_iters,
-        grt_ant_margin=grt_ant_margin,
-        placement_density=placement_density,
-        extra_lefs=lefs,
-        extra_gds_files=gds_files,
-        verilog_blackboxes=[bb_lowered_v],
-        macro_placement_cfg=macro_placement,
-        extra_config={
+    write_openlane_config(work_dir=work_dir, module=module, verilog_files=[lowered_v], pin_order=pin_order, die_area=die_area, core_area=core_area, density=0.25, clock_period=clock_period, core_util=core_util, heuristic_diodes=heuristic_diodes, diode_on_ports=diode_on_ports, grt_ant_iters=grt_ant_iters, grt_ant_margin=grt_ant_margin, placement_density=placement_density, extra_lefs=lefs, extra_gds_files=gds_files, verilog_blackboxes=[bb_lowered_v], macro_placement_cfg=macro_placement, extra_config={
             "PL_TARGET_DENSITY": placement_density if placement_density is not None else 0.25,
             "PL_BASIC_PLACEMENT": 1,
             "PL_ROUTABILITY_DRIVEN": 0,
@@ -939,8 +885,7 @@ def prepare_role_macro_parent_openlane(
             "RUN_CTS": not role_local_parent,
             "RT_MIN_LAYER": "met4" if role_local_parent else "met1",
             "DRT_MIN_LAYER": "met4" if role_local_parent else "met1",
-        },
-    )
+        })
     (work_dir / "manifest.json").write_text(
         json.dumps(
             {
@@ -1238,13 +1183,7 @@ def prepare_block_openlane(
     core_path.write_text(original_text, encoding="ascii")
     copied.unlink()
     wrapper_path = src_dir / f"{module}.sv"
-    write_slim_role_wrapper(
-        wrapper_path,
-        module=module,
-        core_module=core_module,
-        role=role_name,
-        manifest=manifest,
-    )
+    write_slim_role_wrapper(wrapper_path, module=module, core_module=core_module, role=role_name, manifest=manifest)
     copied_sources = [src for src in copied_sources if src != copied]
     copied_sources.append(core_path)
     copied_sources.append(wrapper_path)
@@ -1262,23 +1201,7 @@ def prepare_block_openlane(
     total_neurons = int(manifest["logical_neurons_total"])
     total_edges = int(manifest["active_edges_per_network"]) * int(manifest["networks"])
     die_area, core_area, density = block_floorplan(total_neurons, total_edges)
-    write_openlane_config(
-        work_dir=work_dir,
-        module=module,
-        verilog_files=[lowered_v],
-        pin_order=pin_order,
-        die_area=die_area,
-        core_area=core_area,
-        density=density,
-        clock_period=clock_period,
-        core_util=core_util,
-        heuristic_diodes=heuristic_diodes,
-        diode_on_ports=diode_on_ports,
-        grt_ant_iters=grt_ant_iters,
-        grt_ant_margin=grt_ant_margin,
-        placement_density=placement_density,
-        extra_config=extra_config,
-    )
+    write_openlane_config(work_dir=work_dir, module=module, verilog_files=[lowered_v], pin_order=pin_order, die_area=die_area, core_area=core_area, density=density, clock_period=clock_period, core_util=core_util, heuristic_diodes=heuristic_diodes, diode_on_ports=diode_on_ports, grt_ant_iters=grt_ant_iters, grt_ant_margin=grt_ant_margin, placement_density=placement_density, extra_config=extra_config)
     (work_dir / "manifest.json").write_text(
         json.dumps(
             {
@@ -1311,51 +1234,12 @@ def run_openlane_docker(
     openlane_root = os.environ.get("OPENLANE_ROOT", "/home/gregoryv/Documents/mortalcomputer/OpenLane")
     pdk_root = os.environ.get("PDK_ROOT", "/home/gregoryv/.ciel")
     pdk = os.environ.get("PDK", "sky130A")
-    image = os.environ.get(
-        "OPENLANE_IMAGE",
-        "ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d5336495ab1718987ff69-amd64",
-    )
+    image = os.environ.get("OPENLANE_IMAGE", "ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d5336495ab1718987ff69-amd64")
     container = f"ol_{run_tag}_{os.getpid()}"
-    cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "--name",
-        container,
-        "--memory",
-        memory,
-        "--cpus",
-        str(cpus),
-        "-v",
-        "/tmp:/tmp",
-        "-v",
-        f"{ROOT}:{ROOT}",
-        "-v",
-        f"{pdk_root}:{pdk_root}",
-        "-v",
-        f"{openlane_root}:/openlane",
-        "-e",
-        f"PWD={ROOT}",
-        "-e",
-        f"PDK_ROOT={pdk_root}",
-        "-e",
-        f"PDK={pdk}",
-        image,
-        "/openlane/flow.tcl",
-        "-design",
-        str(work_dir),
-        "-tag",
-        run_tag,
-        "-overwrite",
-    ]
+    cmd = ["docker", "run", "--rm", "--name", container, "--memory", memory, "--cpus", str(cpus), "-v", "/tmp:/tmp", "-v", f"{ROOT}:{ROOT}", "-v", f"{pdk_root}:{pdk_root}", "-v", f"{openlane_root}:/openlane", "-e", f"PWD={ROOT}", "-e", f"PDK_ROOT={pdk_root}", "-e", f"PDK={pdk}", image, "/openlane/flow.tcl", "-design", str(work_dir), "-tag", run_tag, "-overwrite"]
     print("+ " + " ".join(cmd), flush=True)
     try:
-        subprocess.run(
-            cmd,
-            cwd=ROOT,
-            check=True,
-            timeout=None if timeout_min is None else timeout_min * 60,
-        )
+        subprocess.run(cmd, cwd=ROOT, check=True, timeout=None if timeout_min is None else timeout_min * 60)
         return True
     except subprocess.CalledProcessError:
         if allow_failure:
@@ -1419,26 +1303,7 @@ def run_orfs_direct_droute_parent(
         encoding="ascii",
     )
     pdk_root = os.environ.get("PDK_ROOT", "/home/gregoryv/.ciel")
-    cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "--memory",
-        memory,
-        "--cpus",
-        str(cpus),
-        "-v",
-        "/tmp:/tmp",
-        "-v",
-        f"{ROOT}:{ROOT}",
-        "-v",
-        f"{pdk_root}:{pdk_root}",
-        "--entrypoint",
-        "/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad",
-        os.environ.get("ORFS_IMAGE", "openroad/orfs:latest"),
-        "-no_init",
-        str(direct_tcl),
-    ]
+    cmd = ["docker", "run", "--rm", "--memory", memory, "--cpus", str(cpus), "-v", "/tmp:/tmp", "-v", f"{ROOT}:{ROOT}", "-v", f"{pdk_root}:{pdk_root}", "--entrypoint", "/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad", os.environ.get("ORFS_IMAGE", "openroad/orfs:latest"), "-no_init", str(direct_tcl)]
     print("+ " + " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, check=True, timeout=None if timeout_min is None else timeout_min * 60)
     if not routed_def.exists() or not routed_odb.exists() or not routed_drc.exists():
@@ -1451,37 +1316,8 @@ def run_orfs_direct_droute_parent(
     signoff.mkdir(parents=True, exist_ok=True)
     gds = signoff / f"{config['DESIGN_NAME']}.direct_orfs.klayout.gds"
     openlane_root = os.environ.get("OPENLANE_ROOT", "/home/gregoryv/Documents/mortalcomputer/OpenLane")
-    stream_cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "-v",
-        "/tmp:/tmp",
-        "-v",
-        f"{ROOT}:{ROOT}",
-        "-v",
-        f"{pdk_root}:{pdk_root}",
-        "-v",
-        f"{openlane_root}:/openlane",
-        os.environ.get(
-            "OPENLANE_IMAGE",
-            "ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d5336495ab1718987ff69-amd64",
-        ),
-        "python3",
-        "/openlane/scripts/klayout/stream_out.py",
-        "--output",
-        str(gds),
-        "--lyt",
-        config["KLAYOUT_TECH"],
-        "--lym",
-        config["KLAYOUT_DEF_LAYER_MAP"],
-        "--lyp",
-        config["KLAYOUT_PROPERTIES"],
-        "--top",
-        config["DESIGN_NAME"],
-        "--with-gds-file",
-        config["GDS_FILES"],
-    ]
+    image = os.environ.get("OPENLANE_IMAGE", "ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d5336495ab1718987ff69-amd64")
+    stream_cmd = ["docker", "run", "--rm", "-v", "/tmp:/tmp", "-v", f"{ROOT}:{ROOT}", "-v", f"{pdk_root}:{pdk_root}", "-v", f"{openlane_root}:/openlane", image, "python3", "/openlane/scripts/klayout/stream_out.py", "--output", str(gds), "--lyt", config["KLAYOUT_TECH"], "--lym", config["KLAYOUT_DEF_LAYER_MAP"], "--lyp", config["KLAYOUT_PROPERTIES"], "--top", config["DESIGN_NAME"], "--with-gds-file", config["GDS_FILES"]]
     for macro_gds in config.get("EXTRA_GDS_FILES", "").split():
         stream_cmd.extend(["--with-gds-file", macro_gds])
     stream_cmd.extend(["--input-lef", str(merged_lef), str(routed_def)])
