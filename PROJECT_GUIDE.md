@@ -1,5 +1,9 @@
 # Project Guide
 
+Before changing hardware architecture, read
+[ARCHITECTURE_GUARDRAILS.md](ARCHITECTURE_GUARDRAILS.md).
+That file is permanent project law. Do not modify it.
+
 Read this first. The repo has one current story:
 
 ```text
@@ -30,7 +34,7 @@ LunarLanderContinuous work. They were removed from the active ladder.
 
 ```text
 01_python_rtl/task_artifact.py      task artifact export
-01_python_rtl/adaptive_aif_sim.py   fixed-G/adaptation experiments
+01_python_rtl/adaptive_aif_sim.py   fixed-G/adaptation, source-policy, render, plot
 01_python_rtl/online_pc_engine.py   Python PC engine reference
 01_python_rtl/pc_network.py         PC network math
 
@@ -73,11 +77,19 @@ verification operations
 
 ```text
 manifest JSON
-role RTL
+reference role RTL
+local-core role RTL
 engine wrapper RTL
 role testbenches
 engine equivalence testbench
 optional OpenLane configs/runs
+```
+
+Architecture boundary:
+
+```text
+reference RTL = simple equivalence target
+local-core RTL = intended physical architecture direction
 ```
 
 ## Locked Hardware Anchors
@@ -159,6 +171,9 @@ These were deleted to keep the repo centered on the current flow:
 single-role main_flow.py mode: old debug path for one role at a time
 flat OpenLane mode: old whole-engine-at-once physical path
 PCNet3Layer: unused 3-layer Python reference
+plot_real_gym_learning.py: merged into adaptive_aif_sim.py --plot-learning
+render_real_gym_rollout.py: merged into adaptive_aif_sim.py --render-rollout
+train_sb3_source_policy.py: merged into adaptive_aif_sim.py --train-sb3-source-policy
 ```
 
 The preserved path is:
@@ -167,9 +182,11 @@ The preserved path is:
 .npz artifact
 -> five role manifests
 -> role RTL + Verilator
--> statebank role RTL + equivalence
--> role-macro OpenLane
--> five-role parent GDS
+-> reference role RTL
+-> local-core role RTL + equivalence
+-> local-core five-role engine RTL + equivalence
+-> local-core role-macro OpenLane
+-> local-core five-role parent GDS
 ```
 
 ## Preserve
@@ -182,6 +199,10 @@ local-neighbor connectivity
 Q4.10 fixed-point arithmetic
 fixed/plastic role metadata
 Verilator equivalence before GDS
+local neuron/tile compute as the intended hardware architecture
+reference RTL only as the equivalence target, not the physical architecture
+local-core RTL as the physical hardware path
+local-core neuron state, weights, and biases are local mutable state for plastic roles
 role-macro parent flow for larger designs
 ```
 

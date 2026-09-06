@@ -88,6 +88,8 @@ def role_from_dir_name(module: str, roles: list[str]) -> str | None:
     for role in roles:
         if module.endswith(f"_{role}") or module.endswith(f"_{role}_statebank") or f"_{role}_statebank" in module:
             return role
+        if module.endswith(f"_{role}_local_core") or f"_{role}_local_core" in module:
+            return role
     return None
 
 def hardened_role_artifact(role_dir: Path, roles: list[str]) -> dict[str, object] | None:
@@ -1197,7 +1199,7 @@ def prepare_block_openlane(
     lowered_v.write_text(lowered, encoding="utf-8")
 
     pin_order = work_dir / "pin_order.cfg"
-    write_role_parent_pin_order(pin_order, role=role_name, emit_final=role_name == "value")
+    write_role_parent_pin_order(pin_order, role=role_name, emit_final=role_name in {"policy", "value"})
     total_neurons = int(manifest["logical_neurons_total"])
     total_edges = int(manifest["active_edges_per_network"]) * int(manifest["networks"])
     die_area, core_area, density = block_floorplan(total_neurons, total_edges)
@@ -1272,8 +1274,9 @@ def run_orfs_direct_droute_parent(
     config_tcl = run_dir / "config.tcl"
     route_dir = run_dir / "tmp" / "routing"
     merged_lef = run_dir / "tmp" / "merged.nom.lef"
-    global_def = route_dir / "11-global.def"
-    global_guide = route_dir / "11-global.guide"
+    global_defs = sorted(route_dir.glob("*-global.def"))
+    global_def = global_defs[-1] if global_defs else route_dir / "11-global.def"
+    global_guide = global_def.with_suffix(".guide")
     for path in (config_tcl, merged_lef, global_def, global_guide):
         if not path.exists():
             raise SystemExit(f"missing ORFS direct-route input: {path}")
@@ -1287,10 +1290,10 @@ def run_orfs_direct_droute_parent(
             [
                 f'set run_dir "{run_dir}"',
                 'read_lef "$run_dir/tmp/merged.nom.lef"',
-                'read_def "$run_dir/tmp/routing/11-global.def"',
-                'read_guides "$run_dir/tmp/routing/11-global.guide"',
+                f'read_def "{global_def}"',
+                f'read_guides "{global_guide}"',
                 f"set_thread_count {cpus}",
-                "set_routing_layers -signal met3-met5 -clock met3-met5",
+                "set_routing_layers -signal met1-met5 -clock met1-met5",
                 "detailed_route \\",
                 '  -output_drc "$run_dir/tmp/routing/direct_orfs.drc" \\',
                 "  -droute_end_iter 64 \\",

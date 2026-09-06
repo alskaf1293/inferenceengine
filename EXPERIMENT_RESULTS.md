@@ -17,6 +17,34 @@ software behavior/checkpoint
 -> GDS
 ```
 
+## Architecture Correction
+
+```text
+Current state-bank RTL:
+  kept as reference / fallback physical path.
+
+New local-core RTL:
+  intended direction for the final architecture.
+  per-neuron state lives in generated neuron-core modules.
+  per-edge weights and per-neuron biases live in generated local RTL for plastic roles.
+  no shared whole-role scanner for the claimed final architecture.
+```
+
+Current local-core milestone:
+
+```text
+CartPole artifact
+-> manifest
+-> reference role RTL
+-> local-core role RTL
+-> direct local-core inference + learning PASS for encoder/transition/decoder/policy/value
+-> role equivalence PASS for encoder/transition/decoder/policy/value
+-> five-role local-core engine equivalence PASS
+```
+
+This includes local bias and weight update checks against the Python-generated
+Q4.10 reference trace.
+
 ## Good Artifacts
 
 ```text
@@ -144,11 +172,44 @@ Whole-role h64 flat synthesis:
 
 Many tiny K8 tile macros at parent level:
   too much parent routing pressure.
-  better path is larger role/layer/statebank macros.
+  better path is local-core role macros with cleaner parent composition.
 
 Old ladder tasks:
   MountainCarContinuous, Acrobot, LunarLanderContinuous.
   not part of the active story.
+```
+
+## Local-Core Hardware Correction
+
+CartPole local-core five-role engine:
+
+```text
+runs/cartpole_online_ops/cartpole_online_ops.npz
+-> local-neighbor manifests
+-> reference role RTL
+-> local neuron-core role RTL
+-> local-core five-role engine RTL
+-> Verilator engine equivalence PASS
+-> 5/5 local-core role GDS PASS
+-> local-core role-macro parent routed with ORFS direct-route fallback
+-> final parent GDS produced
+```
+
+Final parent GDS:
+
+```text
+/tmp/main_flow_local_core_parent_gds/role_macro_composition/engine_parent/runs/cartpole_local_core_parent_gds_orfs_role_macro_parent/results/signoff/cartpole_engine_local_q4_10_local_core.direct_orfs.klayout.gds
+```
+
+Notes:
+
+```text
+local-core roles preserve one logical neuron-core instance per neuron
+plastic roles store and update local bias/weight registers in the local-core RTL
+local graph and sparse edge list are preserved
+the old statebank/physical RTL path was removed from the active flow
+OpenLane's built-in detailed route hit the known utl::warn argument bug
+ORFS direct-route fallback completed with 0 detailed-route violations
 ```
 
 ## Regenerate

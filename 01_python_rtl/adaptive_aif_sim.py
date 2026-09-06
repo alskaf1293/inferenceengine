@@ -12,6 +12,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
+import random
+import re
 from pathlib import Path
 
 import gymnasium as gym
@@ -204,6 +207,254 @@ def evaluate_continuous(
         "best_return": float(np.max(returns)),
         "worst_return": float(np.min(returns)),
     }
+
+
+def plot_real_gym_learning(args: argparse.Namespace) -> int:
+    verify_json = args.verify_json
+    if not verify_json:
+        verify_json = [
+            path
+            for path in sorted(ROOT.glob("runs/*_gym_online_ops/*_online_ops.verify.json"))
+            if re.search(r"_h[0-9]+_online_ops\.verify\.json$", path.name) is None
+        ]
+    if not verify_json:
+        raise SystemExit("no verify JSON files found")
+
+    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "runs" / ".matplotlib"))
+    import matplotlib.pyplot as plt
+
+    runs = [json.loads(path.read_text(encoding="ascii")) for path in verify_json]
+    runs.sort(key=lambda item: str(item["task"]))
+    fig, axes = plt.subplots(2, 1, figsize=(11, 8), constrained_layout=True)
+    ax_train, ax_eval = axes
+    for run in runs:
+        task = str(run["task"]).replace("_gym", "")
+        history = list(run.get("history", []))
+        eval_history = list(run.get("eval_history", []))
+        if history:
+            ax_train.plot([int(row["episode"]) for row in history], [float(row["return"]) for row in history], linewidth=1.5, label=task)
+        if eval_history:
+            ax_eval.plot([int(row["episode"]) for row in eval_history], [float(row["mean_return"]) for row in eval_history], marker="o", linewidth=1.5, markersize=3, label=task)
+    for ax, title in [(ax_train, "Live training episodes"), (ax_eval, "Periodic evaluation")]:
+        ax.set_title(title)
+        ax.set_xlabel("episode")
+        ax.set_ylabel("return" if ax is ax_train else "mean return")
+        ax.grid(True, alpha=0.25)
+        ax.legend(fontsize=8, ncol=2)
+    args.plot_out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(args.plot_out, dpi=160)
+    print(args.plot_out)
+    return 0
+
+
+def default_real_gym_artifact(task: str) -> Path:
+    task = task if task.endswith("_gym") else f"{task}_gym"
+    return ROOT / "runs" / f"{task}_online_ops" / f"{task}_online_ops.npz"
+
+
+def render_real_gym_rollout(args: argparse.Namespace) -> int:
+    import imageio.v2 as imageio
+    import task_artifact
+
+    os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    os.environ.setdefault("MUJOCO_GL", "egl")
+
+    artifact = args.render_artifact or default_real_gym_artifact(args.render_task)
+    artifact = artifact if artifact.is_absolute() else ROOT / artifact
+    with np.load(artifact, allow_pickle=True) as data:
+        meta = json.loads(str(data["meta_json"].item()))
+        spec = task_artifact.REAL_GYM_TASKS[meta["task_name"].replace("_gym", "")]
+        nets = {
+            role: task_artifact.OnlineRole(
+                widths=list(role_meta["widths"]),
+                mask0=np.asarray(data[f"{role}_mask0"], dtype=np.float64),
+                mask1=np.asarray(data[f"{role}_mask1"], dtype=np.float64),
+                w0=np.asarray(data[f"{role}_W0"], dtype=np.float64),
+                b0=np.asarray(data[f"{role}_b0"], dtype=np.float64),
+                w1=np.asarray(data[f"{role}_W1"], dtype=np.float64),
+                b1=np.asarray(data[f"{role}_b1"], dtype=np.float64),
+            )
+            for role, role_meta in meta["roles"].items()
+        }
+    online_learning = dict(meta.get("online_learning", {}))
+    preference_model = None
+    if online_learning.get("preference_source") == "reward_optimized_preference":
+        preference_model = task_artifact.PreferenceModel(
+            source=str(online_learning["preference_source"]),
+            params=dict(online_learning.get("preference_params") or {}),
+            summary=dict(online_learning.get("preference_learning") or {}),
+        )
+
+    out = args.render_out or ROOT / "runs" / f"{meta['task_name']}_rollout.{args.render_format}"
+    out = out if out.is_absolute() else ROOT / out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    env = gym.make(spec.env_id, render_mode="rgb_array")
+    rng = np.random.default_rng(args.seed)
+    obs, _info = env.reset(seed=args.seed)
+    frames = []
+    total = 0.0
+    length = 0
+    for step_idx in range(args.steps):
+        frame = env.render()
+        if frame is not None and step_idx % max(args.every, 1) == 0:
+            frames.append(frame[:: max(args.downsample, 1), :: max(args.downsample, 1), :])
+        obs_arr = np.asarray(obs, dtype=np.float64)
+        state = task_artifact.real_gym_state_from_obs(obs_arr, spec)
+        action, _score = task_artifact.real_gym_aif_select_action(
+            state,
+            nets,
+            spec,
+            rng,
+            discount=float(meta.get("discount", 0.95)),
+            candidates=args.candidates,
+            horizon=args.horizon,
+            noise=args.noise,
+            raw_obs=obs_arr,
+            step_idx=step_idx,
+            preference_model=preference_model,
+        )
+        obs, reward, terminated, truncated, _info = env.step(task_artifact.real_gym_action_for_env(action, spec))
+        total += float(reward)
+        length += 1
+        if terminated or truncated:
+            frame = env.render()
+            if frame is not None:
+                frames.append(frame[:: max(args.downsample, 1), :: max(args.downsample, 1), :])
+            break
+    env.close()
+    if not frames:
+        raise SystemExit("Gym did not return any render frames")
+    imageio.mimsave(out, frames, fps=args.fps, **({} if args.render_format == "gif" else {"macro_block_size": 1}))
+    print(json.dumps({"out": str(out), "task": meta["task_name"], "return": total, "length": length}, indent=2))
+    return 0
+
+
+def collect_teacher_data(env_id: str, model: object, *, samples: int, steps: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    env = gym.make(env_id)
+    obs_scale = obs_scale_for(env.observation_space)
+    states: list[np.ndarray] = []
+    actions: list[np.ndarray] = []
+    obs, _info = env.reset(seed=seed)
+    for idx in range(samples):
+        action, _state = model.predict(obs, deterministic=True)
+        states.append(encode_obs(obs, obs_scale).astype(np.float32))
+        actions.append(np.asarray(action, dtype=np.float32).reshape(-1))
+        obs, _reward, terminated, truncated, _info = env.step(action)
+        if terminated or truncated or (idx + 1) % steps == 0:
+            obs, _info = env.reset(seed=seed + idx + 1)
+    env.close()
+    return np.stack(states).astype(np.float32), np.stack(actions).astype(np.float32)
+
+
+def deterministic_actor_state(stochastic_actor: StochasticContinuousActor) -> dict[str, torch.Tensor]:
+    source = stochastic_actor.state_dict()
+    out = {"center": source["center"], "radius": source["radius"]}
+    for key, value in source.items():
+        if key.startswith("mean."):
+            out["net." + key[len("mean.") :]] = value
+    return out
+
+
+def train_sb3_source_policy(args: argparse.Namespace, device: torch.device) -> int:
+    from stable_baselines3 import SAC, TD3
+    from stable_baselines3.common.callbacks import EvalCallback
+    from stable_baselines3.common.noise import NormalActionNoise
+
+    required = {"save_sb3": args.save_sb3, "save_ppo": args.save_ppo, "save_policy": args.save_policy}
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        raise SystemExit("--train-sb3-source-policy requires " + ", ".join("--" + name.replace("_", "-") for name in missing))
+
+    env = gym.make(args.env_id)
+    if not isinstance(env.action_space, gym.spaces.Box):
+        raise SystemExit("SB3 source export expects a continuous Box action space")
+    obs_scale = obs_scale_for(env.observation_space)
+    action_low = np.asarray(env.action_space.low, dtype=np.float32).reshape(-1)
+    action_high = np.asarray(env.action_space.high, dtype=np.float32).reshape(-1)
+    obs_dim = int(obs_scale.shape[0])
+    action_dim = int(action_low.shape[0])
+    model_cls = SAC if args.algo == "sac" else TD3
+    learning_starts = args.learning_starts if args.learning_starts is not None else min(1000, max(args.total_timesteps // 10, 1))
+    if args.load_sb3 is not None:
+        model = model_cls.load(str(args.load_sb3), env=env, device=str(device))
+    else:
+        model_kwargs = {"seed": args.seed, "device": str(device), "verbose": 1 if args.source_eval_freq else 0, "learning_starts": learning_starts, "batch_size": args.batch_size, "buffer_size": args.buffer_size, "gamma": args.gamma}
+        if args.algo == "sac":
+            model_kwargs["use_sde"] = args.use_sde
+        if args.algo == "td3" and args.td3_action_noise > 0.0:
+            model_kwargs["action_noise"] = NormalActionNoise(mean=np.zeros(action_dim), sigma=np.full(action_dim, args.td3_action_noise))
+        model = model_cls("MlpPolicy", env, **model_kwargs)
+        callback = None
+        best_model_path = None
+        if args.source_eval_freq:
+            save_best_dir = (args.save_best_sb3 or args.save_sb3.with_suffix("")).parent
+            save_best_dir.mkdir(parents=True, exist_ok=True)
+            eval_env = gym.make(args.env_id)
+            callback = EvalCallback(eval_env, best_model_save_path=str(save_best_dir), log_path=str(save_best_dir), eval_freq=args.source_eval_freq, n_eval_episodes=args.source_eval_episodes, deterministic=True, verbose=1)
+            best_model_path = save_best_dir / "best_model.zip"
+        model.learn(total_timesteps=args.total_timesteps, progress_bar=False, callback=callback)
+        if callback is not None:
+            callback.eval_env.close()
+        if best_model_path is not None and best_model_path.exists():
+            model = model_cls.load(str(best_model_path), env=env, device=str(device))
+            if args.save_best_sb3 is not None:
+                args.save_best_sb3.parent.mkdir(parents=True, exist_ok=True)
+                model.save(str(args.save_best_sb3))
+    args.save_sb3.parent.mkdir(parents=True, exist_ok=True)
+    model.save(str(args.save_sb3))
+
+    states, actions = collect_teacher_data(args.env_id, model, samples=args.distill_samples, steps=args.steps, seed=args.seed + 10000)
+    env.close()
+    actor = StochasticContinuousActor(obs_dim, args.hidden, action_low, action_high).to(device)
+    opt = torch.optim.Adam(actor.parameters(), lr=args.distill_lr)
+    state_tensor = torch.as_tensor(states, dtype=torch.float32, device=device)
+    action_tensor = torch.as_tensor(actions, dtype=torch.float32, device=device)
+    losses: list[float] = []
+    for _epoch in range(args.distill_epochs):
+        order = torch.randperm(state_tensor.shape[0], device=device)
+        for start in range(0, state_tensor.shape[0], args.batch_size):
+            idx = order[start : start + args.batch_size]
+            loss = F.mse_loss(actor(state_tensor[idx]), action_tensor[idx])
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
+            opt.step()
+            losses.append(float(loss.detach().cpu()))
+
+    eval_result = evaluate_continuous(args.env_id, actor, obs_scale, obs_norm=None, episodes=args.eval_episodes, steps=args.steps, seed=args.seed + 20000, device=device)
+    args.save_ppo.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"env_id": args.env_id, "obs_dim": obs_dim, "action_dim": action_dim, "hidden": args.hidden, "normalize_obs": False, "obs_norm": None, "actor_state_dict": actor.state_dict(), "value_state_dict": MLP(obs_dim, args.hidden, 1).state_dict(), "eval_result": eval_result, "source": str(args.save_sb3), "source_algo": args.algo}, args.save_ppo)
+    deterministic = ContinuousActor(obs_dim, args.hidden, action_low, action_high).to("cpu")
+    deterministic.load_state_dict(deterministic_actor_state(actor))
+    args.save_policy.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"env_id": args.env_id, "obs_dim": obs_dim, "action_dim": action_dim, "hidden": args.hidden, "normalize_obs": False, "obs_norm": None, "actor_state_dict": deterministic.state_dict(), "source_ppo": str(args.save_ppo), "eval_result": eval_result}, args.save_policy)
+    summary = {
+        "status": "pass" if eval_result["mean_return"] >= args.solved_return else "fail",
+        "env_id": args.env_id,
+        "method": "sb3_source_policy_distilled_to_aif_checkpoint",
+        "algo": args.algo,
+        "load_sb3": str(args.load_sb3) if args.load_sb3 is not None else None,
+        "total_timesteps": args.total_timesteps,
+        "learning_starts": learning_starts,
+        "gamma": args.gamma,
+        "use_sde": args.use_sde,
+        "td3_action_noise": args.td3_action_noise,
+        "distill_samples": args.distill_samples,
+        "distill_epochs": args.distill_epochs,
+        "final_distill_loss": losses[-1] if losses else None,
+        "mean_distill_loss": float(np.mean(losses)) if losses else None,
+        "solved_return": args.solved_return,
+        "eval_result": eval_result,
+        "save_sb3": str(args.save_sb3),
+        "save_best_sb3": str(args.save_best_sb3) if args.save_best_sb3 is not None else None,
+        "save_ppo": str(args.save_ppo),
+        "save_policy": str(args.save_policy),
+    }
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
+    print(json.dumps(summary, indent=2))
+    return 0 if summary["status"] == "pass" else 1
 
 def run_ppo_aif(args: argparse.Namespace, device: torch.device) -> int:
     env_probe = gym.make(args.env_id)
@@ -1158,6 +1409,9 @@ def main() -> int:
     parser.add_argument("--fit-g-from-ppo", action="store_true")
     parser.add_argument("--extract-policy-from-g", action="store_true")
     parser.add_argument("--fixed-g-robustness", action="store_true")
+    parser.add_argument("--plot-learning", action="store_true")
+    parser.add_argument("--render-rollout", action="store_true")
+    parser.add_argument("--train-sb3-source-policy", action="store_true")
     parser.add_argument("--export-artifact", type=Path, default=None, help="During --fixed-g-robustness, export the final five-role fixed-G artifact.")
     parser.add_argument("--artifact-degree", type=int, default=4, help="Local-neighbor degree used when projecting fixed-G sim weights into the artifact.")
     parser.add_argument("--normalize-obs", action="store_true")
@@ -1171,19 +1425,33 @@ def main() -> int:
     parser.add_argument("--lr-value", type=float, default=1e-3)
     parser.add_argument("--lr-policy", type=float, default=1e-3)
     parser.add_argument("--lr-model", type=float, default=1e-3)
+    parser.add_argument("--distill-lr", type=float, default=1e-3)
     parser.add_argument("--load-g", type=Path, default=None, help="Load a continuous G checkpoint before training/evaluation.")
     parser.add_argument("--load-policy", type=Path, default=None, help="Load an extracted continuous policy checkpoint.")
+    parser.add_argument("--load-sb3", type=Path, default=None)
     parser.add_argument("--freeze-policy", action="store_true", help="During fixed-G robustness, keep the loaded policy fixed and update only sensor/world models.")
     parser.add_argument("--save-g", type=Path, default=None, help="Save the final continuous G checkpoint.")
     parser.add_argument("--save-ppo", type=Path, default=None, help="Save the final PPO-shaped actor/value checkpoint.")
     parser.add_argument("--save-best-ppo", type=Path, default=None, help="Save the best PPO-shaped checkpoint seen at evaluation time.")
+    parser.add_argument("--save-sb3", type=Path, default=None)
+    parser.add_argument("--save-best-sb3", type=Path, default=None)
+    parser.add_argument("--save-policy", type=Path, default=None)
     parser.add_argument("--load-ppo", type=Path, default=None, help="Load a PPO-shaped checkpoint.")
+    parser.add_argument("--algo", choices=["sac", "td3"], default="sac")
     parser.add_argument("--g-fit-episodes", type=int, default=20)
     parser.add_argument("--g-fit-epochs", type=int, default=20)
+    parser.add_argument("--distill-samples", type=int, default=20000)
+    parser.add_argument("--distill-epochs", type=int, default=30)
     parser.add_argument("--policy-extract-states", type=int, default=5000)
     parser.add_argument("--policy-extract-candidates", type=int, default=256)
     parser.add_argument("--policy-extract-score-chunk", type=int, default=64)
     parser.add_argument("--policy-extract-epochs", type=int, default=30)
+    parser.add_argument("--learning-starts", type=int, default=None)
+    parser.add_argument("--buffer-size", type=int, default=1_000_000)
+    parser.add_argument("--use-sde", action="store_true")
+    parser.add_argument("--td3-action-noise", type=float, default=0.0)
+    parser.add_argument("--source-eval-freq", type=int, default=0)
+    parser.add_argument("--source-eval-episodes", type=int, default=5)
     parser.add_argument("--perturb-after-episodes", type=int, default=20)
     parser.add_argument("--action-scale-after", type=float, default=0.8)
     parser.add_argument("--sensor-noise-after", type=float, default=0.0)
@@ -1211,11 +1479,27 @@ def main() -> int:
     parser.add_argument("--eval-episodes", type=int, default=5)
     parser.add_argument("--log-every", type=int, default=0)
     parser.add_argument("--solved-return", type=float, default=-250.0)
+    parser.add_argument("--verify-json", nargs="*", type=Path, default=None)
+    parser.add_argument("--plot-out", type=Path, default=ROOT / "runs" / "real_gym_learning.png")
+    parser.add_argument("--render-task", default="pendulum")
+    parser.add_argument("--render-artifact", type=Path, default=None)
+    parser.add_argument("--render-out", type=Path, default=None)
+    parser.add_argument("--render-format", choices=["gif", "mp4"], default="gif")
+    parser.add_argument("--fps", type=int, default=20)
+    parser.add_argument("--every", type=int, default=2)
+    parser.add_argument("--downsample", type=int, default=2)
+    parser.add_argument("--candidates", type=int, default=11)
+    parser.add_argument("--horizon", type=int, default=3)
+    parser.add_argument("--noise", type=float, default=0.0)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--out-csv", type=Path, default=ROOT / "runs" / "adaptive_aif_sim.csv")
     parser.add_argument("--out-json", type=Path, default=ROOT / "runs" / "adaptive_aif_sim.json")
     args = parser.parse_args()
 
+    if args.plot_learning:
+        return plot_real_gym_learning(args)
+    if args.render_rollout:
+        return render_real_gym_rollout(args)
     if args.episodes <= 0 or args.steps <= 0 or args.batch_size <= 0:
         raise SystemExit("--episodes/--steps/--batch-size must be positive")
     if args.artifact_degree <= 0:
@@ -1250,6 +1534,8 @@ def main() -> int:
 
     if args.ppo_aif:
         return run_ppo_aif(args, device)
+    if args.train_sb3_source_policy:
+        return train_sb3_source_policy(args, device)
     if args.fit_g_from_ppo:
         return fit_g_from_ppo(args, device)
     if args.extract_policy_from_g:
@@ -1258,8 +1544,9 @@ def main() -> int:
         return run_fixed_g_robustness(args, device)
 
     raise SystemExit(
-        "choose one current mode: --ppo-aif, --fit-g-from-ppo, "
-        "--extract-policy-from-g, or --fixed-g-robustness"
+        "choose one current mode: --ppo-aif, --train-sb3-source-policy, "
+        "--fit-g-from-ppo, --extract-policy-from-g, --fixed-g-robustness, "
+        "--plot-learning, or --render-rollout"
     )
 
 

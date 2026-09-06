@@ -211,7 +211,7 @@ def write_pkg(path: Path, *, module: str, manifest: dict[str, object]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
-def write_sequential_top(
+def write_reference_role_rtl(
     path: Path,
     *,
     module: str,
@@ -540,41 +540,265 @@ def write_sequential_top(
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
-def write_sequential_readme(
+def write_local_core_role_rtl(
     path: Path,
     *,
     module: str,
-    manifest_path: Path,
+    pkg_module: str,
     manifest: dict[str, object],
     learn_mode: str,
     frozen_params: bool,
 ) -> None:
-    path.write_text(
-        "\n".join(
-            [
-                f"# {module}",
-                "",
-                "Generated sequential local-neighbor Q4.10 PC RTL.",
-                "",
-                f"- manifest: `{manifest_path}`",
-                f"- widths: `{manifest['widths']}`",
-                f"- networks: `{manifest['networks']}`",
-                f"- degree: `{manifest['degree']}`",
-                f"- logical neurons total: `{manifest['logical_neurons_total']}`",
-                f"- active edges per network: `{manifest['active_edges_per_network']}`",
-                f"- learn mode: `{learn_mode}`",
-                f"- frozen params: `{frozen_params}`",
-                "",
-                "This preserves the same local-neighbor graph, artifact weights, biases,",
-                "activation kinds, mutable state, and testbench-visible arrays as the flat",
-                "RTL. The difference is scheduling: one PC tick is executed over multiple",
-                "cycles using a small shared Q4.10 datapath.",
-            ]
-        )
-        + "\n",
-        encoding="ascii",
-    )
+    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+    layers = len(widths)
+    networks = int(manifest["networks"])
+    max_width = max(widths)
+    total_neurons = int(manifest["logical_neurons_total"])
+    active_edges = int(manifest["active_edges_per_network"])
+    pairs = manifest["layer_pairs"]
+    assert isinstance(pairs, list)
+    max_edges = max((int(pair["active_edges"]) for pair in pairs), default=1)  # type: ignore[index]
+    net_addr_w = clog2_width(networks)
+    layer_addr_w = clog2_width(layers)
+    idx_addr_w = clog2_width(max_width)
+    final_flat_bits = networks * max_width * 14
+    all_flat_bits = networks * layers * max_width * 14
+    role_latency = 4 * total_neurons + 2 * active_edges + 1
+    latency_w = clog2_width(role_latency + 1)
+    core_module = sv_ident(f"{module}_neuron_core")
 
+    wire_lines: list[str] = []
+    inst_lines: list[str] = []
+    output_lines: list[str] = []
+    mu_init_lines: list[str] = []
+    pred_lines: list[str] = []
+    back_lines: list[str] = []
+    param_lines: list[str] = []
+    param_reset_lines: list[str] = []
+    param_update_lines: list[str] = []
+    debug_lines: list[str] = []
+    can_learn_bias = (not frozen_params) and learn_mode in {"full", "bias-only"}
+    can_learn_weight = (not frozen_params) and learn_mode == "full"
+    for n in range(networks):
+        for l, width in enumerate(widths):
+            for i in range(max_width):
+                x_name = sv_ident(f"x_n{n}_l{l}_i{i}")
+                eps_name = sv_ident(f"eps_n{n}_l{l}_i{i}")
+                eps_state_name = sv_ident(f"eps_state_n{n}_l{l}_i{i}")
+                mu_name = sv_ident(f"mu_n{n}_l{l}_i{i}")
+                back_name = sv_ident(f"back_n{n}_l{l}_i{i}")
+                wire_lines.extend([f"  q_t {x_name};", f"  q_t {eps_name};", f"  q_t {eps_state_name};", f"  q_t {mu_name};", f"  q_t {back_name};"])
+                dst = (n * layers * max_width + l * max_width + i) * 14
+                final_dst = (n * max_width + i) * 14
+                if i < width:
+                    inst_lines.extend(
+                        [
+                            f"  {core_module} #(.LAYER_IDX({l}), .NEURON_IDX({i}), .ACT_KIND_LOCAL(ACT_KINDS[{l}])) u_core_n{n}_l{l}_i{i} (",
+                            "    .clk(clk),",
+                            "    .rst_n(rst_n),",
+                            "    .state_reset_i(state_reset_i),",
+                            f"    .load_i(load_x_i && st == S_IDLE && load_network_i == {net_addr_w}'d{n} && load_layer_i == {layer_addr_w}'d{l} && load_index_i == {idx_addr_w}'d{i}),",
+                            "    .load_value_q_i(load_value_q_i),",
+                            "    .update_i(update_cores),",
+                            "    .gamma_q_i(gamma_q_i),",
+                            f"    .mu_q_i({mu_name}),",
+                            f"    .back_q_i({back_name}),",
+                            f"    .x_q_o({x_name}),",
+                            f"    .eps_q_o({eps_name}),",
+                            f"    .eps_state_q_o({eps_state_name})",
+                            "  );",
+                            "",
+                        ]
+                    )
+                    output_lines.append(f"  assign all_x_flat_q_o[{dst} +: 14] = {x_name};")
+                    if l == layers - 1:
+                        output_lines.append(f"  assign final_x_flat_q_o[{final_dst} +: 14] = {x_name};")
+                    elif l == 0:
+                        pass
+                else:
+                    output_lines.append(f"  assign all_x_flat_q_o[{dst} +: 14] = Q_ZERO;")
+                    if l == layers - 1:
+                        output_lines.append(f"  assign final_x_flat_q_o[{final_dst} +: 14] = Q_ZERO;")
+                if i < width and not frozen_params:
+                    bias_name = sv_ident(f"bias_n{n}_l{l}_i{i}")
+                    param_lines.append(f"  q_t {bias_name};")
+                    param_reset_lines.append(f"      {bias_name} <= INIT_BIAS_Q[{l}][{i}];")
+                    if can_learn_bias:
+                        param_update_lines.append(f"      if (learn_enable_i && update_cores) {bias_name} <= q_add({bias_name}, q_mul(alpha_q_i, {eps_name}));")
+                    mu_init_lines.append(f"    {mu_name} = {bias_name};")
+                else:
+                    mu_init_lines.append(f"    {mu_name} = {'INIT_BIAS_Q[%d][%d]' % (l, i) if i < width else 'Q_ZERO'};")
+                mu_init_lines.append(f"    {back_name} = Q_ZERO;")
+                debug_lines.append(f"  assign x_state_q[{n}][{l}][{i}] = {x_name if i < width else 'Q_ZERO'};")
+                debug_lines.append(f"  assign eps_q[{n}][{l}][{i}] = {eps_state_name if i < width else 'Q_ZERO'};")
+                if i < width and not frozen_params:
+                    debug_lines.append(f"  assign bias_q[{n}][{l}][{i}] = {bias_name};")
+                else:
+                    debug_lines.append(f"  assign bias_q[{n}][{l}][{i}] = {'INIT_BIAS_Q[%d][%d]' % (l, i) if i < width else 'Q_ZERO'};")
+    for n in range(networks):
+        for pair_idx, pair in enumerate(pairs):
+            assert isinstance(pair, dict)
+            edges = pair["edges"]
+            assert isinstance(edges, list)
+            for edge_idx, edge in enumerate(edges):
+                assert isinstance(edge, dict)
+                lower = int(edge["lower"])
+                upper = int(edge["upper"])
+                lower_x = sv_ident(f"x_n{n}_l{pair_idx}_i{lower}")
+                upper_mu = sv_ident(f"mu_n{n}_l{pair_idx + 1}_i{upper}")
+                upper_eps = sv_ident(f"eps_n{n}_l{pair_idx + 1}_i{upper}")
+                lower_back = sv_ident(f"back_n{n}_l{pair_idx}_i{lower}")
+                if frozen_params:
+                    weight_ref = f"INIT_WEIGHT_Q[{pair_idx}][{edge_idx}]"
+                else:
+                    weight_ref = sv_ident(f"weight_n{n}_p{pair_idx}_e{edge_idx}")
+                    param_lines.append(f"  q_t {weight_ref};")
+                    param_reset_lines.append(f"      {weight_ref} <= INIT_WEIGHT_Q[{pair_idx}][{edge_idx}];")
+                    if can_learn_weight:
+                        param_update_lines.append(f"      if (learn_enable_i && update_cores) {weight_ref} <= q_add({weight_ref}, q_mul(q_mul(alpha_q_i, {upper_eps}), q_phi({lower_x}, ACT_KINDS[{pair_idx}])));")
+                pred_lines.append(f"    {upper_mu} = q_add({upper_mu}, q_mul({weight_ref}, q_phi({lower_x}, ACT_KINDS[{pair_idx}])));")
+                back_lines.append(f"    {lower_back} = q_add({lower_back}, q_mul({weight_ref}, {upper_eps}));")
+                debug_lines.append(f"  assign weight_q[{n}][{pair_idx}][{edge_idx}] = {weight_ref};")
+    for n in range(networks):
+        for pair_idx, pair in enumerate(pairs):
+            assert isinstance(pair, dict)
+            for edge_idx in range(int(pair["active_edges"]), max_edges):  # type: ignore[index]
+                debug_lines.append(f"  assign weight_q[{n}][{pair_idx}][{edge_idx}] = Q_ZERO;")
+    for n in range(networks):
+        for i in range(widths[-1], max_width):
+            final_dst = (n * max_width + i) * 14
+            if f"  assign final_x_flat_q_o[{final_dst} +: 14] = Q_ZERO;" not in output_lines:
+                output_lines.append(f"  assign final_x_flat_q_o[{final_dst} +: 14] = Q_ZERO;")
+
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        f"module {core_module} #(",
+        "    parameter int LAYER_IDX = 0,",
+        "    parameter int NEURON_IDX = 0,",
+        "    parameter int ACT_KIND_LOCAL = 1",
+        ") (",
+        "    input  logic clk,",
+        "    input  logic rst_n,",
+        "    input  logic state_reset_i,",
+        "    input  logic load_i,",
+        "    input  logic signed [13:0] load_value_q_i,",
+        "    input  logic update_i,",
+        "    input  logic signed [13:0] gamma_q_i,",
+        "    input  logic signed [13:0] mu_q_i,",
+        "    input  logic signed [13:0] back_q_i,",
+        "    output logic signed [13:0] x_q_o,",
+        "    output logic signed [13:0] eps_q_o,",
+        "    output logic signed [13:0] eps_state_q_o",
+        ");",
+        f"  import {pkg_module}_pkg::*;",
+        "  q_t x_q;",
+        "  q_t eps_q;",
+        "  q_t eps_next_q;",
+        "  q_t state_drive_q;",
+        "  q_t x_next_q;",
+        "  assign eps_next_q = q_sub(x_q, mu_q_i);",
+        "  assign state_drive_q = q_sub(q_mul(q_phi_prime(x_q, ACT_KIND_LOCAL), back_q_i), eps_next_q);",
+        "  assign x_next_q = q_add(x_q, q_mul(gamma_q_i, state_drive_q));",
+        "  assign x_q_o = x_q;",
+        "  assign eps_q_o = eps_next_q;",
+        "  assign eps_state_q_o = eps_q;",
+        "  always_ff @(posedge clk) begin",
+        "    if (!rst_n || state_reset_i) begin",
+        "      x_q <= Q_ZERO;",
+        "      eps_q <= Q_ZERO;",
+        "    end else begin",
+        "      if (load_i) x_q <= load_value_q_i;",
+        "      else if (update_i) x_q <= x_next_q;",
+        "      if (update_i) eps_q <= eps_next_q;",
+        "    end",
+        "  end",
+        "endmodule",
+        "",
+        f"module {module} #(",
+        "    parameter int ACT_KIND = 1",
+        ") (",
+        "    input  logic clk,",
+        "    input  logic rst_n,",
+        "    input  logic state_reset_i,",
+        "    input  logic tick_i,",
+        "    input  logic learn_enable_i,",
+        "    input  logic signed [13:0] alpha_q_i,",
+        "    input  logic signed [13:0] gamma_q_i,",
+        "    input  logic load_x_i,",
+        f"    input  logic [{net_addr_w - 1}:0] load_network_i,",
+        f"    input  logic [{layer_addr_w - 1}:0] load_layer_i,",
+        f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
+        "    input  logic signed [13:0] load_value_q_i,",
+        "    output logic tick_o,",
+        f"    output logic signed [{final_flat_bits - 1}:0] final_x_flat_q_o,",
+        f"    output logic signed [{all_flat_bits - 1}:0] all_x_flat_q_o,",
+        "    output logic [31:0] active_edges_per_network_o,",
+        "    output logic [31:0] logical_neurons_total_o",
+        ");",
+        f"  import {pkg_module}_pkg::*;",
+        "  typedef enum logic [1:0] {S_IDLE, S_BUSY} st_e;",
+        "  st_e st;",
+        f"  logic [{latency_w - 1}:0] wait_count;",
+        "  logic update_cores;",
+        "  q_t x_state_q [NETWORKS][LAYERS][MAX_WIDTH];",
+        "  q_t eps_q     [NETWORKS][LAYERS][MAX_WIDTH];",
+        "  q_t bias_q    [NETWORKS][LAYERS][MAX_WIDTH];",
+        "  q_t weight_q  [NETWORKS][LAYERS-1][MAX_EDGES];",
+        *param_lines,
+        f"  assign active_edges_per_network_o = 32'd{active_edges};",
+        f"  assign logical_neurons_total_o = 32'd{total_neurons};",
+        "  assign update_cores = (st == S_IDLE) && tick_i;",
+        "  always_comb begin",
+        *mu_init_lines,
+        "",
+        *pred_lines,
+        "",
+        *back_lines,
+        "  end",
+        "",
+        *wire_lines,
+        "",
+        *debug_lines,
+        "",
+        *inst_lines,
+        *output_lines,
+        "",
+        "  always_ff @(posedge clk) begin",
+        "    if (!rst_n || state_reset_i) begin",
+        "      st <= S_IDLE;",
+        "      tick_o <= 1'b0;",
+        "      wait_count <= '0;",
+        *param_reset_lines,
+        "    end else begin",
+        "      tick_o <= 1'b0;",
+        *param_update_lines,
+        "      unique case (st)",
+        "        S_IDLE: begin",
+        "          if (tick_i) begin",
+        f"            wait_count <= {latency_w}'d{role_latency};",
+        "            st <= S_BUSY;",
+        "          end",
+        "        end",
+        "        S_BUSY: begin",
+        "          if (wait_count <= 1) begin",
+        "            tick_o <= 1'b1;",
+        "            wait_count <= '0;",
+        "            st <= S_IDLE;",
+        "          end else begin",
+        "            wait_count <= wait_count - 1'b1;",
+        "          end",
+        "        end",
+        "        default: st <= S_IDLE;",
+        "      endcase",
+        "    end",
+        "  end",
+        "endmodule",
+        "",
+        "`default_nettype wire",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
 def artifact_keys(path: Path) -> set[str]:
@@ -631,1024 +855,7 @@ which local-neighbor edges exist
 what each edge weight is
 what each bias is
 which roles are fixed/plastic
-
-write_state_bank_role_rtl() writes one role's hardware RTL in a more physical-friendly form.
 """
-def write_state_bank_role_rtl(
-    path: Path,
-    *,
-    module: str,
-    pkg_module: str,
-    manifest: dict[str, object],
-    state_bank_slice_width: int | None = None,
-    state_bank_slice_flat_output: bool = True,
-    final_readout_from_state_banks: bool = False,
-    serial_final_readout: bool = False,
-) -> None:
-    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
-    layers = len(widths)
-    networks = int(manifest["networks"])
-    max_width = max(widths)
-    total_neurons = int(manifest["logical_neurons_total"])
-    active_edges = int(manifest["active_edges_per_network"])
-    pairs = manifest["layer_pairs"]
-    assert isinstance(pairs, list)
-    max_edges = max((int(pair["active_edges"]) for pair in pairs), default=1)  # type: ignore[index]
-    final_flat_bits = networks * max_width * 14
-    all_flat_bits = networks * layers * max_width * 14
-    net_addr_w = clog2_width(networks)
-    layer_addr_w = clog2_width(layers)
-    idx_addr_w = clog2_width(max_width)
-    pair_addr_w = clog2_width(max(layers - 1, 1))
-    edge_addr_w = clog2_width(max_edges)
-    edge_counts = [int(pair["active_edges"]) for pair in pairs]  # type: ignore[index]
-    act_kinds = [int(v) for v in manifest.get("act_kinds", [1 for _ in range(layers)])]  # type: ignore[arg-type]
-    slice_width = int(state_bank_slice_width or 0)
-    use_sliced_state_banks = slice_width > 0
-    use_slice_flat_outputs = use_sliced_state_banks and state_bank_slice_flat_output
-    use_flat_final_readout = use_sliced_state_banks and final_readout_from_state_banks and not serial_final_readout
-    use_serial_final_readout = use_sliced_state_banks and final_readout_from_state_banks and serial_final_readout
-    final_flat_width = widths[-1] if use_flat_final_readout else 1 if use_serial_final_readout else max_width
-    final_flat_bits = networks * final_flat_width * 14
-    all_flat_bits = 1 if (use_flat_final_readout or use_serial_final_readout) else networks * layers * max_width * 14
-    if use_sliced_state_banks and networks != 1:
-        raise ValueError("sliced state-bank RTL currently expects one network per role")
-    slice_addr_w = clog2_width(slice_width) if use_sliced_state_banks else 1
-
-    pair_defs: list[str] = []
-    pair_wires: list[str] = []
-    pair_cases: list[str] = []
-    edge_lookup_cases: list[str] = []
-    for pair_idx, pair in enumerate(pairs):
-        assert isinstance(pair, dict)
-        pair_edges = pair["edges"]
-        assert isinstance(pair_edges, list)
-        pair_edge_count = max(int(pair["active_edges"]), 1)
-        pair_module = sv_ident(f"{module}_p{pair_idx}")
-        weight_cases = [
-            f"      {edge_idx}: weight_q = {sv_q(int(edge['weight_q']))};"
-            for edge_idx, edge in enumerate(pair_edges)
-            if isinstance(edge, dict)
-        ]
-        pair_defs.extend(
-            [
-                f"module {pair_module} (",
-                f"    input  logic [{edge_addr_w - 1}:0] edge_idx_i,",
-                "    input  logic signed [13:0] lower_x_q_i,",
-                "    input  logic signed [13:0] upper_eps_q_i,",
-                "    output logic signed [13:0] pred_y_o,",
-                "    output logic signed [13:0] back_y_o",
-                ");",
-                f"  import {pkg_module}_pkg::*;",
-                f"  localparam int PAIR_EDGES = {pair_edge_count};",
-                "  q_t weight_q;",
-                "  always_comb begin",
-                "    weight_q = Q_ZERO;",
-                "    unique case (edge_idx_i)",
-                *weight_cases,
-                "      default: weight_q = Q_ZERO;",
-                "    endcase",
-                f"    pred_y_o = q_mul(weight_q, q_phi(lower_x_q_i, ACT_KINDS[{pair_idx}]));",
-                "    back_y_o = q_mul(weight_q, upper_eps_q_i);",
-                "  end",
-                "endmodule",
-                "",
-            ]
-        )
-        pred_wire = sv_ident(f"pair{pair_idx}_pred_y")
-        back_wire = sv_ident(f"pair{pair_idx}_back_y")
-        pair_wires.extend(
-            [
-                f"  q_t {pred_wire};",
-                f"  q_t {back_wire};",
-                f"  {pair_module} u_pair{pair_idx} (",
-                "    .edge_idx_i(edge_idx),",
-                "    .lower_x_q_i(pair_lower_x_q),",
-                "    .upper_eps_q_i(pair_upper_eps_q),",
-                f"    .pred_y_o({pred_wire}),",
-                f"    .back_y_o({back_wire})",
-                "  );",
-                "",
-            ]
-        )
-        pair_cases.extend(
-            [
-                f"      {pair_addr_w}'d{pair_idx}: begin",
-                f"        pair_pred_y = {pred_wire};",
-                f"        pair_back_y = {back_wire};",
-                "      end",
-            ]
-        )
-        edge_lookup_cases.extend(
-            [
-                f"      {pair_addr_w}'d{pair_idx}: begin",
-                "        unique case (edge_idx)",
-                *[
-                    (
-                        f"          {edge_addr_w}'d{edge_idx}: begin "
-                        f"lower_idx = {int(edge['lower'])}; upper_idx = {int(edge['upper'])}; end"
-                    )
-                    for edge_idx, edge in enumerate(pair_edges)
-                    if isinstance(edge, dict)
-                ],
-                "          default: begin end",
-                "        endcase",
-                "      end",
-            ]
-        )
-
-    bank_module = sv_ident(f"{module}_state_bank")
-    bank_read_cases: list[str] = []
-    for read_i in range(max_width):
-        safe_read_i = f"(({read_i} < LAYER_WIDTH) ? {read_i} : 0)"
-        bank_read_cases.append(f"      {idx_addr_w}'d{read_i}: begin")
-        bank_read_cases.append(f"        if ({read_i} < LAYER_WIDTH) begin")
-        if networks == 1:
-            bank_read_cases.extend(
-                [
-                    f"          x_state_read_q_o = x_state_q[0][{safe_read_i}];",
-                    f"          x_tick_read_q_o = x_tick_q[0][{safe_read_i}];",
-                    f"          eps_read_q_o = eps_q[0][{safe_read_i}];",
-                    f"          mu_read_q_o = mu_q[0][{safe_read_i}];",
-                    f"          back_read_q_o = back_q[0][{safe_read_i}];",
-                ]
-            )
-        else:
-            bank_read_cases.append("          unique case (network_i)")
-            for read_n in range(networks):
-                bank_read_cases.extend(
-                    [
-                        f"            {net_addr_w}'d{read_n}: begin",
-                        f"              x_state_read_q_o = x_state_q[{read_n}][{safe_read_i}];",
-                        f"              x_tick_read_q_o = x_tick_q[{read_n}][{safe_read_i}];",
-                        f"              eps_read_q_o = eps_q[{read_n}][{safe_read_i}];",
-                        f"              mu_read_q_o = mu_q[{read_n}][{safe_read_i}];",
-                        f"              back_read_q_o = back_q[{read_n}][{safe_read_i}];",
-                        "            end",
-                    ]
-                )
-            bank_read_cases.extend(
-                [
-                    "            default: begin end",
-                    "          endcase",
-                ]
-            )
-        bank_read_cases.extend(
-            [
-                "        end",
-                "      end",
-            ]
-        )
-    bank_defs = [
-        f"module {bank_module} #(",
-        "    parameter int LAYER_IDX = 0,",
-        "    parameter int LAYER_WIDTH = 1",
-        ") (",
-        "    input  logic clk,",
-        "    input  logic rst_n,",
-        "    input  logic state_reset_i,",
-        f"    input  logic [{net_addr_w - 1}:0] network_i,",
-        f"    input  logic [{idx_addr_w - 1}:0] read_index_i,",
-        "    input  logic load_x_i,",
-        f"    input  logic [{net_addr_w - 1}:0] load_network_i,",
-        f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
-        "    input  logic signed [13:0] load_value_q_i,",
-        "    input  logic init_i,",
-        f"    input  logic [{idx_addr_w - 1}:0] init_index_i,",
-        "    input  logic pred_accum_i,",
-        f"    input  logic [{idx_addr_w - 1}:0] pred_index_i,",
-        "    input  logic signed [13:0] pred_value_q_i,",
-        "    input  logic eps_i,",
-        f"    input  logic [{idx_addr_w - 1}:0] eps_index_i,",
-        "    input  logic back_accum_i,",
-        f"    input  logic [{idx_addr_w - 1}:0] back_index_i,",
-        "    input  logic signed [13:0] back_value_q_i,",
-        "    input  logic state_apply_i,",
-        f"    input  logic [{idx_addr_w - 1}:0] state_index_i,",
-        "    input  logic signed [13:0] state_delta_q_i,",
-        "    output logic signed [13:0] x_state_read_q_o,",
-        "    output logic signed [13:0] x_tick_read_q_o,",
-        "    output logic signed [13:0] eps_read_q_o,",
-        "    output logic signed [13:0] mu_read_q_o,",
-        "    output logic signed [13:0] back_read_q_o,",
-        f"    output logic signed [{networks * max_width * 14 - 1}:0] x_state_flat_q_o",
-        ");",
-        f"  import {pkg_module}_pkg::*;",
-        "  q_t x_state_q [NETWORKS][LAYER_WIDTH];",
-        "  q_t x_tick_q  [NETWORKS][LAYER_WIDTH];",
-        "  q_t eps_q     [NETWORKS][LAYER_WIDTH];",
-        "  q_t mu_q      [NETWORKS][LAYER_WIDTH];",
-        "  q_t back_q    [NETWORKS][LAYER_WIDTH];",
-        "",
-        "  always_comb begin",
-        "    x_state_read_q_o = Q_ZERO;",
-        "    x_tick_read_q_o = Q_ZERO;",
-        "    eps_read_q_o = Q_ZERO;",
-        "    mu_read_q_o = Q_ZERO;",
-        "    back_read_q_o = Q_ZERO;",
-        "    unique case (read_index_i)",
-        *bank_read_cases,
-        "      default: begin end",
-        "    endcase",
-        "  end",
-        "",
-        "  generate",
-        "    for (genvar flat_n = 0; flat_n < NETWORKS; flat_n++) begin : G_FLAT_N",
-        "      for (genvar flat_i = 0; flat_i < MAX_WIDTH; flat_i++) begin : G_FLAT_I",
-        "        if (flat_i < LAYER_WIDTH) begin : G_ACTIVE",
-        "          assign x_state_flat_q_o[(flat_n*MAX_WIDTH + flat_i)*14 +: 14] = x_state_q[flat_n][flat_i];",
-        "        end else begin : G_UNUSED",
-        "          assign x_state_flat_q_o[(flat_n*MAX_WIDTH + flat_i)*14 +: 14] = Q_ZERO;",
-        "        end",
-        "      end",
-        "    end",
-        "  endgenerate",
-        "",
-        "  always_ff @(posedge clk) begin",
-        "    if (!rst_n || state_reset_i) begin",
-        "      for (int n = 0; n < NETWORKS; n++) begin",
-        "        for (int i = 0; i < LAYER_WIDTH; i++) begin",
-        "          x_state_q[n][i] <= Q_ZERO;",
-        "          x_tick_q[n][i] <= Q_ZERO;",
-        "          eps_q[n][i] <= Q_ZERO;",
-        "          mu_q[n][i] <= Q_ZERO;",
-        "          back_q[n][i] <= Q_ZERO;",
-        "        end",
-        "      end",
-        "    end else begin",
-        "      if (load_x_i && (int'(load_network_i) < NETWORKS) && (int'(load_index_i) < LAYER_WIDTH)) begin",
-        "        x_state_q[load_network_i][load_index_i] <= load_value_q_i;",
-        "      end",
-        "      if (init_i && (int'(init_index_i) < LAYER_WIDTH)) begin",
-        "        x_tick_q[network_i][init_index_i] <= x_state_q[network_i][init_index_i];",
-        "        mu_q[network_i][init_index_i] <= INIT_BIAS_Q[LAYER_IDX][init_index_i];",
-        "        back_q[network_i][init_index_i] <= Q_ZERO;",
-        "      end",
-        "      if (pred_accum_i && (int'(pred_index_i) < LAYER_WIDTH)) begin",
-        "        mu_q[network_i][pred_index_i] <= q_add(mu_q[network_i][pred_index_i], pred_value_q_i);",
-        "      end",
-        "      if (eps_i && (int'(eps_index_i) < LAYER_WIDTH)) begin",
-        "        eps_q[network_i][eps_index_i] <= q_sub(x_tick_q[network_i][eps_index_i], mu_q[network_i][eps_index_i]);",
-        "      end",
-        "      if (back_accum_i && (int'(back_index_i) < LAYER_WIDTH)) begin",
-        "        back_q[network_i][back_index_i] <= q_add(back_q[network_i][back_index_i], back_value_q_i);",
-        "      end",
-        "      if (state_apply_i && (int'(state_index_i) < LAYER_WIDTH)) begin",
-        "        x_state_q[network_i][state_index_i] <= q_add(x_tick_q[network_i][state_index_i], state_delta_q_i);",
-        "      end",
-        "    end",
-        "  end",
-        "endmodule",
-        "",
-    ]
-
-    def emit_exact_state_bank(layer_idx_value: int, layer_width: int, bank_module_value: str) -> list[str]:
-        if networks != 1:
-            raise ValueError("exact state-bank RTL currently expects one network per role")
-        read_cases: list[str] = []
-        for read_i in range(layer_width):
-            read_cases.extend(
-                [
-                    f"      {idx_addr_w}'d{read_i}: begin",
-                    f"        x_state_read_q_o = x_state_q[0][{read_i}];",
-                    f"        x_tick_read_q_o = x_tick_q[0][{read_i}];",
-                    f"        eps_read_q_o = eps_q[0][{read_i}];",
-                    f"        mu_read_q_o = mu_q[0][{read_i}];",
-                    f"        back_read_q_o = back_q[0][{read_i}];",
-                    "      end",
-                ]
-            )
-        flat_assigns: list[str] = []
-        for flat_i in range(max_width):
-            dst = flat_i * 14
-            if flat_i < layer_width:
-                flat_assigns.append(f"  assign x_state_flat_q_o[{dst} +: 14] = x_state_q[0][{flat_i}];")
-            else:
-                flat_assigns.append(f"  assign x_state_flat_q_o[{dst} +: 14] = Q_ZERO;")
-        return [
-            f"module {bank_module_value} (",
-            "    input  logic clk,",
-            "    input  logic rst_n,",
-            "    input  logic state_reset_i,",
-            f"    input  logic [{net_addr_w - 1}:0] network_i,",
-            f"    input  logic [{idx_addr_w - 1}:0] read_index_i,",
-            "    input  logic load_x_i,",
-            f"    input  logic [{net_addr_w - 1}:0] load_network_i,",
-            f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
-            "    input  logic signed [13:0] load_value_q_i,",
-            "    input  logic init_i,",
-            f"    input  logic [{idx_addr_w - 1}:0] init_index_i,",
-            "    input  logic pred_accum_i,",
-            f"    input  logic [{idx_addr_w - 1}:0] pred_index_i,",
-            "    input  logic signed [13:0] pred_value_q_i,",
-            "    input  logic eps_i,",
-            f"    input  logic [{idx_addr_w - 1}:0] eps_index_i,",
-            "    input  logic back_accum_i,",
-            f"    input  logic [{idx_addr_w - 1}:0] back_index_i,",
-            "    input  logic signed [13:0] back_value_q_i,",
-            "    input  logic state_apply_i,",
-            f"    input  logic [{idx_addr_w - 1}:0] state_index_i,",
-            "    input  logic signed [13:0] state_delta_q_i,",
-            "    output logic signed [13:0] x_state_read_q_o,",
-            "    output logic signed [13:0] x_tick_read_q_o,",
-            "    output logic signed [13:0] eps_read_q_o,",
-            "    output logic signed [13:0] mu_read_q_o,",
-            "    output logic signed [13:0] back_read_q_o,",
-            f"    output logic signed [{networks * max_width * 14 - 1}:0] x_state_flat_q_o",
-            ");",
-            f"  import {pkg_module}_pkg::*;",
-            f"  q_t x_state_q [1][{layer_width}];",
-            f"  q_t x_tick_q  [1][{layer_width}];",
-            f"  q_t eps_q     [1][{layer_width}];",
-            f"  q_t mu_q      [1][{layer_width}];",
-            f"  q_t back_q    [1][{layer_width}];",
-            "",
-            "  always_comb begin",
-            "    x_state_read_q_o = Q_ZERO;",
-            "    x_tick_read_q_o = Q_ZERO;",
-            "    eps_read_q_o = Q_ZERO;",
-            "    mu_read_q_o = Q_ZERO;",
-            "    back_read_q_o = Q_ZERO;",
-            "    unique case (read_index_i)",
-            *read_cases,
-            "      default: begin end",
-            "    endcase",
-            "  end",
-            "",
-            *flat_assigns,
-            "",
-            "  always_ff @(posedge clk) begin",
-            "    if (!rst_n || state_reset_i) begin",
-            f"      for (int i = 0; i < {layer_width}; i++) begin",
-            "        x_state_q[0][i] <= Q_ZERO;",
-            "        x_tick_q[0][i] <= Q_ZERO;",
-            "        eps_q[0][i] <= Q_ZERO;",
-            "        mu_q[0][i] <= Q_ZERO;",
-            "        back_q[0][i] <= Q_ZERO;",
-            "      end",
-            "    end else begin",
-            f"      if (load_x_i && (int'(load_network_i) == 0) && (int'(load_index_i) < {layer_width})) begin",
-            "        x_state_q[0][load_index_i] <= load_value_q_i;",
-            "      end",
-            f"      if (init_i && (int'(init_index_i) < {layer_width})) begin",
-            "        x_tick_q[0][init_index_i] <= x_state_q[0][init_index_i];",
-            f"        mu_q[0][init_index_i] <= INIT_BIAS_Q[{layer_idx_value}][init_index_i];",
-            "        back_q[0][init_index_i] <= Q_ZERO;",
-            "      end",
-            f"      if (pred_accum_i && (int'(pred_index_i) < {layer_width})) begin",
-            "        mu_q[0][pred_index_i] <= q_add(mu_q[0][pred_index_i], pred_value_q_i);",
-            "      end",
-            f"      if (eps_i && (int'(eps_index_i) < {layer_width})) begin",
-            "        eps_q[0][eps_index_i] <= q_sub(x_tick_q[0][eps_index_i], mu_q[0][eps_index_i]);",
-            "      end",
-            f"      if (back_accum_i && (int'(back_index_i) < {layer_width})) begin",
-            "        back_q[0][back_index_i] <= q_add(back_q[0][back_index_i], back_value_q_i);",
-            "      end",
-            f"      if (state_apply_i && (int'(state_index_i) < {layer_width})) begin",
-            "        x_state_q[0][state_index_i] <= q_add(x_tick_q[0][state_index_i], state_delta_q_i);",
-            "      end",
-            "    end",
-            "  end",
-            "endmodule",
-            "",
-        ]
-
-    def emit_state_bank_slice(slice_module_value: str) -> list[str]:
-        if not use_sliced_state_banks:
-            return []
-        return [
-            f"module {slice_module_value} (",
-            "    input  logic clk,",
-            "    input  logic rst_n,",
-            "    input  logic state_reset_i,",
-            "    input  logic [0:0] network_i,",
-            f"    input  logic [{slice_addr_w - 1}:0] read_index_i,",
-            "    input  logic load_x_i,",
-            "    input  logic [0:0] load_network_i,",
-            f"    input  logic [{slice_addr_w - 1}:0] load_index_i,",
-            "    input  logic signed [13:0] load_value_q_i,",
-            "    input  logic init_i,",
-            f"    input  logic [{slice_addr_w - 1}:0] init_index_i,",
-            "    input  logic signed [13:0] init_bias_q_i,",
-            "    input  logic pred_accum_i,",
-            f"    input  logic [{slice_addr_w - 1}:0] pred_index_i,",
-            "    input  logic signed [13:0] pred_value_q_i,",
-            "    input  logic eps_i,",
-            f"    input  logic [{slice_addr_w - 1}:0] eps_index_i,",
-            "    input  logic back_accum_i,",
-            f"    input  logic [{slice_addr_w - 1}:0] back_index_i,",
-            "    input  logic signed [13:0] back_value_q_i,",
-            "    input  logic state_apply_i,",
-            f"    input  logic [{slice_addr_w - 1}:0] state_index_i,",
-            "    input  logic signed [13:0] state_delta_q_i,",
-            "    output logic signed [13:0] x_state_read_q_o,",
-            "    output logic signed [13:0] x_tick_read_q_o,",
-            "    output logic signed [13:0] eps_read_q_o,",
-            "    output logic signed [13:0] mu_read_q_o,",
-            "    output logic signed [13:0] back_read_q_o" + ("," if use_slice_flat_outputs else ""),
-            *(
-                [f"    output logic signed [{slice_width * 14 - 1}:0] x_state_flat_q_o"]
-                if use_slice_flat_outputs
-                else []
-            ),
-            ");",
-            f"  import {pkg_module}_pkg::*;",
-            f"  q_t x_state_q [{slice_width}];",
-            f"  q_t x_tick_q  [{slice_width}];",
-            f"  q_t eps_q     [{slice_width}];",
-            f"  q_t mu_q      [{slice_width}];",
-            f"  q_t back_q    [{slice_width}];",
-            "",
-            "  always_comb begin",
-            "    x_state_read_q_o = x_state_q[read_index_i];",
-            "    x_tick_read_q_o = x_tick_q[read_index_i];",
-            "    eps_read_q_o = eps_q[read_index_i];",
-            "    mu_read_q_o = mu_q[read_index_i];",
-            "    back_read_q_o = back_q[read_index_i];",
-            "  end",
-            "",
-            *(
-                [
-                    "  generate",
-                    f"    for (genvar flat_i = 0; flat_i < {slice_width}; flat_i++) begin : G_SLICE_FLAT",
-                    "      assign x_state_flat_q_o[flat_i*14 +: 14] = x_state_q[flat_i];",
-                    "    end",
-                    "  endgenerate",
-                    "",
-                ]
-                if use_slice_flat_outputs
-                else []
-            ),
-            "  always_ff @(posedge clk) begin",
-            "    if (!rst_n || state_reset_i) begin",
-            f"      for (int i = 0; i < {slice_width}; i++) begin",
-            "        x_state_q[i] <= Q_ZERO;",
-            "        x_tick_q[i] <= Q_ZERO;",
-            "        eps_q[i] <= Q_ZERO;",
-            "        mu_q[i] <= Q_ZERO;",
-            "        back_q[i] <= Q_ZERO;",
-            "      end",
-            "    end else if (int'(network_i) == 0) begin",
-            "      if (load_x_i && int'(load_network_i) == 0) x_state_q[load_index_i] <= load_value_q_i;",
-            "      if (init_i) begin",
-            "        x_tick_q[init_index_i] <= x_state_q[init_index_i];",
-            "        mu_q[init_index_i] <= init_bias_q_i;",
-            "        back_q[init_index_i] <= Q_ZERO;",
-            "      end",
-            "      if (pred_accum_i) mu_q[pred_index_i] <= q_add(mu_q[pred_index_i], pred_value_q_i);",
-            "      if (eps_i) eps_q[eps_index_i] <= q_sub(x_tick_q[eps_index_i], mu_q[eps_index_i]);",
-            "      if (back_accum_i) back_q[back_index_i] <= q_add(back_q[back_index_i], back_value_q_i);",
-            "      if (state_apply_i) x_state_q[state_index_i] <= q_add(x_tick_q[state_index_i], state_delta_q_i);",
-            "    end",
-            "  end",
-            "endmodule",
-            "",
-        ]
-
-    bank_defs = []
-    bank_wires: list[str] = []
-    bank_insts: list[str] = []
-    bank_select_cases: list[str] = []
-    lower_cases: list[str] = []
-    upper_cases: list[str] = []
-    all_assigns: list[str] = []
-    slice_module = sv_ident(f"{module}_state_bank_slice{slice_width}") if use_sliced_state_banks else ""
-    if use_sliced_state_banks:
-        bank_defs.extend(emit_state_bank_slice(slice_module))
-    for layer_idx, width in enumerate(widths):
-        bank_module = sv_ident(f"{module}_state_bank_l{layer_idx}")
-        read_index = sv_ident(f"l{layer_idx}_read_index")
-        flat_wire = sv_ident(f"l{layer_idx}_x_state_flat_q")
-        x_state_read = sv_ident(f"l{layer_idx}_x_state_read_q")
-        x_tick_read = sv_ident(f"l{layer_idx}_x_tick_read_q")
-        eps_read = sv_ident(f"l{layer_idx}_eps_read_q")
-        mu_read = sv_ident(f"l{layer_idx}_mu_read_q")
-        back_read = sv_ident(f"l{layer_idx}_back_read_q")
-        bank_wires.extend(
-            [
-                f"  logic [{idx_addr_w - 1}:0] {read_index};",
-                f"  q_t {x_state_read};",
-                f"  q_t {x_tick_read};",
-                f"  q_t {eps_read};",
-                f"  q_t {mu_read};",
-                f"  q_t {back_read};",
-            ]
-        )
-        if not use_sliced_state_banks or use_slice_flat_outputs:
-            bank_wires.append(f"  logic signed [{networks * max_width * 14 - 1}:0] {flat_wire};")
-        bank_insts.extend(
-            [
-                f"  always_comb begin",
-                f"    {read_index} = idx;",
-                *(
-                    [
-                        "    if ((st == S_IDLE) || (st == S_DONE)) begin",
-                        f"      {read_index} = final_read_index_i;",
-                        "    end",
-                    ]
-                    if use_serial_final_readout and layer_idx == layers - 1
-                    else []
-                ),
-                "    if ((st == S_PRED) || (st == S_BACK) || (st == S_WUP_ALPHA)) begin",
-                f"      if (int'(pair_idx) == {layer_idx}) {read_index} = lower_idx[{idx_addr_w - 1}:0];",
-                f"      if (upper_layer_idx == {layer_idx}) {read_index} = upper_idx[{idx_addr_w - 1}:0];",
-                "    end",
-                "  end",
-            ]
-        )
-        if use_sliced_state_banks:
-            slice_count = (width + slice_width - 1) // slice_width
-            slice_read_terms: dict[str, list[str]] = {
-                "x": [],
-                "tick": [],
-                "eps": [],
-                "mu": [],
-                "back": [],
-            }
-            for slice_idx in range(slice_count):
-                start = slice_idx * slice_width
-                end = min(width, start + slice_width)
-                inst = sv_ident(f"l{layer_idx}_s{slice_idx}")
-                active = sv_ident(f"{inst}_active")
-                local_read = sv_ident(f"{inst}_read_local")
-                init_bias = sv_ident(f"{inst}_init_bias_q")
-                sx = sv_ident(f"{inst}_x_state_read_q")
-                stick = sv_ident(f"{inst}_x_tick_read_q")
-                seps = sv_ident(f"{inst}_eps_read_q")
-                smu = sv_ident(f"{inst}_mu_read_q")
-                sback = sv_ident(f"{inst}_back_read_q")
-                bank_wires.extend(
-                    [
-                        f"  logic {active};",
-                        f"  logic [{slice_addr_w - 1}:0] {local_read};",
-                        f"  q_t {init_bias};",
-                        f"  q_t {sx};",
-                        f"  q_t {stick};",
-                        f"  q_t {seps};",
-                        f"  q_t {smu};",
-                        f"  q_t {sback};",
-                    ]
-                )
-                if use_slice_flat_outputs:
-                    slice_flat = sv_ident(f"{inst}_x_state_flat_q")
-                    bank_wires.append(f"  logic signed [{slice_width * 14 - 1}:0] {slice_flat};")
-                init_cases = [
-                    f"      {idx_addr_w}'d{global_idx}: {init_bias} = INIT_BIAS_Q[{layer_idx}][{global_idx}];"
-                    for global_idx in range(start, end)
-                ]
-                bank_insts.extend(
-                    [
-                        f"  assign {active} = (int'({read_index}) >= {start}) && (int'({read_index}) < {end});",
-                        f"  assign {local_read} = {read_index}[{slice_addr_w - 1}:0];",
-                        f"  always_comb begin",
-                        f"    {init_bias} = Q_ZERO;",
-                        "    unique case (idx)",
-                        *init_cases,
-                        "      default: begin end",
-                        "    endcase",
-                        "  end",
-                        f"  {slice_module} u_state_l{layer_idx}_s{slice_idx} (",
-                        "    .clk(clk),",
-                        "    .rst_n(rst_n),",
-                        "    .state_reset_i(state_reset_i),",
-                        "    .network_i(net_idx),",
-                        f"    .read_index_i({local_read}),",
-                        f"    .load_x_i(load_x_i && st == S_IDLE && (int'(load_layer_i) == {layer_idx}) && (int'(load_index_i) >= {start}) && (int'(load_index_i) < {end})),",
-                        "    .load_network_i(load_network_i),",
-                        f"    .load_index_i(load_index_i[{slice_addr_w - 1}:0]),",
-                        "    .load_value_q_i(load_value_q_i),",
-                        f"    .init_i(st == S_INIT && int'(layer_idx) == {layer_idx} && (int'(idx) >= {start}) && (int'(idx) < {end})),",
-                        f"    .init_index_i(idx[{slice_addr_w - 1}:0]),",
-                        f"    .init_bias_q_i({init_bias}),",
-                        f"    .pred_accum_i(st == S_PRED && upper_layer_idx == {layer_idx} && (upper_idx >= {start}) && (upper_idx < {end})),",
-                        f"    .pred_index_i(upper_idx[{slice_addr_w - 1}:0]),",
-                        "    .pred_value_q_i(pair_pred_y),",
-                        f"    .eps_i(st == S_EPS && int'(layer_idx) == {layer_idx} && (int'(idx) >= {start}) && (int'(idx) < {end})),",
-                        f"    .eps_index_i(idx[{slice_addr_w - 1}:0]),",
-                        f"    .back_accum_i(st == S_BACK && int'(pair_idx) == {layer_idx} && (lower_idx >= {start}) && (lower_idx < {end})),",
-                        f"    .back_index_i(lower_idx[{slice_addr_w - 1}:0]),",
-                        "    .back_value_q_i(pair_back_y),",
-                        f"    .state_apply_i(st == S_STATE_APPLY && int'(layer_idx) == {layer_idx} && (int'(idx) >= {start}) && (int'(idx) < {end})),",
-                        f"    .state_index_i(idx[{slice_addr_w - 1}:0]),",
-                        "    .state_delta_q_i(state_mul_y),",
-                        f"    .x_state_read_q_o({sx}),",
-                        f"    .x_tick_read_q_o({stick}),",
-                        f"    .eps_read_q_o({seps}),",
-                        f"    .mu_read_q_o({smu}),",
-                        f"    .back_read_q_o({sback})" + ("," if use_slice_flat_outputs else ""),
-                        *(
-                            [f"    .x_state_flat_q_o({slice_flat})"]
-                            if use_slice_flat_outputs
-                            else []
-                        ),
-                        "  );",
-                        "",
-                    ]
-                )
-                slice_read_terms["x"].append(f"    if ({active}) {x_state_read} = {sx};")
-                slice_read_terms["tick"].append(f"    if ({active}) {x_tick_read} = {stick};")
-                slice_read_terms["eps"].append(f"    if ({active}) {eps_read} = {seps};")
-                slice_read_terms["mu"].append(f"    if ({active}) {mu_read} = {smu};")
-                slice_read_terms["back"].append(f"    if ({active}) {back_read} = {sback};")
-                if use_slice_flat_outputs:
-                    for global_idx in range(start, end):
-                        local_idx = global_idx - start
-                        bank_insts.append(
-                            f"  assign {flat_wire}[{global_idx * 14} +: 14] = {slice_flat}[{local_idx * 14} +: 14];"
-                        )
-            if use_slice_flat_outputs:
-                for unused_idx in range(width, max_width):
-                    bank_insts.append(f"  assign {flat_wire}[{unused_idx * 14} +: 14] = Q_ZERO;")
-            bank_insts.extend(
-                [
-                    f"  always_comb begin",
-                    f"    {x_state_read} = Q_ZERO;",
-                    f"    {x_tick_read} = Q_ZERO;",
-                    f"    {eps_read} = Q_ZERO;",
-                    f"    {mu_read} = Q_ZERO;",
-                    f"    {back_read} = Q_ZERO;",
-                    *slice_read_terms["x"],
-                    *slice_read_terms["tick"],
-                    *slice_read_terms["eps"],
-                    *slice_read_terms["mu"],
-                    *slice_read_terms["back"],
-                    "  end",
-                    "",
-                ]
-            )
-        else:
-            bank_defs.extend(emit_exact_state_bank(layer_idx, width, bank_module))
-            bank_insts.extend(
-                [
-                    f"  {bank_module} u_state_l{layer_idx} (",
-                    "    .clk(clk),",
-                    "    .rst_n(rst_n),",
-                    "    .state_reset_i(state_reset_i),",
-                    "    .network_i(net_idx),",
-                    f"    .read_index_i({read_index}),",
-                    f"    .load_x_i(load_x_i && st == S_IDLE && (int'(load_layer_i) == {layer_idx})),",
-                    "    .load_network_i(load_network_i),",
-                    "    .load_index_i(load_index_i),",
-                    "    .load_value_q_i(load_value_q_i),",
-                    f"    .init_i(st == S_INIT && int'(layer_idx) == {layer_idx}),",
-                    "    .init_index_i(idx),",
-                    f"    .pred_accum_i(st == S_PRED && upper_layer_idx == {layer_idx}),",
-                    "    .pred_index_i(upper_idx[" + str(idx_addr_w - 1) + ":0]),",
-                    "    .pred_value_q_i(pair_pred_y),",
-                    f"    .eps_i(st == S_EPS && int'(layer_idx) == {layer_idx}),",
-                    "    .eps_index_i(idx),",
-                    f"    .back_accum_i(st == S_BACK && int'(pair_idx) == {layer_idx}),",
-                    "    .back_index_i(lower_idx[" + str(idx_addr_w - 1) + ":0]),",
-                    "    .back_value_q_i(pair_back_y),",
-                    f"    .state_apply_i(st == S_STATE_APPLY && int'(layer_idx) == {layer_idx}),",
-                    "    .state_index_i(idx),",
-                    "    .state_delta_q_i(state_mul_y),",
-                    f"    .x_state_read_q_o({x_state_read}),",
-                    f"    .x_tick_read_q_o({x_tick_read}),",
-                    f"    .eps_read_q_o({eps_read}),",
-                    f"    .mu_read_q_o({mu_read}),",
-                    f"    .back_read_q_o({back_read}),",
-                    f"    .x_state_flat_q_o({flat_wire})",
-                    "  );",
-                    "",
-                ]
-            )
-        bank_select_cases.extend(
-            [
-                f"      {layer_addr_w}'d{layer_idx}: begin",
-                f"        current_x_tick_q = {x_tick_read};",
-                f"        current_eps_q = {eps_read};",
-                f"        current_mu_q = {mu_read};",
-                f"        current_back_q = {back_read};",
-                "      end",
-            ]
-        )
-        if layer_idx < layers - 1:
-            lower_cases.extend(
-                [
-                    f"      {pair_addr_w}'d{layer_idx}: begin",
-                    f"        pair_lower_x_q = {x_tick_read};",
-                    "      end",
-                ]
-            )
-        if layer_idx > 0:
-            upper_cases.extend(
-                [
-                    f"      {pair_addr_w}'d{layer_idx - 1}: begin",
-                    f"        pair_upper_eps_q = {eps_read};",
-                    "      end",
-                ]
-            )
-        for net_idx in range(networks):
-            for local_idx in range(max_width):
-                if not use_sliced_state_banks or use_slice_flat_outputs:
-                    dst = (net_idx * layers * max_width + layer_idx * max_width + local_idx) * 14
-                    src = (net_idx * max_width + local_idx) * 14
-                    all_assigns.append(f"  assign all_x_flat_q_o[{dst} +: 14] = {flat_wire}[{src} +: 14];")
-
-    lines = [
-        "`timescale 1ns/1ps",
-        "`default_nettype none",
-        "",
-        *pair_defs,
-        *bank_defs,
-        f"module {module} #(",
-        "    parameter int ACT_KIND = 1",
-        ") (",
-        "    input  logic clk,",
-        "    input  logic rst_n,",
-        "    input  logic state_reset_i,",
-        "    input  logic tick_i,",
-        "    input  logic learn_enable_i,",
-        "    input  logic signed [13:0] alpha_q_i,",
-        "    input  logic signed [13:0] gamma_q_i,",
-        "    input  logic load_x_i,",
-        f"    input  logic [{net_addr_w - 1}:0] load_network_i,",
-        f"    input  logic [{layer_addr_w - 1}:0] load_layer_i,",
-        f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
-        "    input  logic signed [13:0] load_value_q_i,",
-        "    output logic tick_o,",
-        f"    output logic signed [{final_flat_bits - 1}:0] final_x_flat_q_o,",
-        *(
-            [
-                f"    input  logic [{idx_addr_w - 1}:0] final_read_index_i,",
-                "    output logic signed [13:0] final_read_value_q_o,",
-            ]
-            if use_serial_final_readout
-            else []
-        ),
-        f"    output logic signed [{all_flat_bits - 1}:0] all_x_flat_q_o,",
-        "    output logic [31:0] active_edges_per_network_o,",
-        "    output logic [31:0] logical_neurons_total_o",
-        ");",
-        f"  import {pkg_module}_pkg::*;",
-        "",
-        "  typedef enum logic [3:0] {",
-        "    S_IDLE, S_INIT, S_PRED, S_EPS, S_BACK, S_STATE_DERIV,",
-        "    S_STATE_APPLY, S_BIAS, S_WUP_ALPHA, S_WUP_APPLY,",
-        *(
-            ["    S_FINAL_READ_SETUP, S_FINAL_READ, S_DONE"]
-            if use_flat_final_readout
-            else ["    S_DONE"]
-        ),
-        "  } st_e;",
-        "",
-        f"  localparam int EDGE_COUNTS [0:{layers - 2}] = '{{{', '.join(str(v) for v in edge_counts)}}};",
-        f"  localparam int WIDTHS_LOCAL [0:{layers - 1}] = '{{{', '.join(str(v) for v in widths)}}};",
-        f"  localparam int ACT_KINDS_LOCAL [0:{layers - 1}] = '{{{', '.join(str(v) for v in act_kinds)}}};",
-        "",
-        "  st_e st;",
-        f"  logic [{net_addr_w - 1}:0] net_idx;",
-        f"  logic [{layer_addr_w - 1}:0] layer_idx;",
-        f"  logic [{idx_addr_w - 1}:0] idx;",
-        f"  logic [{pair_addr_w - 1}:0] pair_idx;",
-        f"  logic [{edge_addr_w - 1}:0] edge_idx;",
-        "  int lower_idx;",
-        "  int upper_idx;",
-        "  int upper_layer_idx;",
-        "  q_t state_drive_q;",
-        "  q_t learn_delta_q;",
-        "  q_t pair_lower_x_q;",
-        "  q_t pair_upper_eps_q;",
-        "  q_t pair_pred_y;",
-        "  q_t pair_back_y;",
-        "  q_t current_x_tick_q;",
-        "  q_t current_eps_q;",
-        "  q_t current_mu_q;",
-        "  q_t current_back_q;",
-        "  q_t state_mul_y;",
-        "  q_t state_mul_a;",
-        "  q_t state_mul_b;",
-        "",
-        *bank_wires,
-        "",
-        *pair_wires,
-        *bank_insts,
-        f"  assign active_edges_per_network_o = 32'd{active_edges};",
-        f"  assign logical_neurons_total_o = 32'd{total_neurons};",
-        *(["  assign all_x_flat_q_o = 1'b0;"] if (use_flat_final_readout or use_serial_final_readout) else all_assigns),
-        *(["  assign final_x_flat_q_o = '0;"] if use_serial_final_readout else []),
-        *(["  assign final_read_value_q_o = l" + str(layers - 1) + "_x_tick_read_q;"] if use_serial_final_readout else []),
-        "",
-        *(
-            [
-                "  generate",
-                "    for (genvar out_n = 0; out_n < NETWORKS; out_n++) begin : G_FINAL_OUT_N",
-                "      for (genvar out_i = 0; out_i < MAX_WIDTH; out_i++) begin : G_FINAL_OUT_I",
-                "        assign final_x_flat_q_o[(out_n*MAX_WIDTH + out_i)*14 +: 14] = all_x_flat_q_o[((out_n*LAYERS*MAX_WIDTH + (LAYERS-1)*MAX_WIDTH + out_i)*14) +: 14];",
-                "      end",
-                "    end",
-                "  endgenerate",
-            ]
-            if not use_flat_final_readout and not use_serial_final_readout
-            else []
-        ),
-        "",
-        "  always_comb begin",
-        "    lower_idx = 0;",
-        "    upper_idx = 0;",
-        "    unique case (pair_idx)",
-        *edge_lookup_cases,
-        "      default: begin end",
-        "    endcase",
-        "    upper_layer_idx = int'(pair_idx) + 1;",
-        "  end",
-        "",
-        "  always_comb begin",
-        "    current_x_tick_q = Q_ZERO;",
-        "    current_eps_q = Q_ZERO;",
-        "    current_mu_q = Q_ZERO;",
-        "    current_back_q = Q_ZERO;",
-        "    unique case (layer_idx)",
-        *bank_select_cases,
-        "      default: begin end",
-        "    endcase",
-        "  end",
-        "",
-        "  always_comb begin",
-        "    pair_lower_x_q = Q_ZERO;",
-        "    unique case (pair_idx)",
-        *lower_cases,
-        "      default: begin end",
-        "    endcase",
-        "  end",
-        "",
-        "  always_comb begin",
-        "    pair_upper_eps_q = Q_ZERO;",
-        "    unique case (pair_idx)",
-        *upper_cases,
-        "      default: begin end",
-        "    endcase",
-        "  end",
-        "",
-        "  always_comb begin",
-        "    pair_pred_y = Q_ZERO;",
-        "    pair_back_y = Q_ZERO;",
-        "    unique case (pair_idx)",
-        *pair_cases,
-        "      default: begin end",
-        "    endcase",
-        "  end",
-        "",
-        "  always_comb begin",
-        "    state_mul_a = Q_ZERO;",
-        "    state_mul_b = Q_ZERO;",
-        "    unique case (st)",
-        "      S_STATE_DERIV: begin",
-        "        state_mul_a = q_phi_prime(current_x_tick_q, ACT_KINDS_LOCAL[layer_idx]);",
-        "        state_mul_b = current_back_q;",
-        "      end",
-        "      S_STATE_APPLY: begin",
-        "        state_mul_a = gamma_q_i;",
-        "        state_mul_b = state_drive_q;",
-        "      end",
-        "      S_BIAS: begin",
-        "        state_mul_a = alpha_q_i;",
-        "        state_mul_b = current_eps_q;",
-        "      end",
-        "      S_WUP_ALPHA: begin",
-        "        state_mul_a = alpha_q_i;",
-        "        state_mul_b = pair_upper_eps_q;",
-        "      end",
-        "      default: begin end",
-        "    endcase",
-        "  end",
-        "  assign state_mul_y = q_mul(state_mul_a, state_mul_b);",
-        "",
-        "  task automatic advance_neuron(input st_e next_state);",
-        "    begin",
-        "      if (int'(idx) + 1 < WIDTHS_LOCAL[layer_idx]) begin",
-        "        idx <= idx + 1'b1;",
-        "      end else begin",
-        "        idx <= '0;",
-        "        if (int'(layer_idx) + 1 < LAYERS) begin",
-        "          layer_idx <= layer_idx + 1'b1;",
-        "        end else begin",
-        "          layer_idx <= '0;",
-        "          if (int'(net_idx) + 1 < NETWORKS) begin",
-        "            net_idx <= net_idx + 1'b1;",
-        "          end else begin",
-        "            net_idx <= '0;",
-        "            st <= next_state;",
-        "          end",
-        "        end",
-        "      end",
-        "    end",
-        "  endtask",
-        "",
-        "  task automatic advance_edge(input st_e next_state);",
-        "    begin",
-        "      if (int'(edge_idx) + 1 < EDGE_COUNTS[pair_idx]) begin",
-        "        edge_idx <= edge_idx + 1'b1;",
-        "      end else begin",
-        "        edge_idx <= '0;",
-        "        if (int'(pair_idx) + 1 < LAYERS - 1) begin",
-        "          pair_idx <= pair_idx + 1'b1;",
-        "        end else begin",
-        "          pair_idx <= '0;",
-        "          if (int'(net_idx) + 1 < NETWORKS) begin",
-        "            net_idx <= net_idx + 1'b1;",
-        "          end else begin",
-        "            net_idx <= '0;",
-        "            st <= next_state;",
-        "          end",
-        "        end",
-        "      end",
-        "    end",
-        "  endtask",
-        "",
-        "  always_ff @(posedge clk) begin",
-        "    if (!rst_n || state_reset_i) begin",
-        "      st <= S_IDLE;",
-        "      tick_o <= 1'b0;",
-        "      net_idx <= '0;",
-        "      layer_idx <= '0;",
-        "      idx <= '0;",
-        "      pair_idx <= '0;",
-        "      edge_idx <= '0;",
-        "      state_drive_q <= Q_ZERO;",
-        "      learn_delta_q <= Q_ZERO;",
-        *(["      final_x_flat_q_o <= '0;"] if use_flat_final_readout else []),
-        "    end else begin",
-        "      tick_o <= 1'b0;",
-        "      unique case (st)",
-        "        S_IDLE: begin",
-        "          if (tick_i) begin",
-        "            net_idx <= '0;",
-        "            layer_idx <= '0;",
-        "            idx <= '0;",
-        "            pair_idx <= '0;",
-        "            edge_idx <= '0;",
-        "            st <= S_INIT;",
-        "          end",
-        "        end",
-        "        S_INIT: begin",
-        "          advance_neuron(S_PRED);",
-        "        end",
-        "        S_PRED: begin",
-        "          advance_edge(S_EPS);",
-        "        end",
-        "        S_EPS: begin",
-        "          advance_neuron(S_BACK);",
-        "        end",
-        "        S_BACK: begin",
-        "          advance_edge(S_STATE_DERIV);",
-        "        end",
-        "        S_STATE_DERIV: begin",
-        "          state_drive_q <= q_sub(state_mul_y, current_eps_q);",
-        "          st <= S_STATE_APPLY;",
-        "        end",
-        "        S_STATE_APPLY: begin",
-        "          st <= S_STATE_DERIV;",
-        f"          advance_neuron({'S_FINAL_READ_SETUP' if use_flat_final_readout else 'S_DONE'});",
-        "        end",
-        "        S_BIAS: begin",
-        "          advance_neuron(S_DONE);",
-        "        end",
-        "        S_WUP_ALPHA: begin",
-        "          learn_delta_q <= state_mul_y;",
-        "          st <= S_WUP_APPLY;",
-        "        end",
-        "        S_WUP_APPLY: begin",
-        "          st <= S_WUP_ALPHA;",
-        "          advance_edge(S_DONE);",
-        "        end",
-        *(
-            [
-                "        S_FINAL_READ_SETUP: begin",
-                "          layer_idx <= LAYERS - 1;",
-                "          idx <= '0;",
-                "          final_x_flat_q_o <= '0;",
-                "          st <= S_FINAL_READ;",
-                "        end",
-                "        S_FINAL_READ: begin",
-                "          final_x_flat_q_o[(idx * 14) +: 14] <= current_x_tick_q;",
-                f"          if (int'(idx) + 1 < {widths[-1]}) begin",
-                "            idx <= idx + 1'b1;",
-                "          end else begin",
-                "            idx <= '0;",
-                "            layer_idx <= '0;",
-                "            st <= S_DONE;",
-                "          end",
-                "        end",
-            ]
-            if use_flat_final_readout
-            else []
-        ),
-        "        S_DONE: begin",
-        "          tick_o <= 1'b1;",
-        "          st <= S_IDLE;",
-        "        end",
-        "        default: st <= S_IDLE;",
-        "      endcase",
-        "    end",
-        "  end",
-        "endmodule",
-        "",
-        "`default_nettype wire",
-    ]
-    path.write_text("\n".join(lines) + "\n", encoding="ascii")
-
 
 def write_role_compare_tb(
     path: Path,
@@ -2124,7 +1331,7 @@ RTL version A vs RTL version B
 In this repo, it is used for:
 original engine RTL
 vs
-statebank engine RTL
+local-core engine RTL
 """
 def write_engine_compare_tb(
     path: Path,
@@ -2482,7 +1689,7 @@ def main() -> int:
     parser.add_argument("--artifact", type=Path, default=DEFAULT_ARTIFACT)
     parser.add_argument("--engine", choices=["cartpole", "artifact"], default="artifact")
     parser.add_argument("--degree", type=int, default=4)
-    parser.add_argument("--emit-state-bank-role-rtl", action="store_true", help="Emit the current role RTL used by the role-macro GDS flow.")
+    parser.add_argument("--emit-local-core-role-rtl", action="store_true", help="Emit local neuron-core role RTL and compare it against reference RTL.")
     parser.add_argument("--module", default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--learn-mode", choices=["full", "bias-only", "none"], default="full")
@@ -2504,7 +1711,6 @@ def main() -> int:
     parser.add_argument("--openlane-grt-ant-margin", type=int, default=10, help=legacy_help)
     parser.add_argument("--openlane-core-util", type=int, default=6)
     parser.add_argument("--openlane-density", type=float, default=None)
-    parser.add_argument("--openlane-flatten-statebank", action="store_true", help="Allow OpenLane/Yosys to flatten statebank role RTL instead of preserving statebank hierarchy.")
     parser.add_argument("--prepare-role-parent", action="store_true")
     parser.add_argument("--run-role-parent", action="store_true")
     parser.add_argument("--reuse-role-macros", action="store_true", help="Skip role hardening and reuse existing hardened role macro artifacts for parent composition.")
@@ -2513,7 +1719,7 @@ def main() -> int:
     parser.add_argument("--role-macro-work-dir", type=Path, default=None, help="OpenLane work dir containing hardened whole-role runs.")
     args = parser.parse_args()
     if args.prepare_openlane or args.run_openlane or args.prepare_role_parent or args.run_role_parent:
-        args.emit_state_bank_role_rtl = True
+        args.emit_local_core_role_rtl = True
     artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
     if not artifact.exists():
         raise SystemExit(f"artifact not found: {artifact}")
@@ -2534,8 +1740,8 @@ def main() -> int:
     if unknown_fixed:
         raise SystemExit(f"--physical-fixed-roles contains roles not in artifact: {', '.join(unknown_fixed)}")
     blocks: list[tuple[str, str, dict[str, object]]] = []
-    statebank_blocks: list[tuple[str, str, dict[str, object]]] = []
-    statebank_sources: list[Path] = []
+    local_core_blocks: list[tuple[str, str, dict[str, object]]] = []
+    local_core_sources: list[Path] = []
     for kernel in kernels:
         block_module = sv_ident(f"{module}_{kernel}")
         topology_json = out_dir / f"{block_module}_topology.json"
@@ -2552,8 +1758,7 @@ def main() -> int:
         role_manifest = load_json(topology_json)
         rtl_dir.mkdir(parents=True, exist_ok=True)
         write_pkg(rtl_dir / f"{block_module}_pkg.sv", module=block_module, manifest=role_manifest)
-        write_sequential_top(rtl_dir / f"{block_module}.sv", module=block_module, manifest=role_manifest, learn_mode=role_learn_mode, frozen_params=role_is_fixed)
-        write_sequential_readme(rtl_dir / f"{block_module}.md", module=block_module, manifest_path=topology_json, manifest=role_manifest, learn_mode=role_learn_mode, frozen_params=role_is_fixed)
+        write_reference_role_rtl(rtl_dir / f"{block_module}.sv", module=block_module, manifest=role_manifest, learn_mode=role_learn_mode, frozen_params=role_is_fixed)
 
         tests = [(f"tb_{block_module}_equiv", False)]
         if not args.skip_learn and not role_is_fixed:
@@ -2569,19 +1774,32 @@ def main() -> int:
                 env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
                 run(["./02_scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv")], env=env)
         blocks.append((kernel, block_module, load_json(topology_json)))
-        if args.emit_state_bank_role_rtl:
-            statebank_module_role = sv_ident(f"{block_module}_statebank")
-            statebank_module_role_sv = rtl_dir / f"{statebank_module_role}.sv"
-            write_state_bank_role_rtl(statebank_module_role_sv, module=statebank_module_role, pkg_module=block_module, manifest=blocks[-1][2])
-            statebank_blocks.append((kernel, statebank_module_role, blocks[-1][2]))
-            statebank_sources.append(statebank_module_role_sv)
-            compare_tb = tb_dir / f"tb_{block_module}_vs_statebank_equiv.sv"
-            compare_tb_module = f"tb_{block_module}_vs_statebank_equiv"
-            write_role_compare_tb(compare_tb, ref_module=block_module, dut_module=statebank_module_role, tb_module=compare_tb_module, manifest=blocks[-1][2], ticks=args.ticks)
+        if args.emit_local_core_role_rtl:
+            local_core_module_role = sv_ident(f"{block_module}_local_core")
+            local_core_module_role_sv = rtl_dir / f"{local_core_module_role}.sv"
+            write_local_core_role_rtl(local_core_module_role_sv, module=local_core_module_role, pkg_module=block_module, manifest=blocks[-1][2], learn_mode=role_learn_mode, frozen_params=role_is_fixed)
+            local_core_blocks.append((kernel, local_core_module_role, blocks[-1][2]))
+            local_core_sources.append(local_core_module_role_sv)
+            local_core_tests = [(f"tb_{local_core_module_role}_equiv", False)]
+            if not args.skip_learn and not role_is_fixed:
+                local_core_tests.append((f"tb_{local_core_module_role}_learn_equiv", True))
+            for tb_module, learn in local_core_tests:
+                tb_sv = tb_dir / f"{tb_module}.sv"
+                cmd = [sys.executable, "02_scripts/tb_gen.py", "--topology-json", str(topology_json), "--module", local_core_module_role, "--out-sv", str(tb_sv), "--ticks", str(args.ticks)]
+                if learn:
+                    cmd.append("--learn")
+                run(cmd)
+                if not args.skip_verilator:
+                    env = os.environ.copy()
+                    env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
+                    run(["./02_scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(local_core_module_role_sv)], env=env)
+            compare_tb = tb_dir / f"tb_{block_module}_vs_local_core_equiv.sv"
+            compare_tb_module = f"tb_{block_module}_vs_local_core_equiv"
+            write_role_compare_tb(compare_tb, ref_module=block_module, dut_module=local_core_module_role, tb_module=compare_tb_module, manifest=blocks[-1][2], ticks=args.ticks)
             if not args.skip_verilator:
                 env = os.environ.copy()
                 env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
-                run(["./02_scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), rel(statebank_module_role_sv)], env=env)
+                run(["./02_scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), rel(local_core_module_role_sv)], env=env)
     engine_sv = rtl_dir / f"{module}.sv"
     write_engine_top(engine_sv, module=module, blocks=blocks)
     total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
@@ -2594,20 +1812,20 @@ def main() -> int:
         rtl_sources = [rel(rtl_dir / f"{block_module}.sv") for _, block_module, _ in blocks]
         run(["./02_scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(engine_sv), *rtl_sources], env=env)
 
-    if args.emit_state_bank_role_rtl:
-        if len(statebank_blocks) != len(blocks):
-            raise SystemExit("state-bank engine compare requires state-bank RTL for every role")
-        statebank_engine_module = sv_ident(f"{module}_statebank")
-        statebank_engine_sv = rtl_dir / f"{statebank_engine_module}.sv"
-        write_engine_top(statebank_engine_sv, module=statebank_engine_module, blocks=statebank_blocks)
-        compare_tb = tb_dir / f"tb_{module}_vs_statebank_engine_equiv.sv"
-        compare_tb_module = f"tb_{module}_vs_statebank_engine_equiv"
-        write_engine_compare_tb(compare_tb, ref_module=module, dut_module=statebank_engine_module, tb_module=compare_tb_module, blocks=blocks, total_edges=total_edges, total_neurons=total_neurons, ticks=args.ticks)
+    if args.emit_local_core_role_rtl:
+        if len(local_core_blocks) != len(blocks):
+            raise SystemExit("local-core engine compare requires local-core RTL for every role")
+        local_core_engine_module = sv_ident(f"{module}_local_core")
+        local_core_engine_sv = rtl_dir / f"{local_core_engine_module}.sv"
+        write_engine_top(local_core_engine_sv, module=local_core_engine_module, blocks=local_core_blocks)
+        compare_tb = tb_dir / f"tb_{module}_vs_local_core_engine_equiv.sv"
+        compare_tb_module = f"tb_{module}_vs_local_core_engine_equiv"
+        write_engine_compare_tb(compare_tb, ref_module=module, dut_module=local_core_engine_module, tb_module=compare_tb_module, blocks=blocks, total_edges=total_edges, total_neurons=total_neurons, ticks=args.ticks)
         if not args.skip_verilator:
             env = os.environ.copy()
             env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
             rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
-            run(["./02_scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(engine_sv), rel(statebank_engine_sv), *[rel(path) for path in rtl_sources], *[rel(path) for path in statebank_sources]], env=env)
+            run(["./02_scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(engine_sv), rel(local_core_engine_sv), *[rel(path) for path in rtl_sources], *[rel(path) for path in local_core_sources]], env=env)
 
     openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
     openlane_run_tag = args.openlane_run_tag or f"{module}_route"
@@ -2618,16 +1836,19 @@ def main() -> int:
         unknown_roles = sorted(selected_roles - set(kernels))
         if unknown_roles:
             raise SystemExit(f"--openlane-roles contains unknown roles: {', '.join(unknown_roles)}")
-        statebank_lookup = {role: (block_module, manifest) for role, block_module, manifest in statebank_blocks}
+        openlane_blocks = local_core_blocks
+        if len(openlane_blocks) != len(blocks):
+            raise SystemExit("OpenLane requires local-core RTL for every role")
+        openlane_lookup = {role: (block_module, manifest) for role, block_module, manifest in openlane_blocks}
         for role in kernels:
             if role not in selected_roles:
                 continue
-            prep_module, manifest = statebank_lookup[role]
-            base_module = prep_module.removesuffix("_statebank")
+            prep_module, manifest = openlane_lookup[role]
+            base_module = prep_module.removesuffix("_local_core")
             block_sv = rtl_dir / f"{prep_module}.sv"
             support_sv = [rtl_dir / f"{base_module}_pkg.sv"]
             role_dir = openlane_work_dir / "roles" / prep_module
-            prepare_block_openlane(work_dir=role_dir, module=prep_module, block_sv=block_sv, support_sv=support_sv, role_name=role, manifest=manifest, clock_period=100.0, heuristic_diodes=args.openlane_heuristic_diodes, diode_on_ports=args.openlane_diode_on_ports, grt_ant_iters=args.openlane_grt_ant_iters, grt_ant_margin=args.openlane_grt_ant_margin, core_util=args.openlane_core_util, placement_density=args.openlane_density, extra_config={"SYNTH_NO_FLAT": True} if not args.openlane_flatten_statebank else None)
+            prepare_block_openlane(work_dir=role_dir, module=prep_module, block_sv=block_sv, support_sv=support_sv, role_name=role, manifest=manifest, clock_period=100.0, heuristic_diodes=args.openlane_heuristic_diodes, diode_on_ports=args.openlane_diode_on_ports, grt_ant_iters=args.openlane_grt_ant_iters, grt_ant_margin=args.openlane_grt_ant_margin, core_util=args.openlane_core_util, placement_density=args.openlane_density, extra_config={"SYNTH_NO_FLAT": True})
             role_dirs[role] = str(role_dir)
         openlane_work_dir.mkdir(parents=True, exist_ok=True)
         (openlane_work_dir / "hierarchy_manifest.json").write_text(
@@ -2649,8 +1870,6 @@ def main() -> int:
     openlane_command = ["python3", "02_scripts/main_flow.py", "--engine", args.engine, "--run-openlane", "--openlane-roles", args.openlane_roles, "--artifact", rel(artifact), "--openlane-work-dir", str(openlane_work_dir), "--openlane-run-tag", openlane_run_tag, "--openlane-timeout-min", str(args.openlane_timeout_min), "--openlane-diode-on-ports", args.openlane_diode_on_ports, "--openlane-grt-ant-iters", str(args.openlane_grt_ant_iters), "--openlane-grt-ant-margin", str(args.openlane_grt_ant_margin), "--openlane-core-util", str(args.openlane_core_util), "--physical-fixed-roles", args.physical_fixed_roles]
     if args.openlane_heuristic_diodes:
         openlane_command.append("--openlane-heuristic-diodes")
-    if args.emit_state_bank_role_rtl:
-        openlane_command.append("--emit-state-bank-role-rtl")
     if args.openlane_density is not None:
         openlane_command.extend(["--openlane-density", str(args.openlane_density)])
     print("OpenLane command:")
@@ -2675,9 +1894,9 @@ def main() -> int:
             role_macro_root = args.role_macro_work_dir or openlane_work_dir
             role_macro_root = role_macro_root if role_macro_root.is_absolute() else ROOT / role_macro_root
             macro_out_dir = out_dir / "role_macro_composition"
-            target_parent_module = statebank_engine_module
-            target_parent_engine_sv = statebank_engine_sv
-            target_parent_blocks = statebank_blocks
+            target_parent_module = local_core_engine_module
+            target_parent_engine_sv = local_core_engine_sv
+            target_parent_blocks = local_core_blocks
             role_macro_manifest = write_role_macro_manifest(path=macro_out_dir / "role_macro_composition.json", module=target_parent_module, roles=kernels, role_root=role_macro_root, blocks=target_parent_blocks, engine_sv=target_parent_engine_sv)
             (macro_out_dir / "README.md").write_text(
                 "\n".join(

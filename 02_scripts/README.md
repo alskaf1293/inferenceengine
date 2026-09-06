@@ -1,85 +1,70 @@
-# Scripts
+# 02 Scripts
 
-This folder is the bridge layer between Python artifacts, RTL generation,
-RTL verification, and physical flow.
-
-## Main Software Sim
-
-```text
-../01_python_rtl/adaptive_aif_sim.py
-```
-
-Use this for the fixed-G/adaptive inference-engine software story.
-
-Core modes:
-
-```text
---fit-g-from-ppo
---extract-policy-from-g
---fixed-g-robustness
---fixed-g-robustness --freeze-policy --export-artifact runs/<task>_fixed_g_online_ops/<task>_fixed_g_online_ops.npz
-```
-
-## Main Flow
-
-```text
-01_python_rtl/adaptive_aif_sim.py or task_artifact.py
-  -> .npz artifact
-  -> main_flow.py
-  -> manifest.py
-  -> tb_gen.py
-  -> run_test.sh
-  -> optional OpenLane/GDS
-```
-
-This is the flow to study first. It keeps locality in the artifact/manifest and
-uses the same manifest for RTL generation, testbench generation, and OpenLane.
-
-Current large-design physical path:
+This folder is the bridge from artifact to hardware:
 
 ```text
 .npz artifact
-  -> role-local RTL
-  -> Verilator equivalence
-  -> role macros
-  -> role-macro parent
-  -> GDS
+-> manifest.py
+-> main_flow.py
+-> tb_gen.py / run_test.sh
+-> openlane_flow.py
+-> GDS
 ```
 
-Fast verification command:
-
-```sh
-python3 01_python_rtl/task_artifact.py --task cartpole
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
-```
-
-Physical command:
-
-```sh
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/cartpole_online_ops/cartpole_online_ops.npz --run-openlane
-```
-
-Role-macro physical flow for larger fixed-G artifacts:
-
-```sh
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz --prepare-openlane
-```
-
-Humanoid parent route fallback:
-
-```sh
-python3 02_scripts/main_flow.py --engine artifact --artifact runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz --reuse-role-macros --run-role-parent --role-local-parent --orfs-direct-droute-parent
-```
-
-## Local-Neighbor / Inference-Engine Scripts
+## Current Files
 
 ```text
-../01_python_rtl/task_artifact.py shared task artifact generator
-main_flow.py                    main flow driver
-manifest.py                     widths/degree or .npz artifact -> local manifest
-tb_gen.py                       local manifest -> Python-equivalence testbench
-run_test.sh                     compile/run the generated RTL testbench
-dpi_casts.cc                    tiny DPI helper used by Verilator tests
+main_flow.py       main driver: artifact -> RTL -> Verilator -> OpenLane
+manifest.py        artifact/widths -> local-neighbor graph manifest
+tb_gen.py          manifest -> Python-reference RTL testbench
+openlane_flow.py   OpenLane/GDS setup, role macros, parent wrappers
+run_test.sh        Verilator compile/run wrapper
+dpi_casts.cc       tiny DPI helper for Verilator
 ```
 
-RTL generation and OpenLane/GDS are driven directly by `main_flow.py`.
+## Current Hardware Path
+
+```text
+artifact
+-> local-neighbor manifest per role
+-> reference RTL per role
+-> local-core RTL per role
+-> role equivalence
+-> five-role local-core engine equivalence
+-> role macro GDS
+-> parent engine GDS
+```
+
+The local-core RTL is the intended architecture path:
+
+```text
+local neuron cores
+local state
+local weights/biases
+sparse local-neighbor edges
+```
+
+## Commands
+
+Fast RTL check:
+
+```bash
+python3 02_scripts/main_flow.py --engine artifact \
+  --artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
+  --emit-local-core-role-rtl
+```
+
+Prepare physical role flow:
+
+```bash
+python3 02_scripts/main_flow.py --engine artifact \
+  --artifact runs/<task>_online_ops/<task>_online_ops.npz \
+  --prepare-openlane
+```
+
+Software simulation commands live in:
+
+```text
+../01_python_rtl/adaptive_aif_sim.py
+../01_python_rtl/task_artifact.py
+```
