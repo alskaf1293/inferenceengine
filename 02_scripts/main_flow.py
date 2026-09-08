@@ -1848,7 +1848,14 @@ def main() -> int:
             block_sv = rtl_dir / f"{prep_module}.sv"
             support_sv = [rtl_dir / f"{base_module}_pkg.sv"]
             role_dir = openlane_work_dir / "roles" / prep_module
-            prepare_block_openlane(work_dir=role_dir, module=prep_module, block_sv=block_sv, support_sv=support_sv, role_name=role, manifest=manifest, clock_period=100.0, heuristic_diodes=args.openlane_heuristic_diodes, diode_on_ports=args.openlane_diode_on_ports, grt_ant_iters=args.openlane_grt_ant_iters, grt_ant_margin=args.openlane_grt_ant_margin, core_util=args.openlane_core_util, placement_density=args.openlane_density, extra_config={"SYNTH_NO_FLAT": True})
+            prepare_block_openlane(work_dir=role_dir, module=prep_module, block_sv=block_sv, support_sv=support_sv, role_name=role, manifest=manifest, clock_period=100.0, heuristic_diodes=args.openlane_heuristic_diodes, diode_on_ports=args.openlane_diode_on_ports, grt_ant_iters=args.openlane_grt_ant_iters, grt_ant_margin=args.openlane_grt_ant_margin, core_util=args.openlane_core_util, placement_density=args.openlane_density, extra_config={
+                "SYNTH_NO_FLAT": True,
+                "PL_RESIZER_DESIGN_OPTIMIZATIONS": True,
+                "PL_RESIZER_TIMING_OPTIMIZATIONS": False,
+                "GLB_RESIZER_DESIGN_OPTIMIZATIONS": True,
+                "GLB_RESIZER_TIMING_OPTIMIZATIONS": False,
+                "DRT_OPT_ITERS": 32,
+            })
             role_dirs[role] = str(role_dir)
         openlane_work_dir.mkdir(parents=True, exist_ok=True)
         (openlane_work_dir / "hierarchy_manifest.json").write_text(
@@ -1867,13 +1874,6 @@ def main() -> int:
             + "\n",
             encoding="ascii",
         )
-    openlane_command = ["python3", "02_scripts/main_flow.py", "--engine", args.engine, "--run-openlane", "--openlane-roles", args.openlane_roles, "--artifact", rel(artifact), "--openlane-work-dir", str(openlane_work_dir), "--openlane-run-tag", openlane_run_tag, "--openlane-timeout-min", str(args.openlane_timeout_min), "--openlane-diode-on-ports", args.openlane_diode_on_ports, "--openlane-grt-ant-iters", str(args.openlane_grt_ant_iters), "--openlane-grt-ant-margin", str(args.openlane_grt_ant_margin), "--openlane-core-util", str(args.openlane_core_util), "--physical-fixed-roles", args.physical_fixed_roles]
-    if args.openlane_heuristic_diodes:
-        openlane_command.append("--openlane-heuristic-diodes")
-    if args.openlane_density is not None:
-        openlane_command.extend(["--openlane-density", str(args.openlane_density)])
-    print("OpenLane command:")
-    print(" ".join(openlane_command))
     if args.run_openlane or args.prepare_role_parent or args.run_role_parent:
         for role, role_dir_text in role_dirs.items():
             role_dir = Path(role_dir_text)
@@ -1886,7 +1886,6 @@ def main() -> int:
                 / f"{role_dir.name}.klayout.gds"
             )
             if completed_gds.exists():
-                print(f"Skipping completed OpenLane role: {role}")
                 continue
             if args.run_openlane:
                 run_openlane_docker(work_dir=role_dir, run_tag=f"{openlane_run_tag}_{role}", cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
@@ -1915,24 +1914,17 @@ def main() -> int:
                 ),
                 encoding="ascii",
             )
-            print(f"Role macro composition manifest: {macro_out_dir / 'role_macro_composition.json'}")
-            print(f"Role expected/found/hardened:    {role_macro_manifest['expected_roles']}/{role_macro_manifest['found_roles']}/{role_macro_manifest['hardened_roles']}")
             role_macro_manifest = export_role_lefs(role_manifest=role_macro_manifest, out_dir=macro_out_dir, cpus=args.openlane_cpus, memory=args.openlane_memory)
             (macro_out_dir / "role_macro_composition.json").write_text(
                 json.dumps(role_macro_manifest, indent=2) + "\n",
                 encoding="ascii",
             )
-            print(f"Role LEF export status:          {role_macro_manifest['status']}")
-            print(f"Role missing LEFs:               {len(role_macro_manifest['last_lef_export']['missing_lefs'])}")
             parent_dir = macro_out_dir / "engine_parent"
             prepare_role_macro_parent_openlane(work_dir=parent_dir, module=target_parent_module, rtl_dir=rtl_dir, engine_sv=target_parent_engine_sv, blocks=target_parent_blocks, role_manifest=role_macro_manifest, total_neurons=total_neurons, total_edges=total_edges, clock_period=100.0, rtl_style="sequential", heuristic_diodes=args.openlane_heuristic_diodes, diode_on_ports=args.openlane_diode_on_ports, grt_ant_iters=args.openlane_grt_ant_iters, grt_ant_margin=args.openlane_grt_ant_margin, core_util=args.openlane_core_util, placement_density=args.openlane_density, role_local_parent=args.role_local_parent)
-            print(f"Role macro engine parent dir:    {parent_dir}")
             if args.run_role_parent:
                 parent_run_tag = f"{openlane_run_tag}_role_macro_parent"
                 parent_ok = run_openlane_docker(work_dir=parent_dir, run_tag=parent_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min, allow_failure=args.orfs_direct_droute_parent)
                 if args.orfs_direct_droute_parent:
-                    if parent_ok:
-                        print("Parent OpenLane completed before ORFS direct-route fallback was needed.")
                     gds = run_orfs_direct_droute_parent(work_dir=parent_dir, run_tag=parent_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
                     print(f"ORFS direct-route parent GDS:     {gds}")
 

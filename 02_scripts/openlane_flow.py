@@ -920,7 +920,7 @@ def engine_floorplan(total_neurons: int, total_edges: int) -> tuple[str, str, fl
 
 def block_floorplan(total_neurons: int, total_edges: int) -> tuple[str, str, float]:
     if total_neurons <= 16 and total_edges <= 64:
-        return "0 0 1200 900", "50 50 1150 850", 0.14
+        return "0 0 7000 5500", "150 150 6850 5350", 0.12
     if total_neurons <= 32 and total_edges <= 128:
         return "0 0 900 700", "40 40 860 660", 0.16
     return engine_floorplan(total_neurons, total_edges)
