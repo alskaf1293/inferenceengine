@@ -256,7 +256,6 @@ Keep:
 02_scripts/
 tools/sv2v
 PROJECT_GUIDE.md
-TASK_LADDER.md
 EXPERIMENT_RESULTS.md
 compact .npz artifacts
 small source checkpoints/results JSON

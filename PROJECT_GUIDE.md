@@ -18,6 +18,8 @@ software behavior
 
 ## Current Task Ladder
 
+Active ladder:
+
 ```text
 CartPole
 Pendulum
@@ -29,6 +31,66 @@ Humanoid
 
 Do not optimize around old MountainCarContinuous, Acrobot, or
 LunarLanderContinuous work. They were removed from the active ladder.
+
+Current hardware-facing claim:
+
+```text
+fixed/prelearned G preference circuit
+fixed or guarded starting policy Q(a|s)
+online encoder/decoder/transition learning
+batch size 1
+memory size 1
+real Gym perturbation tests
+same artifact shape feeds RTL/GDS
+```
+
+Do not claim strict reward-only live G learning for every task. That path was
+tested and was brittle. The current story is fixed/prelearned G plus online
+world/sensor adaptation, with policy adaptation only where it passes.
+
+Software status:
+
+```text
+CartPole:
+  compact artifact anchor for the flow.
+
+Pendulum:
+  fixed-G h64 artifact exists.
+  frozen-policy robustness passes.
+
+Reacher:
+  fixed-G h64 artifact exists.
+  source policy needs to stay strong; seed stability is weaker than Walker2d.
+
+HalfCheetah:
+  fixed-G h128 artifact exists.
+  policy-preserved actuator perturbation passes.
+  batch1 plastic-policy recovery is not locked.
+
+Walker2d:
+  strongest adaptive result.
+  fixed G + learned policy + online encoder/decoder/transition.
+  transition-through-G policy update passes 3 seeds for 0.8 actuator scale.
+  strict asymmetric-damage recovery is shown with online action-remap inference.
+
+Humanoid:
+  fixed-G h256 artifact exists.
+  policy-preserved actuator perturbation passes 3 seeds.
+  policy-adaptive recovery is not seed-stable yet.
+```
+
+Done criteria for a task to be fully locked:
+
+```text
+1. Software behavior is recorded.
+2. One compact .npz artifact exists.
+3. Artifact metadata names role widths, fixed/plastic flags, Q4.10, locality.
+4. main_flow.py emits manifest/RTL/testbench from that artifact.
+5. Verilator equivalence passes.
+6. Role macros harden.
+7. Parent engine GDS is produced.
+8. Caveats are recorded exactly.
+```
 
 ## Files To Study
 
@@ -153,6 +215,15 @@ Run RTL equivalence:
 ```bash
 python3 02_scripts/main_flow.py --engine artifact \
   --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
+```
+
+Run closed-loop engine simulation:
+
+```bash
+python3 01_python_rtl/adaptive_aif_sim.py --closed-loop-engine-sim \
+  --render-task cartpole \
+  --render-artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
+  --steps 200 --render-format gif
 ```
 
 Run physical flow:

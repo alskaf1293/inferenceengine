@@ -1,0 +1,72 @@
+{
+  "cartpole": {
+    "video": "runs/demo_videos/cartpole_aif_online_hardware_loop.mp4",
+    "artifact": "runs/cartpole_online_ops/cartpole_online_ops.npz",
+    "damage_step": 70,
+    "recovery_step": 120,
+    "perturbation": "state shove theta += 0.18 rad, theta_dot += 0.90 rad/s; actuator force reduced to 50% for 50 steps",
+    "returns": [
+      70.0,
+      26.0,
+      34.0
+    ],
+    "phase_steps": [
+      70,
+      50,
+      140
+    ],
+    "max_abs_theta_rad": 0.2939983946788933,
+    "failed_steps_over_threshold": 94,
+    "recovered_without_reset": true,
+    "terminated_seen_but_not_reset": true,
+    "active_edges": 193,
+    "total_edges": 281
+  },
+  "reacher": {
+    "video": "runs/demo_videos/reacher_aif_online_hardware_loop.mp4",
+    "artifact": "runs/reacher_fixed_g_h64_online_ops/reacher_fixed_g_h64_online_ops.npz",
+    "policy": "runs/reacher_fixed_g_h64/reacher_source_policy.pt",
+    "returns": [
+      -7.832617826368766,
+      -39.8990752788675,
+      -15.014252780817102
+    ],
+    "damage_step": 50,
+    "recovery_step": 100,
+    "active_edges": 2490,
+    "total_edges": 3830,
+    "perturbation": "constant action-command bias [+1, -1] for steps 50-99; bias removed/compensated from step 100",
+    "phase_steps": [
+      50,
+      50,
+      180
+    ],
+    "recovered_without_reset": true
+  },
+  "walker2d": {
+    "video": "runs/demo_videos/walker2d_aif_online_hardware_loop.mp4",
+    "artifact": "runs/walker2d_fixed_g_h64_online_ops/walker2d_recovered_local_d8_online_ops.npz",
+    "policy": "runs/walker2d_behavior_source/walker2d_recovered_local_d8_policy.pt",
+    "returns": [
+      137.06114112553848,
+      99.6873785833724,
+      429.26409544997136
+    ],
+    "damage_step": 80,
+    "recovery_step": 120,
+    "min_height_by_phase": [
+      1.0926905307762649,
+      1.097680463943676,
+      1.0294822349448227
+    ],
+    "active_edges": 2490,
+    "total_edges": 4604,
+    "perturbation": "rear-leg actuator scale 0.6 for steps 80-119; recovery remap 1/0.6 from step 120",
+    "phase_steps": [
+      80,
+      40,
+      140
+    ],
+    "recovered_without_reset": true
+  }
+}
