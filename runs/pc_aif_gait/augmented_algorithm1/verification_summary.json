@@ -2,7 +2,7 @@
   "experiment": "HalfCheetah augmented Millidge Algorithm 1 gradual replacement",
   "date": "2026-09-19",
   "canonical_reproducer": "01_python_rtl/halfcheetah_augmented_algorithm1.py",
-  "source_sha256": "7ae1fb3ad9ff45318a9a2863bc201090c8b9867d772df626825ecd9f0bfd1827",
+  "source_sha256": "2236cc16e01c575ea1bbe14b49be3f472ea3743c30820832cf1e5a96fefbb869",
   "source_refactor": {
     "archived_run_source_sha256": "ccfa579423f244e39d0c92b603799d10546b176a07c5437eb05778992be82b3f",
     "change": "deduplicate unchanged engine primitives through adaptive_aif_sim imports",
@@ -136,6 +136,59 @@
       "teacher": false,
       "action_remap": false,
       "pretrained_rl_policy": false
+    }
+  },
+  "walker2d_gait_acquisition": {
+    "accepted": true,
+    "claim_boundary": "clean gait episode acquired online; long-horizon forward-gait retention not established",
+    "environment": "Walker2d-v5",
+    "seed": 7,
+    "episode": 91,
+    "episode_steps": 500,
+    "return": 654.508969,
+    "mean_forward_velocity_mps": 0.311576,
+    "mean_torso_height": 1.194431,
+    "minimum_torso_height": 0.923624,
+    "mean_abs_torso_angle_rad": 0.231736,
+    "maximum_abs_torso_angle_rad": 0.767779,
+    "mean_joint_range_rad": 1.044351,
+    "minimum_leg_group_range_rad": 0.863172,
+    "leg_range_balance": 0.704325,
+    "contact_switches": 69,
+    "contact_alternation": 0.043478,
+    "nonfoot_contact_fraction": 0.012,
+    "video": "runs/demo_videos/walker2d_augmented_algorithm1_gait.mp4",
+    "video_sha256": "293d0a517171a0eea2252d8bce3e19476dcdda0bd5e0f4785da25b3c229271e0",
+    "video_frames": 250,
+    "video_duration_s": 10.0,
+    "visual_inspection": "Continuous non-stitched MuJoCo episode with upright forward bilateral stepping and no sustained body dragging.",
+    "long_run_boundary": {
+      "total_streaming_steps": 102154,
+      "tail_velocity_mps": -0.021177,
+      "tail_contact_switches": 44.0,
+      "tail_contact_alternation": 0.009416,
+      "conclusion": "The gait was discovered but not retained as stable forward locomotion through the final tail window."
+    },
+    "hardware_local_mechanism": {
+      "candidate_actions": 64,
+      "g_trace_steps": 64,
+      "actor_eligibility_decay": 0.995,
+      "fixed_trace_bootstrap_mix": 0.5,
+      "fixed_imitation_variational_mix": 0.5,
+      "continuously_error_driven_precision": true,
+      "continuously_decaying_success_metaplasticity": true,
+      "recurrent_predictive_state_width": 32
+    },
+    "forbidden_mechanisms": {
+      "replay": false,
+      "external_controller": false,
+      "teacher": false,
+      "action_remap": false,
+      "pretrained_rl_policy": false,
+      "time_based_exploration_schedule": false,
+      "episode_triggered_consolidation": false,
+      "limb_specific_shaping": false,
+      "stitched_video": false
     }
   }
 }

@@ -1556,15 +1556,17 @@ def run_pc_aif_gait_acquisition(args: argparse.Namespace, device: torch.device) 
     recurrent_dim = max(args.pc_aif_recurrent_state_dim, 0)
     controller_state_dim = state_dim + recurrent_dim
     action_scale_after = parse_action_scale(args.action_scale_after, action_dim)
+    posture_height_idx = 0 if args.upright_weight > 0.0 else None
+    posture_angle_idx = 1 if args.angle_weight > 0.0 else None
     if "HalfCheetah" in args.env_id:
-        posture_height_idx = 0 if args.upright_weight > 0.0 else None
-        posture_angle_idx = 1 if args.angle_weight > 0.0 else None
         floor_geom_id = int(env.unwrapped.model.geom("floor").id)
         front_foot_geom_id = int(env.unwrapped.model.geom("ffoot").id)
         back_foot_geom_id = int(env.unwrapped.model.geom("bfoot").id)
+    elif "Walker2d" in args.env_id:
+        floor_geom_id = int(env.unwrapped.model.geom("floor").id)
+        front_foot_geom_id = int(env.unwrapped.model.geom("foot_left_geom").id)
+        back_foot_geom_id = int(env.unwrapped.model.geom("foot_geom").id)
     else:
-        posture_height_idx = 0 if args.upright_weight > 0.0 else None
-        posture_angle_idx = 1 if args.angle_weight > 0.0 else None
         floor_geom_id = None
         front_foot_geom_id = None
         back_foot_geom_id = None
@@ -2234,7 +2236,17 @@ def run_pc_aif_gait_acquisition(args: argparse.Namespace, device: torch.device) 
                                     parameter,
                                     consolidated_g_state[name],
                                 )
-                        g_loss = torch.stack(g_losses_for_step).sum() + g_consolidation_weight_current * g_consolidation_loss
+                        g_plasticity_scale = 1.0
+                        if args.pc_aif_success_g_plasticity_damping_gain > 0.0:
+                            g_plasticity_scale = 1.0 / (
+                                1.0
+                                + args.pc_aif_success_g_plasticity_damping_gain
+                                * success_signal
+                            )
+                        g_loss = (
+                            g_plasticity_scale * torch.stack(g_losses_for_step).sum()
+                            + g_consolidation_weight_current * g_consolidation_loss
+                        )
                         g_opt.zero_grad()
                         g_loss.backward()
                         if args.grad_clip > 0.0:
@@ -2258,8 +2270,18 @@ def run_pc_aif_gait_acquisition(args: argparse.Namespace, device: torch.device) 
                             if args.pc_aif_bootstrap_eligibility_lr < 0.0
                             else args.pc_aif_bootstrap_eligibility_lr
                         )
-                        update_scale = bootstrap_mix * bootstrap_lr * float(
-                            bootstrap_error.detach().cpu()
+                        bootstrap_plasticity_scale = 1.0
+                        if args.pc_aif_success_g_plasticity_damping_gain > 0.0:
+                            bootstrap_plasticity_scale = 1.0 / (
+                                1.0
+                                + args.pc_aif_success_g_plasticity_damping_gain
+                                * success_signal
+                            )
+                        update_scale = (
+                            bootstrap_mix
+                            * bootstrap_lr
+                            * bootstrap_plasticity_scale
+                            * float(bootstrap_error.detach().cpu())
                         )
                         with torch.no_grad():
                             for name, parameter in g_value.named_parameters():
@@ -3022,6 +3044,7 @@ def main() -> int:
     parser.add_argument("--pc-aif-success-raw-preference-min-credit", type=float, default=0.0, help="Minimum local gait-success memory before blending baseline-relative preference toward absolute preference.")
     parser.add_argument("--pc-aif-success-raw-preference-blend-gain", type=float, default=0.0, help="Blend baseline-relative preference toward absolute realized preference as local gait-success memory rises.")
     parser.add_argument("--pc-aif-success-actor-plasticity-damping-gain", type=float, default=0.0, help="Dampen fast actor plasticity as local gait-success memory rises, while leaving slow consolidation active.")
+    parser.add_argument("--pc-aif-success-g-plasticity-damping-gain", type=float, default=0.0, help="Dampen online G plasticity continuously as local gait-success memory rises.")
     parser.add_argument("--pc-aif-sigma-min", type=float, default=0.0, help="Minimum action-candidate sigma for error precision.")
     parser.add_argument("--pc-aif-sigma-max", type=float, default=1.0, help="Maximum action-candidate sigma for error precision.")
     parser.add_argument("--pc-aif-sequence-noise-rho", type=float, default=0.0, help="Temporal correlation for inferred action-sequence exploration noise; 0 gives independent tick noise.")
@@ -3203,6 +3226,8 @@ def main() -> int:
         raise SystemExit("--pc-aif-success-raw-preference-blend-gain must be nonnegative")
     if args.pc_aif_success_actor_plasticity_damping_gain < 0.0:
         raise SystemExit("--pc-aif-success-actor-plasticity-damping-gain must be nonnegative")
+    if args.pc_aif_success_g_plasticity_damping_gain < 0.0:
+        raise SystemExit("--pc-aif-success-g-plasticity-damping-gain must be nonnegative")
     if args.pc_aif_g_settle_steps < 0 or args.pc_aif_g_settle_lr < 0.0 or args.pc_aif_g_settle_trust < 0.0:
         raise SystemExit("--pc-aif-g-settle-* values must be nonnegative")
     if not (0.0 <= args.pc_aif_motor_momentum < 1.0):

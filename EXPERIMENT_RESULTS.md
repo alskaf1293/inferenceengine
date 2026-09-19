@@ -1360,6 +1360,40 @@ runs/demo_videos/halfcheetah_augmented_algorithm1_gait.mp4
 Frame sampling confirms that it is nonblank, correctly framed, and visibly
 shows changing bilateral leg configurations during forward locomotion.
 
+### Walker2d augmented gait acquisition
+
+The same augmented hardware-local loop was transferred to `Walker2d-v5`
+without a pretrained controller, replay, action remapping, time-based
+exploration schedule, episode-triggered consolidation, or limb-specific
+shaping. The only environment adapter added Walker's foot-geometry names for
+contact telemetry. A continuously decaying local success signal was also
+applied symmetrically to policy and G plasticity.
+
+Seed 7 acquired a full 500-step gait episode after 91 online episodes:
+
+```text
+mean forward velocity:       0.312 m/s
+mean / minimum height:       1.194 / 0.924
+mean / maximum torso angle:  0.232 / 0.768 rad
+minimum leg-group range:     0.863 rad
+leg-range balance:           0.704
+foot-contact switches:       69
+contact alternation:         0.0435
+non-foot contact:            0.012
+```
+
+The uninterrupted 10-second episode is retained at:
+
+```text
+runs/demo_videos/walker2d_augmented_algorithm1_gait.mp4
+```
+
+This establishes gait acquisition, not reliable convergence or long-horizon
+retention. Over a 102,154-step run, the final tail retained upright stepping
+but not forward gait (`-0.021 m/s` tail velocity and `0.0094` contact
+alternation). The retention failure remains an open result and must not be
+reported as solved persistent locomotion.
+
 ### Hardware-local hybrid quality result
 
 Retaining local direct-preference eligibility credit and internal inferred-action
