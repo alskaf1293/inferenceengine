@@ -65,13 +65,17 @@ Reacher:
 HalfCheetah:
   fixed-G h128 artifact exists.
   policy-preserved actuator perturbation passes.
-  batch1 plastic-policy recovery is not locked.
+  strict one-reset PC/AIF recovery passes for persistent asymmetric actuator
+  damage in the 20,000-tick seed-21 run.
+  clean/immediate/recovered velocity: 0.560 / 0.262 / 0.308 m/s.
+  longer-horizon retention is not locked: the same engine later destabilizes.
 
 Walker2d:
   strongest adaptive result.
   fixed G + learned policy + online encoder/decoder/transition.
   transition-through-G policy update passes 3 seeds for 0.8 actuator scale.
-  strict asymmetric-damage recovery is shown with online action-remap inference.
+  transient push recovery is shown in one continuous rollout.
+  strict persistent asymmetric-damage recovery is not solved.
 
 Humanoid:
   fixed-G h256 artifact exists.

@@ -1,129 +1,163 @@
 \section{Experiments and Results}
 
-The experiments test one claim: a deployed inference engine can adapt to
-embodied perturbations inside the physical control loop, while conventional
-von Neumann RL recovery requires many additional environment interactions and
-training updates. I evaluate this through behavioral recovery, distribution
-recovery, and hardware update latency.
+The experiments test whether a deployed active-inference engine can keep
+adapting inside an embodied control loop after the body or sensorimotor
+mapping changes. The central question is whether the same local online update
+path used by the inference engine can recover from perturbations faster than
+conventional von Neumann RL systems that must collect new experience and run
+additional optimizer updates. The hardware result is that the exported
+local-update graph fits inside the physical control timestep for the tested
+task scales.
 
 \subsection{Experimental Setup}
 
-The agent contains five exported active-inference roles: encoder, decoder,
-transition, policy, and expected-free-energy value networks. At deployment
-time, the system receives observations, infers latent state, selects actions,
-and applies local updates from streaming batch-one data. Unless otherwise
-noted, the robustness experiments use memory-one online updates rather than
-replay-buffer-scale retraining.
+Each exported agent contains five active-inference roles: encoder, decoder,
+transition/world model, policy, and expected-free-energy value model. Unless
+otherwise stated, the online adaptation path uses batch size one and memory
+size one. The encoder, decoder, and transition model are plastic during online
+world-model adaptation. The policy and value model are fixed unless a result
+explicitly states that valid in-engine policy plasticity is being tested.
+Online action remapping, actuator-gain wrappers, and output-side command
+scaling are forbidden as recovery mechanisms and are not counted as
+inference-engine recovery.
 
-The evaluated tasks are CartPole-v1, Pendulum-v1, Reacher-v5, Walker2d-v5,
+I evaluate CartPole-v1, Pendulum-v1, Reacher-v5, Walker2d-v5,
 HalfCheetah-v5, and Humanoid-v5. Perturbations are applied after an initial
-unperturbed phase. The main perturbation for locomotion is actuator scaling;
-for Reacher, the recorded perturbation is sensor noise with filtering.
-Actuator scaling is not automatically a damage model: reducing action gain can
-hurt an underpowered gait, but it can also damp an over-aggressive controller.
-I therefore report whether each perturbation actually degrades the measured
-policy before using it as recovery evidence.
-
-I separate two claims. A robustness perturbation changes the sensorimotor
-distribution and tests whether the local system remains solved. A stricter
-recovery-after-damage perturbation must first cause a measured immediate drop
-in the deployed von Neumann baseline before its online recovery time is
-counted. For the deployed Pendulum comparison, the perturbation is accepted
-only if the VN policy loses at least 20\% of its clean return.
+clean phase. A robustness perturbation changes the sensorimotor distribution
+and tests whether the local system remains solved. A stricter damage-recovery
+perturbation must first drive the deployed system below the success threshold
+and then show online recovery back above that threshold.
 
 \begin{table}[H]
 \centering
-\begin{tabular}{p{0.16\linewidth}p{0.25\linewidth}p{0.20\linewidth}p{0.27\linewidth}}
+\begin{tabular}{p{0.16\linewidth}p{0.26\linewidth}p{0.23\linewidth}p{0.25\linewidth}}
 \hline
-Task & Sensible scenario & Measured direction & Use in paper \\
+Task & Scenario & Main result & Interpretation \\
 \hline
-CartPole-v1 & Closed-loop control & 200/200 return & Sanity check \\
-Pendulum-v1 & Action gain change & 0.9 scale improves local run; 0.5 scale damages VN policies & Weak local robustness; deployed VN damage check \\
-Reacher-v5 & Noisy sensing & -4.04 to -8.32 to -8.24 & Noisy-perception robustness \\
-Walker2d-v5 & Weakened gait actuation & 948.12 to 628.95 & Main degradation/recovery comparison \\
-HalfCheetah-v5 & Actuator damping & 2351.56 to 3959.99 & Robustness under shifted dynamics, not damage \\
-Humanoid-v5 & High-dimensional weakened actuation & 5905.24 to 3989.19 & High-dimensional degradation robustness \\
+CartPole-v1 & Closed-loop balance with state shove and actuator loss & Perturbation probe identifies failure boundary & Simple closed-loop sanity check \\
+Pendulum-v1 & Actuator scale perturbations & Valid VN damage baseline exists; previous local remap recovery is invalid under guardrails & Needs in-engine recovery \\
+Reacher-v5 & Sensor noise and actuator scale perturbations & Noisy-sensing robustness passes; previous remap recovery is invalid under guardrails & Robustness only \\
+Walker2d-v5 & One-leg actuator damage & 892.96 clean, 586.01 damaged, 631.52 recovered across reset evaluation windows & First episodic/windowed recovery candidate \\
+HalfCheetah-v5 & Actuator damping & 3959.99 mean under 0.8 scale & Shifted-dynamics robustness, not damage \\
+Humanoid-v5 & High-dimensional weakened actuation & 3989.19 mean under 0.8 scale & High-dimensional degradation robustness \\
 \hline
 \end{tabular}
-\caption{Task scenarios and how each result is used. Higher return is better.}
+\caption{Task roles and the current interpretation of each result. Higher return is better.}
 \label{tab:task-roles}
 \end{table}
 
-\subsection{Behavioral Recovery Under Perturbation}
+\subsection{Behavioral Robustness and Recovery Under Perturbation}
 
-Table~\ref{tab:recovery-baselines} summarizes the measured behavioral
-comparisons. Rows are interpreted according to the measured direction of the
-perturbation. If the local return drops but remains above threshold, the row is
-degradation robustness. If the perturbation improves return, the row is shifted
-dynamics robustness, not damage recovery. If a VN baseline does not reach
-threshold within the run cap, the comparison is a lower bound.
-
-\begin{table}[H]
-\centering
-\begin{tabular}{p{0.16\linewidth}p{0.17\linewidth}p{0.24\linewidth}p{0.27\linewidth}}
-\hline
-Task & Perturbation & Local interpretation & Matched VN RL baseline \\
-\hline
-Pendulum-v1 & 0.9 actuator scale & Weak local robustness; not damage & SAC: 4k / 22.85 s; TD3: 8k / 36.75 s \\
-Reacher-v5 & 0.3 sensor noise, 0.7 filter & Degrades but remains solved: -8.24 final, threshold -10.0 & SAC: 9k / 54.82 s; TD3: 9k / 39.69 s \\
-Walker2d-v5 & 0.8 actuator scale & Degrades but remains solved: 628.95 mean, threshold 600.0 & SAC: 20k / 115.0 s; TD3: no crossing within 50k / 156.6 s \\
-HalfCheetah-v5 & 0.8 actuator scale & Improves under damping: 3959.99 mean, threshold 1000.0 & SAC: no crossing within 20k / 184.38 s; TD3: no crossing within 20k / 156.82 s \\
-Humanoid-v5 & 0.8 actuator scale & Degrades but remains solved: 3989.19 mean, threshold 1000.0 & SAC: no crossing within 20k / 259.30 s; TD3: no crossing within 20k / 223.41 s \\
-\hline
-\end{tabular}
-\caption{Behavioral perturbation comparisons against conventional RL baselines.}
-\label{tab:recovery-baselines}
-\end{table}
-
-Walker2d-v5 is the flagship recovery result. A recovered degree-8 local
-artifact achieved 628.95 mean return and 610.45 worst-seed return under 0.8
-actuator scale, above the 600 recovery threshold. SAC required 20,000 samples
-and 115.0 s to first cross the same threshold; TD3 did not cross it within
-50,000 samples. Using Walker2d's 8 ms control timestep, the immediate local
-response is one control step, or 0.008 s:
+A strict behavioral recovery result must have the form
 \[
-    \frac{115.0\ \mathrm{s}}{0.008\ \mathrm{s}} \approx 1.4 \times 10^4 .
+    \text{clean above threshold}
+    \rightarrow
+    \text{damaged below threshold}
+    \rightarrow
+    \text{in-engine recovered above threshold}.
 \]
-A conservative 50-sample local recovery window is 0.4 s, still 288x faster
-than the measured SAC threshold crossing.
-
-I also ran a stricter Walker2d damage-recovery pilot using asymmetric actuator
-loss rather than uniform damping. The recovered d8 policy scored 953.47 when
-clean. When the second leg was weakened to 50\% torque, return dropped to
-297.07, below the 600 threshold. A fixed policy with online action-remap
-inference recovered above threshold: the first damaged/adaptation episode was
-449.32, the threshold was crossed by adaptation episode 3, and the final five
-adaptation episodes averaged 645.86. The best inferred remap gain vector was
-\((1.0, 1.0, 1.0, 1.34, 2.55, 1.56)\). This is the cleanest current
-damage-then-recovery result. It uses online remap inference from rollout
-feedback, not yet a pure transition-error actuator identifier.
+The recovery mechanism must be inside the active-inference / predictive-coding
+engine. Online action remapping and actuator-gain wrappers are explicitly
+excluded. Under this rule, the Walker2d latent-context experiment is the first
+episodic/windowed strict behavioral recovery candidate. It is not yet a
+single-continuous-rollout real-time recovery result. Other tasks currently
+establish robustness results, valid damage baselines, or failed/disallowed
+recovery pilots.
 
 \begin{table}[H]
 \centering
-\begin{tabular}{lrr}
+\begin{tabular}{p{0.16\linewidth}p{0.22\linewidth}p{0.25\linewidth}p{0.25\linewidth}}
 \hline
-Walker2d condition & Mean return & Interpretation \\
+Task & Perturbation & Result & Interpretation \\
 \hline
-Clean recovered d8 policy & 953.47 & solved \\
-Second leg at 50\% torque & 297.07 & damaged below threshold \\
-Online inferred remap, final window & 645.86 & recovered above threshold \\
+Walker2d-v5 & 0.8 actuator scale & 628.95 mean, threshold 600.0 & Robustness only; never falls below threshold \\
+Reacher-v5 & 0.3 sensor noise, 0.7 filter & -8.24 final, threshold -10.0 & Noisy-sensing robustness \\
+HalfCheetah-v5 & 0.8 actuator scale & 3959.99 mean, threshold 1000.0 & Shifted-dynamics robustness, not damage recovery \\
+Humanoid-v5 & 0.8 actuator scale & 3989.19 mean, threshold 1000.0 & High-dimensional degradation robustness \\
 \hline
 \end{tabular}
-\caption{Strict Walker2d damage-recovery pilot with online action-remap inference.}
-\label{tab:walker-strict-damage-recovery}
+\caption{Behavioral robustness results. These do not qualify as strict recovery because the deployed system remains above threshold.}
+\label{tab:robustness-results}
 \end{table}
 
-Pendulum-v1 also has a stricter deployed-policy check. Under 0.9 actuator
-scale, the saved clean SAC and TD3 policies did not degrade, so that
-perturbation is too weak for a recovery-after-damage VN comparison. Under 0.5
-actuator scale, the perturbation produced a real deployed-policy drop: SAC
-fell from -191.06 to -262.76, and TD3 fell from -220.57 to -290.43. Both
-policies returned above the -250.0 threshold only after 10,000 online samples.
-This is the rule used going forward: recovery experiments should use
-perturbations that visibly damage the deployed policy, such as stronger action
-loss, asymmetric actuator loss, added torso impulses, mass/friction changes,
-or sensor bias/noise. Mild actuator damping that improves return is useful
-only as a robustness result.
+\begin{table}[H]
+\centering
+\begin{tabular}{p{0.16\linewidth}p{0.24\linewidth}p{0.24\linewidth}p{0.24\linewidth}}
+\hline
+Task & Damage & Damaged result & In-engine recovery status \\
+\hline
+Walker2d-v5 & second leg at 65\% torque & 586.01 before policy plasticity, below 600.0 threshold & Latent-context recovery reaches 631.52 final mean across reset evaluation windows \\
+HalfCheetah-v5 & one actuator at 65\% gear & 0.2621 m/s, below 0.3000 m/s threshold & Same continuous PC/AIF engine recovers to 0.3078 m/s \\
+Pendulum-v1 & 0.5 actuator scale & VN deployed policies drop below -250.0 threshold & Valid VN recovery baseline; previous local remap pass is disallowed \\
+Reacher-v5 & 0.1 actuator scale & -6.93, below -6.0 probe threshold & Previous local remap pass is disallowed \\
+\hline
+\end{tabular}
+\caption{Strict damage probes after forbidding online action remapping. The HalfCheetah result uses one uninterrupted trajectory.}
+\label{tab:strict-damage-probes}
+\end{table}
+
+Walker2d-v5 is the first episodic/windowed strict recovery candidate.
+Asymmetric actuator damage is a valid damage event: with the second leg
+weakened to 65\% torque, the deployed policy drops from 892.96 clean mean
+return to 586.01 over the first five perturbed evaluation episodes before
+policy plasticity, below the 600 threshold. The recovery mechanism is a
+four-dimensional latent body context inferred inside the transition/world model
+from prediction error, with a context-conditioned policy residual initialized to
+zero. The output remap vector is fixed at all ones. After a five-episode
+recovered window crosses threshold, local plasticity is locked. The final 20
+perturbed evaluation episodes average 631.52, above threshold.
+
+This should not be described as persistent asymmetric-torque recovery in a
+single continuous rollout. Under one-leg torque loss, the current continuous
+online learner does not regain a stable gait after the body falls. A bounded
+single-rollout torso-push perturbation is now available as the continuous
+visualization result: one reset only, no action remap, push at step 300,
+policy plasticity at step 400, and termination disabled. In that rollout the
+clean phase moves at 1.17 m/s, the damaged/no-plasticity window drops to
+0.97 m/s, and the online recovery window returns to 1.17 m/s. This result
+demonstrates continuous recovery from a transient physical perturbation, not
+persistent actuator-damage recovery.
+
+Earlier Walker2d attempts remain useful negative controls. With the second leg
+weakened to 50\% torque, frozen local world-model update does not recover
+\((305.79 \rightarrow 308.86)\), and the tested non-context policy adaptation
+rules also fail: local perturb-G \((-10.54 \rightarrow 93.12)\), direct-G
+\((73.99 \rightarrow -4.09)\), and transition-G
+\((72.18 \rightarrow -4.83)\). Guarded local perturb-G without latent context
+can produce above-threshold single episodes, but did not produce a stable final
+window. Those older runs are not counted as recovery.
+
+Previous remap-based runs for Pendulum, Reacher, and Walker2d are invalid as
+behavioral recovery evidence. They may be kept only as failed or disallowed
+pilot notes showing why output-side compensation is not an acceptable shortcut.
+
+\subsection{HalfCheetah Continuous Persistent-Damage Recovery}
+
+The strict HalfCheetah-v5 run starts the PC/AIF engine from neutral policy and
+G outputs and executes 20,000 control ticks with one environment reset. The
+encoder, decoder, latent transition model, policy, and G model remain plastic
+in the same online loop. At tick 12,000, one actuator's physical gear is
+permanently reduced to 65\%. Mean velocity over the preceding 1,000 ticks is
+0.5599 m/s and passes every gait gate. The first 1,000 damaged ticks fall to
+0.2621 m/s, below the 0.3000 m/s success threshold. The final 1,000-tick window
+recovers to 0.3078 m/s and again passes the posture, joint-range, contact, and
+non-foot-contact gates. The machine-readable audit records no reload, action
+remap, external controller, conventional RL controller, replay, reset, or
+video stitching. An independently rendered rerun reproduces the three phase
+metrics exactly.
+
+This is bounded recovery rather than indefinite retention. A 112,000-tick
+continuation contains 25 consecutive passing damaged-gait windows, but later
+plasticity destabilizes the gait. Long-horizon retention therefore remains an
+open problem and is not claimed by the strict recovery result.
+
+\subsection{Pendulum Deployed-Policy Recovery}
+
+Pendulum-v1 provides a smaller apples-to-apples VN recovery check. Under 0.9
+actuator scale, the saved clean SAC and TD3 policies did not degrade, so that
+perturbation is too weak for a recovery-after-damage comparison. Under 0.5
+actuator scale, both deployed VN policies degrade by more than 20\% and only
+return above the -250.0 threshold after 10,000 online samples.
 
 \begin{table}[H]
 \centering
@@ -139,16 +173,40 @@ TD3 & -220.57 & -290.43 & 31.7\% & 10k samples / 73.97 s \\
 \label{tab:pendulum-deployed-recovery}
 \end{table}
 
-The interpretation is Moravec-regime rather than symbolic-compute speed. The
-tasks require fast sensorimotor re-coordination after the body/environment
-mapping changes. Conventional online RL must collect fresh samples and run a
-training loop before the deployed policy recovers. The inference-engine path
-keeps inference, action, and local model update co-located in the control loop.
+\subsection{Distribution Recovery}
+
+I measure internal adaptation using reconstruction loss and transition
+prediction loss before perturbation, immediately after perturbation, and late
+after perturbation. These losses measure whether the predictive model
+re-centers on the shifted sensorimotor distribution; they are not task-return
+metrics.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcc}
+\hline
+Task/run & Reconstruction loss & Transition loss \\
+\hline
+Walker2d fixed-G freeze & 0.50 to 0.32 to 0.31 & 0.13 to 0.09 to 0.12 \\
+HalfCheetah fixed-G freeze & 0.33 to 0.16 to 0.14 & 0.60 to 0.36 to 0.29 \\
+Humanoid seed 13 & 0.10 to 0.05 to 0.04 & 0.04 to 0.01 to 0.01 \\
+Reacher fixed-G adaptive & 0.174 to 0.149 to 0.085 & 0.0037 to 0.0111 to 0.0087 \\
+Pendulum h64 & 0.0275 to 0.0070 to 0.0024 & 0.00076 to 0.00039 to 0.00015 \\
+\hline
+\end{tabular}
+\caption{Distribution recovery before, immediately after, and late after perturbation.}
+\label{tab:distribution-recovery}
+\end{table}
+
+The consistent reduction in prediction and reconstruction losses supports the
+online world-model formation claim: the deployed system continues to adapt its
+internal predictive model from streaming sensorimotor data after the
+distribution changes.
 
 \subsection{Local Response Time}
 
-The behavioral local response is bounded by the physical control timestep: the
-hardware may compute faster, but the next visible action occurs on the next
+The visible behavioral response is bounded by the physical control timestep:
+the hardware may compute faster, but the next visible action occurs on the next
 control tick.
 
 \begin{table}[H]
@@ -167,36 +225,6 @@ Humanoid-v5 & 15 ms & 0.015 s & 0.75 s \\
 \caption{Physical response times for local perturbation adaptation.}
 \label{tab:local-response}
 \end{table}
-
-\subsection{Distribution Recovery}
-
-I measure internal adaptation using transition prediction loss and
-reconstruction loss before perturbation, immediately after perturbation, and
-late after perturbation. These losses measure whether the predictive model
-re-centers on the shifted sensorimotor distribution; they are not task-return
-metrics.
-
-\begin{table}[H]
-\centering
-\begin{tabular}{lcc}
-\hline
-Task/run & Reconstruction loss & Transition loss \\
-\hline
-Walker2d fixed-G freeze & 0.50 to 0.32 to 0.31 & -- \\
-HalfCheetah fixed-G freeze & 0.33 to 0.16 to 0.14 & 0.60 to 0.36 to 0.29 \\
-Humanoid seed 13 & 0.10 to 0.05 to 0.04 & 0.04 to 0.01 to 0.01 \\
-Reacher & 0.174 to 0.149 to 0.085 & -- \\
-Pendulum h64 & 0.0275 to 0.0070 to 0.0024 & 0.00076 to 0.00039 to 0.00015 \\
-\hline
-\end{tabular}
-\caption{Distribution recovery before, immediately after, and late after perturbation.}
-\label{tab:distribution-recovery}
-\end{table}
-
-The consistent reduction in prediction and reconstruction losses supports the
-online world-model formation claim: the deployed system continues to adapt its
-internal predictive model from streaming sensorimotor data after the
-distribution changes.
 
 \subsection{Hardware Tick Latency}
 
@@ -223,7 +251,18 @@ Humanoid recovered d64 & 60,513 & 9.113 ms & 15.0 ms \\
 \end{table}
 
 All listed hardware updates fit inside the corresponding control timestep.
-Thus the hardware claim is not that one arithmetic update is intrinsically
-10,000x faster than a GPU update. The claim is that the local update is fast
-enough to remain inside the physical control loop, while conventional VN RL
-recovery requires many additional environment samples and training updates.
+Thus the hardware claim is not that a single arithmetic update is intrinsically
+10,000x faster than a GPU update. The claim is that the local update path is
+fast enough to remain inside the physical control loop, while conventional VN
+RL recovery requires many additional environment samples and training updates.
+
+\subsection{Current Limitations}
+
+The results should be read with three boundaries. First, the software
+experiments establish behavioral robustness, distribution recovery, and
+exported hardware latency, not measured silicon power or wall-clock ASIC
+speed. Second, CartPole and Reacher are supporting control tasks; Walker2d is
+an episodic recovery candidate, while HalfCheetah has a single-seed strict
+continuous recovery pass that still needs seed replication and indefinite
+retention. Third, under the current guardrails, no online action-remap result
+counts as behavioral recovery.
