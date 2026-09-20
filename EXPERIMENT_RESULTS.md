@@ -4,6 +4,56 @@ This file is the memory for what worked, what failed, and what to preserve.
 Raw OpenLane directories, temporary Verilator outputs, videos, and failed
 sweeps are not source of truth.
 
+## Current Walker2d Checkpoint
+
+### Accepted
+
+| Boundary | Evidence | Status |
+|---|---|---|
+| Gait acquisition | Replay-based RL-equivalent AIF acquires a Walker gait and transfers the five-role synaptic state | PASS, explicitly not replay-free acquisition |
+| Local deployment | No replay, minibatches, autograd, RL controller, remap, or checkpoint reload after transfer | PASS |
+| Continuous recovery | One reset; failure at step 2576; stable recovery at 2693; 117 control steps; tail reward/control-step 4.9378 | PASS |
+| Fixed-point behavior | Q7.16 policy, Q11.20 transition/G, Q19.20 error/trace, 48-bit residues reproduce the 6,000-step recovery | PASS |
+| Forward RTL | Real policy commands and real transition/twin-G outputs match fixed-point references | PASS |
+| Local update RTL | All 5,888 captured synapses in G0 layer 0 match weight, trace, and target updates exactly | PASS |
+| Neuron tile | One neuron owns 23 synaptic states and shares one update lane locally; all 256 captured rows match | PASS |
+| Generic synthesis | Neuron tile synthesizes to 3,272 flip-flops and 105,730 generic primitive cells | PASS |
+
+Compact evidence to preserve:
+
+```text
+runs/rl_aif_equivalence/walker2d_local_online_recovery_mixed_q7_16_q11_20.json
+runs/rl_aif_equivalence/walker2d_five_role_pc_seed7_500k.zip
+runs/rl_aif_equivalence/walker2d_local_recovery_hardware.npz
+runs/rl_aif_equivalence/walker2d_local_recovery_hardware_q8_16.npz
+runs/rl_aif_equivalence/walker2d_local_update_step2600.npz
+runs/rl_aif_equivalence/walker2d_local_update_step2600_audit.json
+runs/rl_aif_equivalence/walker2d_mixed_fixed_update_step2600.npz
+runs/rl_aif_equivalence/walker2d_mixed_fixed_capture_3000.json
+runs/demo_videos/walker2d_five_role_pc_gait.mp4
+runs/demo_videos/walker2d_local_online_recovery.mp4
+```
+
+### Failed Or Incomplete
+
+| Boundary | Result |
+|---|---|
+| Replay-free gait acquisition | Not demonstrated; replay remains on the pre-transfer acquisition side |
+| Fully prone get-up | Not demonstrated; accepted behavior is persistent actuator-fault compensation plus recovery from a sustained push |
+| Broad withheld terrain | Not tested; the result covers one perturbation protocol, not universal OOD robustness |
+| Complete adaptive RTL engine | Individual forward roles, local updates, and the neuron tile pass; one integrated five-role adaptive tick remains |
+| Physical signoff | First neuron-tile run met 10 MHz setup/hold and reached zero detailed-route violations, but retained 399 antenna-net and 562 antenna-pin violations |
+| Diode-corrected physical run | Started and reached global routing, then was interrupted before detailed route/signoff; no pass is claimed |
+
+The current defensible claim is therefore:
+
+> A replay-acquired Walker gait transfers into a five-role, fixed-point,
+> neuron-local inference engine that preserves gait and performs replay-free,
+> autograd-free online recovery in one uninterrupted trajectory. Its real
+> forward and local-learning operations have exact RTL evidence. Complete
+> adaptive-engine integration, antenna-clean physical signoff, fully prone
+> recovery, and broad unseen-terrain robustness remain open.
+
 ## Current Flow
 
 ```text
@@ -1417,6 +1467,286 @@ teacher, external controller, checkpoint reload, or action remap is used. It is
 an augmented hybrid rather than the pure 100% bootstrapped-G/variational-Q
 endpoint. The canonical MP4 now shows this cleaner hybrid gait.
 
+## Walker2d RL/AIF Transfer and Local Recovery
+
+The replay-based software acquisition bridge trained the five-role Walker2d
+engine from neutral initialization for 500,000 transitions. Transition, G, and
+policy gradient transport used the numerically audited fixed-prediction local
+updates. Five deterministic evaluation episodes all lasted 1,000 steps:
+
+```text
+mean return:          4750.81
+acceptance threshold: 1500.00
+```
+
+The complete encoder, decoder, transition, policy, and twin-G synaptic state
+was then transferred into the float32 neuron-local deployment model. Replay,
+minibatches, autograd, and optimizer objects were absent after this boundary.
+Its five-episode mean return was `4681.59`. This is a transferred deployment
+claim, not replay-free gait acquisition from scratch.
+
+The accepted continuous recovery run used `moravec_hardware_augmented` mode:
+
+```text
+single reset:                  before step 0
+actuator fault:                actuator 0 at 50% strength from step 500 onward
+physical push:                 -200 generalized force, steps 2500--2549
+failure threshold:             1.5 reward/control-step, 100-step rolling mean
+measured failure:              step 2569
+stable recovery:               step 2846
+tail reward/control-step:      5.1645
+post-damage reset:             none
+replay/minibatch/autograd:     none
+```
+
+The deployed mechanism used 65 fixed parallel action lanes, online G scoring,
+a fixed argmax reduction, prediction-error-controlled candidate radius, local
+transition updates, per-synapse G eligibility, online policy amortization, a
+slow local target-G state, and continuously decaying success metaplasticity.
+The matched fixed-policy control failed at step 2570, never recovered, and
+ended at `-0.1604` reward/control-step. The adaptive trajectory is retained as
+one uninterrupted 120-second video:
+
+```text
+runs/demo_videos/walker2d_local_online_recovery.mp4
+```
+
+Persistent stand-up recovery after the body has entered a fully prone basin is
+still not solved. The accepted result demonstrates persistent actuator-fault
+compensation plus recovery from a sustained physical displacement while that
+fault remains active.
+
+### Q4.10 hardware transfer
+
+Directly rounding the float32 actor to Q4.10 was not behaviorally acceptable:
+only two of five evaluation episodes survived. Quantization-aware transfer,
+using the accepted float32 actor as the target and applying Q4.10 rounding and
+clipping at every policy layer, passed all ten fresh 1,000-step episodes:
+
+```text
+mean return: 4798.80
+survival:    10/10 episodes
+threshold:   1500.00
+```
+
+The first reported Q4.10 recovery-preservation result was invalid: the saved
+actor keys lacked the checkpoint's `actor.` prefix, so the override did not
+replace the deployed actor. The exporter and deployment loader now verify the
+mapping; exported policy weights match the selected QAT actor with zero error.
+
+An exact wide-accumulator local-MAC QAT actor passes the clean behavioral gate:
+
+```text
+bit-true mean return: 4757.42
+survival:             10/10 episodes
+threshold:            1500.00
+```
+
+A second calibration including states from the accepted recovery trajectory
+also passes clean hardware arithmetic (`4792.47`, 10/10), but does not preserve
+stable recovery. It fails at step 2591, crosses the threshold transiently at
+step 2757, then falls and ends at `-0.0045` reward/control-step. Therefore
+Q4.10 clean gait is accepted; Q4.10 stable perturbation recovery is not.
+
+The accepted recovery-preserving numeric path is Q7.16 (24-bit signed). It was
+trained against the exact wide local-MAC forward arithmetic, without recovery
+states or a damaged-policy teacher. Independent bit-true evaluation and the
+continuous recovery protocol pass:
+
+```text
+clean mean return:       4808.93
+clean survival:          10/10 episodes
+failure step:            2593
+stable recovery step:    2638
+tail reward/control-step: 5.1838
+```
+
+This result uses the same candidate lanes, local transition/G updates,
+eligibility, policy amortization, fault, and physical push as the float32
+accepted run. The precision increase is an explicit local hardware cost, not a
+behavioral mechanism. Its zero-error exported actor mapping is stored in:
+
+```text
+runs/rl_aif_equivalence/walker2d_local_recovery_hardware_q8_16.npz
+```
+
+The currently exported five-role artifact is:
+
+```text
+runs/rl_aif_equivalence/walker2d_local_recovery_hardware_q4_10.npz
+```
+
+The dense five-role RTL generated from this artifact includes a synthesizable
+Q4.10 tanh lookup and passes Verilator elaboration. This closes the clean-policy
+numeric-format gate only; stable recovery requires a higher or mixed-precision
+local path and new behavioral verification.
+
+The first physical Walker-role audit exposed and corrected two generator
+errors: identity matrices had been exported as dense 17x17 graphs, and unused
+per-neuron parameters forced Yosys to specialize a separate arithmetic core
+for every neuron. After correction, encoder/decoder manifests contain 17
+active identity edges rather than 289. The corrected encoder completed the
+sky130 OpenLane flow with zero routing, antenna, setup, hold, slew, fanout, or
+capacitance violations, and produced GDS. Its measured implementation is still
+far too large to extrapolate directly to the dense roles:
+
+```text
+die area:          38.5 mm^2
+placed cells:      501,040
+suggested clock:   9.901 ns (101 MHz)
+OpenLane runtime:  7m51s
+```
+
+This is accepted as a role-level physical-flow proof and rejected as the final
+full-engine physical architecture. The current fully unrolled arithmetic must
+be reduced before transition, policy, and twin-G hardening; otherwise physical
+scaling would be misleading. Preserved signoff files are under:
+
+```text
+runs/walker2d_local_recovery_qat_engine_flow/physical/encoder/
+```
+
+The replacement local fan-in primitive is now implemented and verified. Each
+neuron lane owns its weight bank, bias, and accumulator; all neuron lanes run
+concurrently while a shared slot index advances through local fan-in. The
+three-neuron/four-input unit test passed bit-for-bit against an independent
+Python Q4.10 calculation. Its accumulator retains the complete dot product and
+quantizes once at the neuron output. Generic Yosys synthesis of the initial
+version reported `6,865` primitive cells for three lanes, with exactly three
+14x14 multiply paths rather than one multiplier per edge. This establishes the
+required scaling primitive but is not yet a complete role or five-role engine
+result.
+
+The primitive is now parameterized and passes the same independent RTL test at
+the accepted 24-bit Q7.16 format. Generic synthesis reports `17,266` primitive
+cells for three 24-bit lanes. Artifact manifest generation now reads the
+declared numeric contract; the accepted policy manifest records `q7_16`, 24
+total bits, 16 fractional bits, and no longer silently requantizes to Q4.10.
+
+The accepted Walker actor has also been instantiated as its real three-layer
+neuron-local RTL network. For an actual `Walker2d-v5` observation, Verilator
+matches an independent wide-MAC Q7.16 reference for all six logits and all six
+post-`tanh` actuator commands. The checked flow is under:
+
+```text
+runs/walker2d_local_policy_q7_16_flow/
+```
+
+A Q7.16 synapse-local learning cell now stores its own weight, eligibility
+trace, slow target weight, and high-precision update residue. It passes exact
+tests for eligibility decay, scalar-modulated plasticity, Polyak target
+movement, and accumulation of ten sub-LSB `1e-5` updates. The higher-precision
+residue is required because the accepted online learning rates are smaller
+than one Q7.16 weight unit. The checked flow is under:
+
+```text
+runs/walker2d_local_learning_q7_16_flow/
+```
+
+These results verify the action datapath and the individual plastic-synapse
+primitive. They do **not** yet verify network-wide transition, twin-G, and
+policy update parity in RTL, a bit-true continuous recovery rollout driven by
+those RTL updates, or physical signoff of the complete local engine.
+
+An authoritative post-failure update vector was captured at control step
+`2600` from a fresh reproduction of the accepted uninterrupted run. That run
+again failed at step `2593`, reached stable recovery at step `2638`, and ended
+at `5.1838` reward/control-step. Independent replay covers transition learning,
+both G networks, both slow target-G banks, all G and policy eligibility traces,
+65-lane candidate scoring, and final policy imitation. All 67 compared states
+match the recorded post-update state exactly (`maximum_error = 0`). The compact
+evidence is:
+
+```text
+runs/rl_aif_equivalence/walker2d_local_update_step2600.npz
+runs/rl_aif_equivalence/walker2d_local_update_step2600_audit.json
+```
+
+This proves the complete float local-update specification is deterministic and
+captured at the actual recovery boundary. It is now the oracle for Q7.16
+network-wide and RTL update parity; it does not by itself prove those remaining
+fixed-point/RTL gates.
+
+### Accepted mixed-fixed continuous recovery
+
+The complete hardware-shaped fixed-point simulator now passes the same
+uninterrupted 6000-step protocol. A conversion bug that quantized already
+integer transition and policy targets a second time was found and removed
+before acceptance. The accepted heterogeneous numeric contract is:
+
+```text
+policy weights/activations:       Q7.16 (24 bit)
+transition/G weights/activations: Q11.20 (32 bit)
+local error/eligibility state:    Q19.20 (40 bit)
+per-synapse update accumulator:   48 bit
+learning-rate input:              Q30
+```
+
+The role widths are local tile properties. Role-boundary values are explicitly
+converted; no behavioral controller, replay, reset, action remap, or fallback
+path is introduced. The accepted result is:
+
+```text
+steps:                            6000
+clean reward/control-step:        4.6240
+immediate damaged reward/step:    5.0666
+minimum post-damage rolling:     -1.1297
+failure step:                     2576
+stable recovery step:             2693
+recovery interval:                117 control steps
+tail reward/control-step:         4.9378
+single reset:                     yes
+deployment replay/autograd:       no / no
+```
+
+The authoritative result is:
+
+```text
+runs/rl_aif_equivalence/walker2d_local_online_recovery_mixed_q7_16_q11_20.json
+```
+
+This closes hardware-shaped fixed-point behavioral recovery in software. It
+does not yet close integrated transition/twin-G/policy RTL update parity or
+complete-engine physical signoff.
+
+The corresponding transition/G plastic-synapse RTL now implements Q11.20
+weights and modulation, Q19.20 eligibility/error state, a 48-bit local update
+accumulator, and Q30 learning/target rates. Independent Verilator tests pass
+for trace decay, modulated clipping, weight and target updates, and accumulation
+of ten `1e-5` sub-LSB updates. The generated source is under:
+
+```text
+runs/walker2d_mixed_learning_q11_20_flow/
+```
+
+Generic Yosys synthesis succeeds and reports:
+
+```text
+primitive logic cells: 48,265
+flip-flops:                136
+```
+
+This proves synthesizability but also rejects a naïve arithmetic unit per dense
+synapse. The integration architecture must retain local synaptic state while
+sharing the multiplier/update datapath within each neuron lane, matching the
+existing one-MAC-per-neuron forward architecture.
+
+The actual transferred transition and both actual G networks are now
+instantiated as Q11.20 neuron-local RTL roles. At captured post-failure step
+`2600`, they consume the real 23-element state/action vector and match an
+independent fixed-point oracle bit-for-bit for all 17 transition outputs and
+both scalar G outputs. This test loads the real transferred weights rather than
+using a reduced toy network. The passing flow is:
+
+```text
+runs/walker2d_mixed_roles_q11_20_flow/
+```
+
+Together with the existing bit-exact Q7.16 policy test, every forward role used
+by action selection and online recovery now has real-network RTL parity. The
+remaining RTL gate is wiring the local error/gradient phases and synaptic
+updates across those full roles, then comparing complete post-update state.
+
 ## Cleanup Policy
 
 Keep:
@@ -1442,3 +1772,32 @@ old OpenLane run internals
 failed/intermediate OpenLane attempts
 duplicate policy zip archives when matching .pt exports exist
 ```
+### Captured mixed-precision synapse RTL parity
+
+The Q11.20/Q19.20 local-learning RTL was tested against an actual synapse from
+the accepted Walker2d recovery trajectory at control step 2600. The test loads
+the captured weight accumulator, slow target-weight accumulator, eligibility
+trace, local gradient, TD/preference error, and plasticity scale, then performs
+one hardware update. Verilator reproduces the software engine's post-update
+weight accumulator, target accumulator, and eligibility trace exactly. This is
+an exact captured-update result, not a synthetic arithmetic-only test. The
+generated RTL and testbench are in
+`runs/walker2d_mixed_learning_q11_20_flow/`.
+
+The same captured-vector test was applied exhaustively to all 5,888 synapses
+in the first 256-by-23 layer of `G0`. Every post-update weight accumulator,
+eligibility trace, and slow target-weight accumulator matched exactly in
+Verilator. This establishes complete captured-layer arithmetic coverage. It
+does not yet establish the area or timing of the integrated local state array
+and shared per-neuron update lanes; that structural RTL is the next hardware
+boundary.
+
+The structural neuron tile has now also been implemented and verified. Each
+tile owns 23 weight accumulators, 23 slow target accumulators, and 23
+eligibility traces, while sharing one update datapath only across that neuron's
+own fan-in. Reusing the same tile over all 256 captured neuron rows reproduces
+all 5,888 updates exactly in Verilator. Generic Yosys synthesis succeeds with
+3,272 flip-flops and 105,730 primitive cells for one 23-input neuron tile. This
+is substantially smaller than placing a complete arithmetic datapath at every
+synapse, while preserving neuron-local state and requiring no central replay
+memory.

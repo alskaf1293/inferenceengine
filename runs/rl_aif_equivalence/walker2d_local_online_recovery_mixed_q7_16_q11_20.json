@@ -1,0 +1,18 @@
+{
+  "engine": "five_role_neuron_local_bittrue_mixed_fixed",
+  "numeric": "actor_q7.16_roles_q11.20_weight_activation_19.20_trace_q48_accumulator_q30_rates",
+  "steps_completed": 6000,
+  "clean_reward_per_step": 4.624000958228155,
+  "immediate_damaged_reward_per_step": 5.066643332639725,
+  "tail_reward_per_step": 4.937781792328949,
+  "minimum_post_damage_rolling_reward": -1.1297246529444978,
+  "failure_step": 2576,
+  "stable_recovery_step": 2693,
+  "strict_recovery_passed": true,
+  "minimum_height": 0.3449740419980044,
+  "maximum_absolute_torso_angle": 2.1842270456254087,
+  "continuous_single_reset": true,
+  "post_damage_reset": false,
+  "deployment_replay": false,
+  "deployment_autograd": false
+}

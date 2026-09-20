@@ -35,7 +35,9 @@ real/sim environment
   transition/world model
   policy Q(a|s)
   value/G preference model
-+ batch size 1 / memory size 1 for online adaptation where claimed
++ replay/minibatches are allowed only in the labeled software acquisition bridge
++ the accepted neuron-local deployment/adaptation result is replay-free
++ replay use, batch size, and the exact transfer boundary must be reported
 + pure online learning required for any claim described as online learning
 + fixed/prelearned G allowed when explicitly stated
 + fixed/source policy allowed when explicitly stated
@@ -48,6 +50,41 @@ real/sim environment
 Fixed/prelearned G or policy configurations are permitted only as explicitly
 labeled ablations, robustness tests, or hardware tests. They are not strict
 from-scratch Algorithm 1 learning results.
+
+## Neuron-Local Inference-Engine Endpoint
+
+The final inference-engine claim means locality inside neurons and synapses,
+not merely SRAM placed near a network block:
+
+```text
+each neuron stores its own activity and prediction error
+each synapse stores its own weight and permitted eligibility / slow state
+error communication follows existing neural connections
+weight updates use local pre/post activity and permitted modulatory scalars
+no addressable replay buffer of historical transitions
+no replay sampler or minibatch reconstruction
+no automatic differentiation or external optimizer in the accepted loop
+no CPU/GPU/external controller in the action or adaptation loop
+```
+
+Central replay, distributed replay banks, minibatches, target networks, and
+automatic differentiation may be used only in the explicitly labeled software
+acquisition/reference bridge. They are not part of the final neuron-local
+deployment/adaptation result.
+
+Permitted persistent local state includes:
+
+```text
+current/recurrent neural activity
+prediction errors
+synaptic eligibility traces
+slow and fast synaptic components
+locally decaying error or precision statistics
+fixed-width broadcast reward / preference / phase signals
+```
+
+An addressable collection of old transitions that can be sampled again is
+replay, even when distributed across tiles, and does not satisfy this endpoint.
 
 ## Canonical Millidge Algorithm 1 Boundary
 
@@ -94,7 +131,10 @@ gate, candidate-action search controller, advantage update, or actor-through-
 critic gradient and call the result exact Algorithm 1. Replay memory,
 minibatches, and target networks used as later implementation stabilizers in the
 paper are not steps in the published Algorithm 1 pseudocode and are not required
-for the strict hardware-faithful claim.
+for the strict Algorithm 1 claim. Replay and minibatches are permitted in the
+explicitly labeled augmented software acquisition/reference bridge, but those
+results must not be labeled as strict Algorithm 1 or as the neuron-local
+deployment/adaptation endpoint.
 
 ## Always-Online Engine Boundary
 
@@ -104,7 +144,8 @@ NO SWITCHING INTO A DIFFERENT RECOVERY SYSTEM AFTER DAMAGE.
 NO EXCEPTIONS.
 ```
 
-For Moravec-regime embodied recovery claims, the deployed system must be:
+For strict from-scratch Moravec-regime embodied recovery claims, the deployed
+system must be:
 
 ```text
 always-online predictive engine
@@ -131,8 +172,8 @@ NO "LEARN CLEAN IN ONE RUN, LOAD ONLY Q/POLICY IN ANOTHER RUN, THEN CLAIM SAME-E
 NO EXCEPTIONS.
 ```
 
-For any Moravec-regime recovery claim, acquisition and perturbation must happen
-inside the same continuing PC/AIF engine state:
+For a strict from-scratch Moravec-regime recovery claim, acquisition and
+perturbation must happen inside the same continuing PC/AIF engine state:
 
 ```text
 same PC/AIF engine starts deployed
@@ -158,8 +199,31 @@ same PC/AIF engine learns clean gait online
 -> same PC/AIF engine adapts
 ```
 
-Checkpoint reloads may only be labeled as replay, inspection, or ablation, not
-as the primary online Moravec-regime recovery result.
+For strict same-engine acquisition/recovery claims, checkpoint reloads may only
+be labeled as replay, inspection, or ablation. The separately defined
+transferred-gait deployment claim below is the sole exception and must preserve
+one uninterrupted engine state after the declared transfer boundary.
+
+### Transferred-Gait Local Deployment Claim
+
+A separate, explicitly labeled transfer claim is permitted:
+
+```text
+replay-based RL-equivalent AIF acquires a gait in software
+-> the complete five-role synaptic state is transferred into the local engine
+-> replay, minibatches, autograd, and the external optimizer are removed
+-> the local engine demonstrates clean gait before perturbation
+-> perturbation occurs in one uninterrupted deployed rollout
+-> the same local engine adapts through PC errors and synaptic eligibility
+-> recovery is measured without reset or state reload
+```
+
+This establishes gait preservation and neuron-local deployment/adaptation. It
+must not be described as replay-free or hardware-local gait acquisition from
+random initialization. Loading only a conventional RL action policy while a
+separate controller performs recovery remains forbidden. The transferred state
+must be represented as the initial synaptic state of the declared five roles,
+and that same engine must control clean behavior, perturbation, and recovery.
 
 Conventional RL policies may be used only as explicitly labeled bootstrap
 priors, teachers for clean behavior, or comparison baselines. They must not be
@@ -347,7 +411,7 @@ recovery.
 NO CONVENTIONAL RL TD-ERROR POLICY RECOVERY SOLD AS ACTIVE INFERENCE.
 NO ACTOR-CRITIC / ADVANTAGE UPDATE AS THE RECOVERY MECHANISM.
 NO POLICY-GRADIENT RECOVERY CLAIMS THROUGH A LEARNED RL CRITIC.
-NO REPLAY, MINIBATCH, OR BACKPROP-THROUGH-CRITIC TRAINING LOOP FOR CLAIMED ONLINE RECOVERY.
+NO EXTERNAL OR OFF-DEVICE REPLAY/TRAINING LOOP FOR CLAIMED ONLINE RECOVERY.
 NO EXCEPTIONS.
 ```
 
@@ -372,8 +436,12 @@ realized preference / free-energy term
 -> policy update through the Algorithm 1 variational action objective
 ```
 
-This allowance does not permit replay, minibatches, target-network machinery,
-an external RL critic, advantage estimates, or SAC/TD3/PPO-style actor updates.
+Replay, minibatches, target networks, and autograd are permitted only in the
+explicitly labeled software acquisition/reference bridge. They are forbidden
+in the accepted neuron-local deployment/adaptation loop. Temporal credit in the
+local endpoint must be carried by current/recurrent neural state, local
+prediction errors, synaptic eligibility traces, and other explicitly declared
+per-neuron or per-synapse state.
 
 Do not replace this with a conventional RL recovery chain:
 
@@ -516,6 +584,32 @@ sparse local-neighbor edges
 no one/few central datapaths scanning the whole role as the final architecture
 ```
 
+For dense transferred roles, the scalable local realization is:
+
+```text
+each neuron owns its state, bias, fan-in weights, and temporal traces
+one local MAC per neuron accumulates that neuron's fan-in over local slots
+all neurons in a layer accumulate concurrently
+only layer phase and fan-in slot index are broadcast
+sensory/input neurons remain clamped during inference
+each completed layer initializes the next layer from its local prediction
+predictive errors and weight updates use the same local banks in reverse phase
+```
+
+The following do not satisfy the final hardware boundary:
+
+```text
+one global MAC scanning an entire role
+one combinational multiplier per dense edge when it prevents physical scaling
+unclamped predictive settling substituted for the accepted action path
+reference/local-core equivalence without action parity to the accepted engine
+```
+
+Cycle verification must compare identical quantized observations against the
+accepted software engine and require action, role-state, prediction-error, and
+online-update parity. Structural equivalence between two RTL implementations
+is necessary but not sufficient.
+
 ## Reference RTL Boundary
 
 Sequential/state-bank RTL is allowed only as:
@@ -550,7 +644,10 @@ No claim is valid unless it states exactly which of these passed:
 
 ```text
 Python behavior
-batch1/memory1 status
+acquisition replay/batch status and exact transfer boundary
+deployed replay-free status
+autograd vs predictive-coding update status by role
+eligibility / recurrent / slow-synapse state used
 fixed G / learned G status
 fixed policy / plastic policy status
 RTL equivalence
@@ -568,7 +665,8 @@ antenna/timing/DRC status
 fixed G vs learned G
 fixed policy vs plastic policy
 in-engine adaptation vs output-side action remapping
-batch1/memory1 vs replay/minibatch
+software acquisition vs transferred local deployment
+streaming neuron-local state vs replay/minibatches
 ```
 
 ## Core Goal

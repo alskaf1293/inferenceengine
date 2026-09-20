@@ -21,9 +21,11 @@ current online belief state
 -> repeat with the same mechanism every timestep
 ```
 
-The finite eligibility and success state are part of the proposed on-chip
-state. They are not replay buffers: transitions are not sampled again, and
-there are no minibatches, target networks, or offline updates.
+The finite eligibility and success state are part of the proposed neuron-local
+state. The accepted deployment/adaptation mode does not retain an addressable
+set of past transitions and does not sample replay minibatches. Temporal credit
+must remain in recurrent neural activity, synaptic eligibility, slow synaptic
+state, or other explicitly declared neuron/synapse-local variables.
 
 ## Permitted Augmentations
 
@@ -34,6 +36,7 @@ Algorithm 1 one-step bootstrapped G as a controlled replacement for eligibility
 continuously error-driven candidate precision
 continuously decaying local success metaplasticity
 online policy amortization of the emitted inferred action
+transferred complete five-role synaptic state for a labeled transfer experiment
 ```
 
 The preference signal may be the environment reward or an explicitly recorded
@@ -46,8 +49,9 @@ Algorithm 1 because candidate selection and policy amortization are retained.
 ```text
 conventional RL deployed controller
 pretrained or reloaded policy for the primary acquisition claim
-replay buffer or minibatch sampling
-target network
+centralized or distributed replay buffer / minibatch sampling during deployment
+target network that is not represented as declared local slow synaptic state
+automatic differentiation or external optimizer during deployment
 offline teacher or optimizer
 future-trajectory rollout planner / MPC
 online action remapping or actuator compensation wrapper
@@ -63,6 +67,8 @@ stitched recovery trajectories
 A result in this mode supports an augmented local-hardware embodied-learning
 claim. It does not establish canonical Algorithm 1 behavior. Software evidence
 must record the candidate count, eligibility horizon, precision mechanism,
-metaplastic state, absence of forbidden mechanisms, and behavioral acceptance
-metrics. Hardware claims require corresponding RTL and physical measurements
-for the added candidate lanes, reduction tree, and local state.
+metaplastic state, acquisition method, transfer boundary, absence of replay and
+autograd after transfer, absence of forbidden mechanisms, and behavioral
+acceptance metrics. Hardware claims require corresponding RTL and physical
+measurements for the added candidate lanes, reduction tree, and neuron/synapse-
+local state.

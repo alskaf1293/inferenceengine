@@ -38,8 +38,8 @@ Current hardware-facing claim:
 fixed/prelearned G preference circuit
 fixed or guarded starting policy Q(a|s)
 online encoder/decoder/transition learning
-batch size 1
-memory size 1
+replay allowed only in the labeled software acquisition bridge
+replay-free neuron-local deployment/adaptation endpoint
 real Gym perturbation tests
 same artifact shape feeds RTL/GDS
 ```
@@ -118,8 +118,8 @@ Current strongest software claim:
 fixed G / preference circuit
 fixed starting policy Q(a|s)
 online encoder/decoder/transition updates
-batch size 1
-memory size 1
+replay allowed only in the labeled software acquisition bridge
+replay-free neuron-local deployment/adaptation endpoint
 real Gym perturbation tests
 ```
 

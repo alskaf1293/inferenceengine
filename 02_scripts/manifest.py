@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,17 @@ Q_MAX = (1 << (Q_BITS - 1)) - 1
 
 def q4_10_int(value: float) -> int:
     return int(np.clip(np.rint(float(value) * (1 << FRAC_BITS)), Q_MIN, Q_MAX))
+
+
+def artifact_q_format(meta: dict[str, object]) -> tuple[int, int, str]:
+    transfer = meta.get("transfer")
+    numeric = transfer.get("numeric", "q4.10") if isinstance(transfer, dict) else "q4.10"
+    match = re.fullmatch(r"q(\d+)\.(\d+)", str(numeric))
+    if match is None:
+        return Q_BITS, FRAC_BITS, "q4_10"
+    integer_bits, frac_bits = (int(value) for value in match.groups())
+    q_bits = 1 + integer_bits + frac_bits
+    return q_bits, frac_bits, f"q{integer_bits}_{frac_bits}"
 
 
 def parse_widths(value: str) -> list[int]:
@@ -167,6 +179,12 @@ def kernel_act_kinds(kernel: str, widths: list[int], meta: dict[str, object] | N
 def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: int) -> dict[str, object]:
     data = np.load(artifact, allow_pickle=False)
     meta = json.loads(str(data["meta_json"]))
+    q_bits, frac_bits, numeric_name = artifact_q_format(meta)
+    q_min = -(1 << (q_bits - 1))
+    q_max = (1 << (q_bits - 1)) - 1
+
+    def quantize(value: float) -> int:
+        return int(np.clip(np.rint(float(value) * (1 << frac_bits)), q_min, q_max))
     hidden = int(meta["hidden"])
     widths = kernel_widths(kernel, hidden, meta)
     manifest = build_manifest(widths, degree, networks)
@@ -180,6 +198,29 @@ def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: 
         for idx in range(len(widths) - 1)
     ]
     bias_arrays.append(np.zeros(widths[-1], dtype=np.float64))
+    network_weights = []
+    network_biases = []
+    for network in range(networks):
+        net_weights = []
+        net_biases = []
+        for idx in range(len(widths) - 1):
+            weight_name = f"{kernel}_net{network}_W{idx}"
+            bias_name = f"{kernel}_net{network}_b{idx}"
+            net_weights.append(
+                np.asarray(
+                    data[weight_name] if weight_name in data.files else weight_arrays[idx],
+                    dtype=np.float64,
+                )
+            )
+            net_biases.append(
+                np.asarray(
+                    data[bias_name] if bias_name in data.files else bias_arrays[idx],
+                    dtype=np.float64,
+                )
+            )
+        net_biases.append(np.zeros(widths[-1], dtype=np.float64))
+        network_weights.append(net_weights)
+        network_biases.append(net_biases)
 
     pairs = manifest["layer_pairs"]
     assert isinstance(pairs, list)
@@ -207,19 +248,43 @@ def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: 
         assert isinstance(edges, list)
         for edge in edges:
             assert isinstance(edge, dict)
-            edge["weight_q"] = q4_10_int(weights[int(edge["lower"]), int(edge["upper"])])
+            edge["weight_q"] = quantize(weights[int(edge["lower"]), int(edge["upper"])])
+            edge["weight_q_by_network"] = [
+                quantize(
+                    network_weights[network][idx][
+                        int(edge["lower"]), int(edge["upper"])
+                    ]
+                )
+                for network in range(networks)
+            ]
         total_active += int(pair["active_edges"])
         total_possible += int(pair["possible_edges"])
 
     manifest["source_artifact"] = str(artifact)
+    manifest["numeric"] = numeric_name
+    manifest["q_bits"] = q_bits
+    manifest["frac_bits"] = frac_bits
     manifest["source_kernel"] = kernel
     manifest["active_edges_per_network"] = total_active
     manifest["possible_edges_per_network"] = total_possible
     manifest["edge_density"] = total_active / total_possible if total_possible else 0.0
     manifest["act_kinds"] = kernel_act_kinds(kernel, widths, meta)
+    role_spec = artifact_role_spec(meta, kernel)
+    manifest["output_activation"] = (
+        str(role_spec.get("output_activation", "linear"))
+        if role_spec is not None
+        else "linear"
+    )
     manifest["init_bias_q"] = [
-        [q4_10_int(value) for value in bias]
+        [quantize(value) for value in bias]
         for bias in bias_arrays
+    ]
+    manifest["init_bias_q_by_network"] = [
+        [
+            [quantize(value) for value in bias]
+            for bias in network_biases[network]
+        ]
+        for network in range(networks)
     ]
     return manifest
 
