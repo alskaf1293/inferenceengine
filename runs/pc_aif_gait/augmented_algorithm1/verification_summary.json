@@ -1,8 +1,8 @@
 {
   "experiment": "HalfCheetah augmented Millidge Algorithm 1 gradual replacement",
   "date": "2026-09-19",
-  "canonical_reproducer": "01_python_rtl/halfcheetah_augmented_algorithm1.py",
-  "source_sha256": "2236cc16e01c575ea1bbe14b49be3f472ea3743c30820832cf1e5a96fefbb869",
+  "canonical_reproducer": "01_python_rtl/rl_aif_equivalence.py halfcheetah",
+  "source_sha256": "e824248007a084563843430d42d74db8fefd7d0f453cd323dc0e7012f65a6f10",
   "source_refactor": {
     "archived_run_source_sha256": "ccfa579423f244e39d0c92b603799d10546b176a07c5437eb05778992be82b3f",
     "change": "deduplicate unchanged engine primitives through adaptive_aif_sim imports",

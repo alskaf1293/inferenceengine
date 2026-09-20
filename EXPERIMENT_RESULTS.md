@@ -1395,7 +1395,7 @@ These pass the configured gait thresholds (`0.15`, `0.10`, `0.25`, `80`,
 Canonical implementation and evidence:
 
 ```text
-01_python_rtl/halfcheetah_augmented_algorithm1.py
+01_python_rtl/rl_aif_equivalence.py halfcheetah
 runs/pc_aif_gait/augmented_algorithm1/verification_summary.json
 runs/pc_aif_gait/augmented_algorithm1/raw_verification_runs.tar.gz
 ```
