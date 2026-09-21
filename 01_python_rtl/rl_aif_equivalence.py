@@ -46,6 +46,177 @@ from adaptive_aif_sim import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class WalkerFallResetWrapper(gym.Wrapper):
+    """Expose physically forwarded fallen states during acquisition only."""
+
+    def __init__(
+        self,
+        env: gym.Env,
+        *,
+        probability: float,
+        seed: int,
+        minimum_angle: float,
+        maximum_angle: float,
+        minimum_height: float,
+        maximum_height: float,
+    ) -> None:
+        super().__init__(env)
+        self.probability = probability
+        self.rng = np.random.default_rng(seed)
+        self.minimum_angle = minimum_angle
+        self.maximum_angle = maximum_angle
+        self.minimum_height = minimum_height
+        self.maximum_height = maximum_height
+        self.last_reset_was_fallen = False
+
+    def reset(self, **kwargs: object) -> tuple[np.ndarray, dict[str, object]]:
+        observation, info = self.env.reset(**kwargs)
+        self.last_reset_was_fallen = bool(self.rng.random() < self.probability)
+        if not self.last_reset_was_fallen:
+            return observation, info
+
+        base = self.env.unwrapped
+        qpos = np.asarray(base.data.qpos, dtype=np.float64).copy()
+        qvel = np.asarray(base.data.qvel, dtype=np.float64).copy()
+        direction = -1.0 if self.rng.random() < 0.5 else 1.0
+        qpos[1] = self.rng.uniform(self.minimum_height, self.maximum_height)
+        qpos[2] = direction * self.rng.uniform(
+            self.minimum_angle, self.maximum_angle
+        )
+        qpos[3:] = self.rng.uniform(-0.65, 0.65, size=qpos.shape[0] - 3)
+        qvel[:] = self.rng.normal(0.0, 0.08, size=qvel.shape)
+        base.set_state(qpos, qvel)
+        observation = np.asarray(base._get_obs(), dtype=np.float32)
+        info = dict(info)
+        info["fallen_reset"] = True
+        return observation, info
+
+
+def make_walker_training_env(args: argparse.Namespace) -> gym.Env:
+    env = gym.make(
+        "Walker2d-v5",
+        terminate_when_unhealthy=not args.fall_recovery_training,
+    )
+    if not args.fall_recovery_training:
+        return env
+    return WalkerFallResetWrapper(
+        env,
+        probability=args.fall_reset_probability,
+        seed=args.seed + 73_001,
+        minimum_angle=args.fall_angle_min,
+        maximum_angle=args.fall_angle_max,
+        minimum_height=args.fall_height_min,
+        maximum_height=args.fall_height_max,
+    )
+
+
+def evaluate_walker_fall_recovery(args: argparse.Namespace) -> int:
+    """Evaluate deterministic get-up-to-gait recovery without resetting a trial."""
+    from stable_baselines3 import SAC
+    from stable_baselines3.common.save_util import load_from_zip_file
+
+    if not args.load_checkpoint:
+        raise SystemExit("--evaluate-fall-recovery requires --load-checkpoint")
+    env = gym.make("Walker2d-v5", terminate_when_unhealthy=False)
+    _data, parameters, _variables = load_from_zip_file(
+        args.load_checkpoint, device=args.device
+    )
+    if "policy" not in parameters:
+        raise SystemExit(f"checkpoint has no policy state: {args.load_checkpoint}")
+    model = SAC("MlpPolicy", env, device=args.device, verbose=0)
+    model.policy.load_state_dict(parameters["policy"])
+    poses = (
+        (0.52, -1.20),
+        (0.52, 1.20),
+        (0.60, -1.00),
+        (0.60, 1.00),
+        (0.70, -0.85),
+        (0.70, 0.85),
+    )
+    trials: list[dict[str, object]] = []
+    for trial, (height, angle) in enumerate(poses):
+        observation, _ = env.reset(seed=args.seed + 410_000 + trial)
+        base = env.unwrapped
+        qpos = np.asarray(base.data.qpos, dtype=np.float64).copy()
+        qvel = np.zeros_like(np.asarray(base.data.qvel, dtype=np.float64))
+        qpos[1] = height
+        qpos[2] = angle
+        pose_rng = np.random.default_rng(args.seed + 510_000 + trial)
+        qpos[3:] = pose_rng.uniform(-0.55, 0.55, size=qpos.shape[0] - 3)
+        base.set_state(qpos, qvel)
+        observation = np.asarray(base._get_obs(), dtype=np.float32)
+        heights: list[float] = []
+        angles: list[float] = []
+        velocities: list[float] = []
+        recovered_step: int | None = None
+        previous_x = float(base.data.qpos[0])
+        for step in range(args.fall_eval_steps):
+            action, _ = model.predict(observation, deterministic=True)
+            observation, _reward, _terminated, truncated, _ = env.step(action)
+            current_x = float(base.data.qpos[0])
+            heights.append(float(base.data.qpos[1]))
+            angles.append(float(base.data.qpos[2]))
+            velocities.append((current_x - previous_x) / float(base.dt))
+            previous_x = current_x
+            window = args.fall_recovery_window
+            if step + 1 >= window:
+                height_window = np.asarray(heights[-window:])
+                angle_window = np.abs(np.asarray(angles[-window:]))
+                velocity_window = np.asarray(velocities[-window:])
+                if (
+                    float(np.mean(height_window)) >= args.fall_recovery_height
+                    and float(np.min(height_window)) >= args.fall_recovery_min_height
+                    and float(np.mean(angle_window)) <= args.fall_recovery_angle
+                    and float(np.mean(velocity_window)) >= args.fall_recovery_velocity
+                ):
+                    recovered_step = step + 1 - window
+                    break
+            if truncated:
+                break
+        initial_window = min(args.fall_recovery_window, len(heights))
+        initially_failed = bool(
+            height < args.fall_recovery_min_height
+            or abs(angle) > args.fall_recovery_angle
+        )
+        trials.append(
+            {
+                "trial": trial,
+                "initial_height": height,
+                "initial_angle": angle,
+                "initially_failed": initially_failed,
+                "recovered_step": recovered_step,
+                "recovered": recovered_step is not None,
+                "minimum_height": float(np.min(heights[:initial_window])),
+                "maximum_absolute_angle": float(np.max(np.abs(angles))),
+                "tail_velocity": float(np.mean(velocities[-initial_window:])),
+            }
+        )
+    env.close()
+    passed = all(bool(trial["initially_failed"] and trial["recovered"]) for trial in trials)
+    result = {
+        "mode": "walker_fall_to_gait_evaluation",
+        "checkpoint": args.load_checkpoint,
+        "single_uninterrupted_trajectory_per_trial": True,
+        "post_fall_reset": False,
+        "external_recovery_controller": False,
+        "replay_during_evaluation": False,
+        "recovery_window": args.fall_recovery_window,
+        "thresholds": {
+            "mean_height": args.fall_recovery_height,
+            "minimum_height": args.fall_recovery_min_height,
+            "mean_absolute_angle": args.fall_recovery_angle,
+            "mean_forward_velocity": args.fall_recovery_velocity,
+        },
+        "trials": trials,
+        "passed": passed,
+    }
+    output = Path(args.output).with_suffix(".fall_recovery.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if passed else 1
+
+
 @dataclass
 class LocalMLP:
     """A neuron-local MLP state: each row owns its fan-in weights and bias."""
@@ -1280,7 +1451,7 @@ def train_walker(args: argparse.Namespace) -> int:
             if entropy_losses:
                 self.logger.record("train/ent_coef_loss", np.mean(entropy_losses))
 
-    env = gym.make("Walker2d-v5")
+    env = make_walker_training_env(args)
     model = EquivalentAIFSAC(
         "MlpPolicy",
         env,
@@ -1293,20 +1464,30 @@ def train_walker(args: argparse.Namespace) -> int:
         verbose=0,
     )
     if args.load_checkpoint:
-        source = SAC.load(args.load_checkpoint, device=args.device)
-        model.policy.load_state_dict(source.policy.state_dict())
-        model.actor.optimizer.load_state_dict(source.actor.optimizer.state_dict())
-        model.critic.optimizer.load_state_dict(source.critic.optimizer.state_dict())
+        from stable_baselines3.common.save_util import load_from_zip_file
+
+        _data, source_parameters, source_variables = load_from_zip_file(
+            args.load_checkpoint, device=args.device
+        )
+        model.policy.load_state_dict(source_parameters["policy"])
+        model.actor.optimizer.load_state_dict(source_parameters["actor.optimizer"])
+        model.critic.optimizer.load_state_dict(source_parameters["critic.optimizer"])
+        if "transition_role" in source_parameters:
+            model.transition_role.load_state_dict(source_parameters["transition_role"])
+        if "transition_optimizer" in source_parameters:
+            model.transition_optimizer.load_state_dict(
+                source_parameters["transition_optimizer"]
+            )
         if (
             model.ent_coef_optimizer is not None
-            and source.ent_coef_optimizer is not None
+            and "ent_coef_optimizer" in source_parameters
             and model.log_ent_coef is not None
-            and source.log_ent_coef is not None
+            and "log_ent_coef" in source_variables
         ):
             model.ent_coef_optimizer.load_state_dict(
-                source.ent_coef_optimizer.state_dict()
+                source_parameters["ent_coef_optimizer"]
             )
-            model.log_ent_coef.data.copy_(source.log_ent_coef.data)
+            model.log_ent_coef.data.copy_(source_variables["log_ent_coef"].data)
         model.learning_starts = 0
     model.use_pc_transition = args.pc_transition
     model.use_pc_g = args.pc_g
@@ -1343,6 +1524,10 @@ def train_walker(args: argparse.Namespace) -> int:
         "buffer_size": args.buffer_size,
         "discount": args.discount,
         "load_checkpoint": args.load_checkpoint,
+        "fall_recovery_training": args.fall_recovery_training,
+        "fall_reset_probability": args.fall_reset_probability,
+        "fall_angle_range": [args.fall_angle_min, args.fall_angle_max],
+        "fall_height_range": [args.fall_height_min, args.fall_height_max],
         "active_roles": ["encoder", "decoder", "transition", "policy", "g"],
         "encoder": "identity",
         "decoder": "identity",
@@ -1522,6 +1707,9 @@ def audit_local_deployment(args: argparse.Namespace) -> int:
         "deployment_autograd": False,
         "passed": maximum_error <= args.tolerance,
     }
+    output = Path(f"{args.output}.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
     return 0 if result["passed"] else 1
 
@@ -1949,6 +2137,9 @@ def run_local_damage(args: argparse.Namespace) -> int:
     transition = local_mlp_from_state(
         parameters["transition_role"], ["0", "2", "4"]
     )
+    initial_actor = actor.clone()
+    initial_q_networks = [network.clone() for network in q_networks]
+    initial_transition = transition.clone()
     actor_weight_traces = [np.zeros_like(weight) for weight in actor.weights]
     actor_bias_traces = [np.zeros_like(bias) for bias in actor.biases]
     env = gym.make(
@@ -1958,6 +2149,26 @@ def run_local_damage(args: argparse.Namespace) -> int:
         render_mode="rgb_array" if args.damage_render_output else None,
     )
     observation, _ = env.reset(seed=args.seed + 100_000)
+    if args.run_local_fall_recovery:
+        def maximum_network_delta(current: LocalMLP, initial: LocalMLP) -> float:
+            arrays = [
+                np.max(np.abs(current_value - initial_value))
+                for current_value, initial_value in zip(
+                    current.weights + current.biases,
+                    initial.weights + initial.biases,
+                )
+            ]
+            return float(max(arrays, default=0.0))
+
+        base = env.unwrapped
+        qpos = np.asarray(base.data.qpos, dtype=np.float64).copy()
+        qvel = np.zeros_like(np.asarray(base.data.qvel, dtype=np.float64))
+        qpos[1] = args.local_fall_height
+        qpos[2] = args.local_fall_angle
+        pose_rng = np.random.default_rng(args.seed + 610_000)
+        qpos[3:] = pose_rng.uniform(-0.55, 0.55, size=qpos.shape[0] - 3)
+        base.set_state(qpos, qvel)
+        observation = np.asarray(base._get_obs(), dtype=np.float32)
     video_process: subprocess.Popen[bytes] | None = None
     if args.damage_render_output:
         video_path = Path(args.damage_render_output)
@@ -1982,6 +2193,7 @@ def run_local_damage(args: argparse.Namespace) -> int:
     observations_seen: list[np.ndarray] = []
     heights: list[float] = []
     angles: list[float] = []
+    forward_velocities: list[float] = []
     damaged = False
     previous_state_action: np.ndarray | None = None
     previous_reward = 0.0
@@ -1990,6 +2202,7 @@ def run_local_damage(args: argparse.Namespace) -> int:
     success_ema = 5.0
     plasticity_scale = 1.0
     captured_update: dict[str, np.ndarray] = {}
+    previous_x = float(env.unwrapped.data.qpos[0])
 
     def capture_network(prefix: str, network: LocalMLP) -> None:
         for layer_index, (weight, bias) in enumerate(
@@ -2056,7 +2269,7 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 video_process.stdin.write(
                     np.asarray(frame, dtype=np.uint8).tobytes()
                 )
-        if step == args.damage_step:
+        if step == args.damage_step and not args.run_local_fall_recovery:
             env.unwrapped.model.actuator_gear[actuator_indices] *= args.damage_scale
             damaged = True
         env.unwrapped.data.qfrc_applied[:] = 0.0
@@ -2216,6 +2429,9 @@ def run_local_damage(args: argparse.Namespace) -> int:
             capture_network("actor_final_post", actor)
         previous_state_action = np.concatenate((encoded, action))
         observation, reward, terminated, truncated, _ = env.step(action)
+        current_x = float(env.unwrapped.data.qpos[0])
+        forward_velocities.append((current_x - previous_x) / float(env.unwrapped.dt))
+        previous_x = current_x
         previous_reward = float(reward)
         success_ema = (
             args.success_decay * success_ema
@@ -2279,6 +2495,79 @@ def run_local_damage(args: argparse.Namespace) -> int:
         video_process.stdin.close()
         if video_process.wait() != 0:
             raise SystemExit("ffmpeg failed to encode local recovery rollout")
+
+    if args.run_local_fall_recovery:
+        window = min(args.fall_recovery_window, len(rewards))
+        recovered_step: int | None = None
+        qualifying_windows: list[bool] = []
+        for index in range(0, len(rewards) - window + 1):
+            height_window = np.asarray(heights[index:index + window])
+            angle_window = np.abs(np.asarray(angles[index:index + window]))
+            velocity_window = np.asarray(
+                forward_velocities[index:index + window]
+            )
+            qualifies = bool(
+                float(np.mean(height_window)) >= args.fall_recovery_height
+                and float(np.min(height_window)) >= args.fall_recovery_min_height
+                and float(np.mean(angle_window)) <= args.fall_recovery_angle
+                and float(np.mean(velocity_window)) >= args.fall_recovery_velocity
+            )
+            qualifying_windows.append(qualifies)
+            if qualifies and recovered_step is None:
+                recovered_step = index
+        tail_gait_passed = bool(qualifying_windows and qualifying_windows[-1])
+        result = {
+            "checkpoint": args.checkpoint,
+            "engine": "five_role_neuron_local_float32",
+            "active_roles": ["encoder", "decoder", "transition", "policy", "g"],
+            "mode": "online_local_fall_to_gait",
+            "steps_completed": len(rewards),
+            "initial_height": args.local_fall_height,
+            "initial_angle": args.local_fall_angle,
+            "initially_failed": bool(
+                args.local_fall_height < args.fall_recovery_min_height
+                or abs(args.local_fall_angle) > args.fall_recovery_angle
+            ),
+            "recovered_step": recovered_step,
+            "tail_gait_passed": tail_gait_passed,
+            "recovery_window": window,
+            "tail_height": float(np.mean(heights[-window:])),
+            "tail_absolute_angle": float(np.mean(np.abs(angles[-window:]))),
+            "tail_forward_velocity": float(np.mean(forward_velocities[-window:])),
+            "minimum_height": float(np.min(heights)),
+            "maximum_absolute_angle": float(np.max(np.abs(angles))),
+            "continuous_single_reset": True,
+            "post_fall_reset": False,
+            "deployment_replay": False,
+            "deployment_minibatch": False,
+            "deployment_optimizer": False,
+            "deployment_autograd": False,
+            "external_recovery_controller": False,
+            "online_adaptation": args.online_local_adaptation,
+            "candidate_lanes": args.candidate_lanes,
+            "g_eligibility": args.g_eligibility,
+            "transition_local_lr": args.transition_local_lr,
+            "g_local_lr": args.g_local_lr,
+            "policy_local_lr": args.policy_local_lr,
+            "policy_imitation_lr": args.policy_imitation_lr,
+            "maximum_transition_parameter_delta": maximum_network_delta(
+                transition, initial_transition
+            ),
+            "maximum_g_parameter_delta": max(
+                maximum_network_delta(current, initial)
+                for current, initial in zip(q_networks, initial_q_networks)
+            ),
+            "maximum_policy_parameter_delta": maximum_network_delta(
+                actor, initial_actor
+            ),
+            "passed": bool(recovered_step is not None and tail_gait_passed),
+            "video": args.damage_render_output,
+        }
+        output = Path(f"{args.output}.json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result, indent=2))
+        return 0 if result["passed"] else 1
 
     window = min(args.recovery_window, args.damage_step, len(rewards) - args.damage_step)
     clean_mean = float(np.mean(rewards[args.damage_step - window:args.damage_step]))
@@ -4952,6 +5241,19 @@ def main() -> int:
     parser.add_argument("--tolerance", type=float, default=1e-5)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--train-walker", action="store_true")
+    parser.add_argument("--evaluate-fall-recovery", action="store_true")
+    parser.add_argument("--fall-recovery-training", action="store_true", help="Acquire Walker gait and get-up behavior from a mixture of ordinary and physically forwarded fallen reset states.")
+    parser.add_argument("--fall-reset-probability", type=float, default=0.5)
+    parser.add_argument("--fall-angle-min", type=float, default=0.8)
+    parser.add_argument("--fall-angle-max", type=float, default=1.35)
+    parser.add_argument("--fall-height-min", type=float, default=0.45)
+    parser.add_argument("--fall-height-max", type=float, default=0.75)
+    parser.add_argument("--fall-eval-steps", type=int, default=2000)
+    parser.add_argument("--fall-recovery-window", type=int, default=200)
+    parser.add_argument("--fall-recovery-height", type=float, default=1.0)
+    parser.add_argument("--fall-recovery-min-height", type=float, default=0.8)
+    parser.add_argument("--fall-recovery-angle", type=float, default=0.7, help="Maximum mean absolute torso angle; 0.7 includes the measured 0.583-rad clean-gait tail while remaining below Walker2d's 1.0-rad healthy bound.")
+    parser.add_argument("--fall-recovery-velocity", type=float, default=0.3)
     parser.add_argument("--render-walker", action="store_true")
     parser.add_argument("--audit-pc-transition", action="store_true")
     parser.add_argument("--audit-pc-policy", action="store_true")
@@ -4962,6 +5264,9 @@ def main() -> int:
     parser.add_argument("--audit-q4-mac-policy", action="store_true")
     parser.add_argument("--qat-policy-state")
     parser.add_argument("--run-local-damage", action="store_true")
+    parser.add_argument("--run-local-fall-recovery", action="store_true")
+    parser.add_argument("--local-fall-height", type=float, default=0.52)
+    parser.add_argument("--local-fall-angle", type=float, default=-1.2)
     parser.add_argument("--run-fixed-local-damage", action="store_true")
     parser.add_argument("--audit-local-update-vector")
     parser.add_argument("--audit-fixed-local-update-vector")
@@ -5041,6 +5346,8 @@ def main() -> int:
         raise SystemExit("CUDA requested but unavailable")
     if args.train_walker:
         return train_walker(args)
+    if args.evaluate_fall_recovery:
+        return evaluate_walker_fall_recovery(args)
     if args.render_walker:
         return render_walker(args)
     if args.audit_pc_transition:
@@ -5068,7 +5375,7 @@ def main() -> int:
         return train_qat_policy(args)
     if args.audit_q4_mac_policy:
         return audit_q4_mac_policy(args)
-    if args.run_local_damage:
+    if args.run_local_damage or args.run_local_fall_recovery:
         return run_local_damage(args)
     if args.run_fixed_local_damage:
         return run_fixed_local_damage(args)

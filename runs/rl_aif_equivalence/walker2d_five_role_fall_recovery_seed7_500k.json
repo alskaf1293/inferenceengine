@@ -1,0 +1,62 @@
+{
+  "method": "five_role_identity_observation_augmented_aif",
+  "env_id": "Walker2d-v5",
+  "seed": 7,
+  "timesteps": 500000,
+  "learning_starts": 0,
+  "batch_size": 256,
+  "buffer_size": 1000000,
+  "discount": 0.99,
+  "load_checkpoint": "runs/rl_aif_equivalence/walker2d_five_role_pc_seed7_500k.zip",
+  "fall_recovery_training": true,
+  "fall_reset_probability": 0.5,
+  "fall_angle_range": [
+    0.8,
+    1.35
+  ],
+  "fall_height_range": [
+    0.45,
+    0.75
+  ],
+  "active_roles": [
+    "encoder",
+    "decoder",
+    "transition",
+    "policy",
+    "g"
+  ],
+  "encoder": "identity",
+  "decoder": "identity",
+  "transition": "learned_auxiliary_mlp",
+  "transition_gradient_transport": "fixed_prediction_predictive_coding",
+  "g_gradient_transport": "fixed_prediction_predictive_coding",
+  "policy_gradient_transport": "fixed_prediction_predictive_coding",
+  "elapsed_seconds": 2909.8491456140764,
+  "eval_returns": [
+    5379.914322272413,
+    5000.487815936766,
+    5376.869145948876,
+    2733.3861939702406,
+    3476.9248983659068,
+    5367.471110838558,
+    5090.563965389181,
+    4702.305984497573,
+    5378.8116068571135,
+    5387.069071787832
+  ],
+  "eval_lengths": [
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000,
+    1000
+  ],
+  "mean_return": 4789.380411586446,
+  "acceptance_threshold": 1500.0,
+  "passed": true
+}

@@ -1469,6 +1469,67 @@ endpoint. The canonical MP4 now shows this cleaner hybrid gait.
 
 ## Walker2d RL/AIF Transfer and Local Recovery
 
+### Transferred fall-to-gait recovery
+
+The gait-only checkpoint was first evaluated from six deterministic fallen
+poses without resets inside a trial. It recovered from two poses and failed
+four, so ordinary gait acquisition alone was not counted as get-up recovery.
+
+The replay-based RL/AIF-equivalent acquisition bridge was then continued for
+500,000 transitions with an equal mixture of clean and physically forwarded
+fallen starts. Transition, twin-\(G\), and policy learning all used the audited
+fixed-prediction predictive-coding gradient transport. The resulting five-role
+checkpoint retained clean gait across all ten 1,000-step evaluations:
+
+```text
+mean return: 4789.38
+survival:    10/10
+```
+
+On the same six withheld fallen poses, recovery improved from `2/6` to `3/6`.
+This is positive but bounded evidence; broad pose-independent get-up behavior
+is not solved.
+
+The hardest newly recovered pose was then transferred into the full
+replay-free neuron-local simulation. One uninterrupted 2,000-step trajectory
+started prone at height `0.52` and torso angle `-1.2 rad`; body height reached
+`0.164` before recovery. The engine entered a qualifying 200-step gait window
+at step `54` and still passed the final 200-step window:
+
+```text
+tail height:              1.076
+tail mean absolute angle: 0.586 rad
+tail forward velocity:    5.069 m/s
+post-fall reset:          none
+replay/minibatch/autograd: none / none / none
+external recovery control: none
+maximum transition parameter change: 4.68e-3
+maximum G parameter change:          4.64e-4
+maximum policy parameter change:     1.79e-5
+```
+
+The `0.7-rad` mean-angle bound is calibrated against the independently measured
+clean-gait tail (`0.583 rad`) and remains below Walker2d's `1.0-rad` healthy
+bound. Deployment executes encoder, decoder, transition/world model, policy,
+and twin-\(G\), with 65 local candidate lanes, online transition and \(G\)
+updates, synaptic eligibility, and policy amortization. Acquisition used replay;
+deployment and recovery did not.
+
+The independent float32 transfer audit passes a `1e-3` absolute tolerance over
+32 random inputs: maximum policy-action error `2.38e-6`, transition error
+`3.81e-5`, and temperature-scaled \(G\) error `9.82e-4`. The bound accounts
+for float32 reduction-order error amplified by division through the learned
+policy temperature; the transferred tensors themselves are unchanged.
+
+```text
+runs/rl_aif_equivalence/walker2d_five_role_fall_recovery_seed7_500k.zip
+runs/rl_aif_equivalence/walker2d_five_role_fall_recovery_seed7_500k.fall_recovery.json
+runs/rl_aif_equivalence/walker2d_local_online_fall_recovery.json
+runs/rl_aif_equivalence/walker2d_local_online_fall_recovery_rendered.json
+runs/rl_aif_equivalence/walker2d_fall_recovery_transfer_audit.json
+runs/demo_videos/walker2d_local_online_fall_to_gait.mp4
+```
+
 The replay-based software acquisition bridge trained the five-role Walker2d
 engine from neutral initialization for 500,000 transitions. Transition, G, and
 policy gradient transport used the numerically audited fixed-prediction local
