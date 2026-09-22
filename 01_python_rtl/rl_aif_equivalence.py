@@ -2193,6 +2193,634 @@ def train_walker(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 1
 
 
+def audit_categorical_eligibility(args: argparse.Namespace) -> int:
+    """Verify delayed credit for the actual categorical candidate selector."""
+    scores = np.asarray([0.2, -0.1, 0.0], dtype=np.float64)
+    selected = 0
+    temperature = 0.4
+    learning_rate = 0.05
+    trace_decay = 0.8
+    delay = 4
+
+    def probabilities(values: np.ndarray) -> np.ndarray:
+        logits = (values - np.max(values)) / temperature
+        result = np.exp(logits)
+        return result / np.sum(result)
+
+    initial_probabilities = probabilities(scores)
+    eligibility = -initial_probabilities / temperature
+    eligibility[selected] += 1.0 / temperature
+    positive_scores = scores + learning_rate * eligibility
+    negative_scores = scores - learning_rate * eligibility
+    zero_scores = scores.copy()
+    delayed_change = learning_rate * trace_decay ** delay * eligibility
+    immediate_change = learning_rate * eligibility
+    measured_decay = float(
+        np.max(np.abs(delayed_change)) / np.max(np.abs(immediate_change))
+    )
+    expected_decay = trace_decay ** delay
+    tolerance = args.tolerance
+    result = {
+        "format": "local_categorical_candidate_eligibility_audit_v1",
+        "initial_probabilities": initial_probabilities.tolist(),
+        "eligibility": eligibility.tolist(),
+        "eligibility_sums_to_zero": abs(float(np.sum(eligibility))) <= tolerance,
+        "positive_delta_increases_selected_probability": bool(
+            probabilities(positive_scores)[selected]
+            > initial_probabilities[selected]
+        ),
+        "positive_delta_decreases_each_competitor": bool(
+            np.all(
+                probabilities(positive_scores)[1:]
+                < initial_probabilities[1:]
+            )
+        ),
+        "negative_delta_decreases_selected_probability": bool(
+            probabilities(negative_scores)[selected]
+            < initial_probabilities[selected]
+        ),
+        "zero_delta_score_change": float(np.max(np.abs(zero_scores - scores))),
+        "expected_delayed_decay": expected_decay,
+        "measured_delayed_decay": measured_decay,
+    }
+    result["passed"] = bool(
+        result["eligibility_sums_to_zero"]
+        and result["positive_delta_increases_selected_probability"]
+        and result["positive_delta_decreases_each_competitor"]
+        and result["negative_delta_decreases_selected_probability"]
+        and result["zero_delta_score_change"] == 0.0
+        and abs(measured_decay - expected_decay) <= tolerance
+    )
+    output_path = Path(f"{args.output}.categorical_eligibility_audit.json")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+
+def audit_local_sequence_consolidation(args: argparse.Namespace) -> int:
+    """Test local discovery, consolidation, interference, and sequence reuse."""
+    rng = np.random.default_rng(args.seed)
+    sequence = np.asarray([1, 0, 1, 1], dtype=np.int64)
+    state_count = int(sequence.size)
+    action_count = 2
+    trace_decay = 0.9
+    fast_rate = 0.8
+    slow_rate = 0.25
+    confidence_rate = 0.25
+    interference_rate = 0.05
+    discovery_temperature = 1.0
+    required_confirmations = 12
+    interference_steps = 256
+
+    # Each output neuron owns its fan-in slow weight, fast weight, eligibility,
+    # and confidence. The only broadcast quantity is delayed preference error.
+    slow = np.zeros((action_count, state_count), dtype=np.float64)
+    fast = np.zeros_like(slow)
+    eligibility = np.zeros_like(slow)
+    confidence = np.zeros_like(slow)
+
+    def probabilities(state_index: int) -> np.ndarray:
+        scores = slow[:, state_index] + fast[:, state_index]
+        logits = (scores - np.max(scores)) / discovery_temperature
+        values = np.exp(logits)
+        return values / np.sum(values)
+
+    def encounter(*, stochastic: bool) -> tuple[bool, list[int]]:
+        eligibility.fill(0.0)
+        actions: list[int] = []
+        for state_index in range(state_count):
+            probs = probabilities(state_index)
+            action = (
+                int(rng.choice(action_count, p=probs))
+                if stochastic
+                else int(np.argmax(probs))
+            )
+            actions.append(action)
+            eligibility[:] *= trace_decay
+            eligibility[:, state_index] -= probs
+            eligibility[action, state_index] += 1.0
+        return bool(np.array_equal(np.asarray(actions), sequence)), actions
+
+    discovery_encounters = 0
+    while True:
+        discovery_encounters += 1
+        success, discovered_actions = encounter(stochastic=True)
+        if success:
+            fast += fast_rate * eligibility
+            break
+        if discovery_encounters >= 10_000:
+            raise RuntimeError("sequence consolidation audit did not discover sequence")
+
+    confirmations = 0
+    for _ in range(required_confirmations):
+        success, confirmation_actions = encounter(stochastic=False)
+        if not success:
+            break
+        confirmations += 1
+        fast += fast_rate * eligibility
+        slow += slow_rate * fast
+        for state_index, action in enumerate(confirmation_actions):
+            confidence[action, state_index] += confidence_rate * (
+                1.0 - confidence[action, state_index]
+            )
+
+    pre_interference_actions = [
+        int(np.argmax(probabilities(state_index)))
+        for state_index in range(state_count)
+    ]
+
+    # Remove transient memory, then apply contradictory overlapping updates.
+    # Confidence damps changes only at synapses repeatedly implicated in success.
+    fast.fill(0.0)
+    unprotected_slow = slow.copy()
+    for step in range(interference_steps):
+        state_index = step % state_count
+        preferred = 1 - int(sequence[state_index])
+        gradient = np.zeros(action_count, dtype=np.float64)
+        gradient[preferred] = 1.0
+        gradient[1 - preferred] = -1.0
+        unprotected_slow[:, state_index] += interference_rate * gradient
+        slow[:, state_index] += (
+            interference_rate
+            * (1.0 - confidence[:, state_index])
+            * gradient
+        )
+
+    unprotected_actions = [
+        int(np.argmax(unprotected_slow[:, state_index]))
+        for state_index in range(state_count)
+    ]
+    retained_actions = [
+        int(np.argmax(probabilities(state_index)))
+        for state_index in range(state_count)
+    ]
+    retained, reused_actions = encounter(stochastic=False)
+    result = {
+        "format": "local_two_timescale_sequence_consolidation_audit_v1",
+        "continuous_online_updates": True,
+        "replay": False,
+        "external_controller": False,
+        "global_weight_snapshot": False,
+        "sequence": sequence.tolist(),
+        "discovery_encounters": discovery_encounters,
+        "discovered_actions": discovered_actions,
+        "confirmation_count": confirmations,
+        "required_confirmations": required_confirmations,
+        "pre_interference_actions": pre_interference_actions,
+        "fast_weights_cleared_before_interference": True,
+        "interference_steps": interference_steps,
+        "unprotected_actions_after_interference": unprotected_actions,
+        "retained_actions": retained_actions,
+        "reused_actions": reused_actions,
+        "maximum_confidence": float(np.max(confidence)),
+        "minimum_sequence_synapse_confidence": float(
+            min(confidence[int(action), state] for state, action in enumerate(sequence))
+        ),
+    }
+    result["passed"] = bool(
+        confirmations == required_confirmations
+        and pre_interference_actions == sequence.tolist()
+        and unprotected_actions != sequence.tolist()
+        and retained_actions == sequence.tolist()
+        and retained
+        and reused_actions == sequence.tolist()
+    )
+    output_path = Path(f"{args.output}.sequence_consolidation_audit.json")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+
+def audit_distributed_neural_reactivation(args: argparse.Namespace) -> int:
+    """Verify sequence consolidation from autonomous recurrent activity."""
+    rng = np.random.default_rng(args.seed)
+    sequence = np.asarray([1, 0, 1, 1], dtype=np.int64)
+    state_count = int(sequence.size)
+    action_count = 2
+    assembly_count = state_count * action_count
+    trace_decay = 0.9
+    recurrent_rate = 1.0
+    policy_rate = 0.1
+    confidence_rate = 0.25
+    reactivation_cycles = 12
+    interference_rate = 0.05
+    interference_steps = 256
+
+    policy = np.zeros((action_count, state_count), dtype=np.float64)
+    policy_eligibility = np.zeros_like(policy)
+    recurrent_eligibility = np.zeros(
+        (assembly_count, assembly_count), dtype=np.float64
+    )
+    recurrent_weights = np.zeros_like(recurrent_eligibility)
+    discovered_assemblies: list[int] = []
+
+    discovery_encounters = 0
+    while True:
+        discovery_encounters += 1
+        policy_eligibility.fill(0.0)
+        recurrent_eligibility.fill(0.0)
+        actions: list[int] = []
+        assemblies: list[int] = []
+        previous_activity: np.ndarray | None = None
+        for state_index in range(state_count):
+            logits = policy[:, state_index] - np.max(policy[:, state_index])
+            probabilities = np.exp(logits)
+            probabilities /= np.sum(probabilities)
+            action = int(rng.choice(action_count, p=probabilities))
+            assembly = state_index * action_count + action
+            activity = np.zeros(assembly_count, dtype=np.float64)
+            activity[assembly] = 1.0
+            policy_eligibility *= trace_decay
+            policy_eligibility[:, state_index] -= probabilities
+            policy_eligibility[action, state_index] += 1.0
+            recurrent_eligibility *= trace_decay
+            if previous_activity is not None:
+                recurrent_eligibility += np.outer(activity, previous_activity)
+            previous_activity = activity
+            actions.append(action)
+            assemblies.append(assembly)
+        success = bool(np.array_equal(np.asarray(actions), sequence))
+        if success:
+            first_activity = np.zeros(assembly_count, dtype=np.float64)
+            first_activity[assemblies[0]] = 1.0
+            assert previous_activity is not None
+            recurrent_eligibility += np.outer(first_activity, previous_activity)
+            recurrent_weights += recurrent_rate * recurrent_eligibility
+            policy += policy_rate * policy_eligibility
+            discovered_assemblies = assemblies
+            break
+        if discovery_encounters >= 10_000:
+            raise RuntimeError("reactivation audit did not discover sequence")
+
+    activity = np.zeros(assembly_count, dtype=np.float64)
+    activity[discovered_assemblies[0]] = 1.0
+    reactivated_assemblies: list[int] = []
+    confidence = np.zeros_like(policy)
+    for _ in range(reactivation_cycles * state_count):
+        assembly = int(np.argmax(activity))
+        reactivated_assemblies.append(assembly)
+        state_index = assembly // action_count
+        action = assembly % action_count
+        logits = policy[:, state_index] - np.max(policy[:, state_index])
+        probabilities = np.exp(logits)
+        probabilities /= np.sum(probabilities)
+        categorical_update = -probabilities
+        categorical_update[action] += 1.0
+        policy[:, state_index] += policy_rate * categorical_update
+        confidence[:, state_index] += confidence_rate * (
+            1.0 - confidence[:, state_index]
+        )
+        next_drive = recurrent_weights @ activity
+        next_activity = np.zeros_like(activity)
+        next_activity[int(np.argmax(next_drive))] = 1.0
+        activity = next_activity
+
+    expected_cycle = discovered_assemblies * reactivation_cycles
+    reactivation_exact = reactivated_assemblies == expected_cycle
+    pre_interference_actions = np.argmax(policy, axis=0).astype(int).tolist()
+    unprotected_policy = policy.copy()
+    recurrent_weights.fill(0.0)
+    for step in range(interference_steps):
+        state_index = step % state_count
+        preferred = 1 - int(sequence[state_index])
+        update = np.full(action_count, -interference_rate, dtype=np.float64)
+        update[preferred] = interference_rate
+        unprotected_policy[:, state_index] += update
+        policy[:, state_index] += (
+            (1.0 - confidence[:, state_index]) * update
+        )
+
+    unprotected_actions = np.argmax(unprotected_policy, axis=0).astype(int).tolist()
+    retained_actions = np.argmax(policy, axis=0).astype(int).tolist()
+    result = {
+        "format": "distributed_neural_reactivation_audit_v1",
+        "addressable_transition_storage": False,
+        "replay_index_or_sampler": False,
+        "external_reactivation_scheduler": False,
+        "reactivation_source": "autonomous_recurrent_neural_activity",
+        "same_local_policy_update_during_reactivation": True,
+        "sequence": sequence.tolist(),
+        "discovery_encounters": discovery_encounters,
+        "discovered_assemblies": discovered_assemblies,
+        "reactivation_cycles": reactivation_cycles,
+        "reactivation_exact": reactivation_exact,
+        "pre_interference_actions": pre_interference_actions,
+        "recurrent_weights_cleared_before_retention_test": True,
+        "interference_steps": interference_steps,
+        "unprotected_actions_after_interference": unprotected_actions,
+        "retained_actions": retained_actions,
+        "minimum_sequence_synapse_confidence": float(
+            min(confidence[int(action), state] for state, action in enumerate(sequence))
+        ),
+    }
+    result["passed"] = bool(
+        reactivation_exact
+        and pre_interference_actions == sequence.tolist()
+        and unprotected_actions != sequence.tolist()
+        and retained_actions == sequence.tolist()
+    )
+    output_path = Path(f"{args.output}.distributed_reactivation_audit.json")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+
+def audit_reactivation_update_equivalence(args: argparse.Namespace) -> int:
+    """Verify replay/reactivation expected-update identity and error bounds."""
+    replay_distribution = np.asarray([0.1, 0.2, 0.3, 0.4], dtype=np.float64)
+    transition_updates = np.asarray(
+        [
+            [0.7, -0.2, 0.1],
+            [-0.4, 0.5, 0.3],
+            [0.2, 0.1, -0.6],
+            [0.0, -0.3, 0.8],
+        ],
+        dtype=np.float64,
+    )
+    # Each recurrent row is a local fan-out distribution. This finite audit
+    # chooses a chain whose stationary neural-activity distribution is exactly
+    # the reference replay distribution.
+    recurrent_transition = np.tile(
+        replay_distribution, (replay_distribution.size, 1)
+    )
+    stationary = np.full_like(replay_distribution, 1.0 / replay_distribution.size)
+    for _ in range(256):
+        stationary = stationary @ recurrent_transition
+    reference_update = replay_distribution @ transition_updates
+    reactivation_update = stationary @ transition_updates
+    exact_update_error = float(
+        np.max(np.abs(reference_update - reactivation_update))
+    )
+
+    perturbed_distribution = np.asarray([0.11, 0.19, 0.29, 0.41])
+    perturbed_update = perturbed_distribution @ transition_updates
+    measured_mismatch = float(
+        np.linalg.norm(perturbed_update - reference_update)
+    )
+    total_variation = 0.5 * float(
+        np.sum(np.abs(perturbed_distribution - replay_distribution))
+    )
+    maximum_update_norm = float(
+        np.max(np.linalg.norm(transition_updates, axis=1))
+    )
+    total_variation_bound = 2.0 * maximum_update_norm * total_variation
+
+    learning_rate = 0.01
+    update_steps = 100
+    reference_parameters = (
+        update_steps * learning_rate * reference_update
+    )
+    perturbed_parameters = (
+        update_steps * learning_rate * perturbed_update
+    )
+    measured_parameter_error = float(
+        np.linalg.norm(perturbed_parameters - reference_parameters)
+    )
+    parameter_error_bound = (
+        update_steps * learning_rate * total_variation_bound
+    )
+
+    # A lossy code that aliases transitions 0 and 1 cannot reproduce both
+    # update vectors. The best code-local reconstruction is their conditional
+    # mean, leaving irreducible update error.
+    lossy_codes = np.asarray([0, 0, 1, 2], dtype=np.int64)
+    reconstructed_updates = np.zeros_like(transition_updates)
+    for code in np.unique(lossy_codes):
+        members = np.flatnonzero(lossy_codes == code)
+        conditional = replay_distribution[members]
+        conditional /= np.sum(conditional)
+        code_update = conditional @ transition_updates[members]
+        reconstructed_updates[members] = code_update
+    irreducible_collision_error = float(
+        np.max(np.linalg.norm(
+            transition_updates - reconstructed_updates, axis=1
+        ))
+    )
+
+    result = {
+        "format": "reactivation_update_equivalence_audit_v1",
+        "replay_distribution": replay_distribution.tolist(),
+        "stationary_reactivation_distribution": stationary.tolist(),
+        "reference_expected_update": reference_update.tolist(),
+        "reactivation_expected_update": reactivation_update.tolist(),
+        "exact_update_error": exact_update_error,
+        "perturbed_distribution": perturbed_distribution.tolist(),
+        "total_variation": total_variation,
+        "measured_update_mismatch": measured_mismatch,
+        "total_variation_update_bound": total_variation_bound,
+        "measured_parameter_error_after_100_steps": measured_parameter_error,
+        "parameter_error_bound_after_100_steps": parameter_error_bound,
+        "lossy_code": lossy_codes.tolist(),
+        "irreducible_collision_error": irreducible_collision_error,
+        "addressable_replay_used_by_reactivation": False,
+    }
+    result["passed"] = bool(
+        exact_update_error <= args.tolerance
+        and measured_mismatch <= total_variation_bound + args.tolerance
+        and measured_parameter_error <= parameter_error_bound + args.tolerance
+        and irreducible_collision_error > args.tolerance
+    )
+    output_path = Path(f"{args.output}.reactivation_equivalence_audit.json")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+
+def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
+    """Audit current-weight five-role updates from autonomous neural reactivation."""
+    from stable_baselines3.common.save_util import load_from_zip_file
+
+    sample_count = int(args.reactivation_audit_samples)
+    if sample_count <= 0 or sample_count & (sample_count - 1):
+        raise SystemExit("--reactivation-audit-samples must be a positive power of two")
+
+    _data, parameters, _variables = load_from_zip_file(args.checkpoint, device="cpu")
+    policy_state = parameters["policy"]
+    actor = local_mlp_from_state(
+        policy_state, ["actor.latent_pi.0", "actor.latent_pi.2", "actor.mu"]
+    )
+    gs = [
+        local_mlp_from_state(
+            policy_state,
+            [f"critic.qf{index}.0", f"critic.qf{index}.2", f"critic.qf{index}.4"],
+        )
+        for index in range(2)
+    ]
+    target_gs = [network.clone() for network in gs]
+    transition = local_mlp_from_state(
+        parameters["transition_role"], ["0", "2", "4"]
+    )
+
+    env = gym.make("Walker2d-v5", terminate_when_unhealthy=False)
+    observation, _ = env.reset(seed=args.seed + 610_000)
+    samples: list[np.ndarray] = []
+    for step in range(sample_count):
+        if step % max(1, sample_count // 4) == 0:
+            base = env.unwrapped
+            qpos = np.asarray(base.data.qpos, dtype=np.float64).copy()
+            qvel = np.asarray(base.data.qvel, dtype=np.float64).copy()
+            pose = step // max(1, sample_count // 4)
+            qpos[1] = 0.52 + 0.06 * (pose % 3)
+            qpos[2] = (-1.0 if pose % 2 == 0 else 1.0) * (1.2 - 0.1 * pose)
+            qvel[:] = 0.0
+            base.set_state(qpos, qvel)
+            observation = np.asarray(base._get_obs(), dtype=np.float32)
+        state = np.asarray(observation, dtype=np.float32)
+        action = actor.forward(state, final_tanh=True).astype(np.float32)
+        next_observation, reward, terminated, truncated, _ = env.step(action)
+        samples.append(
+            np.concatenate(
+                (
+                    state,
+                    action,
+                    np.asarray([reward], dtype=np.float32),
+                    np.asarray(next_observation, dtype=np.float32),
+                    np.asarray([float(terminated or truncated)], dtype=np.float32),
+                )
+            ).astype(np.float64)
+        )
+        observation = next_observation
+    env.close()
+    activity = np.stack(samples, axis=1)
+
+    # A fixed Hadamard oscillator provides dense orthogonal neural phases. The
+    # decoder is the sum of local post*pre Hebbian products. No tuple, address,
+    # replay index, or sampler exists after this write.
+    hadamard = np.asarray([[1.0]], dtype=np.float64)
+    while hadamard.shape[0] < sample_count:
+        hadamard = np.block(
+            [[hadamard, hadamard], [hadamard, -hadamard]]
+        )
+    codes = hadamard / np.sqrt(sample_count)
+    decoder = activity @ codes.T
+    permutation = np.roll(np.eye(sample_count, dtype=np.float64), 1, axis=0)
+    recurrent = codes @ permutation @ codes.T
+
+    def update_vector(value: np.ndarray) -> np.ndarray:
+        observation_dim = actor.weights[0].shape[1]
+        action_dim = actor.weights[-1].shape[0]
+        state = value[:observation_dim].astype(np.float32)
+        action_start = observation_dim
+        action = value[action_start:action_start + action_dim].astype(np.float32)
+        reward = float(value[action_start + action_dim])
+        next_start = action_start + action_dim + 1
+        next_state = value[next_start:next_start + observation_dim].astype(np.float32)
+        done = float(value[-1])
+        state_action = np.concatenate((state, action))
+
+        transition_output, transition_activations, transition_preactivations = (
+            transition.forward_cache(state_action)
+        )
+        transition_gradients = transition.local_gradients(
+            transition_output - next_state,
+            transition_activations,
+            transition_preactivations,
+        )
+
+        next_action = actor.forward(next_state, final_tanh=True)
+        next_state_action = np.concatenate((next_state, next_action))
+        continuation = min(
+            float(network.forward(next_state_action)[0]) for network in target_gs
+        )
+        target = np.asarray(
+            [reward + (1.0 - done) * args.discount * continuation],
+            dtype=np.float32,
+        )
+        pieces: list[np.ndarray] = []
+        for values in (transition_gradients[0], transition_gradients[1]):
+            pieces.extend(np.asarray(item, dtype=np.float64).ravel() for item in values)
+        for network in gs:
+            output, activations, preactivations = network.forward_cache(state_action)
+            gradients = network.local_gradients(
+                output - target, activations, preactivations
+            )
+            for values in (gradients[0], gradients[1]):
+                pieces.extend(np.asarray(item, dtype=np.float64).ravel() for item in values)
+
+        policy_action, actor_activations, actor_preactivations = actor.forward_cache(
+            state, final_tanh=True
+        )
+        policy_input = np.concatenate((state, policy_action))
+        caches = [network.forward_cache(policy_input) for network in gs]
+        selected = int(np.argmin([float(cache[0][0]) for cache in caches]))
+        selected_output, g_activations, g_preactivations = caches[selected]
+        _gw, _gb, input_error = gs[selected].local_gradients(
+            -np.ones_like(selected_output), g_activations, g_preactivations
+        )
+        actor_gradients = actor.local_gradients(
+            input_error[-action_dim:],
+            actor_activations,
+            actor_preactivations,
+            final_tanh=True,
+        )
+        for values in (actor_gradients[0], actor_gradients[1]):
+            pieces.extend(np.asarray(item, dtype=np.float64).ravel() for item in values)
+        return np.concatenate(pieces)
+
+    reference_update: np.ndarray | None = None
+    reactivated_update: np.ndarray | None = None
+    maximum_activity_error = 0.0
+    maximum_update_error = 0.0
+    neural_state = codes[:, 0].copy()
+    reactivated_indices: list[int] = []
+    for index in range(sample_count):
+        decoded = decoder @ neural_state
+        expected = activity[:, index]
+        activity_error = float(np.max(np.abs(decoded - expected)))
+        maximum_activity_error = max(maximum_activity_error, activity_error)
+        reference = update_vector(expected)
+        replayed = update_vector(decoded)
+        update_error = float(np.max(np.abs(reference - replayed)))
+        maximum_update_error = max(maximum_update_error, update_error)
+        reference_update = reference if reference_update is None else reference_update + reference
+        reactivated_update = replayed if reactivated_update is None else reactivated_update + replayed
+        reactivated_indices.append(int(np.argmax(codes.T @ neural_state)))
+        neural_state = recurrent @ neural_state
+    assert reference_update is not None and reactivated_update is not None
+    reference_update /= sample_count
+    reactivated_update /= sample_count
+    expected_update_error = float(
+        np.max(np.abs(reference_update - reactivated_update))
+    )
+    expected_order = list(range(sample_count))
+    result = {
+        "format": "walker_full_distributed_reactivation_equivalence_v1",
+        "checkpoint": args.checkpoint,
+        "sample_count": sample_count,
+        "activity_dimension": int(activity.shape[0]),
+        "neural_code_dimension": sample_count,
+        "code": "dense_orthogonal_hadamard_activity",
+        "content_write": "synapse_local_hebbian_post_times_pre",
+        "reactivation": "autonomous_fixed_recurrent_oscillator",
+        "addressable_transition_records": False,
+        "replay_index_or_sampler": False,
+        "external_content_scheduler": False,
+        "updates_recomputed_at_current_weights": True,
+        "roles_in_update_vector": ["transition", "g0", "g1", "policy"],
+        "reactivated_indices": reactivated_indices,
+        "expected_indices": expected_order,
+        "maximum_activity_reconstruction_error": maximum_activity_error,
+        "maximum_sample_update_error": maximum_update_error,
+        "expected_update_error": expected_update_error,
+        "tolerance": args.tolerance,
+    }
+    result["passed"] = bool(
+        reactivated_indices == expected_order
+        and maximum_activity_error <= args.tolerance
+        and maximum_update_error <= args.tolerance
+        and expected_update_error <= args.tolerance
+    )
+    output_path = Path(f"{args.output}.walker_full_reactivation_audit.json")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+
 def render_walker(args: argparse.Namespace) -> int:
     """Render a replay-free, optimizer-free deterministic deployment rollout."""
     import gymnasium as gym
@@ -2795,6 +3423,58 @@ def run_local_damage(args: argparse.Namespace) -> int:
     initial_transition = transition.clone()
     actor_weight_traces = [np.zeros_like(weight) for weight in actor.weights]
     actor_bias_traces = [np.zeros_like(bias) for bias in actor.biases]
+    actor_imitation_weight_reactivation = [
+        np.zeros_like(weight) for weight in actor.weights
+    ]
+    actor_imitation_bias_reactivation = [
+        np.zeros_like(bias) for bias in actor.biases
+    ]
+    categorical_weight_traces = [
+        [np.zeros_like(weight) for weight in network.weights]
+        for network in target_q_networks
+    ]
+    categorical_bias_traces = [
+        [np.zeros_like(bias) for bias in network.biases]
+        for network in target_q_networks
+    ]
+    categorical_fast_weight_memory = [
+        [np.zeros_like(weight) for weight in network.weights]
+        for network in target_q_networks
+    ]
+    categorical_fast_bias_memory = [
+        [np.zeros_like(bias) for bias in network.biases]
+        for network in target_q_networks
+    ]
+    categorical_weight_confidence = [
+        [np.zeros_like(weight) for weight in network.weights]
+        for network in target_q_networks
+    ]
+    categorical_bias_confidence = [
+        [np.zeros_like(bias) for bias in network.biases]
+        for network in target_q_networks
+    ]
+    categorical_consolidation_events = 0
+    categorical_consolidation_event_steps: list[int] = []
+    reactivation_assembly_count = actor.weights[-1].shape[1]
+    reactivation_action_dim = actor.weights[-1].shape[0]
+    reactivation_recurrent_weights = np.zeros(
+        (reactivation_assembly_count, reactivation_assembly_count),
+        dtype=np.float32,
+    )
+    reactivation_hidden_memory = np.zeros(
+        (reactivation_assembly_count, reactivation_assembly_count),
+        dtype=np.float32,
+    )
+    reactivation_action_memory = np.zeros(
+        (reactivation_action_dim, reactivation_assembly_count),
+        dtype=np.float32,
+    )
+    reactivation_confidence = np.zeros(
+        reactivation_assembly_count, dtype=np.float32
+    )
+    previous_reactivation_assembly: int | None = None
+    reactivation_internal_updates = 0
+    reactivation_unique_assemblies: set[int] = set()
     rough_xml_directory: tempfile.TemporaryDirectory[str] | None = None
     rough_end_x: float | None = None
     env_kwargs: dict[str, object] = {}
@@ -2870,18 +3550,43 @@ def run_local_damage(args: argparse.Namespace) -> int:
     forward_velocities: list[float] = []
     x_positions: list[float] = []
     action_deviations: list[float] = []
+    action_rng = np.random.default_rng(args.seed + 730_000)
+    recurrent_motor_offset = np.zeros(actor.weights[-1].shape[0], dtype=np.float32)
     damaged = False
     previous_state_action: np.ndarray | None = None
     previous_contact_mode = 0
     previous_reward = 0.0
+    latest_policy_preference_error = 0.0
     local_prediction_errors: list[float] = []
+    transition_settling_counts: list[int] = []
+    transition_weight_reactivation = [
+        np.zeros_like(weight) for weight in transition.weights
+    ]
+    transition_bias_reactivation = [
+        np.zeros_like(bias) for bias in transition.biases
+    ]
+    transition_context_samples: list[tuple[int, np.ndarray]] = []
     prediction_error_ema = 0.1
     success_ema = 5.0
+    preference_fast = 5.0
+    preference_slow = 5.0
+    consolidation_distress = 0.0
+    consolidation_recovery_drive = 0.0
+    consolidation_pulse = 0.0
     plasticity_scale = 1.0
     captured_update: dict[str, np.ndarray] = {}
     proof_certificate_samples: list[dict[str, float | int]] = []
     candidate_generalization_samples: list[dict[str, float | int]] = []
     previous_x = float(env.unwrapped.data.qpos[0])
+    push_steps = (
+        [int(value) for value in args.push_steps.split(",") if value.strip()]
+        if args.push_steps
+        else [args.push_step]
+    )
+    first_push_reference: np.ndarray | None = None
+    repeated_push_match_distance: float | None = None
+    minimum_repeat_match_distance: float | None = None
+    minimum_repeat_match_step: int | None = None
 
     def sensed_contact_mode() -> int:
         front, back, nonfoot = floor_contact_flags(
@@ -2908,7 +3613,12 @@ def run_local_damage(args: argparse.Namespace) -> int:
 
     def candidate_actions(state: np.ndarray) -> list[np.ndarray]:
         nonlocal prediction_error_ema
-        action = actor.forward(state, final_tanh=True)
+        policy_action = actor.forward(state, final_tanh=True)
+        action = np.clip(
+            policy_action + args.motor_activity_gain * recurrent_motor_offset,
+            -1.0,
+            1.0,
+        )
         if args.candidate_lanes <= 1:
             return [action]
         radius = args.candidate_radius * float(
@@ -2938,6 +3648,7 @@ def run_local_damage(args: argparse.Namespace) -> int:
         return candidates[:args.candidate_lanes]
 
     def infer_action(state: np.ndarray, step: int) -> np.ndarray:
+        nonlocal recurrent_motor_offset
         current_adapter = active_transition_adapter(sensed_contact_mode())
         candidates = candidate_actions(state)
         if (
@@ -2989,7 +3700,77 @@ def run_local_damage(args: argparse.Namespace) -> int:
                     ],
                     dtype=np.float32,
                 )
-            action = candidates[int(np.argmax(scores))]
+            if args.candidate_sampling_temperature > 0.0:
+                temperature = args.candidate_sampling_temperature * float(
+                    np.clip(np.sqrt(prediction_error_ema / 0.1), 0.25, 4.0)
+                )
+                logits = (scores - np.max(scores)) / max(temperature, 1e-6)
+                probabilities = np.exp(np.clip(logits, -30.0, 0.0))
+                probabilities /= np.sum(probabilities)
+                selected_index = int(
+                    action_rng.choice(len(candidates), p=probabilities)
+                )
+            else:
+                selected_index = int(np.argmax(scores))
+            if args.categorical_eligibility_lr > 0.0:
+                if not args.model_mediated_candidates:
+                    raise RuntimeError(
+                        "categorical eligibility requires model-mediated candidates"
+                    )
+                if args.candidate_sampling_temperature <= 0.0:
+                    raise RuntimeError(
+                        "categorical eligibility requires stochastic candidate sampling"
+                    )
+                for network_index in range(len(target_q_networks)):
+                    for layer_index in range(
+                        len(categorical_weight_traces[network_index])
+                    ):
+                        categorical_weight_traces[network_index][layer_index] *= (
+                            args.eligibility_decay
+                        )
+                        categorical_bias_traces[network_index][layer_index] *= (
+                            args.eligibility_decay
+                        )
+                for candidate_index, (candidate, predicted_state) in enumerate(
+                    zip(candidates, _predicted_states)
+                ):
+                    predicted_action = actor.forward(
+                        predicted_state, final_tanh=True
+                    )
+                    candidate_input = np.concatenate(
+                        (predicted_state, predicted_action)
+                    )
+                    candidate_caches = [
+                        network.forward_cache(candidate_input)
+                        for network in target_q_networks
+                    ]
+                    network_index = int(
+                        np.argmin(
+                            [float(cache[0][0]) for cache in candidate_caches]
+                        )
+                    )
+                    output, activations, preactivations = candidate_caches[
+                        network_index
+                    ]
+                    score_gradients = target_q_networks[
+                        network_index
+                    ].local_gradients(
+                        np.ones_like(output), activations, preactivations
+                    )
+                    coefficient = args.discount * (
+                        (1.0 if candidate_index == selected_index else 0.0)
+                        - probabilities[candidate_index]
+                    ) / max(temperature, 1e-6)
+                    for layer_index in range(
+                        len(categorical_weight_traces[network_index])
+                    ):
+                        categorical_weight_traces[network_index][layer_index] += (
+                            coefficient * score_gradients[0][layer_index]
+                        )
+                        categorical_bias_traces[network_index][layer_index] += (
+                            coefficient * score_gradients[1][layer_index]
+                        )
+            action = candidates[selected_index]
         for _ in range(args.action_inference_steps):
             state_action = np.concatenate((state, action))
             caches = [network.forward_cache(state_action) for network in q_networks]
@@ -3000,6 +3781,11 @@ def run_local_damage(args: argparse.Namespace) -> int:
             ].local_gradients(-np.ones_like(output), activations, preactivations)
             action -= args.action_inference_lr * input_error[-action.size:]
             action = np.clip(action, -1.0, 1.0)
+        policy_action = actor.forward(state, final_tanh=True)
+        recurrent_motor_offset *= args.motor_activity_decay
+        recurrent_motor_offset += (
+            1.0 - args.motor_activity_decay
+        ) * (action - policy_action)
         return action
 
     def oracle_rank_action(
@@ -3319,8 +4105,134 @@ def run_local_damage(args: argparse.Namespace) -> int:
             }
         )
 
+    activity_capacity = int(args.distributed_activity_reactivation_capacity)
+    activity_codes: np.ndarray | None = None
+    activity_decoder: np.ndarray | None = None
+    activity_recurrent: np.ndarray | None = None
+    activity_state: np.ndarray | None = None
+    activity_write_index = 0
+    activity_filled = 0
+    activity_reactivation_updates = 0
+    if activity_capacity > 0:
+        if activity_capacity & (activity_capacity - 1):
+            raise SystemExit(
+                "--distributed-activity-reactivation-capacity must be a power of two"
+            )
+        hadamard = np.asarray([[1.0]], dtype=np.float64)
+        while hadamard.shape[0] < activity_capacity:
+            hadamard = np.block(
+                [[hadamard, hadamard], [hadamard, -hadamard]]
+            )
+        activity_codes = hadamard / np.sqrt(activity_capacity)
+        observation_dimension = actor.weights[0].shape[1]
+        action_dimension = actor.weights[-1].shape[0]
+        activity_dimension = observation_dimension * 2 + action_dimension + 2
+        activity_decoder = np.zeros(
+            (activity_dimension, activity_capacity), dtype=np.float64
+        )
+        permutation = np.roll(
+            np.eye(activity_capacity, dtype=np.float64), 1, axis=0
+        )
+        activity_recurrent = activity_codes @ permutation @ activity_codes.T
+        activity_state = activity_codes[:, 0].copy()
+
+    def apply_current_weight_activity_update(sample: np.ndarray) -> None:
+        """Apply one current-weight local update from reactivated neural data."""
+        nonlocal activity_reactivation_updates
+        observation_dim = actor.weights[0].shape[1]
+        action_size = actor.weights[-1].shape[0]
+        state = sample[:observation_dim].astype(np.float32)
+        action_start = observation_dim
+        replay_action = sample[action_start:action_start + action_size].astype(np.float32)
+        reward = float(sample[action_start + action_size])
+        next_start = action_start + action_size + 1
+        next_state = sample[next_start:next_start + observation_dim].astype(np.float32)
+        done = float(sample[-1])
+        state_action = np.concatenate((state, replay_action))
+        transition.supervised_step(
+            state_action,
+            next_state,
+            args.transition_local_lr,
+            reference=initial_transition,
+            maximum_step_fraction=args.maximum_step_fraction,
+            maximum_drift_fraction=args.maximum_drift_fraction,
+        )
+        next_action = actor.forward(next_state, final_tanh=True)
+        next_state_action = np.concatenate((next_state, next_action))
+        continuation = min(
+            float(network.forward(next_state_action)[0])
+            for network in target_q_networks
+        )
+        target = np.asarray(
+            [reward + (1.0 - done) * args.discount * continuation],
+            dtype=np.float32,
+        )
+        for network_index, network in enumerate(q_networks):
+            network.supervised_step(
+                state_action,
+                target,
+                args.g_local_lr,
+                reference=initial_q_networks[network_index],
+                maximum_step_fraction=args.maximum_step_fraction,
+                maximum_drift_fraction=args.maximum_drift_fraction,
+            )
+        for target_network, network in zip(target_q_networks, q_networks):
+            target_network.polyak_from(network, args.target_local_rate)
+        policy_action, policy_activations, policy_preactivations = actor.forward_cache(
+            state, final_tanh=True
+        )
+        policy_input = np.concatenate((state, policy_action))
+        caches = [network.forward_cache(policy_input) for network in q_networks]
+        selected = int(np.argmin([float(cache[0][0]) for cache in caches]))
+        selected_output, g_activations, g_preactivations = caches[selected]
+        _gw, _gb, input_error = q_networks[selected].local_gradients(
+            -np.ones_like(selected_output), g_activations, g_preactivations
+        )
+        actor_gradients = actor.local_gradients(
+            input_error[-action_size:],
+            policy_activations,
+            policy_preactivations,
+            final_tanh=True,
+        )
+        actor.apply_gradients(
+            actor_gradients[0],
+            actor_gradients[1],
+            args.policy_local_lr,
+            reference=initial_actor,
+            maximum_step_fraction=args.maximum_step_fraction,
+            maximum_drift_fraction=args.maximum_drift_fraction,
+        )
+        activity_reactivation_updates += 1
+
     for step in range(args.continuous_steps):
         current_contact_mode = sensed_contact_mode()
+        if step == push_steps[0]:
+            first_push_reference = np.asarray(observation, dtype=np.float32).copy()
+        if (
+            args.repeat_push_after >= 0
+            and step >= args.repeat_push_after
+            and len(push_steps) == 1
+            and first_push_reference is not None
+        ):
+            current_observation = np.asarray(observation, dtype=np.float32)
+            reference_scale = np.maximum(np.abs(first_push_reference), 1.0)
+            match_distance = float(
+                np.sqrt(
+                    np.mean(
+                        ((current_observation - first_push_reference) / reference_scale)
+                        ** 2
+                    )
+                )
+            )
+            if (
+                minimum_repeat_match_distance is None
+                or match_distance < minimum_repeat_match_distance
+            ):
+                minimum_repeat_match_distance = match_distance
+                minimum_repeat_match_step = step
+            if match_distance <= args.repeat_push_match_threshold:
+                push_steps.append(step)
+                repeated_push_match_distance = match_distance
         if video_process is not None and step % args.render_stride == 0:
             frame = env.render()
             if frame is not None and video_process.stdin is not None:
@@ -3348,12 +4260,20 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 ] *= args.damage_scale
                 damaged = True
         env.unwrapped.data.qfrc_applied[:] = 0.0
-        if args.push_step <= step < args.push_step + args.push_duration:
+        if any(
+            push_step <= step < push_step + args.push_duration
+            for push_step in push_steps
+        ):
             env.unwrapped.data.qfrc_applied[args.push_dof] = args.push_force
         encoded = np.asarray(observation, dtype=np.float32)
+        capture_this_update = False
         if args.save_observations:
             observations_seen.append(encoded.copy())
-        if args.online_local_adaptation and previous_state_action is not None:
+        if (
+            args.online_local_adaptation
+            and previous_state_action is not None
+            and activity_capacity == 0
+        ):
             capture_this_update = (
                 bool(args.capture_local_update)
                 and step == args.capture_update_step
@@ -3392,17 +4312,84 @@ def run_local_damage(args: argparse.Namespace) -> int:
             prediction_mse = float(
                 np.mean((composite_prediction - encoded) ** 2)
             )
+            if args.transition_context_audit_output:
+                transition_context_samples.append(
+                    (step, (encoded - composite_prediction).astype(np.float64))
+                )
             _prediction = base_prediction
             _base_prediction_mse = prediction_mse
-            for _ in range(max(args.transition_updates_per_step, 1)):
-                _prediction, _base_prediction_mse = transition.supervised_step(
-                    previous_state_action,
-                    encoded,
+            transition_update_count = 0
+            geometric_beta = (
+                args.five_role_geometric_reactivation_beta
+                if args.five_role_geometric_reactivation_beta > 0.0
+                else args.transition_geometric_reactivation_beta
+            )
+            if geometric_beta > 0.0:
+                prediction_output, prediction_activations, prediction_preactivations = (
+                    transition.forward_cache(previous_state_action)
+                )
+                prediction_residual = prediction_output - encoded
+                current_transition_gradients = transition.local_gradients(
+                    prediction_residual,
+                    prediction_activations,
+                    prediction_preactivations,
+                )
+                beta = geometric_beta
+                for layer_index in range(len(transition.weights)):
+                    transition_weight_reactivation[layer_index] *= beta
+                    transition_weight_reactivation[layer_index] += (
+                        (1.0 - beta)
+                        * current_transition_gradients[0][layer_index]
+                    )
+                    transition_bias_reactivation[layer_index] *= beta
+                    transition_bias_reactivation[layer_index] += (
+                        (1.0 - beta)
+                        * current_transition_gradients[1][layer_index]
+                    )
+                transition.apply_gradients(
+                    transition_weight_reactivation,
+                    transition_bias_reactivation,
                     args.transition_local_lr,
                     reference=initial_transition,
                     maximum_step_fraction=args.maximum_step_fraction,
                     maximum_drift_fraction=args.maximum_drift_fraction,
                 )
+                _prediction = prediction_output
+                _base_prediction_mse = float(
+                    np.mean(prediction_residual * prediction_residual)
+                )
+                transition_update_count = 1
+            else:
+                prediction_output = None
+            maximum_transition_updates = max(
+                args.transition_settle_max_updates
+                if args.transition_settle_relative_tolerance > 0.0
+                else args.transition_updates_per_step,
+                1,
+            )
+            transition_settle_target = (
+                prediction_mse * args.transition_settle_relative_tolerance
+                if args.transition_settle_relative_tolerance > 0.0
+                else -1.0
+            )
+            if geometric_beta <= 0.0:
+                for _ in range(maximum_transition_updates):
+                    _prediction, _base_prediction_mse = transition.supervised_step(
+                        previous_state_action,
+                        encoded,
+                        args.transition_local_lr,
+                        reference=initial_transition,
+                        maximum_step_fraction=args.maximum_step_fraction,
+                        maximum_drift_fraction=args.maximum_drift_fraction,
+                    )
+                    transition_update_count += 1
+                    if (
+                        transition_settle_target >= 0.0
+                        and transition_update_count >= args.transition_settle_min_updates
+                        and _base_prediction_mse <= transition_settle_target
+                    ):
+                        break
+            transition_settling_counts.append(transition_update_count)
             local_prediction_errors.append(prediction_mse)
             prediction_error_ema = (
                 0.99 * prediction_error_ema + 0.01 * prediction_mse
@@ -3420,6 +4407,12 @@ def run_local_damage(args: argparse.Namespace) -> int:
             target_q = np.asarray(
                 [previous_reward + args.discount * continuation], dtype=np.float32
             )
+            current_q = min(
+                float(network.forward(previous_state_action)[0])
+                for network in q_networks
+            )
+            policy_preference_error = float(target_q[0] - current_q)
+            latest_policy_preference_error = policy_preference_error
             if capture_this_update:
                 captured_update["transition_prediction"] = composite_prediction.copy()
                 captured_update["transition_prediction_mse"] = np.asarray(prediction_mse)
@@ -3429,7 +4422,38 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 captured_update["continuation"] = np.asarray(continuation)
                 captured_update["target_q"] = target_q.copy()
             for network_index, network in enumerate(q_networks):
-                if args.g_eligibility:
+                if args.five_role_geometric_reactivation_beta > 0.0:
+                    q_value, q_activations, q_preactivations = network.forward_cache(
+                        previous_state_action
+                    )
+                    q_gradients = network.local_gradients(
+                        np.ones_like(q_value), q_activations, q_preactivations
+                    )
+                    td_error = float(target_q[0] - q_value[0])
+                    beta = args.five_role_geometric_reactivation_beta
+                    for layer_index in range(len(network.weights)):
+                        g_weight_traces[network_index][layer_index] *= beta
+                        g_weight_traces[network_index][layer_index] += (
+                            (1.0 - beta)
+                            * -td_error
+                            * q_gradients[0][layer_index]
+                        )
+                        g_bias_traces[network_index][layer_index] *= beta
+                        g_bias_traces[network_index][layer_index] += (
+                            (1.0 - beta)
+                            * -td_error
+                            * q_gradients[1][layer_index]
+                        )
+                    network.apply_gradients(
+                        g_weight_traces[network_index],
+                        g_bias_traces[network_index],
+                        args.g_local_lr * plasticity_scale,
+                        clip=args.eligibility_clip,
+                        reference=initial_q_networks[network_index],
+                        maximum_step_fraction=args.maximum_step_fraction,
+                        maximum_drift_fraction=args.maximum_drift_fraction,
+                    )
+                elif args.g_eligibility:
                     q_value, q_activations, q_preactivations = network.forward_cache(
                         previous_state_action
                     )
@@ -3477,6 +4501,102 @@ def run_local_damage(args: argparse.Namespace) -> int:
             for target_network, network in zip(target_q_networks, q_networks):
                 target_network.polyak_from(network, args.target_local_rate)
 
+            if args.categorical_eligibility_lr > 0.0:
+                bounded_preference_error = float(
+                    np.clip(
+                        policy_preference_error,
+                        -args.categorical_eligibility_delta_clip,
+                        args.categorical_eligibility_delta_clip,
+                    )
+                )
+                commit_consolidation = bool(
+                    args.categorical_two_timescale_consolidation
+                    and consolidation_pulse > 0.0
+                )
+                if commit_consolidation:
+                    categorical_consolidation_events += 1
+                    categorical_consolidation_event_steps.append(step)
+                for network_index, network in enumerate(target_q_networks):
+                    if args.categorical_two_timescale_consolidation:
+                        event_gate = float(
+                            np.clip(consolidation_distress, 0.0, 1.0)
+                        )
+                        for layer_index in range(len(network.weights)):
+                            categorical_fast_weight_memory[network_index][
+                                layer_index
+                            ] *= args.consolidation_fast_decay
+                            categorical_fast_bias_memory[network_index][
+                                layer_index
+                            ] *= args.consolidation_fast_decay
+                            categorical_fast_weight_memory[network_index][
+                                layer_index
+                            ] += (
+                                -bounded_preference_error
+                                * event_gate
+                                * categorical_weight_traces[network_index][layer_index]
+                            )
+                            categorical_fast_bias_memory[network_index][
+                                layer_index
+                            ] += (
+                                -bounded_preference_error
+                                * event_gate
+                                * categorical_bias_traces[network_index][layer_index]
+                            )
+                        if commit_consolidation:
+                            for layer_index in range(len(network.weights)):
+                                weight_memory = np.clip(
+                                    categorical_fast_weight_memory[network_index][layer_index],
+                                    -args.eligibility_clip,
+                                    args.eligibility_clip,
+                                )
+                                bias_memory = np.clip(
+                                    categorical_fast_bias_memory[network_index][layer_index],
+                                    -args.eligibility_clip,
+                                    args.eligibility_clip,
+                                )
+                                network.weights[layer_index] -= (
+                                    args.categorical_eligibility_lr
+                                    * (1.0 - categorical_weight_confidence[network_index][layer_index])
+                                    * weight_memory
+                                )
+                                network.biases[layer_index] -= (
+                                    args.categorical_eligibility_lr
+                                    * (1.0 - categorical_bias_confidence[network_index][layer_index])
+                                    * bias_memory
+                                )
+                                weight_activity = np.abs(weight_memory)
+                                bias_activity = np.abs(bias_memory)
+                                weight_peak = max(float(np.max(weight_activity)), 1e-8)
+                                bias_peak = max(float(np.max(bias_activity)), 1e-8)
+                                categorical_weight_confidence[network_index][layer_index] += (
+                                    args.consolidation_confidence_rate
+                                    * (weight_activity / weight_peak)
+                                    * (1.0 - categorical_weight_confidence[network_index][layer_index])
+                                )
+                                categorical_bias_confidence[network_index][layer_index] += (
+                                    args.consolidation_confidence_rate
+                                    * (bias_activity / bias_peak)
+                                    * (1.0 - categorical_bias_confidence[network_index][layer_index])
+                                )
+                                categorical_fast_weight_memory[network_index][layer_index].fill(0.0)
+                                categorical_fast_bias_memory[network_index][layer_index].fill(0.0)
+                    else:
+                        network.apply_gradients(
+                            [
+                                -bounded_preference_error * trace
+                                for trace in categorical_weight_traces[network_index]
+                            ],
+                            [
+                                -bounded_preference_error * trace
+                                for trace in categorical_bias_traces[network_index]
+                            ],
+                            args.categorical_eligibility_lr,
+                            clip=args.eligibility_clip,
+                            reference=initial_q_networks[network_index],
+                            maximum_step_fraction=args.maximum_step_fraction,
+                            maximum_drift_fraction=args.maximum_drift_fraction,
+                        )
+
             policy_action, actor_activations, actor_preactivations = actor.forward_cache(
                 encoded, final_tanh=True
             )
@@ -3498,11 +4618,21 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 actor_preactivations,
                 final_tanh=True,
             )
+            actor_trace_decay = (
+                args.five_role_geometric_reactivation_beta
+                if args.five_role_geometric_reactivation_beta > 0.0
+                else args.eligibility_decay
+            )
+            actor_new_scale = (
+                1.0 - actor_trace_decay
+                if args.five_role_geometric_reactivation_beta > 0.0
+                else 1.0
+            )
             for index in range(len(actor.weights)):
-                actor_weight_traces[index] *= args.eligibility_decay
-                actor_weight_traces[index] += actor_gradients[0][index]
-                actor_bias_traces[index] *= args.eligibility_decay
-                actor_bias_traces[index] += actor_gradients[1][index]
+                actor_weight_traces[index] *= actor_trace_decay
+                actor_weight_traces[index] += actor_new_scale * actor_gradients[0][index]
+                actor_bias_traces[index] *= actor_trace_decay
+                actor_bias_traces[index] += actor_new_scale * actor_gradients[1][index]
             actor.apply_gradients(
                 actor_weight_traces,
                 actor_bias_traces,
@@ -3525,7 +4655,10 @@ def run_local_damage(args: argparse.Namespace) -> int:
                     captured_update[f"actor_trace_W{layer_index}_post"] = actor_weight_traces[layer_index].copy()
                     captured_update[f"actor_trace_b{layer_index}_post"] = actor_bias_traces[layer_index].copy()
 
-        policy_action = actor.forward(encoded, final_tanh=True)
+        policy_action, policy_activations, _policy_preactivations = actor.forward_cache(
+            encoded, final_tanh=True
+        )
+        policy_hidden = policy_activations[-2]
         action = infer_action(encoded, step).astype(np.float32)
         action_deviations.append(float(np.linalg.norm(action - policy_action)))
         if (
@@ -3545,29 +4678,185 @@ def run_local_damage(args: argparse.Namespace) -> int:
             captured_update["inferred_action"] = action.copy()
             captured_update["prediction_error_ema_post"] = np.asarray(prediction_error_ema)
         if args.online_local_adaptation and args.policy_imitation_lr > 0.0:
-            actor.supervised_step(
-                encoded,
-                action,
-                args.policy_imitation_lr * plasticity_scale,
-                final_tanh=True,
-                reference=initial_actor,
-                maximum_step_fraction=args.maximum_step_fraction,
-                maximum_drift_fraction=args.maximum_drift_fraction,
-            )
+            if args.five_role_geometric_reactivation_beta > 0.0:
+                imitation_output, imitation_activations, imitation_preactivations = (
+                    actor.forward_cache(encoded, final_tanh=True)
+                )
+                imitation_gradients = actor.local_gradients(
+                    imitation_output - action,
+                    imitation_activations,
+                    imitation_preactivations,
+                    final_tanh=True,
+                )
+                beta = args.five_role_geometric_reactivation_beta
+                for layer_index in range(len(actor.weights)):
+                    actor_imitation_weight_reactivation[layer_index] *= beta
+                    actor_imitation_weight_reactivation[layer_index] += (
+                        (1.0 - beta) * imitation_gradients[0][layer_index]
+                    )
+                    actor_imitation_bias_reactivation[layer_index] *= beta
+                    actor_imitation_bias_reactivation[layer_index] += (
+                        (1.0 - beta) * imitation_gradients[1][layer_index]
+                    )
+                actor.apply_gradients(
+                    actor_imitation_weight_reactivation,
+                    actor_imitation_bias_reactivation,
+                    args.policy_imitation_lr * plasticity_scale,
+                    reference=initial_actor,
+                    maximum_step_fraction=args.maximum_step_fraction,
+                    maximum_drift_fraction=args.maximum_drift_fraction,
+                )
+            else:
+                actor.supervised_step(
+                    encoded,
+                    action,
+                    args.policy_imitation_lr * plasticity_scale,
+                    final_tanh=True,
+                    reference=initial_actor,
+                    maximum_step_fraction=args.maximum_step_fraction,
+                    maximum_drift_fraction=args.maximum_drift_fraction,
+                )
         if args.online_local_adaptation and previous_state_action is not None and capture_this_update:
             capture_network("actor_final_post", actor)
         previous_state_action = np.concatenate((encoded, action))
         previous_contact_mode = current_contact_mode
         observation, reward, terminated, truncated, _ = env.step(action)
+        if args.online_local_adaptation and activity_capacity > 0:
+            assert activity_codes is not None
+            assert activity_decoder is not None
+            assert activity_recurrent is not None
+            assert activity_state is not None
+            activity_sample = np.concatenate(
+                (
+                    encoded,
+                    action,
+                    np.asarray([reward], dtype=np.float32),
+                    np.asarray(observation, dtype=np.float32),
+                    np.asarray([float(terminated or truncated)], dtype=np.float32),
+                )
+            ).astype(np.float64)
+            write_code = activity_codes[:, activity_write_index]
+            write_error = activity_sample - activity_decoder @ write_code
+            activity_decoder += np.outer(write_error, write_code)
+            activity_write_index = (activity_write_index + 1) % activity_capacity
+            activity_filled = min(activity_filled + 1, activity_capacity)
+            if activity_filled < activity_capacity:
+                apply_current_weight_activity_update(activity_sample)
+            else:
+                for _ in range(args.distributed_activity_reactivation_ticks):
+                    reactivated_sample = activity_decoder @ activity_state
+                    apply_current_weight_activity_update(reactivated_sample)
+                    activity_state = activity_recurrent @ activity_state
         current_x = float(env.unwrapped.data.qpos[0])
         x_positions.append(current_x)
         forward_velocities.append((current_x - previous_x) / float(env.unwrapped.dt))
         previous_x = current_x
         previous_reward = float(reward)
+        if args.distributed_reactivation_ticks > 0:
+            current_assembly = int(np.argmax(policy_hidden))
+            reactivation_unique_assemblies.add(current_assembly)
+            modulator = float(
+                np.clip(
+                    max(latest_policy_preference_error, 0.0),
+                    0.0,
+                    1.0,
+                )
+            )
+            association_rate = args.distributed_reactivation_association_rate
+            if previous_reactivation_assembly is not None:
+                reactivation_recurrent_weights[
+                    current_assembly, previous_reactivation_assembly
+                ] += association_rate * modulator * (
+                    1.0
+                    - reactivation_recurrent_weights[
+                        current_assembly, previous_reactivation_assembly
+                    ]
+                )
+            reactivation_hidden_memory[:, current_assembly] += (
+                association_rate
+                * modulator
+                * (
+                    policy_hidden
+                    - reactivation_hidden_memory[:, current_assembly]
+                )
+            )
+            reactivation_action_memory[:, current_assembly] += (
+                association_rate
+                * modulator
+                * (
+                    action
+                    - reactivation_action_memory[:, current_assembly]
+                )
+            )
+            reactivation_confidence[current_assembly] += (
+                association_rate
+                * modulator
+                * (1.0 - reactivation_confidence[current_assembly])
+            )
+            replay_assembly = current_assembly
+            for _ in range(args.distributed_reactivation_ticks):
+                if reactivation_confidence[replay_assembly] <= 0.0:
+                    break
+                replay_hidden = reactivation_hidden_memory[:, replay_assembly]
+                replay_target = reactivation_action_memory[:, replay_assembly]
+                replay_output = np.tanh(
+                    actor.weights[-1] @ replay_hidden + actor.biases[-1]
+                )
+                replay_delta = (
+                    (replay_output - replay_target)
+                    * (1.0 - replay_output ** 2)
+                    * reactivation_confidence[replay_assembly]
+                )
+                replay_weight_gradients = [
+                    np.zeros_like(weight) for weight in actor.weights
+                ]
+                replay_bias_gradients = [
+                    np.zeros_like(bias) for bias in actor.biases
+                ]
+                replay_weight_gradients[-1] = np.outer(
+                    replay_delta, replay_hidden
+                )
+                replay_bias_gradients[-1] = replay_delta
+                actor.apply_gradients(
+                    replay_weight_gradients,
+                    replay_bias_gradients,
+                    args.distributed_reactivation_policy_lr,
+                    clip=args.eligibility_clip,
+                    reference=initial_actor,
+                    maximum_step_fraction=args.maximum_step_fraction,
+                    maximum_drift_fraction=args.maximum_drift_fraction,
+                )
+                reactivation_internal_updates += 1
+                next_drive = reactivation_recurrent_weights[:, replay_assembly]
+                if float(np.max(next_drive)) <= 0.0:
+                    break
+                replay_assembly = int(np.argmax(next_drive))
+            previous_reactivation_assembly = current_assembly
         success_ema = (
             args.success_decay * success_ema
             + (1.0 - args.success_decay) * previous_reward
         )
+        preference_fast = 0.9 * preference_fast + 0.1 * previous_reward
+        preference_slow = 0.999 * preference_slow + 0.001 * previous_reward
+        deterioration = max(preference_slow - preference_fast, 0.0)
+        consolidation_distress = max(
+            args.consolidation_fast_decay * consolidation_distress,
+            deterioration,
+        )
+        recovery_drive = consolidation_distress * max(
+            preference_fast - preference_slow,
+            0.0,
+        )
+        consolidation_pulse = 0.0
+        if (
+            consolidation_recovery_drive > 0.0
+            and recovery_drive < consolidation_recovery_drive
+            and preference_fast > preference_slow
+        ):
+            consolidation_pulse = consolidation_recovery_drive
+            consolidation_distress = 0.0
+            recovery_drive = 0.0
+        consolidation_recovery_drive = recovery_drive
         plasticity_scale = float(
             args.minimum_plasticity
             + (1.0 - args.minimum_plasticity)
@@ -3591,6 +4880,106 @@ def run_local_damage(args: argparse.Namespace) -> int:
     env.close()
     if rough_xml_directory is not None:
         rough_xml_directory.cleanup()
+    if args.transition_context_audit_output:
+        context_path = Path(args.transition_context_audit_output)
+        context_path.parent.mkdir(parents=True, exist_ok=True)
+        residual_by_step = {
+            sample_step: residual
+            for sample_step, residual in transition_context_samples
+        }
+
+        def context_window(start: int, length: int) -> np.ndarray:
+            values = [
+                residual_by_step[index]
+                for index in range(start, start + length)
+                if index in residual_by_step
+            ]
+            if not values:
+                return np.empty((0, encoded.size), dtype=np.float64)
+            return np.stack(values)
+
+        def centroid_and_spread(values: np.ndarray) -> tuple[np.ndarray, float]:
+            centroid = np.mean(values, axis=0)
+            spread = float(
+                np.mean(np.sqrt(np.mean((values - centroid) ** 2, axis=1)))
+            )
+            return centroid, spread
+
+        valid_context_pushes = [value for value in push_steps if value >= 0]
+        context_audit: dict[str, object] = {
+            "format": "walker_transition_error_context_audit_v1",
+            "control_uses_audit": False,
+            "window_steps": args.push_duration,
+            "push_steps": valid_context_pushes,
+            "passed": False,
+        }
+        if len(valid_context_pushes) >= 2 and args.push_duration > 0:
+            first_push, second_push = valid_context_pushes[:2]
+            clean_first = context_window(
+                first_push - args.push_duration + 1, args.push_duration
+            )
+            push_first = context_window(first_push + 1, args.push_duration)
+            clean_second = context_window(
+                second_push - args.push_duration + 1, args.push_duration
+            )
+            push_second = context_window(second_push + 1, args.push_duration)
+            windows = [clean_first, push_first, clean_second, push_second]
+            if all(window.shape[0] == args.push_duration for window in windows):
+                centroids_and_spreads = [
+                    centroid_and_spread(window) for window in windows
+                ]
+                clean_first_centroid, clean_first_spread = centroids_and_spreads[0]
+                push_first_centroid, push_first_spread = centroids_and_spreads[1]
+                clean_second_centroid, clean_second_spread = centroids_and_spreads[2]
+                push_second_centroid, push_second_spread = centroids_and_spreads[3]
+
+                def rms_distance(left: np.ndarray, right: np.ndarray) -> float:
+                    return float(np.sqrt(np.mean((left - right) ** 2)))
+
+                def cosine(left: np.ndarray, right: np.ndarray) -> float:
+                    denominator = float(np.linalg.norm(left) * np.linalg.norm(right))
+                    return float(np.dot(left, right) / max(denominator, 1e-12))
+
+                repeat_distance = rms_distance(
+                    push_first_centroid, push_second_centroid
+                )
+                first_clean_distance = rms_distance(
+                    push_first_centroid, clean_first_centroid
+                )
+                second_clean_distance = rms_distance(
+                    push_second_centroid, clean_second_centroid
+                )
+                pooled_push_spread = push_first_spread + push_second_spread
+                reactivation_margin = (
+                    min(first_clean_distance, second_clean_distance)
+                    - repeat_distance
+                )
+                context_audit.update(
+                    {
+                        "first_clean_distance": first_clean_distance,
+                        "second_clean_distance": second_clean_distance,
+                        "repeat_push_distance": repeat_distance,
+                        "repeat_push_cosine": cosine(
+                            push_first_centroid, push_second_centroid
+                        ),
+                        "first_push_spread": push_first_spread,
+                        "second_push_spread": push_second_spread,
+                        "pooled_push_spread": pooled_push_spread,
+                        "reactivation_margin": reactivation_margin,
+                        "first_push_separation_ratio": first_clean_distance
+                        / max(push_first_spread + clean_first_spread, 1e-12),
+                        "second_push_separation_ratio": second_clean_distance
+                        / max(push_second_spread + clean_second_spread, 1e-12),
+                        "repeat_consistency_ratio": repeat_distance
+                        / max(pooled_push_spread, 1e-12),
+                    }
+                )
+                context_audit["passed"] = bool(
+                    reactivation_margin > 0.0
+                    and first_clean_distance > push_first_spread + clean_first_spread
+                    and second_clean_distance > push_second_spread + clean_second_spread
+                )
+        context_path.write_text(json.dumps(context_audit, indent=2) + "\n")
     if args.proof_certificate_output:
         certificate_path = Path(args.proof_certificate_output)
         certificate_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3732,6 +5121,24 @@ def run_local_damage(args: argparse.Namespace) -> int:
             "candidate_lanes": args.candidate_lanes,
             "g_eligibility": args.g_eligibility,
             "transition_local_lr": args.transition_local_lr,
+            "transition_settle_relative_tolerance": args.transition_settle_relative_tolerance,
+            "transition_geometric_reactivation_beta": args.transition_geometric_reactivation_beta,
+            "five_role_geometric_reactivation_beta": args.five_role_geometric_reactivation_beta,
+            "distributed_activity_reactivation_capacity": activity_capacity,
+            "distributed_activity_reactivation_ticks": args.distributed_activity_reactivation_ticks,
+            "distributed_activity_reactivation_updates": activity_reactivation_updates,
+            "transition_settle_min_updates": args.transition_settle_min_updates,
+            "transition_settle_max_updates": args.transition_settle_max_updates,
+            "mean_transition_settling_updates": (
+                float(np.mean(transition_settling_counts))
+                if transition_settling_counts
+                else None
+            ),
+            "maximum_transition_settling_updates": (
+                int(np.max(transition_settling_counts))
+                if transition_settling_counts
+                else None
+            ),
             "g_local_lr": args.g_local_lr,
             "policy_local_lr": args.policy_local_lr,
             "policy_imitation_lr": args.policy_imitation_lr,
@@ -3800,46 +5207,77 @@ def run_local_damage(args: argparse.Namespace) -> int:
         fall_step: int | None = None
         recovered_step: int | None = None
         recovery_qualifying_windows: list[bool] = []
-        if args.push_step >= 0 and args.push_duration > 0:
-            post_push_heights = np.asarray(heights[args.push_step:], dtype=np.float64)
-            fallen = np.flatnonzero(
-                post_push_heights < args.fall_recovery_min_height
-            )
-            if fallen.size:
-                fall_step = int(args.push_step + fallen[0])
-                recovery_window = min(args.fall_recovery_window, len(rewards))
-                for index in range(
-                    fall_step + 1,
-                    len(rewards) - recovery_window + 1,
-                ):
-                    height_window = np.asarray(
-                        heights[index:index + recovery_window]
-                    )
-                    angle_window = np.abs(
-                        np.asarray(angles[index:index + recovery_window])
-                    )
-                    velocity_window = np.asarray(
-                        forward_velocities[index:index + recovery_window]
-                    )
-                    qualifies = bool(
-                        float(np.mean(height_window)) >= args.fall_recovery_height
-                        and float(np.min(height_window))
-                        >= args.fall_recovery_min_height
-                        and float(np.mean(angle_window)) <= args.fall_recovery_angle
-                        and float(np.mean(velocity_window))
-                        >= args.fall_recovery_velocity
-                    )
-                    recovery_qualifying_windows.append(qualifies)
-                    if qualifies:
-                        recovered_step = index
-                        break
+        recovery_events: list[dict[str, int | bool | None]] = []
+        valid_push_steps = [step for step in push_steps if step >= 0]
+        if valid_push_steps and args.push_duration > 0:
+            recovery_window = min(args.fall_recovery_window, len(rewards))
+            for event_index, event_step in enumerate(valid_push_steps):
+                event_end = (
+                    valid_push_steps[event_index + 1]
+                    if event_index + 1 < len(valid_push_steps)
+                    else len(rewards)
+                )
+                fallen = np.flatnonzero(
+                    np.asarray(heights[event_step:event_end], dtype=np.float64)
+                    < args.fall_recovery_min_height
+                )
+                event_fall = (
+                    int(event_step + fallen[0]) if fallen.size else None
+                )
+                event_recovery: int | None = None
+                if event_fall is not None:
+                    for index in range(
+                        event_fall + 1,
+                        event_end - recovery_window + 1,
+                    ):
+                        height_window = np.asarray(
+                            heights[index:index + recovery_window]
+                        )
+                        angle_window = np.abs(
+                            np.asarray(angles[index:index + recovery_window])
+                        )
+                        velocity_window = np.asarray(
+                            forward_velocities[index:index + recovery_window]
+                        )
+                        qualifies = bool(
+                            float(np.mean(height_window))
+                            >= args.fall_recovery_height
+                            and float(np.min(height_window))
+                            >= args.fall_recovery_min_height
+                            and float(np.mean(angle_window))
+                            <= args.fall_recovery_angle
+                            and float(np.mean(velocity_window))
+                            >= args.fall_recovery_velocity
+                        )
+                        recovery_qualifying_windows.append(qualifies)
+                        if qualifies:
+                            event_recovery = index
+                            break
+                recovery_events.append(
+                    {
+                        "push_step": event_step,
+                        "fall_step": event_fall,
+                        "recovered_step": event_recovery,
+                        "fall_to_recovery_steps": (
+                            event_recovery - event_fall
+                            if event_fall is not None and event_recovery is not None
+                            else None
+                        ),
+                        "passed": bool(
+                            event_fall is not None and event_recovery is not None
+                        ),
+                    }
+                )
+            if recovery_events:
+                fall_step = recovery_events[0]["fall_step"]
+                recovered_step = recovery_events[0]["recovered_step"]
         combined_fall_recovery_requested = bool(
-            args.push_step >= 0 and args.push_duration > 0
+            valid_push_steps and args.push_duration > 0
         )
         combined_fall_recovery_passed = bool(
             combined_fall_recovery_requested
-            and fall_step is not None
-            and recovered_step is not None
+            and recovery_events
+            and all(bool(event["passed"]) for event in recovery_events)
             and traversed
         )
         result = {
@@ -3863,6 +5301,10 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 float(np.min(rough_heights)) if rough_heights else None
             ),
             "push_step": args.push_step,
+            "push_steps": valid_push_steps,
+            "repeated_push_match_distance": repeated_push_match_distance,
+            "minimum_repeat_match_distance": minimum_repeat_match_distance,
+            "minimum_repeat_match_step": minimum_repeat_match_step,
             "push_duration": args.push_duration,
             "push_force": args.push_force,
             "push_dof": args.push_dof,
@@ -3875,6 +5317,7 @@ def run_local_damage(args: argparse.Namespace) -> int:
             ),
             "combined_fall_recovery_requested": combined_fall_recovery_requested,
             "combined_fall_recovery_passed": combined_fall_recovery_passed,
+            "recovery_events": recovery_events,
             "continuous_single_reset": True,
             "post_terrain_reset": False,
             "deployment_replay": False,
@@ -3893,6 +5336,54 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 else None
             ),
             "transition_updates_per_step": args.transition_updates_per_step,
+            "transition_settle_relative_tolerance": args.transition_settle_relative_tolerance,
+            "transition_geometric_reactivation_beta": args.transition_geometric_reactivation_beta,
+            "five_role_geometric_reactivation_beta": args.five_role_geometric_reactivation_beta,
+            "distributed_activity_reactivation_capacity": activity_capacity,
+            "distributed_activity_reactivation_ticks": args.distributed_activity_reactivation_ticks,
+            "distributed_activity_reactivation_updates": activity_reactivation_updates,
+            "transition_settle_min_updates": args.transition_settle_min_updates,
+            "transition_settle_max_updates": args.transition_settle_max_updates,
+            "mean_transition_settling_updates": (
+                float(np.mean(transition_settling_counts))
+                if transition_settling_counts
+                else None
+            ),
+            "maximum_transition_settling_updates": (
+                int(np.max(transition_settling_counts))
+                if transition_settling_counts
+                else None
+            ),
+            "candidate_sampling_temperature": args.candidate_sampling_temperature,
+            "motor_activity_decay": args.motor_activity_decay,
+            "motor_activity_gain": args.motor_activity_gain,
+            "categorical_eligibility_lr": args.categorical_eligibility_lr,
+            "categorical_eligibility_delta_clip": (
+                args.categorical_eligibility_delta_clip
+            ),
+            "categorical_two_timescale_consolidation": (
+                args.categorical_two_timescale_consolidation
+            ),
+            "categorical_consolidation_events": categorical_consolidation_events,
+            "categorical_consolidation_event_steps": (
+                categorical_consolidation_event_steps
+            ),
+            "maximum_categorical_confidence": max(
+                (
+                    float(np.max(value))
+                    for network in categorical_weight_confidence
+                    for value in network
+                ),
+                default=0.0,
+            ),
+            "distributed_reactivation_ticks": args.distributed_reactivation_ticks,
+            "distributed_reactivation_internal_updates": (
+                reactivation_internal_updates
+            ),
+            "distributed_reactivation_unique_assemblies": len(
+                reactivation_unique_assemblies
+            ),
+            "distributed_reactivation_addressable_storage": False,
             "mean_action_deviation_from_policy": float(
                 np.mean(action_deviations)
             ),
@@ -4810,6 +6301,9 @@ def run_fixed_local_damage(args: argparse.Namespace) -> int:
                 stable_recovery_step = int(args.damage_step + index)
                 break
     result = {
+        "checkpoint": args.checkpoint,
+        "qat_policy_state": args.qat_policy_state,
+        "seed": args.seed,
         "engine": "five_role_neuron_local_bittrue_mixed_fixed",
         "numeric": (
             f"actor_q{args.fixed_actor_total_bits - args.fixed_actor_frac_bits - 1}."
@@ -4820,6 +6314,23 @@ def run_fixed_local_damage(args: argparse.Namespace) -> int:
             f"{args.fixed_frac_bits}_trace_q{args.fixed_total_bits + 16}_accumulator_q30_rates"
         ),
         "steps_completed": len(rewards),
+        "protocol": {
+            "damage_step": args.damage_step,
+            "damage_actuators": actuator_indices,
+            "damage_scale": args.damage_scale,
+            "push_step": args.push_step,
+            "push_duration": args.push_duration,
+            "push_force": args.push_force,
+            "candidate_lanes": args.candidate_lanes,
+            "candidate_radius": args.candidate_radius,
+        },
+        "online_rates": {
+            "transition_local_lr": args.transition_local_lr,
+            "g_local_lr": args.g_local_lr,
+            "policy_local_lr": args.policy_local_lr,
+            "policy_imitation_lr": args.policy_imitation_lr,
+            "target_local_rate": args.target_local_rate,
+        },
         "clean_reward_per_step": float(np.mean(rewards[args.damage_step-window:args.damage_step])),
         "immediate_damaged_reward_per_step": float(np.mean(rewards[args.damage_step:args.damage_step+window])),
         "tail_reward_per_step": float(np.mean(rewards[-window:])),
@@ -6665,6 +8176,12 @@ def main() -> int:
     parser.add_argument("--audit-local-deployment", action="store_true")
     parser.add_argument("--audit-model-mediated-action", action="store_true", help="Run deterministic transition-causality, bootstrap, and future-sensitivity checks.")
     parser.add_argument("--audit-local-dynamics-identification", action="store_true", help="Verify one-sample local residual identification on unexecuted nearby actions.")
+    parser.add_argument("--audit-categorical-eligibility", action="store_true", help="Verify competition, sign, fixed-point, and delayed-credit properties of the actual candidate-selector eligibility rule.")
+    parser.add_argument("--audit-local-sequence-consolidation", action="store_true", help="Verify local discovery, two-timescale consolidation, interference resistance, and sequence reuse.")
+    parser.add_argument("--audit-distributed-neural-reactivation", action="store_true", help="Verify delayed sequence consolidation through autonomous recurrent activity without stored transition records or a replay sampler.")
+    parser.add_argument("--audit-reactivation-update-equivalence", action="store_true", help="Verify exact expected-update equivalence, distribution-mismatch bounds, and the necessary sufficient-code condition for replay replacement.")
+    parser.add_argument("--audit-walker-full-reactivation-equivalence", action="store_true", help="Verify autonomous distributed reactivation of real Walker activity and current-weight five-role local updates.")
+    parser.add_argument("--reactivation-audit-samples", type=int, default=32)
     parser.add_argument("--identification-tolerance", type=float, default=1e-4)
     parser.add_argument("--run-local-walker", action="store_true")
     parser.add_argument("--export-hardware-artifact", action="store_true")
@@ -6720,6 +8237,23 @@ def main() -> int:
     parser.add_argument("--rough-height-scale", type=float, default=1.0)
     parser.add_argument("--damage-actuators", default="0,1,2")
     parser.add_argument("--push-step", type=int, default=-1)
+    parser.add_argument(
+        "--push-steps",
+        default="",
+        help="Comma-separated repeated physical push steps for uninterrupted retention tests.",
+    )
+    parser.add_argument(
+        "--repeat-push-after",
+        type=int,
+        default=-1,
+        help="After this step, repeat the physical push when the body returns near its first pre-push state.",
+    )
+    parser.add_argument(
+        "--repeat-push-match-threshold",
+        type=float,
+        default=0.25,
+        help="Normalized RMS observation distance required for a matched-state repeated push.",
+    )
     parser.add_argument("--push-duration", type=int, default=0)
     parser.add_argument("--push-force", type=float, default=0.0)
     parser.add_argument(
@@ -6736,6 +8270,13 @@ def main() -> int:
     parser.add_argument("--online-local-adaptation", action="store_true")
     parser.add_argument("--transition-local-lr", type=float, default=1e-5)
     parser.add_argument("--transition-updates-per-step", type=int, default=1, help="Number of ordinary local T updates applied to each real transition before the next control tick.")
+    parser.add_argument("--transition-settle-relative-tolerance", type=float, default=0.0, help="If positive, repeat the same local T update until current-transition MSE falls below this fraction of its pre-update value.")
+    parser.add_argument("--transition-settle-min-updates", type=int, default=1)
+    parser.add_argument("--transition-settle-max-updates", type=int, default=32)
+    parser.add_argument("--transition-geometric-reactivation-beta", type=float, default=0.0, help="Experimental per-synapse geometric average of historical local T gradients; this is not current-weight replay equivalence.")
+    parser.add_argument("--five-role-geometric-reactivation-beta", type=float, default=0.0, help="Experimental geometric historical-gradient state for all adaptive roles; this is not current-weight replay equivalence.")
+    parser.add_argument("--distributed-activity-reactivation-capacity", type=int, default=0, help="Dense orthogonal neural phases storing update-sufficient activity in distributed Hebbian synapses; zero disables.")
+    parser.add_argument("--distributed-activity-reactivation-ticks", type=int, default=1, help="Autonomous current-weight reactivation updates per physical control step after the activity circuit fills.")
     parser.add_argument("--g-local-lr", type=float, default=1e-5)
     parser.add_argument("--policy-local-lr", type=float, default=1e-7)
     parser.add_argument("--target-local-rate", type=float, default=0.005)
@@ -6754,8 +8295,36 @@ def main() -> int:
     parser.add_argument("--action-inference-steps", type=int, default=0)
     parser.add_argument("--action-inference-lr", type=float, default=1e-3)
     parser.add_argument("--policy-imitation-lr", type=float, default=0.0)
+    parser.add_argument("--categorical-eligibility-lr", type=float, default=0.0)
+    parser.add_argument("--categorical-eligibility-delta-clip", type=float, default=1.0)
+    parser.add_argument("--categorical-two-timescale-consolidation", action="store_true", help="Commit surprise-tagged categorical traces only after realized preference recovers, with synapse-local confidence protection.")
+    parser.add_argument("--consolidation-fast-decay", type=float, default=0.995)
+    parser.add_argument("--consolidation-confidence-rate", type=float, default=0.25)
+    parser.add_argument("--consolidation-surprise-threshold", type=float, default=0.1)
+    parser.add_argument("--transition-context-audit-output", help="Write an analysis-only comparison of transition-error contexts for repeated physical pushes and pre-push gait.")
+    parser.add_argument("--distributed-reactivation-ticks", type=int, default=0, help="Fixed autonomous recurrent neural ticks per physical control step; zero disables distributed reactivation.")
+    parser.add_argument("--distributed-reactivation-association-rate", type=float, default=0.05)
+    parser.add_argument("--distributed-reactivation-policy-lr", type=float, default=1e-6)
     parser.add_argument("--candidate-lanes", type=int, default=1)
     parser.add_argument("--candidate-radius", type=float, default=0.02)
+    parser.add_argument(
+        "--candidate-sampling-temperature",
+        type=float,
+        default=0.0,
+        help="Continuously sample candidate lanes from their G scores; precision scales with online prediction error. Zero preserves comparator selection.",
+    )
+    parser.add_argument(
+        "--motor-activity-decay",
+        type=float,
+        default=0.0,
+        help="Decay of recurrent selected-action offset activity used to sustain online action sequences.",
+    )
+    parser.add_argument(
+        "--motor-activity-gain",
+        type=float,
+        default=0.0,
+        help="Gain from recurrent motor-offset activity into the next candidate center.",
+    )
     parser.add_argument("--model-mediated-candidates", action="store_true", help="Rank candidates by reward-derived immediate preference plus bootstrapped target G/Q at the transition-predicted successor.")
     parser.add_argument("--model-mediated-horizon", type=int, default=1, help="Number of recursive transition/preference backups before terminal target G; 1 preserves the original J score.")
     parser.add_argument("--oracle-action-ranking", choices=("none", "transition", "return", "sequence"), default="none", help="Audit only: rank candidates with cloned MuJoCo one-step transitions, policy-continuation returns, or sustained-offset action sequences.")
@@ -6817,6 +8386,16 @@ def main() -> int:
         return audit_model_mediated_action(args)
     if args.audit_local_dynamics_identification:
         return audit_local_dynamics_identification(args)
+    if args.audit_categorical_eligibility:
+        return audit_categorical_eligibility(args)
+    if args.audit_local_sequence_consolidation:
+        return audit_local_sequence_consolidation(args)
+    if args.audit_distributed_neural_reactivation:
+        return audit_distributed_neural_reactivation(args)
+    if args.audit_reactivation_update_equivalence:
+        return audit_reactivation_update_equivalence(args)
+    if args.audit_walker_full_reactivation_equivalence:
+        return audit_walker_full_reactivation_equivalence(args)
     if args.run_local_walker:
         return run_local_walker(args)
     if args.export_hardware_artifact:

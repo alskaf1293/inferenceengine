@@ -34,6 +34,36 @@ runs/demo_videos/walker2d_five_role_pc_gait.mp4
 runs/demo_videos/walker2d_local_online_recovery.mp4
 ```
 
+### Reproduced Walker gait and online recovery gates (2026-09-21)
+
+The learned-gait gate was rerun through the transferred five-role float engine
+for five independent 1,000-step evaluations. All five completed the horizon;
+returns were `5373.85`, `5364.36`, `5376.25`, `5369.35`, and `5378.44`
+(`5372.45` mean), against the predeclared `1500` threshold. Deployment used no
+replay, minibatch, optimizer, autograd, or RL controller.
+
+The hardware-shaped online run was also reproduced exactly. It used the
+five-role checkpoint plus the Q8.16 recovery policy state, ran for 6,000 steps
+without a reset, weakened actuator 0 to 50% at step 500, and applied a
+`-200` torso push for 50 steps beginning at step 2500. The engine failed at
+step `2576`, recovered stably at step `2693` (`117` control steps), and ended
+at `4.9378` reward/control-step. Transition, G, target-G, eligibility, policy,
+and policy-imitation updates remained online; replay and autograd were absent.
+
+```text
+runs/rl_aif_equivalence/walker_gait_gate.json
+runs/rl_aif_equivalence/walker_online_adaptation_gate_qat.json
+```
+
+A matched all-plasticity-disabled run is **not** a valid causal control because
+it failed during the nominal phase before the perturbation. It therefore does
+not support the stronger claim that identically successful frozen and online
+engines diverge only after damage. The accepted bounded claim is: a learned
+Walker gait executes in the five-role engine, and the always-online,
+hardware-shaped engine continuously calibrates that transferred state and
+recovers after a real perturbation. Robust online superiority on withheld rough
+terrain remains unestablished and is documented below.
+
 ### Failed Or Incomplete
 
 | Boundary | Result |
@@ -277,6 +307,156 @@ the tested action family, the transferred recovery skill lacks a trajectory
 out of this landing; the remaining boundary is richer coordinated sequence
 inference or broader transferred fall-state competence. This conclusion does
 not rule out all possible action sequences.
+
+#### Online sequence acquisition probe
+
+The deployable engine was then given continuously active, error-precision-
+scaled sampling over the same 65 local G candidate lanes plus a decaying
+recurrent motor-offset state (`0.95` decay). These are fixed neuron-local
+dynamics used at every timestep; there is no post-fall mode, rollout planner,
+oracle, replay, reset, teacher, or external recovery controller.
+
+On the previously failing seed 17, the engine entered the `3x` rough track,
+received the same 20-step `-500` torso torque, fell at step `1515`, recovered
+the gait criterion at step `2011` after `496` control steps, and completed the
+track at step `2709`. This is a positive online discovery result for an action
+sequence outside the deterministic local comparator's demonstrated coverage.
+
+Retention is not yet established. A second identical torque at step `2300`,
+at step `3200` after track completion, and at the closest naturally recurring
+pre-push body state (normalized RMS distance `0.5409`, step `3937`) all produced
+a second fall without recovery. Thus the current mechanism can discover the
+seed-17 recovery once, but does not consolidate it into reliably reusable
+policy/G behavior. A signed policy-eligibility modulation probe also disrupted
+clean gait and was rejected rather than retained as part of the mechanism.
+
+The eligibility rule was then aligned with the actual categorical candidate
+selector. Its deterministic audit passes exactly: positive delayed preference
+error raises the selected candidate probability and lowers every competitor,
+negative error reverses the change, zero error changes nothing, eligibility
+sums to zero, and delayed decay is exact. Walker integration at the existing
+G learning rate nevertheless failed before the first recovery. Thus the local
+credit equation is correct, but this direct coupling changes G rankings enough
+to disrupt the recovery-discovery behavior. No coefficient sweep was used.
+
+#### Local two-timescale consolidation gate
+
+A controlled continuous delayed-credit task isolates retention from Walker
+physics. The engine must stochastically discover a four-action sequence, reuse
+it twelve times, consolidate it using only synapse-local fast weights, slow
+weights, eligibility, and confidence, and then survive 256 contradictory
+overlapping updates. The transient fast weights are cleared before the final
+retention test.
+
+Seeds `1`, `7`, `17`, `42`, and `101` all pass. Discovery required between one
+and fifteen encounters. After interference, the unprotected shared-weight
+control forgot the sequence on every seed, while the protected slow weights
+reproduced it exactly on every seed. This establishes the local consolidation
+primitive on the controlled task without replay, an external controller, or a
+global weight snapshot. It has not yet established Walker recovery retention;
+that is the next integration gate.
+
+The first locked Walker integration did not pass that gate. On seed `17`, the
+engine recovered from the step-`1500` push at step `1924` and completed the
+rough track, but it did not recover from the identical step-`3200` push. The
+local continuous rule emitted `4170` consolidation events and drove maximum
+synaptic confidence to approximately `1.0`. It therefore protected broad
+ongoing activity instead of isolating the recovery-producing sequence. This
+rejects the current Walker mapping; no threshold or coefficient sweep was
+performed. The controlled result remains valid, while selective online
+identification of the sequence to consolidate remains unsolved in Walker.
+
+An adaptive deterioration-to-rebound event trace then replaced the broad
+positive-preference trigger. This reduced consolidation from `4170` events to
+`17`, but both push recoveries failed and confidence still reached `0.992`.
+A locked pre-push prefix audit located `15` events at steps `198`--`1301`, with
+confidence already `0.987` before the first push. Fast/slow preference rebound
+therefore segments ordinary gait fluctuations, not the causal recovery event.
+This rejects preference rebound alone as the missing temporal boundary; the
+result was recorded without threshold tuning.
+
+#### Transition-error context gate
+
+The next audit asked whether the existing transition-error neurons provide a
+selective key for context-conditioned recovery memory. Consolidation was
+disabled. On the corrected seed-`17` baseline (`G` rate `1e-5`), the first
+push recovered at step `2938`; the identical second push did not recover.
+Twenty-step signed residual centroids for the two pushes had cosine similarity
+`0.768`, repeat distance `0.443`, and a small positive reactivation margin
+`0.065`. However, push-versus-pre-push separation ratios were only `0.216` and
+`0.257`, because within-window residual variation was much larger than the
+centroid shift. The predeclared representation gate therefore failed.
+
+This means the present raw `T` residual contains some repeated-push signal but
+is not selective enough to key protected recovery synapses without also
+matching normal gait activity. Context-conditioned association was not enabled
+after this failed gate, and no representation threshold was tuned.
+
+#### Distributed neural reactivation gate
+
+The architecture contract now permits distributed sequence reactivation only
+when content is regenerated by recurrent neuron/synapse dynamics. Addressable
+transition storage, replay indexes, samplers, minibatches, and external
+reactivation scheduling remain forbidden.
+
+A controlled delayed-credit audit implements that boundary. Live assembly
+activity creates recurrent synaptic eligibility; delayed success stabilizes a
+recurrent chain; fixed internal neural ticks then autonomously regenerate the
+discovered four-action sequence. Each reactivated state/action assembly drives
+the same categorical local policy update and branch-local metaplasticity. No
+transition tuple or trajectory record is stored or sampled.
+
+Seeds `1`, `7`, `17`, `42`, and `101` all pass. The recurrent chain reproduces
+the discovered sequence exactly for twelve cycles. After 256 contradictory
+updates and deletion of the fast recurrent weights, the unprotected control
+forgets on every seed while the reactivation-consolidated policy retains the
+exact sequence. This establishes the distributed-reactivation primitive on the
+controlled task. It does not yet establish Walker recovery retention.
+
+Two fixed Walker integrations were then tested with twelve autonomous internal
+ticks per physical step. Both use policy hidden-neuron winners as assemblies,
+local recurrent association synapses, local assembly-to-action synapses, and
+updates to only the existing policy output synapses. No transition records or
+sampler are present.
+
+Raw positive-reward modulation preserved pre-push gait but rehearsed post-fall
+activity and failed the first recovery. Replacing that modulator with the
+existing bootstrapped policy-preference prediction error also preserved the
+pre-push rough-terrain gait (`5.86` reward/step, minimum height `1.064`) but
+failed the first recovery after the step-`1500` push. It performed `76,500`
+internal updates over `81` hidden assemblies without finding a recovery.
+
+Thus distributed reactivation itself is viable, but this coarse Walker mapping
+reactivates common hidden-state dynamics rather than the rare successful
+recovery trajectory. It is rejected as a Walker retention result. No tick,
+learning-rate, or assembly-count sweep was performed.
+
+#### Replay-to-reactivation equivalence proof audit
+
+`MORAVEC_HARDWARE_MODE.md` now states and proves the exact equivalence theorem.
+For reference transition distribution \(\mu\), neural code \(E\), recurrent
+stationary distribution \(\nu\), reference update \(u_\theta\), and local
+reactivation update \(\tilde u_\theta\), expected updates are identical when:
+
+```text
+u_theta(x) = tilde_u_theta(E(x))       (update sufficiency)
+nu = E#mu                              (distribution equivalence)
+local PC/fixed-point update error = 0  (transport equivalence)
+```
+
+The accompanying deterministic audit obtains exactly zero expected-update
+error. Perturbing the recurrent distribution gives measured update mismatch
+`0.0186011`, below the derived total-variation bound `0.0341760`; the measured
+100-step parameter error is also `0.0186011`, below the propagated bound
+`0.0341760`. A deliberately lossy code that aliases transitions requiring
+different updates has irreducible error `0.879394`, verifying the necessary
+information condition.
+
+This proves the equivalence criterion and mismatch bounds. It does not prove
+that the current Walker neural code or recurrent dynamics satisfy them. The
+first Walker winner-assembly mapping demonstrably violates update sufficiency;
+the next Walker step is therefore a full-pattern sufficient-code audit, not
+additional tuning of that rejected representation.
 
 ### Reactive-envelope certificate
 
@@ -1840,6 +2020,109 @@ an augmented hybrid rather than the pure 100% bootstrapped-G/variational-Q
 endpoint. The canonical MP4 now shows this cleaner hybrid gait.
 
 ## Walker2d RL/AIF Transfer and Local Recovery
+
+### Six-pose local fall-to-gait audit (2026-09-21)
+
+The transferred fall-recovery checkpoint was evaluated from the same six
+withheld fallen poses under one uninterrupted 2,000-step local-engine rule.
+Transition settling used only its current local prediction residual: continue
+the ordinary local update until MSE falls below `0.1` of its pre-update value,
+with `1-32` internal updates. There is no pose classifier, recovery mode,
+reset, replay, autograd, external controller, action remap, or changed reward.
+
+| Initial height / angle | Frozen recovery | Online recovery | Online tail velocity |
+|---:|---:|---:|---:|
+| `0.52 / -1.20` | step `53` | step `195` | `5.143 m/s` |
+| `0.52 / +1.20` | step `703` | step `320` | `5.141 m/s` |
+| `0.60 / -1.00` | step `73` | step `235` | `5.051 m/s` |
+| `0.60 / +1.00` | **failed** | step `523` | `5.057 m/s` |
+| `0.70 / -0.85` | step `158` | step `148` | `5.069 m/s` |
+| `0.70 / +0.85` | step `341` | step `521` | `5.043 m/s` |
+
+Frozen candidate inference recovered `5/6`; the online engine recovered
+`6/6`. The `0.60 / +1.00` pose is the direct causal online-learning result:
+the identical frozen engine remained down, whereas the online engine returned
+to the declared gait window and retained gait through the tail window.
+
+This establishes bounded online fall-to-gait adaptation from transferred
+competence. It does not establish gait acquisition from neutral weights or
+replay-equivalent acquisition inside the local engine.
+
+The same residual-only rule did not generalize to the combined `3x` rough-
+terrain plus `-500` torso-push protocol (`0/3` seeds), and passed only `1/3`
+at the `4x` rough-terrain boundary. The failure is consistent with executed-
+sample overfitting: current-transition residual reduction does not guarantee
+candidate-wide model accuracy.
+
+A transition-only geometric historical-gradient average recovered the combined
+terrain/fall protocol for `1/3` seeds; applying the same historical-gradient
+average to all five adaptive roles recovered `0/3`. These are not replay-
+equivalent mechanisms because their stored gradients were computed under old
+weights. True replay replacement must reactivate update-sufficient neural
+activity and recompute its local updates under current weights.
+
+A fixed additional 500,000-transition continuation of the reference
+RL-equivalent AIF learner improved ten-episode clean mean return from `4789.38`
+to `5619.22` and deterministic fallen-pose recovery from `3/6` to `4/6`.
+However, under the unchanged local-engine tail gait criterion, five poses had
+only transient qualifying windows and then drifted above the `0.7-rad` mean
+torso-angle bound; the remaining pose never recovered. This continuation is
+therefore preserved as a diagnostic and does not replace the accepted 500k
+checkpoint.
+
+### Distributed current-weight reactivation (2026-09-21)
+
+The replay-equivalence construction was upgraded from stale gradient memory to
+update-sufficient neural activity. A fixed Hadamard population supplies dense
+orthogonal neural phases. Each experienced Walker transition is written into a
+distributed decoder by the local product of post-synaptic prediction error and
+pre-synaptic phase activity. A fixed recurrent oscillator advances phases
+autonomously. Reactivated activity is decoded and passed through the **current**
+transition, twin-G, and policy networks, so updates are recomputed at current
+weights rather than copied from old gradients.
+
+On 32 real Walker transition activities, the construction audit reports:
+
+```text
+maximum activity reconstruction error: 5.68e-14
+maximum current-weight sample-update error: 2.25e-12
+expected five-role update error: 1.14e-13
+addressable transition records: no
+replay index / sampler: no / no
+external content scheduler: no
+```
+
+The update vector includes transition, both G networks, and policy. Combined
+with the existing RL/AIF and local-PC gradient audits, this is the first exact
+real-Walker instantiation of the replay-to-neural-reactivation theorem at the
+audited capacity.
+
+```text
+runs/rl_aif_equivalence/walker_full_reactivation.walker_full_reactivation_audit.json
+```
+
+The same capacity-32 circuit, with one autonomous current-weight reactivation
+per physical step and no policy imitation, passes all six withheld fallen
+poses. Recovery begins at steps `53`, `389`, `74`, `570`, `326`, and `427`;
+tail velocities are `5.058`, `5.048`, `5.070`, `5.078`, `5.070`, and
+`5.033 m/s`. The matched frozen engine passes `5/6`; pose `0.60 / +1.00` is
+the causal online result.
+
+At the `4x` unseen rough-terrain boundary, distributed reactivation traverses
+the complete track in `3/3` seeds and satisfies the stricter uninterrupted-
+stability predicate in `2/3`, compared with the previously recorded frozen
+`3/3` traversals and `1/3` strict passes. Seed 27 is not a traversal failure:
+it becomes severely destabilized (minimum torso height `0.260 m`, minimum
+200-step rolling reward `-0.484`) but subsequently resumes locomotion and exits
+the rough track at step `2756`. On the combined `3x` terrain plus forced-fall
+protocol, the engine recovers seed 7 in `431` steps but fails seeds 17 and 27.
+This establishes a bounded OOD stability and recovery advantage, not universal
+severe-terrain recovery.
+
+The 32-pattern implementation validates the exact construction and bounded
+deployment behavior. It does not yet demonstrate replay-equivalent Walker gait
+acquisition from neutral parameters at the reference learner's full replay
+capacity.
 
 ### Transferred fall-to-gait recovery
 

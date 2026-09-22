@@ -496,3 +496,211 @@ ranking over the tested candidates. The transferred recovery skill and tested
 sequence family do not span that landing pose; richer coordinated sequence
 inference or broader acquired fall competence is required. The audit does not
 establish that no physically valid recovery trajectory exists.
+
+Continuous G-distributed candidate sampling plus decaying recurrent motor
+activity closes part of that boundary without a planner or mode switch. On the
+previously failing seed 17, the local engine fell at step `1515`, recovered at
+`2011`, and completed the `3x` rough track at `2709`. The mechanism is active
+on every tick and stores its temporal state in recurrent activity and existing
+synaptic state. No oracle, replay, reset, teacher, remap, or external controller
+participated. This demonstrates one online multi-step recovery discovery.
+
+It does not yet demonstrate retention: repeated identical torques, including
+one triggered at the closest recurring pre-push state, caused a second
+unrecovered fall. The remaining boundary is consolidation of a discovered
+sequence into reusable G/policy state, not initial online exploration.
+
+The categorical candidate-selector eligibility rule passes deterministic
+hardware-local audits for competition, update sign, zero-error behavior, and
+delayed trace decay. It does not yet pass Walker integration: at the existing
+G learning rate it prevents the seed-17 recovery from recurring. Eligibility
+storage alone is therefore not the missing proof.
+
+A separate controlled gate now verifies local two-timescale consolidation.
+Eligibility-tagged fast weights capture a delayed successful sequence;
+repeated local pre/post success transfers it into slow weights and increases
+per-synapse confidence; confidence then damps contradictory updates at those
+synapses. Across five fixed seeds, an unprotected control forgets after 256
+overlapping updates while the protected network retains and reuses the exact
+sequence after its fast weights are cleared. This mechanism uses no replay,
+controller, global snapshot, or mode switch. Walker integration remains an
+open acceptance gate and must not be inferred from the controlled result.
+
+The first fixed Walker integration failed retention. It recovered from the
+first seed-17 push and traversed the rough track, but failed after the second
+identical push. Continuous local preference/surprise gating produced `4170`
+consolidation events and saturated maximum confidence near `1.0`, protecting
+too much activity rather than the causal recovery sequence. This implementation
+is retained only as a negative diagnostic; it is not evidence of Walker
+consolidation and was not followed by a parameter sweep.
+
+Adaptive preference-event segmentation also fails this gate. It reduces the
+event count to `17`, but a pre-push audit shows that `15` events and confidence
+`0.987` occur before any physical perturbation. Preference rebound is therefore
+not a sufficiently specific local marker of causal recovery in periodic gait.
+No Walker retention claim may be based on this mechanism.
+
+An analysis-only transition-error context audit also fails its predeclared
+selectivity gate. Repeated identical pushes produce moderately aligned residual
+centroids (cosine `0.768`) and are slightly closer to one another than to their
+pre-push centroids (margin `0.065`), but ordinary within-gait residual variation
+dominates: push/clean separation ratios are `0.216` and `0.257`. Raw `T` error
+must therefore not be used as a protected-memory address in the current engine.
+The audit never participated in control or learning.
+
+Distributed neural reactivation is now an explicitly permitted augmented mode,
+provided sequence content exists only as recurrent activity and synaptic state.
+The controlled audit passes five fixed seeds: local recurrent eligibility
+captures a delayed successful sequence, autonomous internal ticks reproduce it
+exactly for twelve cycles, and the same categorical local policy update retains
+it after 256 contradictory updates and removal of fast recurrent weights. An
+unprotected control forgets. There is no transition store, replay address,
+sampler, minibatch, or external content selector. This is not yet a Walker
+result and must not be reported as strict Millidge Algorithm 1.
+
+The first Walker mappings fail. Twelve fixed internal ticks using policy-hidden
+winner assemblies preserve clean rough-terrain gait, but neither raw positive
+reward nor bootstrapped preference-error modulation recovers after the first
+push. The latter executes `76,500` internal updates across `81` assemblies and
+still remains fallen. The mechanism therefore consolidates common coarse
+activity rather than the rare recovery trajectory. These runs are negative
+diagnostics, not evidence of Walker learning, and were not followed by a
+parameter sweep.
+
+## Replay-to-reactivation equivalence theorem
+
+Let (x=(s,a,r,s')) denote the information consumed by one reference
+RL-equivalent AIF update, let (mu) be the replay sampling distribution, and
+let
+
+\[
+u_\theta(x) \in \mathbb{R}^p
+\]
+
+be the complete reference parameter increment before multiplication by the
+learning rate. This includes the encoder, decoder, transition, policy, and
+(G=-Q/\alpha) terms and any local optimizer state included in the declared
+reference.
+
+Let (E(x)=z) be the distributed neural activity code. Let recurrent neural
+dynamics have stationary activity distribution \(\nu\), and let
+\(\tilde u_\theta(z)\) be the update generated by local predictive-coding and
+synaptic dynamics from reactivated activity.
+
+### Theorem 1: exact expected-update equivalence
+
+Assume:
+
+1. **Update sufficiency:** for \(\mu\)-almost every transition,
+   \(u_\theta(x)=\tilde u_\theta(E(x))\).
+2. **Distribution equivalence:** \(\nu=E_\#\mu\), the pushforward of replay
+   probability through the neural encoder.
+3. **Local transport equivalence:** predictive-coding settling, quantization,
+   and synaptic update arithmetic introduce zero declared update error.
+
+Then
+
+\[
+\mathbb{E}_{z\sim\nu}[\tilde u_\theta(z)]
+=
+\mathbb{E}_{x\sim\mu}[u_\theta(x)].
+\]
+
+**Proof.** By assumption 2 and the definition of a pushforward measure,
+
+\[
+\int \tilde u_\theta(z)\,d\nu(z)
+=
+\int \tilde u_\theta(E(x))\,d\mu(x).
+\]
+
+Assumption 1 replaces the integrand on the right with \(u_\theta(x)\).
+Assumption 3 ensures that the physical local update equals the declared
+mathematical update. Therefore the expected increments are equal. \(\square\)
+
+This proves that centralized replay is not mathematically essential to the
+update. What is essential is its induced information and sampling measure.
+Distributed recurrent activity is an exact substitute only when it preserves
+both.
+
+### Proposition 1: necessary information condition
+
+If two transitions (x_1,x_2) have the same neural code,
+(E(x_1)=E(x_2)), but require different reference updates,
+(u_\theta(x_1)\neq u_\theta(x_2)), then no deterministic code-local rule
+(\tilde u_\theta(E(x))\) can reproduce both updates exactly.
+
+**Proof.** A deterministic function has one output for one input. The shared
+code would require that output to equal two different vectors, which is a
+contradiction. \(\square\)
+
+This is the formal failure in the first Walker winner-assembly experiment:
+physically different gait, fall, and recovery states collided in the same
+assembly while requiring different policy and (G) updates.
+
+### Corollary 1: approximate update bound
+
+Suppose the code-local update approximation error is at most
+\(\epsilon_{\mathrm{code}}\), predictive-coding/fixed-point transport error is
+at most \(\epsilon_{\mathrm{local}}\), and the code-local update is
+(L_z)-Lipschitz. Then
+
+\[
+\left\|
+\mathbb{E}_{\mu}[u_\theta]
+-
+\mathbb{E}_{\nu}[\tilde u_\theta]
+\right\|
+\le
+\epsilon_{\mathrm{code}}
++L_z W_1(E_\#\mu,\nu)
++\epsilon_{\mathrm{local}}.
+\]
+
+This follows by adding and subtracting the expectation under (E_\#\mu),
+applying the triangle inequality, and applying the Kantorovich--Rubinstein
+bound to the distribution term.
+
+For a finite code with a bounded update norm (B), total variation gives the
+alternative bound
+
+\[
+\|\mathbb{E}_{\mu}[u]-\mathbb{E}_{\nu}[u]\|
+\le 2B\,\mathrm{TV}(E_\#\mu,\nu).
+\]
+
+### Corollary 2: finite-update parameter divergence
+
+If the parameter-update map is (L_\theta)-Lipschitz and the per-update
+reactivation error is bounded by \(\epsilon\), then after (K) updates of size
+\(\eta\),
+
+\[
+\|\theta_K^{\mathrm{react}}-\theta_K^{\mathrm{replay}}\|
+\le
+\eta\epsilon
+\sum_{j=0}^{K-1}(1+\eta L_\theta)^j.
+\]
+
+When (L_\theta=0), this reduces to (K\eta\epsilon). The result follows by
+applying the one-step Lipschitz recurrence and induction.
+
+### What is and is not proved
+
+The theorem proves an equivalence criterion and explicit mismatch bounds. It
+does not assume or claim that the current Walker recurrent circuit satisfies
+the premises. Establishing the following is mandatory before claiming local
+replay replacement:
+
+```text
+the neural code is sufficient for every five-role reference update
+the recurrent activity distribution matches the reference replay distribution
+local PC/fixed-point updates match the reference update within tolerance
+the accumulated parameter-error bound preserves policy action rankings
+the resulting gait matches the reference behavior across fixed seeds
+```
+
+The controlled four-step reactivation audit satisfies these conditions by
+construction. The first Walker winner-assembly mapping violates update
+sufficiency and therefore cannot be equivalent, regardless of additional
+reactivation ticks.

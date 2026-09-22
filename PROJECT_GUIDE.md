@@ -1,5 +1,8 @@
 # Project Guide
 
+The formal RL-to-AIF-to-local-engine equivalence argument and its evidence
+boundary are maintained in `PROOFS.md`.
+
 Before changing hardware architecture, read
 [ARCHITECTURE_GUARDRAILS.md](ARCHITECTURE_GUARDRAILS.md).
 That file is permanent project law. Do not modify it.
@@ -39,7 +42,8 @@ fixed/prelearned G preference circuit
 fixed or guarded starting policy Q(a|s)
 online encoder/decoder/transition learning
 replay allowed only in the labeled software acquisition bridge
-replay-free neuron-local deployment/adaptation endpoint
+no-addressable-replay neuron-local deployment/adaptation endpoint; distributed
+recurrent neural reactivation is permitted under `ARCHITECTURE_GUARDRAILS.md`
 real Gym perturbation tests
 same artifact shape feeds RTL/GDS
 ```
@@ -119,7 +123,8 @@ fixed G / preference circuit
 fixed starting policy Q(a|s)
 online encoder/decoder/transition updates
 replay allowed only in the labeled software acquisition bridge
-replay-free neuron-local deployment/adaptation endpoint
+no-addressable-replay neuron-local deployment/adaptation endpoint; distributed
+recurrent neural reactivation is permitted under `ARCHITECTURE_GUARDRAILS.md`
 real Gym perturbation tests
 ```
 
