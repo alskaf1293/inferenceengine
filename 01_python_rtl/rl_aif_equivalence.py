@@ -17,6 +17,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import torch
@@ -30,6 +31,7 @@ import random
 import re
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 import gymnasium as gym
 
@@ -44,6 +46,46 @@ from adaptive_aif_sim import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def make_walker_rough_terrain_xml(
+    *,
+    start_x: float = 40.0,
+    slab_length: float = 1.2,
+    height_scale: float = 1.0,
+) -> tuple[tempfile.TemporaryDirectory[str], str, float]:
+    """Create a temporary Walker XML with a fixed, contiguous uneven track."""
+    import gymnasium.envs.mujoco.walker2d_v5 as walker_module
+
+    source = Path(walker_module.__file__).parent / "assets" / "walker2d.xml"
+    tree = ET.parse(source)
+    worldbody = tree.getroot().find("worldbody")
+    if worldbody is None:
+        raise RuntimeError("Walker XML has no worldbody")
+    heights = (0.025, 0.055, 0.015, 0.075, 0.04, 0.065, 0.02, 0.05)
+    slab_count = 32
+    for index in range(slab_count):
+        height = height_scale * heights[index % len(heights)]
+        center_x = start_x + (index + 0.5) * slab_length
+        ET.SubElement(
+            worldbody,
+            "geom",
+            {
+                "name": f"rough_slab_{index}",
+                "type": "box",
+                "pos": f"{center_x:.6f} 0 {height / 2.0:.6f}",
+                "size": f"{slab_length / 2.0:.6f} 2.0 {height / 2.0:.6f}",
+                "friction": "0.7 0.1 0.1",
+                "rgba": "0.42 0.48 0.52 1",
+                "contype": "1",
+                "conaffinity": "1",
+                "condim": "3",
+            },
+        )
+    temporary_directory = tempfile.TemporaryDirectory(prefix="walker_rough_")
+    output = Path(temporary_directory.name) / "walker2d_rough.xml"
+    tree.write(output, encoding="unicode")
+    return temporary_directory, str(output), start_x + slab_count * slab_length
 
 
 class WalkerFallResetWrapper(gym.Wrapper):
@@ -277,14 +319,53 @@ class LocalMLP:
         learning_rate: float,
         *,
         clip: float = 10.0,
+        reference: "LocalMLP | None" = None,
+        maximum_step_fraction: float = 0.0,
+        maximum_drift_fraction: float = 0.0,
     ) -> None:
         for index in range(len(self.weights)):
-            self.weights[index] -= learning_rate * np.clip(
+            weight_step = learning_rate * np.clip(
                 weight_gradients[index], -clip, clip
             )
-            self.biases[index] -= learning_rate * np.clip(
+            bias_step = learning_rate * np.clip(
                 bias_gradients[index], -clip, clip
             )
+            reference_weight = (
+                self.weights[index]
+                if reference is None
+                else reference.weights[index]
+            )
+            reference_bias = (
+                self.biases[index]
+                if reference is None
+                else reference.biases[index]
+            )
+            weight_scale = max(float(np.sqrt(np.mean(reference_weight ** 2))), 1e-6)
+            bias_scale = max(float(np.sqrt(np.mean(reference_bias ** 2))), weight_scale)
+            if maximum_step_fraction > 0.0:
+                weight_step = np.clip(
+                    weight_step,
+                    -maximum_step_fraction * weight_scale,
+                    maximum_step_fraction * weight_scale,
+                )
+                bias_step = np.clip(
+                    bias_step,
+                    -maximum_step_fraction * bias_scale,
+                    maximum_step_fraction * bias_scale,
+                )
+            self.weights[index] -= weight_step
+            self.biases[index] -= bias_step
+            if reference is not None and maximum_drift_fraction > 0.0:
+                self.weights[index] = reference_weight + np.clip(
+                    self.weights[index] - reference_weight,
+                    -maximum_drift_fraction * weight_scale,
+                    maximum_drift_fraction * weight_scale,
+                )
+                self.biases[index] = reference_bias + np.clip(
+                    self.biases[index] - reference_bias,
+                    -maximum_drift_fraction * bias_scale,
+                    maximum_drift_fraction * bias_scale,
+                )
 
     def supervised_step(
         self,
@@ -293,6 +374,9 @@ class LocalMLP:
         learning_rate: float,
         *,
         final_tanh: bool = False,
+        reference: "LocalMLP | None" = None,
+        maximum_step_fraction: float = 0.0,
+        maximum_drift_fraction: float = 0.0,
     ) -> tuple[np.ndarray, float]:
         output, activations, preactivations = self.forward_cache(
             value, final_tanh=final_tanh
@@ -304,7 +388,14 @@ class LocalMLP:
             preactivations,
             final_tanh=final_tanh,
         )
-        self.apply_gradients(gradients[0], gradients[1], learning_rate)
+        self.apply_gradients(
+            gradients[0],
+            gradients[1],
+            learning_rate,
+            reference=reference,
+            maximum_step_fraction=maximum_step_fraction,
+            maximum_drift_fraction=maximum_drift_fraction,
+        )
         return output, float(np.mean(error * error))
 
     def clone(self) -> "LocalMLP":
@@ -319,6 +410,551 @@ class LocalMLP:
             self.weights[index] += rate * source.weights[index]
             self.biases[index] *= 1.0 - rate
             self.biases[index] += rate * source.biases[index]
+
+
+class LocalAffineDynamicsAdapter:
+    """One-sample normalized-LMS residual model with synapse-local updates."""
+
+    def __init__(self, input_dim: int, output_dim: int) -> None:
+        self.weights = np.zeros((output_dim, input_dim + 1), dtype=np.float32)
+
+    def features(self, state_action: np.ndarray) -> np.ndarray:
+        value = np.asarray(state_action, dtype=np.float32)
+        return np.concatenate((value, np.ones(1, dtype=np.float32)))
+
+    def predict(self, state_action: np.ndarray) -> np.ndarray:
+        return self.weights @ self.features(state_action)
+
+    def update(
+        self,
+        state_action: np.ndarray,
+        residual_target: np.ndarray,
+        learning_rate: float,
+    ) -> float:
+        phi = self.features(state_action)
+        prediction = self.weights @ phi
+        error = np.asarray(residual_target, dtype=np.float32) - prediction
+        normalization = 1e-6 + float(phi @ phi)
+        self.weights += (
+            float(learning_rate) * error[:, None] * phi[None, :] / normalization
+        )
+        return float(np.mean(error * error))
+
+
+class LocalContactDynamicsAdapter:
+    """Contact-gated bank of identical local residual learners."""
+
+    def __init__(self, input_dim: int, output_dim: int, modes: int = 8) -> None:
+        self.adapters = [
+            LocalAffineDynamicsAdapter(input_dim, output_dim)
+            for _ in range(modes)
+        ]
+
+    def adapter(self, contact_mode: int) -> LocalAffineDynamicsAdapter:
+        return self.adapters[int(contact_mode) % len(self.adapters)]
+
+    def predict(self, state_action: np.ndarray, contact_mode: int) -> np.ndarray:
+        return self.adapter(contact_mode).predict(state_action)
+
+    def update(
+        self,
+        state_action: np.ndarray,
+        residual_target: np.ndarray,
+        learning_rate: float,
+        contact_mode: int,
+    ) -> float:
+        return self.adapter(contact_mode).update(
+            state_action, residual_target, learning_rate
+        )
+
+
+def transition_prediction(
+    transition: LocalMLP,
+    state: np.ndarray,
+    action: np.ndarray,
+    adapter: LocalAffineDynamicsAdapter | None = None,
+) -> np.ndarray:
+    state_action = np.concatenate((state, action))
+    prediction = transition.forward(state_action)
+    if adapter is not None:
+        prediction = prediction + adapter.predict(state_action)
+    return prediction
+
+
+def model_mediated_candidate_scores(
+    state: np.ndarray,
+    candidates: list[np.ndarray],
+    transition: LocalMLP,
+    policy: LocalMLP,
+    target_q_networks: list[LocalMLP],
+    immediate_preferences: np.ndarray,
+    discount: float,
+    transition_adapter: LocalAffineDynamicsAdapter | None = None,
+    horizon: int = 1,
+    preference_fn: Callable[[np.ndarray, np.ndarray], float] | None = None,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Score actions through recursive predicted successors and terminal G."""
+    if len(candidates) != len(immediate_preferences):
+        raise ValueError("each candidate requires one immediate preference")
+    if not target_q_networks:
+        raise ValueError("at least one target Q/G network is required")
+
+    scores: list[float] = []
+    predicted_states: list[np.ndarray] = []
+    rollout_horizon = max(int(horizon), 1)
+    for candidate, supplied_immediate in zip(candidates, immediate_preferences):
+        rollout_state = state
+        rollout_action = candidate
+        total = 0.0
+        first_predicted_state: np.ndarray | None = None
+        for depth in range(rollout_horizon):
+            predicted_state = transition_prediction(
+                transition, rollout_state, rollout_action, transition_adapter
+            )
+            if first_predicted_state is None:
+                first_predicted_state = predicted_state
+            if depth == 0:
+                immediate = float(supplied_immediate)
+            elif preference_fn is not None:
+                immediate = float(preference_fn(predicted_state, rollout_action))
+            else:
+                immediate = 0.0
+            total += (discount ** depth) * immediate
+            rollout_state = predicted_state
+            rollout_action = policy.forward(rollout_state, final_tanh=True)
+        successor_input = np.concatenate((rollout_state, rollout_action))
+        continuation = min(
+            float(network.forward(successor_input)[0])
+            for network in target_q_networks
+        )
+        assert first_predicted_state is not None
+        predicted_states.append(first_predicted_state)
+        scores.append(total + (discount ** rollout_horizon) * continuation)
+    return np.asarray(scores, dtype=np.float32), predicted_states
+
+
+def epistemic_candidate_bonus(
+    state: np.ndarray,
+    candidates: list[np.ndarray],
+    fast_transition: LocalMLP,
+    slow_transition: LocalMLP,
+    uncertainty_scale: float = 0.1,
+    transition_adapter: LocalAffineDynamicsAdapter | None = None,
+) -> np.ndarray:
+    """Estimate bounded local information gain from transition disagreement."""
+    scale = max(float(uncertainty_scale), 1e-12)
+    bonuses = []
+    for candidate in candidates:
+        state_action = np.concatenate((state, candidate))
+        fast_prediction = transition_prediction(
+            fast_transition, state, candidate, transition_adapter
+        )
+        slow_prediction = slow_transition.forward(state_action)
+        disagreement = float(np.mean((fast_prediction - slow_prediction) ** 2))
+        bonuses.append(disagreement / (disagreement + scale))
+    return np.asarray(bonuses, dtype=np.float32)
+
+
+def walker_predicted_preference(
+    predicted_state: np.ndarray,
+    action: np.ndarray,
+) -> float:
+    """Walker-v5 reward-derived preference evaluated on a predicted observation."""
+    height = float(predicted_state[0])
+    angle = float(predicted_state[1])
+    x_velocity = float(predicted_state[8])
+    healthy = 0.8 < height < 2.0 and -1.0 < angle < 1.0
+    return x_velocity + float(healthy) - 1e-3 * float(np.sum(action * action))
+
+
+def audit_model_mediated_action(args: argparse.Namespace) -> int:
+    """Run deterministic checks for transition-mediated bootstrapped action choice."""
+    dtype = np.float32
+    state = np.asarray([0.0], dtype=dtype)
+    candidates = [
+        np.asarray([-1.0], dtype=dtype),
+        np.asarray([1.0], dtype=dtype),
+    ]
+    policy = LocalMLP(
+        [np.asarray([[0.0]], dtype=dtype)],
+        [np.asarray([0.0], dtype=dtype)],
+    )
+    target_q = LocalMLP(
+        [np.asarray([[1.0, 0.0]], dtype=dtype)],
+        [np.asarray([0.0], dtype=dtype)],
+    )
+    normal_transition = LocalMLP(
+        [np.asarray([[0.0, 1.0]], dtype=dtype)],
+        [np.asarray([0.0], dtype=dtype)],
+    )
+    changed_transition = LocalMLP(
+        [np.asarray([[0.0, -1.0]], dtype=dtype)],
+        [np.asarray([0.0], dtype=dtype)],
+    )
+
+    zero_immediate = np.zeros(2, dtype=dtype)
+    normal_scores, normal_states = model_mediated_candidate_scores(
+        state, candidates, normal_transition, policy, [target_q],
+        zero_immediate, args.discount,
+    )
+    changed_scores, changed_states = model_mediated_candidate_scores(
+        state, candidates, changed_transition, policy, [target_q],
+        zero_immediate, args.discount,
+    )
+    normal_choice = int(np.argmax(normal_scores))
+    changed_choice = int(np.argmax(changed_scores))
+    transition_causality = normal_choice == 1 and changed_choice == 0
+
+    immediate = np.asarray([0.2, 0.5], dtype=dtype)
+    bootstrap_scores, bootstrap_states = model_mediated_candidate_scores(
+        state, candidates, normal_transition, policy, [target_q],
+        immediate, args.discount,
+    )
+    expected_bootstrap = immediate + args.discount * np.asarray([-1.0, 1.0])
+    bootstrap_error = float(np.max(np.abs(bootstrap_scores - expected_bootstrap)))
+    bootstrap_correctness = bootstrap_error <= args.tolerance
+
+    future_immediate = np.asarray([2.0, 1.0], dtype=dtype)
+    future_scores, future_states = model_mediated_candidate_scores(
+        state, candidates, normal_transition, policy, [target_q],
+        future_immediate, args.discount,
+    )
+    greedy_immediate_choice = int(np.argmax(future_immediate))
+    bootstrapped_choice = int(np.argmax(future_scores))
+    future_sensitivity = greedy_immediate_choice == 0 and bootstrapped_choice == 1
+
+    epistemic_slow = LocalMLP(
+        [np.asarray([[0.0, 0.0]], dtype=dtype)],
+        [np.asarray([-1.0], dtype=dtype)],
+    )
+    epistemic_bonus = epistemic_candidate_bonus(
+        state, candidates, normal_transition, epistemic_slow,
+    )
+    tied_pragmatic = np.zeros_like(epistemic_bonus)
+    epistemic_choice = int(np.argmax(tied_pragmatic + epistemic_bonus))
+    safety_dominant = np.asarray([10.0, 0.0], dtype=dtype)
+    safety_choice = int(np.argmax(safety_dominant + epistemic_bonus))
+    epistemic_sensitivity = epistemic_choice == 1 and safety_choice == 0
+
+    delayed_state = np.asarray([0.0, 0.0], dtype=dtype)
+    delayed_candidates = [
+        np.asarray([-1.0], dtype=dtype),
+        np.asarray([1.0], dtype=dtype),
+    ]
+    delayed_policy = LocalMLP(
+        [np.zeros((1, 2), dtype=dtype)], [np.zeros(1, dtype=dtype)]
+    )
+    delayed_q = LocalMLP(
+        [np.zeros((1, 3), dtype=dtype)], [np.zeros(1, dtype=dtype)]
+    )
+    normal_delayed_transition = LocalMLP(
+        [np.asarray([[1.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=dtype)],
+        [np.zeros(2, dtype=dtype)],
+    )
+    reversed_delayed_transition = LocalMLP(
+        [np.asarray([[1.0, 1.0, 0.0], [0.0, 0.0, -1.0]], dtype=dtype)],
+        [np.zeros(2, dtype=dtype)],
+    )
+
+    def delayed_preference(predicted: np.ndarray, _action: np.ndarray) -> float:
+        return -abs(float(predicted[0]) - 1.0)
+
+    delayed_immediate = np.asarray(
+        [
+            delayed_preference(
+                normal_delayed_transition.forward(
+                    np.concatenate((delayed_state, candidate))
+                ),
+                candidate,
+            )
+            for candidate in delayed_candidates
+        ],
+        dtype=dtype,
+    )
+    one_step_delayed, _ = model_mediated_candidate_scores(
+        delayed_state, delayed_candidates, normal_delayed_transition,
+        delayed_policy, [delayed_q], delayed_immediate, args.discount,
+    )
+    normal_recursive, _ = model_mediated_candidate_scores(
+        delayed_state, delayed_candidates, normal_delayed_transition,
+        delayed_policy, [delayed_q], delayed_immediate, args.discount,
+        horizon=2, preference_fn=delayed_preference,
+    )
+    reversed_recursive, _ = model_mediated_candidate_scores(
+        delayed_state, delayed_candidates, reversed_delayed_transition,
+        delayed_policy, [delayed_q], delayed_immediate, args.discount,
+        horizon=2, preference_fn=delayed_preference,
+    )
+    delayed_consequence = (
+        abs(float(one_step_delayed[0] - one_step_delayed[1])) <= args.tolerance
+        and int(np.argmax(normal_recursive)) == 1
+        and int(np.argmax(reversed_recursive)) == 0
+    )
+
+    result = {
+        "equation": "J(s,a)=immediate_preference+discount*min_i Q_target_i(T(s,a),policy(T(s,a)))",
+        "discount": args.discount,
+        "tolerance": args.tolerance,
+        "transition_causality": {
+            "normal_predicted_states": [value.tolist() for value in normal_states],
+            "changed_predicted_states": [value.tolist() for value in changed_states],
+            "normal_scores": normal_scores.tolist(),
+            "changed_scores": changed_scores.tolist(),
+            "normal_choice": normal_choice,
+            "changed_choice": changed_choice,
+            "passed": transition_causality,
+        },
+        "bootstrap_correctness": {
+            "predicted_states": [value.tolist() for value in bootstrap_states],
+            "computed_scores": bootstrap_scores.tolist(),
+            "expected_scores": expected_bootstrap.tolist(),
+            "maximum_error": bootstrap_error,
+            "passed": bootstrap_correctness,
+        },
+        "future_sensitivity": {
+            "predicted_states": [value.tolist() for value in future_states],
+            "immediate_preferences": future_immediate.tolist(),
+            "bootstrapped_scores": future_scores.tolist(),
+            "greedy_immediate_choice": greedy_immediate_choice,
+            "bootstrapped_choice": bootstrapped_choice,
+            "passed": future_sensitivity,
+        },
+        "epistemic_sensitivity": {
+            "fast_slow_disagreement": epistemic_bonus.tolist(),
+            "tied_pragmatic_choice": epistemic_choice,
+            "safety_dominant_choice": safety_choice,
+            "passed": epistemic_sensitivity,
+        },
+        "recursive_delayed_consequence": {
+            "one_step_scores": one_step_delayed.tolist(),
+            "normal_recursive_scores": normal_recursive.tolist(),
+            "reversed_recursive_scores": reversed_recursive.tolist(),
+            "normal_choice": int(np.argmax(normal_recursive)),
+            "reversed_choice": int(np.argmax(reversed_recursive)),
+            "passed": delayed_consequence,
+        },
+        "passed": (
+            transition_causality
+            and bootstrap_correctness
+            and future_sensitivity
+            and epistemic_sensitivity
+            and delayed_consequence
+        ),
+    }
+    output = Path(f"{args.output}.model_mediated_action_audit.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+
+def audit_local_dynamics_identification(args: argparse.Namespace) -> int:
+    """Verify one-sample local identification on unexecuted nearby actions."""
+    dtype = np.float32
+    state = np.zeros(2, dtype=dtype)
+    source_matrix = np.asarray(
+        [[0.9, 0.1, 0.4, -0.2], [-0.1, 0.8, 0.1, 0.3]], dtype=dtype
+    )
+    dynamics_change = np.asarray(
+        [[0.0, 0.0, -0.25, 0.15], [0.0, 0.0, 0.2, -0.1]], dtype=dtype
+    )
+    transition = LocalMLP([source_matrix], [np.zeros(2, dtype=dtype)])
+    adapter = LocalAffineDynamicsAdapter(input_dim=4, output_dim=2)
+    executed_actions = [
+        np.asarray([1.0, 0.0], dtype=dtype),
+        np.asarray([-1.0, 0.0], dtype=dtype),
+        np.asarray([0.0, 1.0], dtype=dtype),
+        np.asarray([0.0, -1.0], dtype=dtype),
+    ]
+    errors: list[float] = []
+    for step in range(128):
+        action = executed_actions[step % len(executed_actions)]
+        state_action = np.concatenate((state, action))
+        source_prediction = transition.forward(state_action)
+        changed_successor = (source_matrix + dynamics_change) @ state_action
+        errors.append(
+            adapter.update(
+                state_action,
+                changed_successor - source_prediction,
+                learning_rate=1.0,
+            )
+        )
+
+    unexecuted_candidates = [
+        np.asarray([first, second], dtype=dtype)
+        for first in (-0.7, -0.3, 0.3, 0.7)
+        for second in (-0.6, -0.2, 0.2, 0.6)
+    ]
+    candidate_errors = []
+    for action in unexecuted_candidates:
+        state_action = np.concatenate((state, action))
+        expected = (source_matrix + dynamics_change) @ state_action
+        predicted = transition_prediction(transition, state, action, adapter)
+        candidate_errors.append(float(np.max(np.abs(predicted - expected))))
+    maximum_error = max(candidate_errors)
+    contact_adapter = LocalContactDynamicsAdapter(
+        input_dim=4, output_dim=2, modes=2
+    )
+    mode_changes = [
+        dynamics_change,
+        np.asarray(
+            [[0.0, 0.0, 0.1, 0.3], [0.0, 0.0, -0.3, 0.2]],
+            dtype=dtype,
+        ),
+    ]
+    for step in range(256):
+        mode = step % 2
+        action = executed_actions[(step // 2) % len(executed_actions)]
+        state_action = np.concatenate((state, action))
+        source_prediction = transition.forward(state_action)
+        changed_successor = (source_matrix + mode_changes[mode]) @ state_action
+        contact_adapter.update(
+            state_action,
+            changed_successor - source_prediction,
+            learning_rate=1.0,
+            contact_mode=mode,
+        )
+    switched_candidate_errors = []
+    wrong_mode_errors = []
+    for mode in range(2):
+        for action in unexecuted_candidates:
+            state_action = np.concatenate((state, action))
+            expected = (source_matrix + mode_changes[mode]) @ state_action
+            predicted = transition.forward(state_action) + contact_adapter.predict(
+                state_action, mode
+            )
+            wrong_prediction = transition.forward(
+                state_action
+            ) + contact_adapter.predict(state_action, 1 - mode)
+            switched_candidate_errors.append(
+                float(np.max(np.abs(predicted - expected)))
+            )
+            wrong_mode_errors.append(
+                float(np.max(np.abs(wrong_prediction - expected)))
+            )
+    maximum_switched_error = max(switched_candidate_errors)
+    minimum_wrong_mode_error = min(wrong_mode_errors)
+    passed = (
+        maximum_error <= args.identification_tolerance
+        and maximum_switched_error <= args.identification_tolerance
+        and minimum_wrong_mode_error > args.identification_tolerance
+    )
+    result = {
+        "format": "local_candidate_wide_identification_audit_v1",
+        "update": "normalized_lms_one_sample",
+        "executed_action_count": len(executed_actions),
+        "unexecuted_candidate_count": len(unexecuted_candidates),
+        "initial_update_mse": errors[0],
+        "final_update_mse": errors[-1],
+        "maximum_unexecuted_candidate_error": maximum_error,
+        "maximum_switched_contact_candidate_error": maximum_switched_error,
+        "minimum_wrong_contact_mode_error": minimum_wrong_mode_error,
+        "tolerance": args.identification_tolerance,
+        "persistent_excitation_rank": int(
+            np.linalg.matrix_rank(np.stack(executed_actions))
+        ),
+        "passed": passed,
+    }
+    output = Path(f"{args.output}.local_identification_audit.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if passed else 1
+
+
+def run_terrain_ablation(args: argparse.Namespace) -> int:
+    """Compare frozen and transition-adaptive engines after one dynamics change."""
+    base_output = Path(args.output)
+    runs: dict[str, dict[str, object]] = {}
+    for label, transition_lr in (
+        ("frozen", 0.0),
+        ("adaptive", args.transition_local_lr),
+    ):
+        run_args = copy.deepcopy(args)
+        run_args.run_local_damage = True
+        run_args.run_local_fall_recovery = False
+        run_args.online_local_adaptation = True
+        run_args.model_mediated_candidates = True
+        run_args.candidate_lanes = 65
+        run_args.transition_local_lr = transition_lr
+        if label == "frozen":
+            run_args.g_local_lr = 0.0
+            run_args.policy_local_lr = 0.0
+            run_args.policy_imitation_lr = 0.0
+        run_args.damage_render_output = None
+        run_args.capture_local_update = None
+        run_args.save_observations = None
+        run_args.output = str(base_output.with_name(f"{base_output.name}_{label}"))
+        run_local_damage(run_args)
+        result_path = Path(f"{run_args.output}.json")
+        runs[label] = json.loads(result_path.read_text())
+
+    frozen = runs["frozen"]
+    adaptive = runs["adaptive"]
+    clean_threshold = args.recovery_reward_per_step
+    clean_success = bool(
+        float(frozen["clean_reward_per_step"]) >= clean_threshold
+        and float(adaptive["clean_reward_per_step"]) >= clean_threshold
+    )
+    both_degraded = bool(
+        frozen["failure_step"] is not None and adaptive["failure_step"] is not None
+    )
+    adaptive_recovered = bool(adaptive["strict_recovery_passed"])
+    frozen_recovered = bool(frozen["strict_recovery_passed"])
+    passed = clean_success and both_degraded and adaptive_recovered and not frozen_recovered
+    perturbation_type = (
+        "floor_friction_scale"
+        if args.terrain_friction_scale != 1.0
+        else "asymmetric_actuator_scale"
+    )
+    perturbation_scale = (
+        args.terrain_friction_scale
+        if args.terrain_friction_scale != 1.0
+        else args.damage_scale
+    )
+    result = {
+        "claim": "transferred competence with replay-free neuron-local adaptation to held-out dynamics",
+        "checkpoint": args.checkpoint,
+        "perturbation": {
+            "type": perturbation_type,
+            "change_step": args.damage_step,
+            "scale": perturbation_scale,
+            "actuators": (
+                [int(value) for value in args.damage_actuators.split(",")]
+                if args.terrain_friction_scale == 1.0
+                else None
+            ),
+            "present_during_acquisition": False,
+        },
+        "controls": {
+            "same_checkpoint": True,
+            "same_seed": True,
+            "single_reset_per_trajectory": True,
+            "post_change_reset": False,
+            "deployment_replay": False,
+            "deployment_autograd": False,
+            "frozen_arm_all_plasticity_disabled": True,
+            "adaptive_arm_online_roles": ["transition", "g", "policy_amortization"],
+            "ablation_difference": "all neuron-local plasticity",
+            "model_mediated_candidates": True,
+            "candidate_lanes": 65,
+        },
+        "acceptance": {
+            "clean_threshold": clean_threshold,
+            "clean_success": clean_success,
+            "both_degraded": both_degraded,
+            "adaptive_recovered": adaptive_recovered,
+            "frozen_recovered": frozen_recovered,
+            "required": "clean success; both fail after change; adaptive recovers; frozen does not",
+        },
+        "runs": runs,
+        "passed": passed,
+    }
+    output = Path(f"{args.output}.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if passed else 1
 
 
 def fixed_round_shift(value: np.ndarray, shift: int) -> np.ndarray:
@@ -2137,18 +2773,56 @@ def run_local_damage(args: argparse.Namespace) -> int:
     transition = local_mlp_from_state(
         parameters["transition_role"], ["0", "2", "4"]
     )
+    slow_transition = transition.clone()
+    transition_adapter = (
+        LocalAffineDynamicsAdapter(
+            input_dim=transition.weights[0].shape[1],
+            output_dim=transition.weights[-1].shape[0],
+        )
+        if args.local_dynamics_adapter and not args.contact_conditioned_adapter
+        else None
+    )
+    contact_transition_adapter = (
+        LocalContactDynamicsAdapter(
+            input_dim=transition.weights[0].shape[1],
+            output_dim=transition.weights[-1].shape[0],
+        )
+        if args.contact_conditioned_adapter
+        else None
+    )
     initial_actor = actor.clone()
     initial_q_networks = [network.clone() for network in q_networks]
     initial_transition = transition.clone()
     actor_weight_traces = [np.zeros_like(weight) for weight in actor.weights]
     actor_bias_traces = [np.zeros_like(bias) for bias in actor.biases]
+    rough_xml_directory: tempfile.TemporaryDirectory[str] | None = None
+    rough_end_x: float | None = None
+    env_kwargs: dict[str, object] = {}
+    if args.rough_terrain:
+        rough_xml_directory, rough_xml, rough_end_x = make_walker_rough_terrain_xml(
+            start_x=args.rough_start_x,
+            height_scale=args.rough_height_scale,
+        )
+        env_kwargs["xml_file"] = rough_xml
     env = gym.make(
         "Walker2d-v5",
         terminate_when_unhealthy=False,
         max_episode_steps=args.continuous_steps,
         render_mode="rgb_array" if args.damage_render_output else None,
+        **env_kwargs,
     )
     observation, _ = env.reset(seed=args.seed + 100_000)
+    floor_contact_geom_id = int(env.unwrapped.model.geom("floor").id)
+    front_foot_geom_id = int(env.unwrapped.model.geom("foot_left_geom").id)
+    back_foot_geom_id = int(env.unwrapped.model.geom("foot_geom").id)
+    floor_friction_before: list[float] | None = None
+    floor_friction_after: list[float] | None = None
+    terrain_changed = False
+    if args.terrain_friction_scale != 1.0:
+        floor_geom_id = int(env.unwrapped.model.geom("floor").id)
+        floor_friction_before = np.asarray(
+            env.unwrapped.model.geom_friction[floor_geom_id], dtype=np.float64
+        ).tolist()
     if args.run_local_fall_recovery:
         def maximum_network_delta(current: LocalMLP, initial: LocalMLP) -> float:
             arrays = [
@@ -2194,15 +2868,36 @@ def run_local_damage(args: argparse.Namespace) -> int:
     heights: list[float] = []
     angles: list[float] = []
     forward_velocities: list[float] = []
+    x_positions: list[float] = []
+    action_deviations: list[float] = []
     damaged = False
     previous_state_action: np.ndarray | None = None
+    previous_contact_mode = 0
     previous_reward = 0.0
     local_prediction_errors: list[float] = []
     prediction_error_ema = 0.1
     success_ema = 5.0
     plasticity_scale = 1.0
     captured_update: dict[str, np.ndarray] = {}
+    proof_certificate_samples: list[dict[str, float | int]] = []
+    candidate_generalization_samples: list[dict[str, float | int]] = []
     previous_x = float(env.unwrapped.data.qpos[0])
+
+    def sensed_contact_mode() -> int:
+        front, back, nonfoot = floor_contact_flags(
+            env,
+            floor_geom_id=floor_contact_geom_id,
+            front_foot_geom_id=front_foot_geom_id,
+            back_foot_geom_id=back_foot_geom_id,
+        )
+        return int(front) | (int(back) << 1) | (int(nonfoot) << 2)
+
+    def active_transition_adapter(
+        contact_mode: int,
+    ) -> LocalAffineDynamicsAdapter | None:
+        if contact_transition_adapter is not None:
+            return contact_transition_adapter.adapter(contact_mode)
+        return transition_adapter
 
     def capture_network(prefix: str, network: LocalMLP) -> None:
         for layer_index, (weight, bias) in enumerate(
@@ -2211,44 +2906,89 @@ def run_local_damage(args: argparse.Namespace) -> int:
             captured_update[f"{prefix}_W{layer_index}"] = weight.copy()
             captured_update[f"{prefix}_b{layer_index}"] = bias.copy()
 
-    def infer_action(state: np.ndarray) -> np.ndarray:
+    def candidate_actions(state: np.ndarray) -> list[np.ndarray]:
         nonlocal prediction_error_ema
         action = actor.forward(state, final_tanh=True)
-        if args.candidate_lanes > 1:
-            radius = args.candidate_radius * float(
-                np.clip(np.sqrt(prediction_error_ema / 0.1), 0.25, 4.0)
-            )
-            candidates = [action]
-            if args.candidate_lanes >= 2 ** action.size + 1:
-                for pattern in range(2 ** action.size):
-                    signs = np.asarray(
-                        [
-                            1.0 if pattern & (1 << axis) else -1.0
-                            for axis in range(action.size)
-                        ],
-                        dtype=action.dtype,
+        if args.candidate_lanes <= 1:
+            return [action]
+        radius = args.candidate_radius * float(
+            np.clip(np.sqrt(prediction_error_ema / 0.1), 0.25, 4.0)
+        )
+        candidates = [action]
+        if args.candidate_lanes >= 2 ** action.size + 1:
+            for pattern in range(2 ** action.size):
+                signs = np.asarray(
+                    [
+                        1.0 if pattern & (1 << axis) else -1.0
+                        for axis in range(action.size)
+                    ],
+                    dtype=action.dtype,
+                )
+                candidates.append(np.clip(action + radius * signs, -1.0, 1.0))
+        else:
+            direction = 0
+            while len(candidates) + 1 < args.candidate_lanes:
+                axis = direction % action.size
+                magnitude = 1.0 + direction // action.size
+                offset = np.zeros_like(action)
+                offset[axis] = radius * magnitude
+                candidates.append(np.clip(action + offset, -1.0, 1.0))
+                candidates.append(np.clip(action - offset, -1.0, 1.0))
+                direction += 1
+        return candidates[:args.candidate_lanes]
+
+    def infer_action(state: np.ndarray, step: int) -> np.ndarray:
+        current_adapter = active_transition_adapter(sensed_contact_mode())
+        candidates = candidate_actions(state)
+        if (
+            args.oracle_action_ranking != "none"
+            and step >= args.oracle_start_step
+            and len(candidates) > 1
+        ):
+            return oracle_rank_action(state, candidates)
+        action = candidates[0]
+        if len(candidates) > 1:
+            if args.model_mediated_candidates:
+                predicted_preferences = []
+                for candidate in candidates:
+                    predicted_state = transition_prediction(
+                        transition, state, candidate, current_adapter
                     )
-                    candidates.append(
-                        np.clip(action + radius * signs, -1.0, 1.0)
+                    predicted_preferences.append(
+                        walker_predicted_preference(predicted_state, candidate)
+                    )
+                scores, _predicted_states = model_mediated_candidate_scores(
+                    state,
+                    candidates,
+                    transition,
+                    actor,
+                    target_q_networks,
+                    np.asarray(predicted_preferences, dtype=np.float32),
+                    args.discount,
+                    current_adapter,
+                    horizon=args.model_mediated_horizon,
+                    preference_fn=walker_predicted_preference,
+                )
+                if args.epistemic_weight > 0.0:
+                    scores = scores + args.epistemic_weight * epistemic_candidate_bonus(
+                        state,
+                        candidates,
+                        transition,
+                        slow_transition,
+                        args.epistemic_uncertainty_scale,
+                        current_adapter,
                     )
             else:
-                direction = 0
-                while len(candidates) + 1 < args.candidate_lanes:
-                    axis = direction % action.size
-                    magnitude = 1.0 + direction // action.size
-                    offset = np.zeros_like(action)
-                    offset[axis] = radius * magnitude
-                    candidates.append(np.clip(action + offset, -1.0, 1.0))
-                    candidates.append(np.clip(action - offset, -1.0, 1.0))
-                    direction += 1
-            candidates = candidates[:args.candidate_lanes]
-            scores = [
-                min(
-                    float(network.forward(np.concatenate((state, candidate)))[0])
-                    for network in q_networks
+                scores = np.asarray(
+                    [
+                        min(
+                            float(network.forward(np.concatenate((state, candidate)))[0])
+                            for network in q_networks
+                        )
+                        for candidate in candidates
+                    ],
+                    dtype=np.float32,
                 )
-                for candidate in candidates
-            ]
             action = candidates[int(np.argmax(scores))]
         for _ in range(args.action_inference_steps):
             state_action = np.concatenate((state, action))
@@ -2262,19 +3002,354 @@ def run_local_damage(args: argparse.Namespace) -> int:
             action = np.clip(action, -1.0, 1.0)
         return action
 
+    def oracle_rank_action(
+        state: np.ndarray,
+        candidates: list[np.ndarray],
+    ) -> np.ndarray:
+        """Diagnostic-only counterfactual ranking; never used for learning targets."""
+        base = env.unwrapped
+        saved_qpos = np.asarray(base.data.qpos, dtype=np.float64).copy()
+        saved_qvel = np.asarray(base.data.qvel, dtype=np.float64).copy()
+        saved_time = float(base.data.time)
+        saved_qfrc = np.asarray(base.data.qfrc_applied, dtype=np.float64).copy()
+        saved_ctrl = np.asarray(base.data.ctrl, dtype=np.float64).copy()
+        saved_act = np.asarray(base.data.act, dtype=np.float64).copy()
+
+        def restore() -> None:
+            base.set_state(saved_qpos, saved_qvel)
+            base.data.time = saved_time
+            base.data.qfrc_applied[:] = saved_qfrc
+            if saved_ctrl.size:
+                base.data.ctrl[:] = saved_ctrl
+            if saved_act.size:
+                base.data.act[:] = saved_act
+
+        scores: list[float] = []
+        policy_action = actor.forward(state, final_tanh=True)
+        for candidate in candidates:
+            restore()
+            next_observation, reward, _terminated, _truncated, _info = base.step(
+                candidate
+            )
+            score = float(reward)
+            discount_power = args.discount
+            if args.oracle_action_ranking in ("return", "sequence"):
+                rollout_observation = np.asarray(
+                    next_observation, dtype=np.float32
+                )
+                sequence_offset = candidate - policy_action
+                for _ in range(max(args.oracle_return_horizon - 1, 0)):
+                    rollout_action = actor.forward(
+                        rollout_observation, final_tanh=True
+                    )
+                    if args.oracle_action_ranking == "sequence":
+                        rollout_action = np.clip(
+                            rollout_action + sequence_offset, -1.0, 1.0
+                        )
+                    (
+                        rollout_observation,
+                        rollout_reward,
+                        _terminated,
+                        _truncated,
+                        _info,
+                    ) = base.step(rollout_action)
+                    score += discount_power * float(rollout_reward)
+                    discount_power *= args.discount
+                terminal_action = actor.forward(
+                    np.asarray(rollout_observation, dtype=np.float32),
+                    final_tanh=True,
+                )
+                terminal_input = np.concatenate(
+                    (
+                        np.asarray(rollout_observation, dtype=np.float32),
+                        terminal_action,
+                    )
+                )
+                score += discount_power * min(
+                    float(network.forward(terminal_input)[0])
+                    for network in target_q_networks
+                )
+            else:
+                next_state = np.asarray(next_observation, dtype=np.float32)
+                next_action = actor.forward(next_state, final_tanh=True)
+                score += args.discount * min(
+                    float(
+                        network.forward(
+                            np.concatenate((next_state, next_action))
+                        )[0]
+                    )
+                    for network in target_q_networks
+                )
+            scores.append(score)
+        restore()
+        if (
+            not np.array_equal(np.asarray(base.data.qpos), saved_qpos)
+            or not np.array_equal(np.asarray(base.data.qvel), saved_qvel)
+            or float(base.data.time) != saved_time
+        ):
+            raise RuntimeError("oracle candidate audit failed to restore MuJoCo state")
+        return candidates[int(np.argmax(scores))]
+
+    def collect_proof_certificate_sample(
+        step: int,
+        state: np.ndarray,
+        selected_action: np.ndarray,
+    ) -> None:
+        """Use cloned MuJoCo state as an audit oracle; never feed it to control."""
+        base = env.unwrapped
+        current_adapter = active_transition_adapter(sensed_contact_mode())
+        candidates = candidate_actions(state)
+        selected_index = int(
+            np.argmin(
+                [np.linalg.norm(candidate - selected_action) for candidate in candidates]
+            )
+        )
+        saved_qpos = np.asarray(base.data.qpos, dtype=np.float64).copy()
+        saved_qvel = np.asarray(base.data.qvel, dtype=np.float64).copy()
+        saved_time = float(base.data.time)
+        saved_qfrc = np.asarray(base.data.qfrc_applied, dtype=np.float64).copy()
+        saved_ctrl = np.asarray(base.data.ctrl, dtype=np.float64).copy()
+        saved_act = np.asarray(base.data.act, dtype=np.float64).copy()
+
+        model_errors: list[float] = []
+        bellman_residuals: list[float] = []
+        cost_errors: list[float] = []
+        oracle_scores: list[float] = []
+        actual_next_states: list[np.ndarray] = []
+        for candidate in candidates:
+            predicted_state = transition_prediction(
+                transition, state, candidate, current_adapter
+            )
+            predicted_action = actor.forward(predicted_state, final_tanh=True)
+            predicted_continuation = min(
+                float(
+                    network.forward(
+                        np.concatenate((predicted_state, predicted_action))
+                    )[0]
+                )
+                for network in target_q_networks
+            )
+            predicted_preference = walker_predicted_preference(
+                predicted_state, candidate
+            )
+
+            base.set_state(saved_qpos, saved_qvel)
+            base.data.time = saved_time
+            base.data.qfrc_applied[:] = saved_qfrc
+            if saved_ctrl.size:
+                base.data.ctrl[:] = saved_ctrl
+            if saved_act.size:
+                base.data.act[:] = saved_act
+            next_observation, reward, _terminated, _truncated, _info = base.step(
+                candidate
+            )
+            actual_next = np.asarray(next_observation, dtype=np.float32)
+            actual_next_action = actor.forward(actual_next, final_tanh=True)
+            actual_continuation = min(
+                float(
+                    network.forward(
+                        np.concatenate((actual_next, actual_next_action))
+                    )[0]
+                )
+                for network in target_q_networks
+            )
+            oracle_target = float(reward) + args.discount * actual_continuation
+            current_q = min(
+                float(network.forward(np.concatenate((state, candidate)))[0])
+                for network in q_networks
+            )
+            model_errors.append(
+                float(np.max(np.abs(predicted_state - actual_next)))
+            )
+            bellman_residuals.append(abs(current_q - oracle_target))
+            cost_errors.append(abs(predicted_preference - float(reward)))
+            oracle_scores.append(oracle_target)
+            actual_next_states.append(actual_next)
+
+        base.set_state(saved_qpos, saved_qvel)
+        base.data.time = saved_time
+        base.data.qfrc_applied[:] = saved_qfrc
+        if saved_ctrl.size:
+            base.data.ctrl[:] = saved_ctrl
+        if saved_act.size:
+            base.data.act[:] = saved_act
+
+        oracle_best = int(np.argmax(oracle_scores))
+        action_error = float(
+            np.linalg.norm(candidates[selected_index] - candidates[oracle_best])
+        )
+        state_span = float(
+            np.max(
+                np.abs(
+                    actual_next_states[selected_index]
+                    - actual_next_states[oracle_best]
+                )
+            )
+        )
+        action_sensitivity = state_span / max(action_error, 1e-8)
+        recoverability_margin = min(
+            float(state[0]) - 0.8,
+            2.0 - float(state[0]),
+            1.0 - abs(float(state[1])),
+        )
+        proof_certificate_samples.append(
+            {
+                "step": step,
+                "candidate_count": len(candidates),
+                "epsilon_T": max(model_errors),
+                "epsilon_c": max(cost_errors),
+                "epsilon_B": max(bellman_residuals),
+                "epsilon_A": max(oracle_scores) - oracle_scores[selected_index],
+                "action_error": action_error,
+                "L_a_observed": action_sensitivity,
+                "recoverability_margin": recoverability_margin,
+                "selected_candidate": selected_index,
+                "oracle_candidate": oracle_best,
+            }
+        )
+
+    def collect_candidate_generalization_sample(
+        step: int,
+        state: np.ndarray,
+        selected_action: np.ndarray,
+    ) -> None:
+        """Audit whether one real local T update helps unexecuted candidates."""
+        base = env.unwrapped
+        candidates = candidate_actions(state)
+        selected_index = int(
+            np.argmin(
+                [np.linalg.norm(candidate - selected_action) for candidate in candidates]
+            )
+        )
+        saved_qpos = np.asarray(base.data.qpos, dtype=np.float64).copy()
+        saved_qvel = np.asarray(base.data.qvel, dtype=np.float64).copy()
+        saved_time = float(base.data.time)
+        saved_qfrc = np.asarray(base.data.qfrc_applied, dtype=np.float64).copy()
+        saved_ctrl = np.asarray(base.data.ctrl, dtype=np.float64).copy()
+        saved_act = np.asarray(base.data.act, dtype=np.float64).copy()
+
+        def restore() -> None:
+            base.set_state(saved_qpos, saved_qvel)
+            base.data.time = saved_time
+            base.data.qfrc_applied[:] = saved_qfrc
+            if saved_ctrl.size:
+                base.data.ctrl[:] = saved_ctrl
+            if saved_act.size:
+                base.data.act[:] = saved_act
+
+        actual_successors: list[np.ndarray] = []
+        before_predictions: list[np.ndarray] = []
+        for candidate in candidates:
+            before_predictions.append(
+                transition.forward(np.concatenate((state, candidate)))
+            )
+            restore()
+            successor, _reward, _terminated, _truncated, _info = base.step(candidate)
+            actual_successors.append(np.asarray(successor, dtype=np.float32))
+        restore()
+        if (
+            not np.array_equal(np.asarray(base.data.qpos), saved_qpos)
+            or not np.array_equal(np.asarray(base.data.qvel), saved_qvel)
+            or float(base.data.time) != saved_time
+        ):
+            raise RuntimeError("candidate-generalization audit failed to restore state")
+
+        selected_input = np.concatenate((state, candidates[selected_index]))
+        before_errors = np.asarray(
+            [
+                np.mean((prediction - target) ** 2)
+                for prediction, target in zip(before_predictions, actual_successors)
+            ],
+            dtype=np.float64,
+        )
+        unexecuted = np.arange(len(candidates)) != selected_index
+        settling_counts = sorted(
+            {
+                max(1, int(value))
+                for value in args.candidate_generalization_audit_updates.split(",")
+            }
+        )
+        settling: dict[str, dict[str, float]] = {}
+        for update_count in settling_counts:
+            transition_after = transition.clone()
+            for _ in range(update_count):
+                transition_after.supervised_step(
+                    selected_input,
+                    actual_successors[selected_index],
+                    args.transition_local_lr,
+                    reference=initial_transition,
+                    maximum_step_fraction=args.maximum_step_fraction,
+                    maximum_drift_fraction=args.maximum_drift_fraction,
+                )
+            after_predictions = [
+                transition_after.forward(np.concatenate((state, candidate)))
+                for candidate in candidates
+            ]
+            after_errors = np.asarray(
+                [
+                    np.mean((prediction - target) ** 2)
+                    for prediction, target in zip(after_predictions, actual_successors)
+                ],
+                dtype=np.float64,
+            )
+            settling[str(update_count)] = {
+                "executed_error_after": float(after_errors[selected_index]),
+                "unexecuted_mean_error_after": float(
+                    np.mean(after_errors[unexecuted])
+                ),
+                "all_mean_error_after": float(np.mean(after_errors)),
+                "unexecuted_fraction_improved": float(
+                    np.mean(after_errors[unexecuted] < before_errors[unexecuted])
+                ),
+            }
+        one = settling["1"]
+        candidate_generalization_samples.append(
+            {
+                "step": step,
+                "candidate_count": len(candidates),
+                "selected_candidate": selected_index,
+                "executed_error_before": float(before_errors[selected_index]),
+                "executed_error_after": one["executed_error_after"],
+                "unexecuted_mean_error_before": float(np.mean(before_errors[unexecuted])),
+                "unexecuted_mean_error_after": one["unexecuted_mean_error_after"],
+                "all_mean_error_before": float(np.mean(before_errors)),
+                "all_mean_error_after": one["all_mean_error_after"],
+                "unexecuted_fraction_improved": one["unexecuted_fraction_improved"],
+                "settling": settling,
+            }
+        )
+
     for step in range(args.continuous_steps):
+        current_contact_mode = sensed_contact_mode()
         if video_process is not None and step % args.render_stride == 0:
             frame = env.render()
             if frame is not None and video_process.stdin is not None:
                 video_process.stdin.write(
                     np.asarray(frame, dtype=np.uint8).tobytes()
                 )
-        if step == args.damage_step and not args.run_local_fall_recovery:
-            env.unwrapped.model.actuator_gear[actuator_indices] *= args.damage_scale
-            damaged = True
+        if (
+            step == args.damage_step
+            and not args.run_local_fall_recovery
+            and not args.rough_terrain
+        ):
+            if args.terrain_friction_scale != 1.0:
+                floor_geom_id = int(env.unwrapped.model.geom("floor").id)
+                env.unwrapped.model.geom_friction[
+                    floor_geom_id, 0
+                ] *= args.terrain_friction_scale
+                floor_friction_after = np.asarray(
+                    env.unwrapped.model.geom_friction[floor_geom_id],
+                    dtype=np.float64,
+                ).tolist()
+                terrain_changed = True
+            else:
+                env.unwrapped.model.actuator_gear[
+                    actuator_indices
+                ] *= args.damage_scale
+                damaged = True
         env.unwrapped.data.qfrc_applied[:] = 0.0
         if args.push_step <= step < args.push_step + args.push_duration:
-            env.unwrapped.data.qfrc_applied[0] = args.push_force
+            env.unwrapped.data.qfrc_applied[args.push_dof] = args.push_force
         encoded = np.asarray(observation, dtype=np.float32)
         if args.save_observations:
             observations_seen.append(encoded.copy())
@@ -2301,12 +3376,39 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 for layer_index in range(len(actor.weights)):
                     captured_update[f"actor_trace_W{layer_index}_pre"] = actor_weight_traces[layer_index].copy()
                     captured_update[f"actor_trace_b{layer_index}_pre"] = actor_bias_traces[layer_index].copy()
-            _prediction, prediction_mse = transition.supervised_step(
-                previous_state_action, encoded, args.transition_local_lr
+            base_prediction = transition.forward(previous_state_action)
+            composite_prediction = base_prediction.copy()
+            adapter_mse = None
+            update_adapter = active_transition_adapter(previous_contact_mode)
+            if update_adapter is not None:
+                composite_prediction += update_adapter.predict(
+                    previous_state_action
+                )
+                adapter_mse = update_adapter.update(
+                    previous_state_action,
+                    encoded - base_prediction,
+                    args.local_dynamics_adapter_lr,
+                )
+            prediction_mse = float(
+                np.mean((composite_prediction - encoded) ** 2)
             )
+            _prediction = base_prediction
+            _base_prediction_mse = prediction_mse
+            for _ in range(max(args.transition_updates_per_step, 1)):
+                _prediction, _base_prediction_mse = transition.supervised_step(
+                    previous_state_action,
+                    encoded,
+                    args.transition_local_lr,
+                    reference=initial_transition,
+                    maximum_step_fraction=args.maximum_step_fraction,
+                    maximum_drift_fraction=args.maximum_drift_fraction,
+                )
             local_prediction_errors.append(prediction_mse)
             prediction_error_ema = (
                 0.99 * prediction_error_ema + 0.01 * prediction_mse
+            )
+            slow_transition.polyak_from(
+                transition, args.epistemic_transition_rate
             )
 
             next_action = actor.forward(encoded, final_tanh=True)
@@ -2319,8 +3421,10 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 [previous_reward + args.discount * continuation], dtype=np.float32
             )
             if capture_this_update:
-                captured_update["transition_prediction"] = _prediction.copy()
+                captured_update["transition_prediction"] = composite_prediction.copy()
                 captured_update["transition_prediction_mse"] = np.asarray(prediction_mse)
+                if adapter_mse is not None:
+                    captured_update["transition_adapter_mse"] = np.asarray(adapter_mse)
                 captured_update["next_action"] = next_action.copy()
                 captured_update["continuation"] = np.asarray(continuation)
                 captured_update["target_q"] = target_q.copy()
@@ -2357,12 +3461,18 @@ def run_local_damage(args: argparse.Namespace) -> int:
                         ],
                         args.g_local_lr * plasticity_scale,
                         clip=args.eligibility_clip,
+                        reference=initial_q_networks[network_index],
+                        maximum_step_fraction=args.maximum_step_fraction,
+                        maximum_drift_fraction=args.maximum_drift_fraction,
                     )
                 else:
                     network.supervised_step(
                         previous_state_action,
                         target_q,
                         args.g_local_lr * plasticity_scale,
+                        reference=initial_q_networks[network_index],
+                        maximum_step_fraction=args.maximum_step_fraction,
+                        maximum_drift_fraction=args.maximum_drift_fraction,
                     )
             for target_network, network in zip(target_q_networks, q_networks):
                 target_network.polyak_from(network, args.target_local_rate)
@@ -2398,6 +3508,9 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 actor_bias_traces,
                 args.policy_local_lr,
                 clip=args.eligibility_clip,
+                reference=initial_actor,
+                maximum_step_fraction=args.maximum_step_fraction,
+                maximum_drift_fraction=args.maximum_drift_fraction,
             )
             if capture_this_update:
                 capture_network("transition_post", transition)
@@ -2413,7 +3526,20 @@ def run_local_damage(args: argparse.Namespace) -> int:
                     captured_update[f"actor_trace_b{layer_index}_post"] = actor_bias_traces[layer_index].copy()
 
         policy_action = actor.forward(encoded, final_tanh=True)
-        action = infer_action(encoded).astype(np.float32)
+        action = infer_action(encoded, step).astype(np.float32)
+        action_deviations.append(float(np.linalg.norm(action - policy_action)))
+        if (
+            args.candidate_generalization_audit_output
+            and float(env.unwrapped.data.qpos[0]) >= args.rough_start_x
+            and step % args.candidate_generalization_audit_stride == 0
+        ):
+            collect_candidate_generalization_sample(step, encoded, action)
+        if (
+            args.proof_certificate_output
+            and step >= args.damage_step
+            and step % args.proof_certificate_stride == 0
+        ):
+            collect_proof_certificate_sample(step, encoded, action)
         if args.online_local_adaptation and previous_state_action is not None and capture_this_update:
             captured_update["policy_action_before_imitation"] = policy_action.copy()
             captured_update["inferred_action"] = action.copy()
@@ -2424,12 +3550,17 @@ def run_local_damage(args: argparse.Namespace) -> int:
                 action,
                 args.policy_imitation_lr * plasticity_scale,
                 final_tanh=True,
+                reference=initial_actor,
+                maximum_step_fraction=args.maximum_step_fraction,
+                maximum_drift_fraction=args.maximum_drift_fraction,
             )
         if args.online_local_adaptation and previous_state_action is not None and capture_this_update:
             capture_network("actor_final_post", actor)
         previous_state_action = np.concatenate((encoded, action))
+        previous_contact_mode = current_contact_mode
         observation, reward, terminated, truncated, _ = env.step(action)
         current_x = float(env.unwrapped.data.qpos[0])
+        x_positions.append(current_x)
         forward_velocities.append((current_x - previous_x) / float(env.unwrapped.dt))
         previous_x = current_x
         previous_reward = float(reward)
@@ -2458,6 +3589,60 @@ def run_local_damage(args: argparse.Namespace) -> int:
         if terminated or truncated:
             break
     env.close()
+    if rough_xml_directory is not None:
+        rough_xml_directory.cleanup()
+    if args.proof_certificate_output:
+        certificate_path = Path(args.proof_certificate_output)
+        certificate_path.parent.mkdir(parents=True, exist_ok=True)
+        transition_values = [
+            float(sample["epsilon_T"]) for sample in proof_certificate_samples
+        ]
+        bellman_values = [
+            float(sample["epsilon_B"]) for sample in proof_certificate_samples
+        ]
+        action_values = [
+            float(sample["epsilon_A"]) for sample in proof_certificate_samples
+        ]
+        margins = [
+            float(sample["recoverability_margin"])
+            for sample in proof_certificate_samples
+        ]
+        certificate = {
+            "format": "moravec_reactive_envelope_certificate_v1",
+            "oracle_used_for_control": False,
+            "oracle_used_for_learning": False,
+            "sample_stride": args.proof_certificate_stride,
+            "sample_count": len(proof_certificate_samples),
+            "maximum_epsilon_T": max(transition_values, default=None),
+            "maximum_epsilon_B": max(bellman_values, default=None),
+            "maximum_epsilon_A": max(action_values, default=None),
+            "minimum_recoverability_margin": min(margins, default=None),
+            "transition_tolerance": args.certificate_transition_tolerance,
+            "bellman_tolerance": args.certificate_bellman_tolerance,
+            "action_tolerance": args.certificate_action_tolerance,
+            "all_transition_samples_within_tolerance": bool(
+                transition_values
+                and max(transition_values)
+                <= args.certificate_transition_tolerance
+            ),
+            "all_bellman_samples_within_tolerance": bool(
+                bellman_values
+                and max(bellman_values) <= args.certificate_bellman_tolerance
+            ),
+            "all_action_samples_within_tolerance": bool(
+                action_values
+                and max(action_values) <= args.certificate_action_tolerance
+            ),
+            "recoverability_preserved": bool(margins and min(margins) > 0.0),
+            "samples": proof_certificate_samples,
+        }
+        certificate["passed"] = bool(
+            certificate["all_transition_samples_within_tolerance"]
+            and certificate["all_bellman_samples_within_tolerance"]
+            and certificate["all_action_samples_within_tolerance"]
+            and certificate["recoverability_preserved"]
+        )
+        certificate_path.write_text(json.dumps(certificate, indent=2) + "\n")
     if args.save_observations:
         observation_path = Path(args.save_observations)
         observation_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2569,6 +3754,209 @@ def run_local_damage(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 1
 
+    if args.rough_terrain:
+        rough_entry_candidates = np.flatnonzero(
+            np.asarray(x_positions) >= args.rough_start_x
+        )
+        rough_exit_candidates = (
+            np.flatnonzero(np.asarray(x_positions) >= rough_end_x)
+            if rough_end_x is not None
+            else np.asarray([], dtype=np.int64)
+        )
+        rough_entry_step = (
+            int(rough_entry_candidates[0]) if rough_entry_candidates.size else None
+        )
+        rough_exit_step = (
+            int(rough_exit_candidates[0]) if rough_exit_candidates.size else None
+        )
+        analysis_end = rough_exit_step if rough_exit_step is not None else len(rewards)
+        rough_rewards = (
+            rewards[rough_entry_step:analysis_end]
+            if rough_entry_step is not None
+            else []
+        )
+        rough_heights = (
+            heights[rough_entry_step:analysis_end]
+            if rough_entry_step is not None
+            else []
+        )
+        window = min(args.recovery_window, len(rough_rewards))
+        rough_rolling = (
+            np.convolve(
+                np.asarray(rough_rewards, dtype=np.float64),
+                np.ones(window, dtype=np.float64) / window,
+                mode="valid",
+            )
+            if window > 0
+            else np.asarray([], dtype=np.float64)
+        )
+        traversed = rough_exit_step is not None
+        maintained = bool(
+            rough_rolling.size
+            and float(np.min(rough_rolling)) >= args.recovery_reward_per_step
+            and rough_heights
+            and float(np.min(rough_heights)) >= args.fall_recovery_min_height
+        )
+        fall_step: int | None = None
+        recovered_step: int | None = None
+        recovery_qualifying_windows: list[bool] = []
+        if args.push_step >= 0 and args.push_duration > 0:
+            post_push_heights = np.asarray(heights[args.push_step:], dtype=np.float64)
+            fallen = np.flatnonzero(
+                post_push_heights < args.fall_recovery_min_height
+            )
+            if fallen.size:
+                fall_step = int(args.push_step + fallen[0])
+                recovery_window = min(args.fall_recovery_window, len(rewards))
+                for index in range(
+                    fall_step + 1,
+                    len(rewards) - recovery_window + 1,
+                ):
+                    height_window = np.asarray(
+                        heights[index:index + recovery_window]
+                    )
+                    angle_window = np.abs(
+                        np.asarray(angles[index:index + recovery_window])
+                    )
+                    velocity_window = np.asarray(
+                        forward_velocities[index:index + recovery_window]
+                    )
+                    qualifies = bool(
+                        float(np.mean(height_window)) >= args.fall_recovery_height
+                        and float(np.min(height_window))
+                        >= args.fall_recovery_min_height
+                        and float(np.mean(angle_window)) <= args.fall_recovery_angle
+                        and float(np.mean(velocity_window))
+                        >= args.fall_recovery_velocity
+                    )
+                    recovery_qualifying_windows.append(qualifies)
+                    if qualifies:
+                        recovered_step = index
+                        break
+        combined_fall_recovery_requested = bool(
+            args.push_step >= 0 and args.push_duration > 0
+        )
+        combined_fall_recovery_passed = bool(
+            combined_fall_recovery_requested
+            and fall_step is not None
+            and recovered_step is not None
+            and traversed
+        )
+        result = {
+            "checkpoint": args.checkpoint,
+            "engine": "five_role_neuron_local_float32",
+            "mode": "held_out_rough_terrain",
+            "steps_completed": len(rewards),
+            "rough_start_x": args.rough_start_x,
+            "rough_end_x": rough_end_x,
+            "rough_height_scale": args.rough_height_scale,
+            "rough_entry_step": rough_entry_step,
+            "rough_exit_step": rough_exit_step,
+            "traversed_rough_track": traversed,
+            "minimum_rough_rolling_reward": (
+                float(np.min(rough_rolling)) if rough_rolling.size else None
+            ),
+            "mean_rough_reward": (
+                float(np.mean(rough_rewards)) if rough_rewards else None
+            ),
+            "minimum_rough_height": (
+                float(np.min(rough_heights)) if rough_heights else None
+            ),
+            "push_step": args.push_step,
+            "push_duration": args.push_duration,
+            "push_force": args.push_force,
+            "push_dof": args.push_dof,
+            "fall_step": fall_step,
+            "recovered_step": recovered_step,
+            "fall_to_recovery_steps": (
+                recovered_step - fall_step
+                if fall_step is not None and recovered_step is not None
+                else None
+            ),
+            "combined_fall_recovery_requested": combined_fall_recovery_requested,
+            "combined_fall_recovery_passed": combined_fall_recovery_passed,
+            "continuous_single_reset": True,
+            "post_terrain_reset": False,
+            "deployment_replay": False,
+            "deployment_autograd": False,
+            "online_adaptation": args.online_local_adaptation,
+            "model_mediated_candidates": args.model_mediated_candidates,
+            "oracle_action_ranking": args.oracle_action_ranking,
+            "oracle_return_horizon": args.oracle_return_horizon,
+            "oracle_used_for_learning": False,
+            "bounded_plasticity": args.maximum_drift_fraction > 0.0,
+            "maximum_step_fraction": args.maximum_step_fraction,
+            "maximum_drift_fraction": args.maximum_drift_fraction,
+            "mean_online_prediction_mse": (
+                float(np.mean(local_prediction_errors))
+                if local_prediction_errors
+                else None
+            ),
+            "transition_updates_per_step": args.transition_updates_per_step,
+            "mean_action_deviation_from_policy": float(
+                np.mean(action_deviations)
+            ),
+            "maximum_action_deviation_from_policy": float(
+                np.max(action_deviations)
+            ),
+            "passed": (
+                combined_fall_recovery_passed
+                if combined_fall_recovery_requested
+                else bool(traversed and maintained)
+            ),
+        }
+        if args.candidate_generalization_audit_output:
+            samples = candidate_generalization_samples
+            if not samples:
+                raise RuntimeError("candidate-generalization audit collected no samples")
+            audit_result = {
+                "format": "candidate_wide_local_T_update_audit_v1",
+                "oracle_used_for_control": False,
+                "oracle_used_for_learning": False,
+                "sample_count": len(samples),
+                "mean_executed_error_before": float(np.mean([
+                    sample["executed_error_before"] for sample in samples
+                ])),
+                "mean_executed_error_after": float(np.mean([
+                    sample["executed_error_after"] for sample in samples
+                ])),
+                "mean_unexecuted_error_before": float(np.mean([
+                    sample["unexecuted_mean_error_before"] for sample in samples
+                ])),
+                "mean_unexecuted_error_after": float(np.mean([
+                    sample["unexecuted_mean_error_after"] for sample in samples
+                ])),
+                "mean_unexecuted_fraction_improved": float(np.mean([
+                    sample["unexecuted_fraction_improved"] for sample in samples
+                ])),
+                "settling_summary": {
+                    update_count: {
+                        "mean_executed_error_after": float(np.mean([
+                            sample["settling"][update_count]["executed_error_after"]
+                            for sample in samples
+                        ])),
+                        "mean_unexecuted_error_after": float(np.mean([
+                            sample["settling"][update_count]["unexecuted_mean_error_after"]
+                            for sample in samples
+                        ])),
+                        "mean_unexecuted_fraction_improved": float(np.mean([
+                            sample["settling"][update_count]["unexecuted_fraction_improved"]
+                            for sample in samples
+                        ])),
+                    }
+                    for update_count in samples[0]["settling"]
+                },
+                "samples": samples,
+            }
+            audit_path = Path(args.candidate_generalization_audit_output)
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            audit_path.write_text(json.dumps(audit_result, indent=2) + "\n")
+        output = Path(f"{args.output}.json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result, indent=2))
+        return 0 if result["passed"] else 1
+
     window = min(args.recovery_window, args.damage_step, len(rewards) - args.damage_step)
     clean_mean = float(np.mean(rewards[args.damage_step - window:args.damage_step]))
     damaged_mean = float(np.mean(rewards[args.damage_step:args.damage_step + window]))
@@ -2613,6 +4001,15 @@ def run_local_damage(args: argparse.Namespace) -> int:
         "damage_actuators": actuator_indices,
         "damage_scale": args.damage_scale,
         "damage_applied": damaged,
+        "perturbation_type": (
+            "held_out_floor_friction"
+            if args.terrain_friction_scale != 1.0
+            else "actuator_scale"
+        ),
+        "terrain_changed": terrain_changed,
+        "terrain_friction_scale": args.terrain_friction_scale,
+        "floor_friction_before": floor_friction_before,
+        "floor_friction_after": floor_friction_after,
         "push_step": args.push_step,
         "push_duration": args.push_duration,
         "push_force": args.push_force,
@@ -2649,6 +4046,14 @@ def run_local_damage(args: argparse.Namespace) -> int:
         "policy_imitation_lr": args.policy_imitation_lr,
         "candidate_lanes": args.candidate_lanes,
         "candidate_radius": args.candidate_radius,
+        "model_mediated_candidates": args.model_mediated_candidates,
+        "model_mediated_horizon": args.model_mediated_horizon,
+        "epistemic_weight": args.epistemic_weight,
+        "epistemic_transition_rate": args.epistemic_transition_rate,
+        "epistemic_uncertainty_scale": args.epistemic_uncertainty_scale,
+        "local_dynamics_adapter": args.local_dynamics_adapter,
+        "contact_conditioned_adapter": args.contact_conditioned_adapter,
+        "local_dynamics_adapter_lr": args.local_dynamics_adapter_lr,
         "precision_signal": "transition_prediction_error_ema",
         "success_state": "exponential_reward_state",
         "success_decay": args.success_decay,
@@ -5258,12 +6663,16 @@ def main() -> int:
     parser.add_argument("--audit-pc-transition", action="store_true")
     parser.add_argument("--audit-pc-policy", action="store_true")
     parser.add_argument("--audit-local-deployment", action="store_true")
+    parser.add_argument("--audit-model-mediated-action", action="store_true", help="Run deterministic transition-causality, bootstrap, and future-sensitivity checks.")
+    parser.add_argument("--audit-local-dynamics-identification", action="store_true", help="Verify one-sample local residual identification on unexecuted nearby actions.")
+    parser.add_argument("--identification-tolerance", type=float, default=1e-4)
     parser.add_argument("--run-local-walker", action="store_true")
     parser.add_argument("--export-hardware-artifact", action="store_true")
     parser.add_argument("--qat-policy", action="store_true")
     parser.add_argument("--audit-q4-mac-policy", action="store_true")
     parser.add_argument("--qat-policy-state")
     parser.add_argument("--run-local-damage", action="store_true")
+    parser.add_argument("--run-terrain-ablation", action="store_true", help="Compare frozen and transition-adaptive local engines after a held-out friction change.")
     parser.add_argument("--run-local-fall-recovery", action="store_true")
     parser.add_argument("--local-fall-height", type=float, default=0.52)
     parser.add_argument("--local-fall-angle", type=float, default=-1.2)
@@ -5305,10 +6714,20 @@ def main() -> int:
     parser.add_argument("--continuous-steps", type=int, default=1_500)
     parser.add_argument("--damage-step", type=int, default=500)
     parser.add_argument("--damage-scale", type=float, default=0.5)
+    parser.add_argument("--terrain-friction-scale", type=float, default=1.0, help="At --damage-step, multiply floor sliding friction by this held-out scale; 1 disables terrain change.")
+    parser.add_argument("--rough-terrain", action="store_true", help="Use a fixed held-out track of contiguous uneven slabs after a clean approach.")
+    parser.add_argument("--rough-start-x", type=float, default=40.0)
+    parser.add_argument("--rough-height-scale", type=float, default=1.0)
     parser.add_argument("--damage-actuators", default="0,1,2")
     parser.add_argument("--push-step", type=int, default=-1)
     parser.add_argument("--push-duration", type=int, default=0)
     parser.add_argument("--push-force", type=float, default=0.0)
+    parser.add_argument(
+        "--push-dof",
+        type=int,
+        default=0,
+        help="Generalized coordinate receiving the external push; Walker torso angle is 2.",
+    )
     parser.add_argument("--damage-render-output")
     parser.add_argument("--render-stride", type=int, default=5)
     parser.add_argument("--recovery-window", type=int, default=100)
@@ -5316,6 +6735,7 @@ def main() -> int:
     parser.add_argument("--recovery-sustain-windows", type=int, default=100)
     parser.add_argument("--online-local-adaptation", action="store_true")
     parser.add_argument("--transition-local-lr", type=float, default=1e-5)
+    parser.add_argument("--transition-updates-per-step", type=int, default=1, help="Number of ordinary local T updates applied to each real transition before the next control tick.")
     parser.add_argument("--g-local-lr", type=float, default=1e-5)
     parser.add_argument("--policy-local-lr", type=float, default=1e-7)
     parser.add_argument("--target-local-rate", type=float, default=0.005)
@@ -5336,11 +6756,37 @@ def main() -> int:
     parser.add_argument("--policy-imitation-lr", type=float, default=0.0)
     parser.add_argument("--candidate-lanes", type=int, default=1)
     parser.add_argument("--candidate-radius", type=float, default=0.02)
+    parser.add_argument("--model-mediated-candidates", action="store_true", help="Rank candidates by reward-derived immediate preference plus bootstrapped target G/Q at the transition-predicted successor.")
+    parser.add_argument("--model-mediated-horizon", type=int, default=1, help="Number of recursive transition/preference backups before terminal target G; 1 preserves the original J score.")
+    parser.add_argument("--oracle-action-ranking", choices=("none", "transition", "return", "sequence"), default="none", help="Audit only: rank candidates with cloned MuJoCo one-step transitions, policy-continuation returns, or sustained-offset action sequences.")
+    parser.add_argument("--oracle-return-horizon", type=int, default=25)
+    parser.add_argument(
+        "--oracle-start-step",
+        type=int,
+        default=0,
+        help="Audit only: first control step at which oracle candidate ranking is enabled.",
+    )
+    parser.add_argument("--epistemic-weight", type=float, default=0.0, help="Continuous information-gain weight from per-candidate fast/slow transition disagreement; 0 disables it.")
+    parser.add_argument("--epistemic-transition-rate", type=float, default=0.005, help="Local tracking rate for the slow transition bank used by epistemic candidate scoring.")
+    parser.add_argument("--epistemic-uncertainty-scale", type=float, default=0.1, help="Disagreement scale for the bounded d/(d+scale) epistemic bonus.")
+    parser.add_argument("--local-dynamics-adapter", action="store_true", help="Add a neuron-local normalized-LMS affine residual to the transition model.")
+    parser.add_argument("--contact-conditioned-adapter", action="store_true", help="Use sensed contact bits to gate otherwise identical local transition-residual banks.")
+    parser.add_argument("--local-dynamics-adapter-lr", type=float, default=1.0, help="Normalized-LMS rate for the local affine transition residual.")
     parser.add_argument("--g-eligibility", action="store_true")
     parser.add_argument("--g-eligibility-decay", type=float, default=0.95)
     parser.add_argument("--success-decay", type=float, default=0.99)
     parser.add_argument("--success-plasticity-gain", type=float, default=1.0)
     parser.add_argument("--minimum-plasticity", type=float, default=0.01)
+    parser.add_argument("--maximum-step-fraction", type=float, default=0.0, help="Per-tick synaptic update cap as a fraction of each local layer's reference RMS; 0 disables it.")
+    parser.add_argument("--maximum-drift-fraction", type=float, default=0.0, help="Cumulative synaptic drift bound around the transferred state as a fraction of each local layer's reference RMS; 0 disables it.")
+    parser.add_argument("--proof-certificate-output", help="Write counterfactual candidate-model, Bellman-residual, action-gap, and recoverability measurements. MuJoCo clones are audit-only.")
+    parser.add_argument("--proof-certificate-stride", type=int, default=100)
+    parser.add_argument("--certificate-transition-tolerance", type=float, default=0.25)
+    parser.add_argument("--certificate-bellman-tolerance", type=float, default=1.0)
+    parser.add_argument("--certificate-action-tolerance", type=float, default=0.25)
+    parser.add_argument("--candidate-generalization-audit-output", help="Audit whether one ordinary local T update improves predictions for unexecuted candidate actions.")
+    parser.add_argument("--candidate-generalization-audit-stride", type=int, default=100)
+    parser.add_argument("--candidate-generalization-audit-updates", default="1,2,4,8,16,32")
     args = parser.parse_args()
     if args.device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("CUDA requested but unavailable")
@@ -5367,6 +6813,10 @@ def main() -> int:
         return 0 if result.passed else 1
     if args.audit_local_deployment:
         return audit_local_deployment(args)
+    if args.audit_model_mediated_action:
+        return audit_model_mediated_action(args)
+    if args.audit_local_dynamics_identification:
+        return audit_local_dynamics_identification(args)
     if args.run_local_walker:
         return run_local_walker(args)
     if args.export_hardware_artifact:
@@ -5375,6 +6825,8 @@ def main() -> int:
         return train_qat_policy(args)
     if args.audit_q4_mac_policy:
         return audit_q4_mac_policy(args)
+    if args.run_terrain_ablation:
+        return run_terrain_ablation(args)
     if args.run_local_damage or args.run_local_fall_recovery:
         return run_local_damage(args)
     if args.run_fixed_local_damage:

@@ -45,6 +45,378 @@ runs/demo_videos/walker2d_local_online_recovery.mp4
 | Physical signoff | First neuron-tile run met 10 MHz setup/hold and reached zero detailed-route violations, but retained 399 antenna-net and 562 antenna-pin violations |
 | Diode-corrected physical run | Started and reached global routing, then was interrupted before detailed route/signoff; no pass is claimed |
 
+## Model-mediated Moravec ablation (2026-09-20)
+
+Candidate selection now has an audited successor-state path:
+
+```text
+candidate action
+-> local transition prediction
+-> Walker reward-derived immediate preference
+-> bootstrapped target G/Q at the predicted successor
+-> fixed argmax reduction
+```
+
+Three deterministic checks pass: changing only the transition prediction changes
+the selected action in the expected direction; the local bootstrap matches the
+reference arithmetic within `2.44e-8`; and the selector rejects a better
+immediate action when its predicted continuation is worse. The existing RL/AIF
+equivalence audit remains passing.
+
+The first frozen-versus-adaptive continuous-rollout tests do not yet establish
+stable Moravec-regime recovery:
+
+| Perturbation | Frozen result | Adaptive result | Conclusion |
+|---|---|---|---|
+| floor sliding friction `0.7 -> 0.14` | no failure; tail `6.105` reward/step | no failure; tail `5.970` | held-out robustness only, not adaptation |
+| one-leg torque `50%` | no failure; tail `5.470` | no failure; tail `5.469` | robustness only; adaptive transition MSE `0.147` vs frozen `0.449` |
+| one-leg torque `30%` | failure at step `2512`; no recovery; post-failure peak `1.423` | failure at `1275`; transient recovery at `1961`; post-failure peak `5.274`; eventual fall | meaningful transient adaptive advantage, sustained recovery fails |
+| one-leg torque `10%` | failure at step `1163`; no recovery; post-failure peak `1.462` | failure at `1244`; transient recovery at `1547`; post-failure peak `4.244`; eventual fall | meaningful transient adaptive advantage, sustained recovery fails |
+
+All arms use the same transferred five-role checkpoint and seed, one reset before
+the trajectory, no post-change reset, no replay, no minibatch, no autograd, no
+external controller, 65 local candidate lanes, and the model-mediated scorer.
+The adaptive arms use the previously accepted local rates for transition,
+eligibility-G, and policy amortization. These results support causal transient
+adaptation and improved online model fit, but **do not support a stable unseen-
+dynamics recovery claim yet**.
+
+### Held-out physical rough terrain
+
+A literal MuJoCo rough track was generated from the standard Walker model at
+runtime: 32 contiguous slabs spanning `38.4 m`, with a fixed repeating height
+profile from `0.015 m` to `0.075 m`. The track begins at `x=40 m`, after an
+uninterrupted clean approach, and was absent from replay-based acquisition.
+
+The adaptive run applied the same local transition, eligibility-G, and policy-
+amortization updates continuously. To prevent cumulative erasure, every local
+synaptic update was capped at `0.1%` of its layer-reference RMS per tick and at
+`5%` cumulative drift from the transferred state. These bounds apply to the
+existing unified update rule; there is no separate terrain controller, mode
+switch, action remap, replay, reset, or checkpoint reload.
+
+| Engine | Rough entry/exit | Minimum 100-step reward | Mean rough reward | Minimum torso height | Result |
+|---|---:|---:|---:|---:|---|
+| frozen five-role | `1153 / 2128` | `5.268` | `5.923` | `0.862` | PASS |
+| bounded always-online | `1132 / 2082` | `5.604` | `6.047` | `0.963` | PASS |
+
+Both engines traversed the full unseen track. This establishes transferred
+rough-terrain robustness and shows that bounded online plasticity can remain
+active without erasing gait. Since the frozen engine also passed, this test does
+not establish that online adaptation was necessary for traversal; that causal
+claim still requires a fixed terrain where frozen fails and adaptive succeeds.
+
+A frozen-only height calibration then increased the same fixed terrain profile
+without changing any engine parameter. Frozen passed height scales `2x`, `3x`,
+`4x`, and `4.5x`, then failed at `4.75x` (`7.125-35.625 cm` slabs): it entered
+but did not exit the track, with minimum rolling reward `0.977`. The adaptive
+engine was run once at that locked boundary with the same bounds and learning
+rates used above. It also failed, eventually falling to height `0.118 m`, with
+minimum rolling reward `-2.850`. At `5x`, both engines also failed.
+
+Therefore no frozen-fails/adaptive-succeeds rough-terrain regime has been
+demonstrated. Current bounded plasticity safely preserves the transferred gait
+on moderate rough terrain but does not extend its physical robustness boundary;
+near that boundary, online updates are presently destabilizing.
+
+### Fixed-architecture rough-terrain envelope
+
+To avoid further architecture search, the original one-step augmented engine
+was frozen before evaluation. The matrix used roughness scales `1`, `2`, `3`,
+`4`, and `4.5`; seeds `7`, `17`, and `27`; and paired frozen/online arms. Every
+run used the same transferred checkpoint, 65 candidate lanes, bounded
+plasticity, and 4,000 uninterrupted control steps. The online rates remained
+fixed at transition `1e-5`, G `3e-6`, policy gradient `0`, and policy imitation
+`1e-5`. Epistemic bonuses, affine/contact adapters, and recursive G scoring
+were disabled.
+
+| Roughness | Frozen pass | Online pass | Frozen traverse | Online traverse | Frozen mean reward | Online mean reward | Mean online - frozen |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1x` | `3/3` | `3/3` | `3/3` | `3/3` | `6.073` | `6.079` | `+0.006` |
+| `2x` | `3/3` | `3/3` | `3/3` | `3/3` | `6.175` | `6.126` | `-0.048` |
+| `3x` | `3/3` | `1/3` | `3/3` | `2/3` | `5.933` | `3.768` | `-2.164` |
+| `4x` | `1/3` | `1/3` | `3/3` | `3/3` | `4.400` | `4.034` | `-0.366` |
+| `4.5x` | `1/3` | `0/3` | `2/3` | `0/3` | `3.881` | `1.589` | `-2.292` |
+
+The predetermined acceptance condition was a severity at which online control
+consistently outperformed the paired frozen engine. No such severity was found.
+At `1x-2x`, behavior is effectively equivalent and does not establish an
+adaptation advantage. At `3x-4.5x`, online learning is less reliable overall.
+Therefore this fixed implementation is **falsified as a demonstrated Walker
+rough-terrain adaptation advantage** over the tested envelope. This conclusion
+does not negate local online learning or transferred gait execution; it means
+their present composition does not produce robust behavioral OOD improvement.
+
+### Causal oracle decomposition
+
+The fixed `3x`, seed `7` online failure was decomposed without changing its
+checkpoint, online rates, 65 candidate actions, or uninterrupted trajectory.
+Audit-only MuJoCo clones were used to rank candidates and were restored exactly
+before every real action. Oracle transitions were never used as learning
+targets.
+
+| Ranking arm | Passed | Rough exit | Mean rough reward | Minimum rolling reward | Minimum height |
+|---|---:|---:|---:|---:|---:|
+| learned T + learned G | no | `2346` | `4.849` | `-0.371` | `0.312` |
+| oracle one-step T + learned G | yes | `2051` | `6.192` | `5.216` | `0.979` |
+| oracle five-step return | yes | `2125` | `5.781` | `4.856` | `0.979` |
+
+Replacing only candidate transition predictions with real one-step successors
+turns the failed run into a strong pass while retaining learned G and the exact
+same action set. Therefore, for this case:
+
+```text
+candidate action coverage: sufficient
+learned G with correct successors: sufficient
+learned candidate-wide T: primary blocker
+```
+
+The five-step oracle-return pass independently confirms that stabilizing
+actions exist inside the current candidate neighborhood. This does not solve
+deployment because the oracle is forbidden there; it removes ambiguity about
+what must be fixed. Further Walker work should target candidate-wide online
+transition prediction, not G, recursive depth, or action radius, unless a new
+oracle decomposition shows otherwise.
+
+### Ordinary T-update generalization audit
+
+The existing transition network and its ordinary one-sample local update were
+audited on the same fixed `3x`, seed `7` failure. At 28 sampled rough-terrain
+states, MuJoCo clones supplied evaluation-only outcomes for all 65 candidates.
+A disposable copy of T received exactly one normal update using only the
+executed candidate; neither clone outcomes nor the disposable network affected
+control or learning.
+
+| Metric | Before update | After one update |
+|---|---:|---:|
+| executed-action mean MSE | `0.2396` | `0.1978` |
+| unexecuted-candidate mean MSE | `0.2430` | `0.2029` |
+
+The executed action improved at `28/28` sampled states. Mean error across the
+64 unexecuted candidates also improved at `28/28` states, and every individual
+unexecuted candidate improved at every sample (`1.000` mean improved fraction).
+Therefore the existing network formulation and local update do generalize in
+the required direction across the nearby action set. The remaining failure is
+quantitative: one update reduces candidate error by about `16.5%` on average
+but leaves it far above the accuracy demonstrated necessary by the oracle-T
+pass before the next physical control tick.
+
+### Multiple local T-settling updates
+
+The identical ordinary local T update was then repeated on the same real
+transition in disposable audit copies. No replay sample, model, objective, or
+controller was added.
+
+| Local T updates | Mean unexecuted-candidate MSE | Candidate fraction improved |
+|---:|---:|---:|
+| `0` | `0.2430` | n/a |
+| `1` | `0.2029` | `1.000` |
+| `2` | `0.1713` | `1.000` |
+| `4` | `0.1227` | `1.000` |
+| `8` | `0.0641` | `1.000` |
+| `16` | `0.0197` | `1.000` |
+| `32` | `0.0040` | `1.000` |
+
+Sixteen updates were selected before behavioral validation as the first count
+to reduce mean candidate error by more than one order of magnitude. With all
+other settings fixed:
+
+| Roughness | Frozen pass/reward | One-update online pass/reward | 16-update online pass/reward |
+|---:|---:|---:|---:|
+| `3x` | `3/3`, `5.933` | `1/3`, `3.768` | `3/3`, `6.215` |
+| `4x` | `1/3`, `4.400` | `1/3`, `4.034` | `1/3`, `4.004` |
+
+At `3x`, faster settling removes the online-learning instability across all
+three seeds and raises mean reward above frozen control by `0.282`. At `4x`, it
+produces one direct frozen-fails/online-succeeds case (seed `17`: reward
+`3.574 -> 5.671`, minimum height `0.293 -> 1.033`) but is not consistent across
+seeds; the aggregate pass rate remains `1/3`. Thus multiple local updates are
+a causal and hardware-relevant improvement, but the current evidence supports
+a bounded `3x` result rather than broad rough-terrain superiority.
+
+### Combined unseen-terrain fall-to-gait test
+
+A stricter uninterrupted test combines the held-out `3x` rough track with a
+physical torso torque at control step `1500`. The torque is applied through
+MuJoCo generalized-force DOF 2 for 20 steps at `-500`; it does not modify the
+observation, action, policy, or simulator state. A run passes only if torso
+height first falls below `0.8`, a later 200-step window restores the existing
+height, angle, and velocity gait criteria, and the Walker finishes the rough
+track without a reset.
+
+For seed 7, the frozen engine fell at step `1603`, never recovered, and never
+finished the track. With the identical checkpoint, terrain, and perturbation,
+the online engine using 32 local T-settling updates per physical transition
+fell at step `1521`, recovered at step `1646` (`125` control steps), and
+finished the track at step `2308`. Deployment used no replay, autograd,
+oracle, remap, reset, or external controller.
+
+This result did not replicate at seed 17: frozen, online-32, and online-64 all
+fell without recovery. The evidence therefore establishes that the combined
+online mechanism can produce fall-to-gait recovery on unseen terrain, and that
+additional local settling can be causally decisive, but not yet that recovery
+is reliable across seeds.
+
+#### Seed-17 oracle decomposition
+
+Audit-only cloned MuJoCo physics was used to isolate the seed-17 failure. None
+of these oracle outcomes were supplied as learning targets or retained in the
+deployable engine.
+
+| Candidate audit | Result |
+|---|---:|
+| exact one-step ranking, existing 65-action neighborhood | no recovery |
+| exact 25-step return after one existing candidate | no recovery |
+| exact one-step ranking, `5x` broader candidate radius | no recovery |
+| exact 25-step return after one broader candidate | no recovery |
+| exact 25-step sustained broader action offsets | no recovery |
+
+Thus seed 17 is not explained by stale learned T/G rankings or by a single
+missing nearby action. More local T settling cannot solve this case. Within
+the tested action family, the transferred recovery skill lacks a trajectory
+out of this landing; the remaining boundary is richer coordinated sequence
+inference or broader transferred fall-state competence. This conclusion does
+not rule out all possible action sequences.
+
+### Reactive-envelope certificate
+
+A certification-only MuJoCo oracle now evaluates all 65 candidate actions at
+sampled states without feeding any oracle transition into control or learning.
+It measures candidate next-state error, Bellman/EFE residual, selected-action
+score gap, and distance to the Walker healthy-state boundary. Fixed provisional
+tolerances were set to `0.25`, `1.0`, and `0.25`, respectively.
+
+| Endpoint | Tail reward/step | max transition error | max Bellman residual | max action gap | min margin | Certificate |
+|---|---:|---:|---:|---:|---:|---|
+| friction scale `0.2` | `6.008` | `0.724` | `2.379` | `0.367` | `0.134` | FAIL |
+| actuator scale `0.5` | `5.378` | `2.158` | `12.388` | `0.520` | `0.107` | FAIL |
+
+Both continuous runs remained upright and productive, but both certificates
+failed all three error tolerances. Thus the current engine demonstrates
+behavioral robustness at these two endpoints, not the promised bounded-error
+adaptation guarantee. The finite sampled audit also does not establish uniform
+bounds over the continuous state/action envelope.
+
+### Continuous epistemic identification test
+
+The deployment selector was extended with a bounded, continuously active
+epistemic term. Each candidate lane compares the prediction of the adapting
+transition model with a slowly tracking local transition bank:
+
+\[
+b_{\mathrm{epi}}(s,a)=\frac{d(s,a)}{d(s,a)+0.1},\qquad
+d=\|T_{\mathrm{fast}}(s,a)-T_{\mathrm{slow}}(s,a)\|_2^2.
+\]
+
+The candidate score adds `0.2 * b_epi`; therefore information gain is bounded
+and cannot contribute more than `0.2` to a candidate score. Both transition
+banks and their tracking operation are local and hardware implementable. There
+is no exploration schedule, replay, reset, external controller, or oracle input.
+A deterministic audit confirms that disagreement selects the informative
+candidate when pragmatic scores tie, while a sufficiently better pragmatic
+candidate remains selected.
+
+The fixed test used persistent `0.3` effectiveness on one leg:
+
+| Engine | Failure | Best post-failure window | Stable recovery | Minimum height |
+|---|---:|---:|---|---:|
+| frozen | step `1048` | `1.457` reward/step | no | `0.027` |
+| bounded online + epistemic | step `965` | `1.443` reward/step | no | `0.042` |
+
+The adaptive certificate also failed: maximum transition error `4.093`,
+Bellman/EFE residual `10.036`, and action gap `2.112`; the recoverability margin
+became negative. Thus this experiment rejects the claim that adding bounded
+information-seeking alone produces online recovery. Here it causes earlier
+failure because counterfactual model accuracy is insufficient while the agent
+is gathering information. No coefficient sweep was used to reinterpret this
+negative result.
+
+### Candidate-wide local identification gate
+
+A neuron-local affine residual transition layer was added as the first explicit
+test of whether one executed transition can update nearby unexecuted candidate
+predictions. Each output neuron owns one coefficient per state/action input and
+uses the one-sample normalized-LMS rule
+
+\[
+W_{t+1}=W_t+\eta\frac{e_t\phi_t^\top}{\epsilon+\|\phi_t\|^2}.
+\]
+
+On a deterministic changed linear system, four persistently exciting executed
+actions identified the dynamics while 16 different nearby candidate actions
+were withheld. Maximum withheld-candidate error was `1.49e-8` against a fixed
+`1e-4` tolerance. This passes the intended local-generalization gate without a
+replay buffer or counterfactual training targets.
+
+The identical adapter was then connected to Walker's transition-mediated
+candidate selector, with its canonical normalized-LMS rate `1.0` and no sweep.
+Under persistent one-leg effectiveness `0.3`:
+
+| Engine | Failure | Transient recovery | Best post-failure window | Stable recovery |
+|---|---:|---:|---:|---|
+| frozen | `1048` | none | `1.457` | no |
+| local affine + online epistemic | `1302` | `1650` | `2.801` | no |
+
+The structured local adapter therefore delayed failure and restored behavior
+transiently, but did not retain gait. Its full sampled certificate failed with
+maximum transition error `8.561`, Bellman/EFE residual `26.603`, action gap
+`5.156`, and a negative recoverability margin. The controlled proof transfers
+to linear dynamics, but Walker contact dynamics violate that model class's
+candidate-wide error assumption. Stable recovery now requires a nonlinear or
+contact-conditioned local model whose candidate-wide identification bound can
+be established before another locomotion claim is attempted.
+
+### Contact-conditioned identification test
+
+The affine residual was then replaced by eight sensory-gated local banks using
+the current front-foot, back-foot, and non-foot contact bits. This does not
+select a controller or behavior: the same local update and the same policy/G
+action equation execute every tick, while contact only gates world-model
+synapses. A deterministic two-contact switched-system audit passed with
+`2.98e-8` maximum withheld-candidate error; deliberately using the wrong
+contact bank produced at least `0.135` error.
+
+The fixed Walker test nevertheless failed:
+
+| Engine | Failure | Mean online prediction MSE | Stable recovery |
+|---|---:|---:|---|
+| frozen | `1048` | n/a | no |
+| shared affine residual | `1302` | `0.420` | no |
+| contact-conditioned residual | `760` | `0.106` | no |
+
+Contact conditioning improved average executed-transition prediction but made
+behavior fail earlier. Its certificate still failed with maximum candidate
+transition error `9.587`, Bellman/EFE residual `16.485`, and action gap `2.465`.
+Therefore low average executed-action MSE is not sufficient: sparsely visited
+contact banks remain poorly calibrated on candidate actions, and G trusts those
+counterfactuals before they are identified. No rate or contact-count sweep was
+performed after this result.
+
+### Recursive T-conditioned G propagation
+
+The candidate scorer was extended from its original one-step target to a finite
+recursive backup:
+
+\[
+J_H(s,a)=\sum_{h=0}^{H-1}\gamma^h\hat r_h
++\gamma^H G_{\mathrm{target}}(\hat s_H,\pi(\hat s_H)),
+\qquad \hat s_{h+1}=T(\hat s_h,a_h).
+\]
+
+A deterministic delayed-consequence audit confirms this is not equivalent to
+the old one-step score. One-step scoring tied at `[-1, -1]`; depth two selected
+the correct delayed action, and changing only T's action effect reversed that
+selection. The recursive G-ranking audit passes.
+
+The fixed Walker test used depth three with the prior shared affine adapter and
+no other parameter change. It failed at step `956`, versus `1048` frozen and
+`1302` for one-step affine adaptation, with no transient or stable recovery.
+The sampled certificate failed at transition error `5.225`, Bellman/EFE
+residual `9.667`, and action gap `2.270`. Recursive propagation therefore fixes
+the stale delayed-value mechanism in the controlled case, but compounds
+inaccurate multi-step world-model predictions in Walker. It does not fix stable
+recovery while candidate-wide T error remains unbounded.
+
 The current defensible claim is therefore:
 
 > A replay-acquired Walker gait transfers into a five-role, fixed-point,

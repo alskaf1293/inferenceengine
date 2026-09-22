@@ -72,3 +72,427 @@ autograd after transfer, absence of forbidden mechanisms, and behavioral
 acceptance metrics. Hardware claims require corresponding RTL and physical
 measurements for the added candidate lanes, reduction tree, and neuron/synapse-
 local state.
+
+## Guarantees-First Analysis
+
+This section defines the conditional guarantees required before claiming that
+online model learning expands embodied competence. It uses costs, so smaller
+values are preferred. Let
+
+\[
+M=(\mathcal S,\mathcal A,T,c,\gamma),\qquad 0<\gamma<1,
+\]
+
+and define the soft value induced by expected free energy \(G\) as
+
+\[
+V_G(s)=-\alpha\log\int_{\mathcal A}\exp[-G(s,a)/\alpha],da.
+\]
+
+For finite actions, replace the integral by a sum. Define the dynamics-
+conditioned Bellman/EFE operator
+
+\[
+(\mathcal B_TG)(s,a)
+=c(s,a)+\gamma\mathbb E_{s'\sim T(\cdot\mid s,a)}V_G(s').
+\]
+
+The proofs concern this operator. A neural or predictive-coding engine inherits
+them only when its measured updates approximate this operator within the stated
+errors.
+
+### Lemma 1: Soft Value Is Non-Expansive
+
+For bounded \(G_1,G_2\),
+
+\[
+\|V_{G_1}-V_{G_2}\|_\infty
+\le \|G_1-G_2\|_\infty.
+\]
+
+**Proof.** Let \(d=\|G_1-G_2\|_\infty\). Then
+\(G_2-d\le G_1\le G_2+d\). Exponentiation, integration, logarithms, and
+multiplication by \(-\alpha\) give
+\(V_{G_2}-d\le V_{G_1}\le V_{G_2}+d\). Taking the supremum proves the claim.
+\(\square\)
+
+### Theorem 1: Updated-Dynamics G Has a Unique Fixed Point
+
+For fixed \(T\),
+
+\[
+\|\mathcal B_TG_1-\mathcal B_TG_2\|_\infty
+\le\gamma\|G_1-G_2\|_\infty.
+\]
+
+Consequently, \(\mathcal B_T\) has a unique fixed point \(G_T^*\), and exact
+settling satisfies
+
+\[
+\|G_k-G_T^*\|_\infty
+\le\gamma^k\|G_0-G_T^*\|_\infty.
+\]
+
+**Proof.** The immediate cost cancels. Apply Lemma 1 inside the transition
+expectation and use that an expectation cannot exceed the supremum norm. The
+Banach fixed-point theorem gives uniqueness and geometric convergence.
+\(\square\)
+
+Thus repeated correct G updates propagate a new world model through the entire
+discounted future. One backup does not generally produce \(G_T^*\).
+
+### Corollary 1: Approximate Local Settling
+
+Suppose one hardware/local iteration obeys
+
+\[
+\|\widetilde{\mathcal B}_TG-\mathcal B_TG\|_\infty\le\epsilon_{op}.
+\]
+
+Then after \(k\) iterations,
+
+\[
+\|G_k-G_T^*\|_\infty
+\le
+\gamma^k\|G_0-G_T^*\|_\infty
++\frac{1-\gamma^k}{1-\gamma}\epsilon_{op}.
+\]
+
+**Proof.** With \(e_k=\|G_k-G_T^*\|_\infty\), triangle inequality and Theorem 1
+give \(e_{k+1}\le\gamma e_k+\epsilon_{op}\). Expanding the recurrence proves
+the result. \(\square\)
+
+This is a hardware contract: settling cycles and measured operator error must
+make the bound smaller than the allowed control error before action emission.
+
+### Theorem 2: Model Error Produces Bounded G Error
+
+Let \(T\) be real dynamics and \(\widehat T\) learned dynamics. Assume
+
+\[
+\sup_{s,a}\operatorname{TV}
+\left(T(\cdot\mid s,a),\widehat T(\cdot\mid s,a)\right)
+\le\epsilon_T,
+\]
+
+immediate-cost error is at most \(\epsilon_c\), and the soft values induced by
+both fixed points are bounded by \(V_{max}\). Then
+
+\[
+\|G_T^*-G_{\widehat T}^*\|_\infty
+\le
+\frac{\epsilon_c+2\gamma V_{max}\epsilon_T}{1-\gamma}.
+\]
+
+**Proof.** Add and subtract \(\mathcal B_TG_{\widehat T}^*\). The fixed-point
+identities, Theorem 1, and the total-variation expectation inequality give
+
+\[
+\|G_T^*-G_{\widehat T}^*\|_\infty
+\le\gamma\|G_T^*-G_{\widehat T}^*\|_\infty
++\epsilon_c+2\gamma V_{max}\epsilon_T.
+\]
+
+Rearrange. \(\square\)
+
+The required \(\epsilon_T\) is uniform over candidate actions, not mean error
+on actions that happened to be executed.
+
+### Lemma 2: Bellman Residual Certifies G Accuracy
+
+If
+
+\[
+\|G-\mathcal B_TG\|_\infty\le\epsilon_B,
+\]
+
+then
+
+\[
+\|G-G_T^*\|_\infty\le\frac{\epsilon_B}{1-\gamma}.
+\]
+
+**Proof.** Insert the fixed point and apply Theorem 1:
+
+\[
+\|G-G_T^*\|_\infty
+\le\epsilon_B+\gamma\|G-G_T^*\|_\infty.
+\]
+
+Rearrange. \(\square\)
+
+The online Bellman/EFE residual is therefore mandatory evidence. Weight
+movement or declining executed-action transition MSE is not sufficient.
+
+### Theorem 3: G and Action Errors Bound Decision Regret
+
+For deterministic cost-minimizing selection, suppose
+\(\|G-G_T^*\|_\infty\le\epsilon_G\), and
+
+\[
+G(s,\hat a)\le\min_aG(s,a)+\epsilon_A.
+\]
+
+Then one-step optimal-action regret under \(G_T^*\) is at most
+
+\[
+2\epsilon_G+\epsilon_A.
+\]
+
+If the same bound holds at every visited state, discounted accumulated
+action-score regret is at most
+
+\[
+\frac{2\epsilon_G+\epsilon_A}{1-\gamma}.
+\]
+
+**Proof.** Let \(a^*=\arg\min_aG_T^*(s,a)\). Then
+
+\[
+G_T^*(s,\hat a)
+\le G(s,\hat a)+\epsilon_G
+\le G(s,a^*)+\epsilon_A+\epsilon_G
+\le G_T^*(s,a^*)+2\epsilon_G+\epsilon_A.
+\]
+
+Summing discounted per-step score regret gives the second bound. Turning this
+score bound into an environment-return bound additionally requires that the
+declared G fixed point equals the task's regularized cost-to-go. \(\square\)
+
+A fixed candidate radius does not establish \(\epsilon_A\). The engine must
+measure or derive inference suboptimality over its declared action domain.
+
+### Proposition 1: Recoverability Under Bounded Errors
+
+Let \(\mathcal S_{safe}\) be control-invariant under the exact updated-dynamics
+controller. Suppose every exact selected successor has distance at least
+\(m>0\) from its boundary. If
+
+\[
+\epsilon_x+L_a\epsilon_a<m,
+\]
+
+where \(\epsilon_x\) bounds successor prediction error and \(L_a\) is dynamics
+sensitivity to action, then the approximate engine remains in
+\(\mathcal S_{safe}\).
+
+**Proof.** The real successor differs from the exact-controller successor by at
+most \(\epsilon_x+L_a\epsilon_a<m\), so it cannot cross the boundary. Induction
+over control ticks proves forward invariance. \(\square\)
+
+This is conditional; no Walker invariant set or margin is currently certified.
+
+### Proposition 2: Unobserved Terrain Cannot Have a Universal Guarantee
+
+Suppose two terrains produce identical observation histories through time
+\(t\), but their safe-action sets at \(t\) are disjoint. No controller using
+only that history can guarantee safety on both.
+
+**Proof.** Identical histories force the same action distribution. Since the
+safe sets are disjoint, that distribution cannot assign probability one to
+both. \(\square\)
+
+An anticipatory terrain guarantee therefore requires observable upcoming
+geometry, or a declared terrain family for which a common reactive action stays
+safe until contact information arrives.
+
+### Composed Engine Bound
+
+Combining the results gives the engineering guarantee. If the following are
+bounded over a declared state/action and perturbation set,
+
+```text
+epsilon_T   learned-model error
+epsilon_c   preference/cost error
+epsilon_B   Bellman/EFE residual
+epsilon_op  predictive-coding plus fixed-point operator error
+epsilon_A   action-inference suboptimality
+```
+
+then G error and action-score regret are bounded by known functions of those
+terms and \(1/(1-\gamma)\). Under the additional identification of G with the
+task's regularized cost-to-go, this becomes a behavioral performance bound.
+Hardware parallelism reduces time to reach the residual tolerance; it does not
+remove an error term.
+
+## Current Proof Obligations
+
+| Obligation | Current status |
+|---|---|
+| Updated-dynamics Bellman/EFE operator contracts | Proven above for the declared operator |
+| Local G settling matches that operator | Partial numerical evidence; complete online audit missing |
+| Bellman/EFE residual stays bounded during adaptation | Finite sampled audit implemented; current envelope endpoints exceed the declared tolerance |
+| Transition error is uniform over candidate actions | Finite sampled candidate audit implemented; current envelope endpoints exceed the declared tolerance |
+| Action inference has certified \(\epsilon_A\) | Finite sampled audit implemented; current envelope endpoints exceed the declared tolerance |
+| Relevant upcoming terrain is observable | False for standard proprioceptive Walker observations |
+| Recoverable invariant set and margin \(m\) are known | Not established |
+| Complete local/fixed-point error \(\epsilon_{op}\) is bounded | Individual audits pass; integrated adaptive path remains |
+
+The present rough-terrain experiments cannot inherit the composed guarantee.
+The next software work must measure these obligations before changing learning
+rates, candidate radii, or terrain difficulty again.
+
+## Certified Envelope 1: Reactive Dynamics Adaptation
+
+The first guarantee target is fixed before further experiments. It covers
+changes whose effects are identifiable from the existing proprioceptive state
+and which do not require action before they become observable:
+
+```text
+floor sliding-friction scale:       [0.2, 1.0]
+actuator-effectiveness scale:       [0.5, 1.0]
+constant ground inclination:        bounded by the recoverability audit
+contact compliance/damping change:  bounded by the recoverability audit
+```
+
+The following are outside this first envelope:
+
+```text
+unobserved upcoming steps, gaps, or obstacles
+terrain requiring anticipatory foot placement before contact
+loss of controllability
+states outside the transferred fall-to-gait recoverable set
+```
+
+The actuator lower bound is `0.5`, not the previously tested `0.3`, because the
+current engine has not demonstrated sustained recoverability below `0.5`.
+Changing this bound requires a new proof certificate, not a parameter edit.
+
+For every certified point in the envelope, the simulator must record:
+
+```text
+epsilon_T   maximum next-state error over all evaluated candidate actions
+epsilon_B   maximum Bellman/EFE residual over those state/action pairs
+epsilon_A   selected-action score gap to the oracle candidate minimum
+margin      minimum measured distance to the declared recoverability boundary
+tau_T       ticks until epsilon_T enters and remains inside tolerance
+tau_G       ticks until epsilon_B enters and remains inside tolerance
+tau_escape  ticks until the recoverability margin would be exhausted
+```
+
+Acceptance requires
+
+\[
+\tau_T+\tau_G<\tau_{escape}
+\]
+
+and
+
+\[
+\epsilon_x+L_a\epsilon_a<m.
+\]
+
+The simulation oracle may clone MuJoCo state to evaluate counterfactual
+candidate transitions for certification only. Oracle transitions must never be
+fed to the deployed engine or used for action selection, learning, rollback, or
+checkpoint choice.
+
+### First endpoint certificates
+
+The first two endpoint runs used 65 candidate lanes and sampled the full lane
+set every 100 control steps after the perturbation. The fixed provisional
+tolerances were \(\epsilon_T\leq0.25\), \(\epsilon_B\leq1.0\), and
+\(\epsilon_A\leq0.25\). They were not changed after observing the results.
+
+| Endpoint | Behavioral result | max \(\epsilon_T\) | max \(\epsilon_B\) | max \(\epsilon_A\) | min margin | Certificate |
+|---|---|---:|---:|---:|---:|---|
+| friction scale `0.2` | upright; tail reward/step `6.008` | `0.724` | `2.379` | `0.367` | `0.134` | FAIL |
+| actuator scale `0.5` | upright; tail reward/step `5.378` | `2.158` | `12.388` | `0.520` | `0.107` | FAIL |
+
+Both runs preserved the empirical healthy-state margin, but neither satisfies
+the declared model, Bellman/EFE, or action-ranking tolerances. Consequently,
+these are robustness observations, not certified adaptation guarantees. The
+audit is finite and sampled over evaluated action lanes; it is not a uniform
+proof over the continuous state/action domain. The next valid step is to close
+these measured equation errors or derive justified tolerances from a verified
+invariant-set margin, not to relax the thresholds to fit the runs.
+
+A subsequent continuous epistemic-identification test used bounded fast/slow
+transition disagreement in every candidate lane. The mechanism passed its
+deterministic causality and safety-dominance audit, but it did not recover from
+persistent one-leg effectiveness `0.3`: frozen control failed at step `1048`
+and the online epistemic engine failed at step `965`. Its sampled maxima were
+\(\epsilon_T=4.093\), \(\epsilon_B=10.036\), and \(\epsilon_A=2.112\), and the
+recoverability margin became negative. Consequently, continuous information
+seeking is implementable but is not sufficient for the guarantee when the
+counterfactual model is inaccurate on exploratory actions.
+
+The subsequent normalized-LMS affine residual audit establishes the narrower
+identification result. Under persistent excitation it reached `1.49e-8`
+maximum error on 16 withheld nearby actions in a changed linear system. The
+same local layer delayed Walker failure (`1048 -> 1302`) and produced transient
+recovery at step `1650`, but stable recovery failed. Walker's sampled
+transition error reached `8.561`, demonstrating that the affine model class
+does not satisfy the candidate-wide assumption across nonlinear contact modes.
+This is a model-class boundary, not evidence for adjusting the LMS rate.
+
+Contact-gated residual banks pass the corresponding deterministic switched-
+system audit (`2.98e-8` withheld-candidate error), but do not solve Walker.
+They reduce mean executed-transition MSE from `0.420` to `0.106` while causing
+earlier failure (`1302 -> 760`); candidate-wide error still reaches `9.587`.
+The proof obligation is therefore candidate calibration under sparse contact-
+mode visitation, not average prediction loss or contact separation alone.
+
+Finite recursive T-conditioned G propagation also passes its deterministic
+delayed-consequence audit: the one-step score ties, depth two selects the
+correct delayed action, and reversing only T reverses the ranking. On Walker,
+fixed depth three fails at step `956` with maximum sampled transition error
+`5.225`. Thus the stale-G mechanism can be corrected algebraically, but deeper
+backups amplify model error unless candidate-wide T accuracy is already
+bounded. This result rejects recursive depth alone as the recovery solution.
+
+The subsequent fixed-architecture terrain envelope made no algorithm changes
+across 30 paired runs (`5` roughness levels x `3` seeds x frozen/online). Frozen
+versus online pass counts were respectively `3/3 vs 3/3`, `3/3 vs 3/3`, `3/3
+vs 1/3`, `1/3 vs 1/3`, and `1/3 vs 0/3` from `1x` through `4.5x`. No severity
+showed a consistent online advantage. The current Walker deployment is thus
+not certified, and is empirically falsified over this matrix, as a robust
+rough-terrain adaptation improvement over its frozen counterpart.
+
+An audit-only oracle decomposition isolates the failure on the fixed `3x`, seed
+`7` case. Learned T plus learned G fails (`4.849` mean rough reward, minimum
+height `0.312`). Substituting only exact one-step candidate transitions while
+retaining learned G and the same 65 actions passes (`6.192`, height `0.979`). A
+five-step real-return oracle also passes (`5.781`, height `0.979`). Thus the
+candidate set and existing G are sufficient in this case; candidate-wide
+online T prediction is the primary implementation bottleneck. Oracle physics
+is diagnostic only and is never a deployable mechanism or learning target.
+
+The follow-up ordinary-T audit shows that the existing local neural update has
+the correct candidate-wide direction. Across 28 rough-terrain states, one
+executed-action update reduced mean executed MSE `0.2396 -> 0.1978` and mean
+unexecuted-candidate MSE `0.2430 -> 0.2029`; all 64 alternatives improved at
+all 28 samples. The network formulation is therefore not merely fitting the
+executed action. Its current limitation is convergence magnitude per physical
+tick: roughly `16.5%` average reduction leaves T too inaccurate for reliable
+ranking before the body advances.
+
+Repeating the same local T update on the same real transition gives monotonic
+candidate-wide convergence: unexecuted-candidate MSE falls from `0.2430` to
+`0.2029`, `0.1713`, `0.1227`, `0.0641`, `0.0197`, and `0.0040` at `1`, `2`,
+`4`, `8`, `16`, and `32` updates. Sixteen updates were fixed before behavioral
+validation. At `3x` roughness this changes online performance from `1/3` passes
+and `3.768` mean reward to `3/3` and `6.215`, compared with frozen `3/3` and
+`5.933`. At `4x`, one frozen-fails/online-succeeds seed appears, but aggregate
+online performance remains `1/3`, so no broad `4x` advantage is claimed. This
+is direct evidence that additional local computation between physical samples,
+the intended hardware regime, can convert harmful online plasticity into useful
+bounded-domain adaptation without changing the network formulation.
+
+The combined unseen-terrain fall test supplies a stricter preliminary result.
+On a `3x` held-out rough track, a 20-step `-500` torso torque made the frozen
+seed-7 engine fall and remain down. The matched online engine with 32 local T
+updates also fell, recovered the existing gait criteria after 125 control
+steps, and completed the track. There was one reset before deployment and none
+afterward; no replay, oracle, remap, autograd, or external controller was used.
+Seed 17 failed for frozen, online-32, and online-64, so this is evidence of
+possible same-engine online fall recovery, not a seed-robust guarantee.
+
+An audit-only seed-17 decomposition then tested exact one-step ranking, exact
+25-step policy-continuation returns, a five-times broader candidate radius,
+and sustained broader 25-step action offsets. Every variant failed to recover.
+The seed-17 boundary is therefore not additional T-settling speed or a stale
+ranking over the tested candidates. The transferred recovery skill and tested
+sequence family do not span that landing pose; richer coordinated sequence
+inference or broader acquired fall competence is required. The audit does not
+establish that no physically valid recovery trajectory exists.
