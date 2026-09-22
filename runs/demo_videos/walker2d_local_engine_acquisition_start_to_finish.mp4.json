@@ -1,0 +1,86 @@
+{
+  "video": "runs/demo_videos/walker2d_local_engine_acquisition_start_to_finish.mp4",
+  "seed": 100007,
+  "fps": 50,
+  "stage_frame_limit": 500,
+  "stages": [
+    {
+      "step": 0,
+      "frames": 500,
+      "active_frames": 67,
+      "partial_return": 8.085072052675581,
+      "terminated_early": true
+    },
+    {
+      "step": 10000,
+      "frames": 500,
+      "active_frames": 177,
+      "partial_return": 305.21332748100514,
+      "terminated_early": true
+    },
+    {
+      "step": 20000,
+      "frames": 500,
+      "active_frames": 206,
+      "partial_return": 120.32863406309976,
+      "terminated_early": true
+    },
+    {
+      "step": 30000,
+      "frames": 500,
+      "active_frames": 222,
+      "partial_return": 401.78910318607075,
+      "terminated_early": true
+    },
+    {
+      "step": 40000,
+      "frames": 500,
+      "active_frames": 246,
+      "partial_return": 454.36320764454535,
+      "terminated_early": true
+    },
+    {
+      "step": 50000,
+      "frames": 500,
+      "active_frames": 260,
+      "partial_return": 436.45455302622844,
+      "terminated_early": true
+    },
+    {
+      "step": 60000,
+      "frames": 500,
+      "active_frames": 289,
+      "partial_return": 516.3705290013413,
+      "terminated_early": true
+    },
+    {
+      "step": 70000,
+      "frames": 500,
+      "active_frames": 340,
+      "partial_return": 697.736704228467,
+      "terminated_early": true
+    },
+    {
+      "step": 80000,
+      "frames": 500,
+      "active_frames": 459,
+      "partial_return": 936.2404318767503,
+      "terminated_early": true
+    },
+    {
+      "step": 90000,
+      "frames": 500,
+      "active_frames": 377,
+      "partial_return": 856.380683270106,
+      "terminated_early": true
+    },
+    {
+      "step": 100000,
+      "frames": 500,
+      "active_frames": 500,
+      "partial_return": 1035.367499964557,
+      "terminated_early": false
+    }
+  ],
+  "training_instrumentation_only": true
+}

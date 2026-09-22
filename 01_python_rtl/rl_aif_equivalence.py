@@ -2193,6 +2193,389 @@ def train_walker(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 1
 
 
+class AutonomousNeuralReactivationCircuit:
+    """Distributed activity memory with autonomous phase routing.
+
+    Each column is the fan-in owned by one recurrent phase assembly.  Writes
+    are local post-error x active-phase updates; reads occur only when the
+    fixed recurrent phase becomes active.  The indexed NumPy operations are a
+    sparse simulation of one-hot neural activity, not an addressable sampler.
+    """
+
+    def __init__(
+        self,
+        *,
+        capacity: int,
+        observation_dim: int,
+        action_dim: int,
+        lanes: int,
+        stride: int,
+    ) -> None:
+        if capacity < lanes:
+            raise ValueError("reactivation capacity must be at least the lane count")
+        if math.gcd(stride, capacity) != 1:
+            raise ValueError("reactivation stride must be coprime with capacity")
+        self.capacity = int(capacity)
+        self.observation_dim = int(observation_dim)
+        self.action_dim = int(action_dim)
+        self.content_dim = 2 * observation_dim + action_dim + 2
+        self.decoder_synapses = np.zeros(
+            (self.content_dim, self.capacity), dtype=np.float32
+        )
+        self.write_phase = 0
+        self.valid_phases = 0
+        self.stride = int(stride)
+        self.lane_phases = np.arange(lanes, dtype=np.int64)
+        self.writes = 0
+        self.reactivation_ticks = 0
+
+    def write(
+        self,
+        observation: np.ndarray,
+        action: np.ndarray,
+        reward: float,
+        next_observation: np.ndarray,
+        done: bool,
+    ) -> None:
+        content = np.concatenate(
+            (
+                np.asarray(observation, dtype=np.float32).reshape(-1),
+                np.asarray(action, dtype=np.float32).reshape(-1),
+                np.asarray([reward], dtype=np.float32),
+                np.asarray(next_observation, dtype=np.float32).reshape(-1),
+                np.asarray([float(done)], dtype=np.float32),
+            )
+        )
+        if content.size != self.content_dim:
+            raise ValueError("reactivation content has the wrong dimension")
+        # Sparse form of W <- W + (x - Wz) z^T for one-hot phase z.
+        self.decoder_synapses[:, self.write_phase] += (
+            content - self.decoder_synapses[:, self.write_phase]
+        )
+        self.write_phase = (self.write_phase + 1) % self.capacity
+        self.valid_phases = min(self.valid_phases + 1, self.capacity)
+        self.writes += 1
+
+    def settle(self) -> tuple[np.ndarray, ...]:
+        if self.valid_phases < self.lane_phases.size:
+            raise RuntimeError("reactivation circuit has not filled all lanes")
+        phases = np.mod(self.lane_phases, self.valid_phases)
+        activity = self.decoder_synapses[:, phases].T.copy()
+        self.lane_phases = np.mod(
+            self.lane_phases + self.stride, self.valid_phases
+        )
+        self.reactivation_ticks += 1
+        obs_end = self.observation_dim
+        action_end = obs_end + self.action_dim
+        reward_end = action_end + 1
+        next_obs_end = reward_end + self.observation_dim
+        return (
+            activity[:, :obs_end],
+            activity[:, obs_end:action_end],
+            activity[:, action_end:reward_end],
+            activity[:, reward_end:next_obs_end],
+            activity[:, next_obs_end:next_obs_end + 1],
+        )
+
+
+def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
+    """Acquire Walker gait with the local engine and neural reactivation only."""
+    from stable_baselines3 import SAC
+    from stable_baselines3.common.utils import polyak_update
+
+    invalid = {
+        "load_checkpoint": args.load_checkpoint,
+        "fall_recovery_training": args.fall_recovery_training,
+    }
+    active_invalid = [name for name, value in invalid.items() if value]
+    if active_invalid:
+        raise SystemExit(
+            "local from-neutral acquisition forbids: " + ", ".join(active_invalid)
+        )
+    if args.pc_transition is False or args.pc_g is False or args.pc_policy is False:
+        raise SystemExit(
+            "local from-neutral acquisition requires --pc-transition --pc-g --pc-policy"
+        )
+    if args.learning_starts < args.batch_size:
+        raise SystemExit("learning starts must fill every autonomous reactivation lane")
+
+    env = gym.make("Walker2d-v5")
+    observation_dim = int(np.prod(env.observation_space.shape))
+    action_dim = int(np.prod(env.action_space.shape))
+    device = torch.device(
+        "cuda"
+        if args.device == "auto" and torch.cuda.is_available()
+        else "cpu" if args.device == "auto" else args.device
+    )
+    model = SAC(
+        "MlpPolicy",
+        env,
+        seed=args.seed,
+        device=device,
+        learning_starts=0,
+        batch_size=args.batch_size,
+        buffer_size=1,
+        gamma=args.discount,
+        ent_coef=args.local_engine_temperature,
+        verbose=0,
+    )
+    transition = nn.Sequential(
+        nn.Linear(observation_dim + action_dim, 256),
+        nn.ReLU(),
+        nn.Linear(256, 256),
+        nn.ReLU(),
+        nn.Linear(256, observation_dim),
+    ).to(device)
+    transition_optimizer = torch.optim.Adam(
+        transition.parameters(), lr=args.local_engine_learning_rate
+    )
+    for optimizer in (model.actor.optimizer, model.critic.optimizer):
+        for group in optimizer.param_groups:
+            group["lr"] = args.local_engine_learning_rate
+
+    circuit = AutonomousNeuralReactivationCircuit(
+        capacity=args.local_engine_reactivation_capacity,
+        observation_dim=observation_dim,
+        action_dim=action_dim,
+        lanes=args.batch_size,
+        stride=args.local_engine_reactivation_stride,
+    )
+    rng = np.random.default_rng(args.seed + 811_337)
+    observation, _ = env.reset(seed=args.seed)
+    episode_return = 0.0
+    episode_length = 0
+    episode_returns: list[float] = []
+    episode_lengths: list[int] = []
+    transition_losses: list[float] = []
+    g_losses: list[float] = []
+    policy_losses: list[float] = []
+    update_count = 0
+    started = time.perf_counter()
+    temperature = torch.as_tensor(
+        args.local_engine_temperature, dtype=torch.float32, device=device
+    )
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    acquisition_snapshots: list[dict[str, object]] = []
+    if args.acquisition_snapshot_every:
+        neutral_snapshot = Path(f"{args.output}_step000000")
+        model.save(neutral_snapshot)
+        acquisition_snapshots.append(
+            {"step": 0, "checkpoint": f"{neutral_snapshot}.zip"}
+        )
+
+    for step in range(args.timesteps):
+        if step < args.learning_starts:
+            action = rng.uniform(-1.0, 1.0, size=action_dim).astype(np.float32)
+        else:
+            with torch.no_grad():
+                state_tensor = torch.as_tensor(
+                    observation, dtype=torch.float32, device=device
+                ).reshape(1, -1)
+                action_tensor, _log_probability = model.actor.action_log_prob(
+                    state_tensor
+                )
+                action = action_tensor[0].cpu().numpy().astype(np.float32)
+        next_observation, reward, terminated, truncated, _info = env.step(action)
+        done = bool(terminated or truncated)
+        circuit.write(observation, action, float(reward), next_observation, done)
+        episode_return += float(reward)
+        episode_length += 1
+
+        if step + 1 >= args.learning_starts:
+            for _ in range(args.local_engine_reactivation_ticks):
+                obs, actions, rewards, next_obs, dones = circuit.settle()
+                obs_t = torch.as_tensor(obs, device=device)
+                actions_t = torch.as_tensor(actions, device=device)
+                rewards_t = torch.as_tensor(rewards, device=device)
+                next_obs_t = torch.as_tensor(next_obs, device=device)
+                dones_t = torch.as_tensor(dones, device=device)
+
+                transition_input = torch.cat((obs_t, actions_t), dim=1)
+                transition_loss, transition_gradients = fixed_prediction_pc_gradients(
+                    transition, transition_input, next_obs_t
+                )
+                transition_optimizer.zero_grad(set_to_none=True)
+                for parameter, gradient in zip(
+                    transition.parameters(), transition_gradients
+                ):
+                    parameter.grad = gradient
+                transition_optimizer.step()
+
+                with torch.no_grad():
+                    next_action, next_log_probability = model.actor.action_log_prob(
+                        next_obs_t
+                    )
+                    next_q = torch.cat(
+                        model.critic_target(next_obs_t, next_action), dim=1
+                    ).min(dim=1, keepdim=True).values
+                    target_q = rewards_t + (1.0 - dones_t) * args.discount * (
+                        next_q - temperature * next_log_probability.reshape(-1, 1)
+                    )
+
+                critic_input = torch.cat((obs_t, actions_t), dim=1)
+                model.critic.optimizer.zero_grad(set_to_none=True)
+                critic_loss_value = 0.0
+                for q_network in model.critic.q_networks:
+                    local_loss, local_gradients = fixed_prediction_pc_gradients(
+                        q_network, critic_input, target_q
+                    )
+                    critic_loss_value += float(local_loss.cpu())
+                    for parameter, gradient in zip(
+                        q_network.parameters(), local_gradients
+                    ):
+                        parameter.grad = 0.5 * gradient
+                model.critic.optimizer.step()
+
+                policy_noise = torch.randn(
+                    (obs_t.shape[0], action_dim), device=device
+                )
+                policy_cache = sample_policy_locally(
+                    model.actor, obs_t, policy_noise
+                )
+                actor_gradients = local_policy_gradients(
+                    model.actor,
+                    model.critic,
+                    obs_t,
+                    policy_cache,
+                    temperature,
+                )
+                model.actor.optimizer.zero_grad(set_to_none=True)
+                for parameter, gradient in zip(
+                    model.actor.parameters(), actor_gradients
+                ):
+                    parameter.grad = gradient
+                model.actor.optimizer.step()
+                polyak_update(
+                    model.critic.parameters(),
+                    model.critic_target.parameters(),
+                    args.local_engine_target_rate,
+                )
+                update_count += 1
+                transition_losses.append(float(transition_loss.cpu()))
+                g_losses.append(0.5 * critic_loss_value)
+                with torch.no_grad():
+                    policy_action, policy_log_probability = model.actor.action_log_prob(
+                        obs_t
+                    )
+                    policy_q = torch.cat(
+                        model.critic(obs_t, policy_action), dim=1
+                    ).min(dim=1, keepdim=True).values
+                    policy_losses.append(
+                        float(
+                            (
+                                temperature * policy_log_probability.reshape(-1, 1)
+                                - policy_q
+                            ).mean().cpu()
+                        )
+                    )
+
+        observation = np.asarray(next_observation, dtype=np.float32)
+        if done:
+            episode_returns.append(episode_return)
+            episode_lengths.append(episode_length)
+            observation, _ = env.reset()
+            episode_return = 0.0
+            episode_length = 0
+        if args.log_every and (step + 1) % args.log_every == 0:
+            recent = episode_returns[-10:]
+            print(
+                json.dumps(
+                    {
+                        "step": step + 1,
+                        "updates": update_count,
+                        "episodes": len(episode_returns),
+                        "recent_return": float(np.mean(recent)) if recent else None,
+                    }
+                ),
+                flush=True,
+            )
+        if (
+            args.acquisition_snapshot_every
+            and (step + 1) % args.acquisition_snapshot_every == 0
+        ):
+            snapshot = Path(f"{args.output}_step{step + 1:06d}")
+            model.save(snapshot)
+            acquisition_snapshots.append(
+                {"step": step + 1, "checkpoint": f"{snapshot}.zip"}
+            )
+
+    elapsed = time.perf_counter() - started
+    eval_returns: list[float] = []
+    eval_lengths: list[int] = []
+    for episode in range(args.eval_episodes):
+        eval_observation, _ = env.reset(seed=args.seed + 100_000 + episode)
+        total_return = 0.0
+        for eval_step in range(1000):
+            with torch.no_grad():
+                action_tensor = model.actor(
+                    torch.as_tensor(
+                        eval_observation, dtype=torch.float32, device=device
+                    ).reshape(1, -1),
+                    deterministic=True,
+                )
+            eval_observation, eval_reward, terminated, truncated, _ = env.step(
+                action_tensor[0].cpu().numpy()
+            )
+            total_return += float(eval_reward)
+            if terminated or truncated:
+                break
+        eval_returns.append(total_return)
+        eval_lengths.append(eval_step + 1)
+    env.close()
+
+    model.save(output)
+    result = {
+        "method": "five_role_local_engine_neural_reactivation_from_neutral",
+        "env_id": "Walker2d-v5",
+        "seed": args.seed,
+        "neutral_initialization": True,
+        "checkpoint_loaded": False,
+        "external_rl_controller": False,
+        "addressable_replay": False,
+        "replay_sampler": False,
+        "minibatch_reconstruction": False,
+        "autograd_backward": False,
+        "gradient_transport": "fixed_prediction_predictive_coding_local",
+        "reactivation": "autonomous_phase_coded_synaptic_activity",
+        "reactivation_capacity": circuit.capacity,
+        "parallel_local_lanes": args.batch_size,
+        "reactivation_stride": circuit.stride,
+        "reactivation_ticks": circuit.reactivation_ticks,
+        "synaptic_activity_writes": circuit.writes,
+        "engine_state_reset_on_episode_boundary": False,
+        "environment_resets_after_terminal_state": True,
+        "timesteps": args.timesteps,
+        "updates": update_count,
+        "elapsed_seconds": elapsed,
+        "eval_returns": eval_returns,
+        "eval_lengths": eval_lengths,
+        "mean_eval_return": float(np.mean(eval_returns)),
+        "acceptance_threshold": args.acceptance_threshold,
+        "passed": bool(
+            np.mean(eval_returns) >= args.acceptance_threshold
+            and min(eval_lengths) == 1000
+        ),
+        "tail_training_return": (
+            float(np.mean(episode_returns[-10:])) if episode_returns else None
+        ),
+        "mean_transition_loss_tail": (
+            float(np.mean(transition_losses[-1000:]))
+            if transition_losses else None
+        ),
+        "mean_g_loss_tail": (
+            float(np.mean(g_losses[-1000:])) if g_losses else None
+        ),
+        "mean_policy_loss_tail": (
+            float(np.mean(policy_losses[-1000:])) if policy_losses else None
+        ),
+        "acquisition_snapshots": acquisition_snapshots,
+    }
+    Path(f"{args.output}.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+
 def audit_categorical_eligibility(args: argparse.Namespace) -> int:
     """Verify delayed credit for the actual categorical candidate selector."""
     scores = np.asarray([0.2, -0.1, 0.0], dtype=np.float64)
@@ -2824,6 +3207,7 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
 def render_walker(args: argparse.Namespace) -> int:
     """Render a replay-free, optimizer-free deterministic deployment rollout."""
     import gymnasium as gym
+    import imageio.v2 as imageio
     from stable_baselines3 import SAC
     from stable_baselines3.common.save_util import load_from_zip_file
 
@@ -2892,6 +3276,118 @@ def render_walker(args: argparse.Namespace) -> int:
         "deployment_optimizer": False,
         "deployment_autograd": False,
     }
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def render_walker_acquisition(args: argparse.Namespace) -> int:
+    """Render fixed-seed evaluations of chronological acquisition snapshots."""
+    import gymnasium as gym
+    import imageio.v2 as imageio
+    from PIL import Image, ImageDraw
+    from stable_baselines3 import SAC
+    from stable_baselines3.common.save_util import load_from_zip_file
+
+    prefix = Path(args.acquisition_prefix)
+    checkpoints = sorted(
+        prefix.parent.glob(f"{prefix.name}_step*.zip"),
+        key=lambda path: int(path.stem.rsplit("step", 1)[1]),
+    )
+    if not checkpoints:
+        raise SystemExit(f"no acquisition snapshots found for {prefix}")
+
+    env = gym.make("Walker2d-v5", render_mode="rgb_array")
+    frames: list[np.ndarray] = []
+    stages: list[dict[str, object]] = []
+    for checkpoint in checkpoints:
+        step = int(checkpoint.stem.rsplit("step", 1)[1])
+        _data, parameters, _pytorch_variables = load_from_zip_file(
+            checkpoint, device=args.device
+        )
+        model = SAC("MlpPolicy", env, device=args.device, verbose=0)
+        model.policy.load_state_dict(parameters["policy"])
+        observation, _ = env.reset(seed=args.render_seed)
+        stage_return = 0.0
+        stage_frames = 0
+        terminated_early = False
+        for _ in range(args.acquisition_stage_frames):
+            frame = env.render()
+            if frame is not None:
+                labeled = Image.fromarray(np.asarray(frame, dtype=np.uint8))
+                draw = ImageDraw.Draw(labeled)
+                draw.rectangle((0, 0, labeled.width, 30), fill=(0, 0, 0))
+                draw.text(
+                    (10, 8),
+                    f"Local engine acquisition: {step:,} environment steps",
+                    fill=(255, 255, 255),
+                )
+                frames.append(np.asarray(labeled))
+                stage_frames += 1
+            with torch.inference_mode():
+                action, _ = model.predict(observation, deterministic=True)
+            observation, reward, terminated, truncated, _ = env.step(action)
+            stage_return += float(reward)
+            if terminated or truncated:
+                terminated_early = True
+                break
+        active_frames = stage_frames
+        if terminated_early and stage_frames < args.acquisition_stage_frames:
+            final_frame = env.render()
+            if final_frame is not None:
+                fallen = Image.fromarray(np.asarray(final_frame, dtype=np.uint8))
+                draw = ImageDraw.Draw(fallen)
+                draw.rectangle((0, 0, fallen.width, 30), fill=(0, 0, 0))
+                draw.text(
+                    (10, 8),
+                    f"Local engine acquisition: {step:,} steps - fallen",
+                    fill=(255, 255, 255),
+                )
+                held_frame = np.asarray(fallen)
+                while stage_frames < args.acquisition_stage_frames:
+                    frames.append(held_frame)
+                    stage_frames += 1
+        stages.append(
+            {
+                "step": step,
+                "frames": stage_frames,
+                "active_frames": active_frames,
+                "partial_return": stage_return,
+                "terminated_early": terminated_early,
+            }
+        )
+    env.close()
+
+    output = Path(args.render_output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        imageio.mimsave(output, frames, fps=args.fps, macro_block_size=1)
+    except ValueError:
+        height, width = frames[0].shape[:2]
+        process = subprocess.Popen(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgb24",
+                "-s", f"{width}x{height}", "-r", str(args.fps),
+                "-i", "-", "-an", "-c:v", "libx264",
+                "-pix_fmt", "yuv420p", str(output),
+            ],
+            stdin=subprocess.PIPE,
+        )
+        assert process.stdin is not None
+        for frame in frames:
+            process.stdin.write(np.asarray(frame, dtype=np.uint8).tobytes())
+        process.stdin.close()
+        if process.wait() != 0:
+            raise SystemExit("ffmpeg failed to encode the acquisition video")
+    result = {
+        "video": str(output),
+        "seed": args.render_seed,
+        "fps": args.fps,
+        "stage_frame_limit": args.acquisition_stage_frames,
+        "stages": stages,
+        "training_instrumentation_only": True,
+    }
+    Path(f"{output}.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
     return 0
 
@@ -8157,6 +8653,11 @@ def main() -> int:
     parser.add_argument("--tolerance", type=float, default=1e-5)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--train-walker", action="store_true")
+    parser.add_argument(
+        "--train-local-walker-from-neutral",
+        action="store_true",
+        help="Acquire Walker gait from neutral five-role weights using only autonomous distributed neural reactivation and local PC updates.",
+    )
     parser.add_argument("--evaluate-fall-recovery", action="store_true")
     parser.add_argument("--fall-recovery-training", action="store_true", help="Acquire Walker gait and get-up behavior from a mixture of ordinary and physically forwarded fallen reset states.")
     parser.add_argument("--fall-reset-probability", type=float, default=0.5)
@@ -8171,6 +8672,7 @@ def main() -> int:
     parser.add_argument("--fall-recovery-angle", type=float, default=0.7, help="Maximum mean absolute torso angle; 0.7 includes the measured 0.583-rad clean-gait tail while remaining below Walker2d's 1.0-rad healthy bound.")
     parser.add_argument("--fall-recovery-velocity", type=float, default=0.3)
     parser.add_argument("--render-walker", action="store_true")
+    parser.add_argument("--render-walker-acquisition", action="store_true")
     parser.add_argument("--audit-pc-transition", action="store_true")
     parser.add_argument("--audit-pc-policy", action="store_true")
     parser.add_argument("--audit-local-deployment", action="store_true")
@@ -8207,6 +8709,19 @@ def main() -> int:
     parser.add_argument("--learning-starts", type=int, default=5_000)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--buffer-size", type=int, default=1_000_000)
+    parser.add_argument("--local-engine-reactivation-capacity", type=int, default=1_000_000)
+    parser.add_argument("--local-engine-reactivation-stride", type=int, default=257)
+    parser.add_argument("--local-engine-reactivation-ticks", type=int, default=1)
+    parser.add_argument("--local-engine-learning-rate", type=float, default=3e-4)
+    parser.add_argument("--local-engine-target-rate", type=float, default=0.005)
+    parser.add_argument("--local-engine-temperature", type=float, default=0.2)
+    parser.add_argument(
+        "--acquisition-snapshot-every",
+        type=int,
+        default=0,
+        help="Save read-only policy snapshots at this fixed environment-step interval.",
+    )
+    parser.add_argument("--log-every", type=int, default=0)
     parser.add_argument("--discount", type=float, default=0.99)
     parser.add_argument("--load-checkpoint")
     parser.add_argument("--pc-transition", action="store_true")
@@ -8228,6 +8743,11 @@ def main() -> int:
     )
     parser.add_argument("--render-seed", type=int, default=100_007)
     parser.add_argument("--fps", type=int, default=50)
+    parser.add_argument(
+        "--acquisition-prefix",
+        default="runs/rl_aif_equivalence/local_neutral_walker_acquisition",
+    )
+    parser.add_argument("--acquisition-stage-frames", type=int, default=150)
     parser.add_argument("--continuous-steps", type=int, default=1_500)
     parser.add_argument("--damage-step", type=int, default=500)
     parser.add_argument("--damage-scale", type=float, default=0.5)
@@ -8359,12 +8879,16 @@ def main() -> int:
     args = parser.parse_args()
     if args.device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("CUDA requested but unavailable")
+    if args.train_local_walker_from_neutral:
+        return train_local_walker_from_neutral(args)
     if args.train_walker:
         return train_walker(args)
     if args.evaluate_fall_recovery:
         return evaluate_walker_fall_recovery(args)
     if args.render_walker:
         return render_walker(args)
+    if args.render_walker_acquisition:
+        return render_walker_acquisition(args)
     if args.audit_pc_transition:
         result = run_transition_pc_audit(
             args.seed, args.tolerance, torch.device(args.device)

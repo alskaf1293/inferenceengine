@@ -31,7 +31,11 @@ runs/rl_aif_equivalence/walker2d_local_update_step2600_audit.json
 runs/rl_aif_equivalence/walker2d_mixed_fixed_update_step2600.npz
 runs/rl_aif_equivalence/walker2d_mixed_fixed_capture_3000.json
 runs/demo_videos/walker2d_five_role_pc_gait.mp4
-runs/demo_videos/walker2d_local_online_recovery.mp4
+runs/demo_videos/walker2d_rl_equivalent_aif_gait.mp4
+runs/demo_videos/online_engine_results/fall_pose_0.mp4 ... fall_pose_5.mp4
+runs/demo_videos/online_engine_results/terrain_4x_seed_7.mp4
+runs/demo_videos/online_engine_results/terrain_4x_seed_17.mp4
+runs/demo_videos/online_engine_results/terrain_4x_seed_27.mp4
 ```
 
 ### Reproduced Walker gait and online recovery gates (2026-09-21)
@@ -1952,15 +1956,10 @@ runs/pc_aif_gait/augmented_algorithm1/verification_summary.json
 runs/pc_aif_gait/augmented_algorithm1/raw_verification_runs.tar.gz
 ```
 
-The final fully converted episode is rendered as a single continuous 10-second
-MuJoCo clip with 250 frames:
-
-```text
-runs/demo_videos/halfcheetah_augmented_algorithm1_gait.mp4
-```
-
-Frame sampling confirms that it is nonblank, correctly framed, and visibly
-shows changing bilateral leg configurations during forward locomotion.
+The superseded HalfCheetah render was pruned during the 2026-09-22 run cleanup.
+The tracked verification summary and raw verification bundle above remain the
+historical source for this result; it is not part of the current Walker
+equivalence evidence set.
 
 ### Walker2d augmented gait acquisition
 
@@ -1984,11 +1983,9 @@ contact alternation:         0.0435
 non-foot contact:            0.012
 ```
 
-The uninterrupted 10-second episode is retained at:
-
-```text
-runs/demo_videos/walker2d_augmented_algorithm1_gait.mp4
-```
+The superseded augmented-Algorithm-1 Walker render was pruned during the
+2026-09-22 run cleanup. The measurements below are retained as a historical
+negative/partial result, not as current visual evidence.
 
 This establishes gait acquisition, not reliable convergence or long-horizon
 retention. Over a 102,154-step run, the final tail retained upright stepping
@@ -2182,7 +2179,7 @@ runs/rl_aif_equivalence/walker2d_five_role_fall_recovery_seed7_500k.fall_recover
 runs/rl_aif_equivalence/walker2d_local_online_fall_recovery.json
 runs/rl_aif_equivalence/walker2d_local_online_fall_recovery_rendered.json
 runs/rl_aif_equivalence/walker2d_fall_recovery_transfer_audit.json
-runs/demo_videos/walker2d_local_online_fall_to_gait.mp4
+runs/demo_videos/online_engine_results/fall_pose_0.mp4 ... fall_pose_5.mp4
 ```
 
 The replay-based software acquisition bridge trained the five-role Walker2d
@@ -2220,12 +2217,9 @@ a fixed argmax reduction, prediction-error-controlled candidate radius, local
 transition updates, per-synapse G eligibility, online policy amortization, a
 slow local target-G state, and continuously decaying success metaplasticity.
 The matched fixed-policy control failed at step 2570, never recovered, and
-ended at `-0.1604` reward/control-step. The adaptive trajectory is retained as
-one uninterrupted 120-second video:
-
-```text
-runs/demo_videos/walker2d_local_online_recovery.mp4
-```
+ended at `-0.1604` reward/control-step. Its superseded render was pruned during
+the 2026-09-22 cleanup; the numerical result remains in the compact JSON
+evidence listed above.
 
 Persistent stand-up recovery after the body has entered a fully prone basin is
 still not solved. The accepted result demonstrates persistent actuator-fault
@@ -2517,3 +2511,51 @@ all 5,888 updates exactly in Verilator. Generic Yosys synthesis succeeds with
 is substantially smaller than placing a complete arithmetic datapath at every
 synapse, while preserving neuron-local state and requiring no central replay
 memory.
+
+## From-neutral Walker gait acquisition in the local engine
+
+The transformed local inference engine acquired a sustained `Walker2d-v5`
+gait from neutral network initialization. No policy or learning checkpoint was
+loaded. The acquisition loop used autonomous phase-coded neural reactivation,
+fixed-prediction predictive-coding gradients for the transition and twin-G
+networks, and local policy gradients. It did not use an addressable replay
+buffer, replay sampler, external RL controller, or autograd/backpropagation.
+Environment episodes reset after terminal physical states, but the engine,
+optimizer state, and neural reactivation state remained continuous.
+
+```text
+seed:                         7
+environment steps:           100,000
+local update ticks:           99,001
+elapsed GPU simulation time:  459.25 s
+deterministic evaluations:    5 / 5 full 1,000-step rollouts
+evaluation returns:           2166.39, 2174.34, 2171.41, 2191.93, 2176.52
+mean evaluation return:       2176.12
+gait acceptance threshold:    1500.00
+result:                       PASS
+```
+
+The accepted artifacts are:
+
+```text
+runs/rl_aif_equivalence/local_neutral_walker_seed7_100k.json
+runs/rl_aif_equivalence/local_neutral_walker_seed7_100k.zip
+runs/demo_videos/walker2d_local_engine_from_neutral.mp4
+runs/demo_videos/walker2d_local_engine_acquisition_start_to_finish.mp4
+```
+
+The rendered deterministic rollout lasts all 1,000 control steps and scores
+2162.25 without deployment replay, optimization, or autograd. The behavior is
+a sustained but crouched gait; the result establishes gait acquisition and
+retention, not human-like gait quality. This closes the previously missing
+behavioral validation of the finite-capacity replay-to-neural-reactivation
+equivalence for Walker. It does not yet establish from-neutral acquisition in
+integrated RTL, seed robustness, or the corresponding Humanoid result.
+
+The acquisition video evaluates chronological snapshots at neutral
+initialization and every 10,000 environment steps through 100,000. Every stage
+uses the same evaluation seed and is visibly labeled. The instrumented rerun
+reproduced the accepted learning curve and all five final evaluation returns
+exactly; snapshots are read-only instrumentation and do not affect learning.
+Stage boundaries are explicit evaluation resets, not a stitched continuous
+training trajectory.
