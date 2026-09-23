@@ -2559,3 +2559,39 @@ reproduced the accepted learning curve and all five final evaluation returns
 exactly; snapshots are read-only instrumentation and do not affect learning.
 Stage boundaries are explicit evaluation resets, not a stitched continuous
 training trajectory.
+
+### Native predictive-coding WUP gate
+
+The from-neutral acquisition path was rerun with Adam removed from all
+transition, twin-G, and policy weight updates. Settled local gradients were
+applied directly with the RTL-native rule
+
+```text
+w <- clip(w - alpha * local_gradient, -20, 20)
+```
+
+The transition and policy gradient/update audits remained passing. With one
+shared `alpha=3e-4`, the 100,000-step run learned limited locomotion but failed
+the gait gate (`442.10` mean return). Role-specific fixed PC rates
+(`model=0.01`, `G=0.001`, `policy=0.001`) improved the 100,000-step mean to
+`1173.97`, with evaluation lengths of `746--947` steps, but still failed the
+`1500`/full-episode gate. Extending the same uninterrupted learning equations
+to 200,000 steps did not consolidate the behavior: mean return was `521.00`
+with `262--273`-step episodes.
+
+Accepted conclusion: direct native PC WUP learns meaningful Walker behavior
+without Adam or optimizer state, but does not yet preserve the previously
+accepted gait quality and retention. This path is therefore not promoted to
+integrated RTL/GDS until the software gait gate passes.
+
+A stateless neuron-local RMS precision normalization was also tested at
+100,000 steps to determine whether the missing behavior was explained by
+gradient scale alone. It remained stable but failed (`457.16` mean return,
+`269--307`-step evaluations), so that experimental branch was removed rather
+than retained as another acquisition mechanism.
+
+```text
+runs/rl_aif_equivalence/local_neutral_walker_pc_wup_seed7_100k.json
+runs/rl_aif_equivalence/local_neutral_walker_native_pc_role_alpha_seed7_100k.json
+runs/rl_aif_equivalence/local_neutral_walker_native_pc_role_alpha_seed7_200k.json
+```

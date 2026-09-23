@@ -17,7 +17,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 import numpy as np
 import torch
@@ -2278,10 +2278,69 @@ class AutonomousNeuralReactivationCircuit:
         )
 
 
+class LocalPCWeightUpdater:
+    """Synapse-local PC integration used to isolate optimizer requirements."""
+
+    def __init__(
+        self,
+        *,
+        rule: str,
+        learning_rate: float,
+        weight_clip: float,
+        beta: float,
+        epsilon: float = 1e-8,
+    ) -> None:
+        if rule not in {"wup", "momentum", "rms_precision"}:
+            raise ValueError(f"unsupported local PC update rule: {rule}")
+        self.rule = rule
+        self.learning_rate = float(learning_rate)
+        self.weight_clip = float(weight_clip)
+        self.beta = float(beta)
+        self.epsilon = float(epsilon)
+        self.local_state: dict[int, torch.Tensor] = {}
+
+    @torch.no_grad()
+    def step(
+        self,
+        parameters: Iterable[torch.Tensor],
+        gradients: Iterable[torch.Tensor],
+    ) -> None:
+        for parameter, gradient in zip(parameters, gradients, strict=True):
+            if parameter.shape != gradient.shape:
+                raise ValueError(
+                    "local PC gradient shape does not match its synapse bank"
+                )
+            update = gradient
+            if self.rule == "momentum":
+                state = self.local_state.setdefault(
+                    id(parameter), torch.zeros_like(parameter)
+                )
+                state.mul_(self.beta).add_(gradient)
+                update = state
+            elif self.rule == "rms_precision":
+                state = self.local_state.setdefault(
+                    id(parameter), torch.zeros_like(parameter)
+                )
+                state.mul_(self.beta).addcmul_(
+                    gradient, gradient, value=1.0 - self.beta
+                )
+                update = gradient / (state.sqrt() + self.epsilon)
+            parameter.add_(update, alpha=-self.learning_rate)
+            if self.weight_clip > 0.0:
+                parameter.clamp_(-self.weight_clip, self.weight_clip)
+
+
 def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
     """Acquire Walker gait with the local engine and neural reactivation only."""
     from stable_baselines3 import SAC
     from stable_baselines3.common.utils import polyak_update
+
+    if args.local_engine_model_alpha is None:
+        args.local_engine_model_alpha = args.local_engine_learning_rate
+    if args.local_engine_g_alpha is None:
+        args.local_engine_g_alpha = args.local_engine_learning_rate
+    if args.local_engine_policy_alpha is None:
+        args.local_engine_policy_alpha = args.local_engine_learning_rate
 
     invalid = {
         "load_checkpoint": args.load_checkpoint,
@@ -2326,13 +2385,24 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
         nn.ReLU(),
         nn.Linear(256, observation_dim),
     ).to(device)
-    transition_optimizer = torch.optim.Adam(
-        transition.parameters(), lr=args.local_engine_learning_rate
+    model_updater = LocalPCWeightUpdater(
+        rule=args.local_engine_update_rule,
+        learning_rate=args.local_engine_model_alpha,
+        weight_clip=args.local_engine_weight_clip,
+        beta=args.local_engine_update_beta,
     )
-    for optimizer in (model.actor.optimizer, model.critic.optimizer):
-        for group in optimizer.param_groups:
-            group["lr"] = args.local_engine_learning_rate
-
+    g_updater = LocalPCWeightUpdater(
+        rule=args.local_engine_update_rule,
+        learning_rate=args.local_engine_g_alpha,
+        weight_clip=args.local_engine_weight_clip,
+        beta=args.local_engine_update_beta,
+    )
+    policy_updater = LocalPCWeightUpdater(
+        rule=args.local_engine_update_rule,
+        learning_rate=args.local_engine_policy_alpha,
+        weight_clip=args.local_engine_weight_clip,
+        beta=args.local_engine_update_beta,
+    )
     circuit = AutonomousNeuralReactivationCircuit(
         capacity=args.local_engine_reactivation_capacity,
         observation_dim=observation_dim,
@@ -2395,12 +2465,10 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
                 transition_loss, transition_gradients = fixed_prediction_pc_gradients(
                     transition, transition_input, next_obs_t
                 )
-                transition_optimizer.zero_grad(set_to_none=True)
-                for parameter, gradient in zip(
-                    transition.parameters(), transition_gradients
-                ):
-                    parameter.grad = gradient
-                transition_optimizer.step()
+                model_updater.step(
+                    transition.parameters(),
+                    transition_gradients,
+                )
 
                 with torch.no_grad():
                     next_action, next_log_probability = model.actor.action_log_prob(
@@ -2414,18 +2482,16 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
                     )
 
                 critic_input = torch.cat((obs_t, actions_t), dim=1)
-                model.critic.optimizer.zero_grad(set_to_none=True)
                 critic_loss_value = 0.0
                 for q_network in model.critic.q_networks:
                     local_loss, local_gradients = fixed_prediction_pc_gradients(
                         q_network, critic_input, target_q
                     )
                     critic_loss_value += float(local_loss.cpu())
-                    for parameter, gradient in zip(
-                        q_network.parameters(), local_gradients
-                    ):
-                        parameter.grad = 0.5 * gradient
-                model.critic.optimizer.step()
+                    g_updater.step(
+                        q_network.parameters(),
+                        (0.5 * gradient for gradient in local_gradients),
+                    )
 
                 policy_noise = torch.randn(
                     (obs_t.shape[0], action_dim), device=device
@@ -2440,12 +2506,10 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
                     policy_cache,
                     temperature,
                 )
-                model.actor.optimizer.zero_grad(set_to_none=True)
-                for parameter, gradient in zip(
-                    model.actor.parameters(), actor_gradients
-                ):
-                    parameter.grad = gradient
-                model.actor.optimizer.step()
+                policy_updater.step(
+                    model.actor.parameters(),
+                    actor_gradients,
+                )
                 polyak_update(
                     model.critic.parameters(),
                     model.critic_target.parameters(),
@@ -2537,6 +2601,21 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
         "minibatch_reconstruction": False,
         "autograd_backward": False,
         "gradient_transport": "fixed_prediction_predictive_coding_local",
+        "weight_update": (
+            "native_predictive_coding_wup"
+            if args.local_engine_update_rule == "wup"
+            else f"diagnostic_local_{args.local_engine_update_rule}"
+        ),
+        "local_update_rule": args.local_engine_update_rule,
+        "local_update_beta": args.local_engine_update_beta,
+        "optimizer": None,
+        "optimizer_auxiliary_state": args.local_engine_update_rule != "wup",
+        "weight_clip": args.local_engine_weight_clip,
+        "role_learning_rates": {
+            "model": args.local_engine_model_alpha,
+            "g": args.local_engine_g_alpha,
+            "policy": args.local_engine_policy_alpha,
+        },
         "reactivation": "autonomous_phase_coded_synaptic_activity",
         "reactivation_capacity": circuit.capacity,
         "parallel_local_lanes": args.batch_size,
@@ -8713,6 +8792,21 @@ def main() -> int:
     parser.add_argument("--local-engine-reactivation-stride", type=int, default=257)
     parser.add_argument("--local-engine-reactivation-ticks", type=int, default=1)
     parser.add_argument("--local-engine-learning-rate", type=float, default=3e-4)
+    parser.add_argument("--local-engine-model-alpha", type=float, default=None)
+    parser.add_argument("--local-engine-g-alpha", type=float, default=None)
+    parser.add_argument("--local-engine-policy-alpha", type=float, default=None)
+    parser.add_argument(
+        "--local-engine-update-rule",
+        choices=("wup", "momentum", "rms_precision"),
+        default="wup",
+    )
+    parser.add_argument("--local-engine-update-beta", type=float, default=0.9)
+    parser.add_argument(
+        "--local-engine-weight-clip",
+        type=float,
+        default=20.0,
+        help="Native PC WUP per-synapse bound; nonpositive disables clipping.",
+    )
     parser.add_argument("--local-engine-target-rate", type=float, default=0.005)
     parser.add_argument("--local-engine-temperature", type=float, default=0.2)
     parser.add_argument(
