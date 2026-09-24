@@ -2731,7 +2731,7 @@ def main() -> int:
         if not args.skip_verilator:
             for role,module,tb,role_rtl in tests:
                 env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/f"obj_{role}")
-                run(["./02_scripts/run_test.sh",rel(tb),f"tb_{module}",rel(synapse_rtl),rel(role_rtl)],env=env)
+                run(["./scripts/run_test.sh",rel(tb),f"tb_{module}",rel(synapse_rtl),rel(role_rtl)],env=env)
         print(f"Adaptive all-role tick RTL: {rtl_dir}")
         return 0
     if args.adaptive_pc_transition_tick_only:
@@ -2751,7 +2751,7 @@ def main() -> int:
         write_adaptive_pc_transition_tick_test(tb,role_module,capture,memory_dir)
         if not args.skip_verilator:
             env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
-            run(["./02_scripts/run_test.sh",rel(tb),f"tb_{role_module}",rel(synapse_rtl),rel(role_rtl)],env=env)
+            run(["./scripts/run_test.sh",rel(tb),f"tb_{role_module}",rel(synapse_rtl),rel(role_rtl)],env=env)
         print(f"Adaptive transition tick RTL: {role_rtl}")
         return 0
     if args.adaptive_pc_full_engine_only:
@@ -2774,7 +2774,7 @@ def main() -> int:
         write_adaptive_pc_full_engine_test(tb,engine_module,memory_dir,capture)
         if not args.skip_verilator:
             env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
-            run(["./02_scripts/run_test.sh",rel(tb),f"tb_{engine_module}",rel(synapse_rtl),rel(store_rtl),rel(engine_rtl)],env=env)
+            run(["./scripts/run_test.sh",rel(tb),f"tb_{engine_module}",rel(synapse_rtl),rel(store_rtl),rel(engine_rtl)],env=env)
         print(f"Adaptive full five-role RTL: {engine_rtl}")
         return 0
     if args.adaptive_pc_synapse_only:
@@ -2796,11 +2796,11 @@ def main() -> int:
         write_adaptive_pc_five_role_test(engine_tb,engine_module)
         if not args.skip_verilator:
             env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
-            run(["./02_scripts/run_test.sh",rel(tb),f"tb_{module}",rel(rtl)],env=env)
+            run(["./scripts/run_test.sh",rel(tb),f"tb_{module}",rel(rtl)],env=env)
             env["VERILATOR_MDIR"]=str(out_dir/"obj_neuron")
-            run(["./02_scripts/run_test.sh",rel(neuron_tb),f"tb_{neuron_module}",rel(rtl),rel(neuron_rtl)],env=env)
+            run(["./scripts/run_test.sh",rel(neuron_tb),f"tb_{neuron_module}",rel(rtl),rel(neuron_rtl)],env=env)
             env["VERILATOR_MDIR"]=str(out_dir/"obj_engine")
-            run(["./02_scripts/run_test.sh",rel(engine_tb),f"tb_{engine_module}",rel(rtl),rel(neuron_rtl),rel(engine_rtl)],env=env)
+            run(["./scripts/run_test.sh",rel(engine_tb),f"tb_{engine_module}",rel(rtl),rel(neuron_rtl),rel(engine_rtl)],env=env)
         print(f"Adaptive PC synapse RTL: {rtl}")
         print(f"Adaptive PC neuron RTL:  {neuron_rtl}")
         print(f"Adaptive five-role RTL:  {engine_rtl}")
@@ -2835,7 +2835,7 @@ def main() -> int:
         topology_md = out_dir / f"{block_module}_topology.md"
         role_spec = meta.get("roles", {}).get(kernel, {}) if isinstance(meta.get("roles"), dict) else {}
         role_networks = int(role_spec.get("networks", 1)) if isinstance(role_spec, dict) else 1
-        cmd = [sys.executable, "02_scripts/manifest.py", "--degree", str(args.degree), "--networks", str(role_networks), "--out-json", str(topology_json), "--out-md", str(topology_md)]
+        cmd = [sys.executable, "scripts/manifest.py", "--degree", str(args.degree), "--networks", str(role_networks), "--out-json", str(topology_json), "--out-md", str(topology_md)]
         if f"{kernel}_W0" in keys:
             cmd.extend(["--artifact", str(artifact), "--kernel", kernel])
         else:
@@ -2854,14 +2854,14 @@ def main() -> int:
             tests.append((f"tb_{block_module}_learn_equiv", True))
         for tb_module, learn in tests:
             tb_sv = tb_dir / f"{tb_module}.sv"
-            cmd = [sys.executable, "02_scripts/tb_gen.py", "--topology-json", str(topology_json), "--module", block_module, "--out-sv", str(tb_sv), "--ticks", str(args.ticks)]
+            cmd = [sys.executable, "scripts/tb_gen.py", "--topology-json", str(topology_json), "--module", block_module, "--out-sv", str(tb_sv), "--ticks", str(args.ticks)]
             if learn:
                 cmd.append("--learn")
             run(cmd)
             if not args.skip_verilator:
                 env = os.environ.copy()
                 env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-                run(["./02_scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv")], env=env)
+                run(["./scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv")], env=env)
         blocks.append((kernel, block_module, load_json(topology_json)))
         if args.emit_local_core_role_rtl:
             local_core_module_role = sv_ident(f"{block_module}_local_core")
@@ -2874,21 +2874,21 @@ def main() -> int:
                 local_core_tests.append((f"tb_{local_core_module_role}_learn_equiv", True))
             for tb_module, learn in local_core_tests:
                 tb_sv = tb_dir / f"{tb_module}.sv"
-                cmd = [sys.executable, "02_scripts/tb_gen.py", "--topology-json", str(topology_json), "--module", local_core_module_role, "--out-sv", str(tb_sv), "--ticks", str(args.ticks)]
+                cmd = [sys.executable, "scripts/tb_gen.py", "--topology-json", str(topology_json), "--module", local_core_module_role, "--out-sv", str(tb_sv), "--ticks", str(args.ticks)]
                 if learn:
                     cmd.append("--learn")
                 run(cmd)
                 if not args.skip_verilator:
                     env = os.environ.copy()
                     env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-                    run(["./02_scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(local_core_module_role_sv)], env=env)
+                    run(["./scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(local_core_module_role_sv)], env=env)
             compare_tb = tb_dir / f"tb_{block_module}_vs_local_core_equiv.sv"
             compare_tb_module = f"tb_{block_module}_vs_local_core_equiv"
             write_role_compare_tb(compare_tb, ref_module=block_module, dut_module=local_core_module_role, tb_module=compare_tb_module, manifest=blocks[-1][2], ticks=args.ticks)
             if not args.skip_verilator:
                 env = os.environ.copy()
                 env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
-                run(["./02_scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), rel(local_core_module_role_sv)], env=env)
+                run(["./scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), rel(local_core_module_role_sv)], env=env)
     engine_sv = rtl_dir / f"{module}.sv"
     write_engine_top(engine_sv, module=module, blocks=blocks)
     total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
@@ -2899,7 +2899,7 @@ def main() -> int:
         env = os.environ.copy()
         env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
         rtl_sources = [rel(rtl_dir / f"{block_module}.sv") for _, block_module, _ in blocks]
-        run(["./02_scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(engine_sv), *rtl_sources], env=env)
+        run(["./scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(engine_sv), *rtl_sources], env=env)
 
     if args.emit_local_core_role_rtl:
         if len(local_core_blocks) != len(blocks):
@@ -2914,7 +2914,7 @@ def main() -> int:
             env = os.environ.copy()
             env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
             rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
-            run(["./02_scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(engine_sv), rel(local_core_engine_sv), *[rel(path) for path in rtl_sources], *[rel(path) for path in local_core_sources]], env=env)
+            run(["./scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(engine_sv), rel(local_core_engine_sv), *[rel(path) for path in rtl_sources], *[rel(path) for path in local_core_sources]], env=env)
 
     openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
     openlane_run_tag = args.openlane_run_tag or f"{module}_route"

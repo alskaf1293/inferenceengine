@@ -54,7 +54,7 @@ sparse local-neighbor edges
 Fast RTL check:
 
 ```bash
-python3 02_scripts/main_flow.py \
+python3 scripts/main_flow.py \
   --artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
   --emit-local-core-role-rtl
 ```
@@ -62,13 +62,13 @@ python3 02_scripts/main_flow.py \
 Prepare physical role flow:
 
 ```bash
-python3 02_scripts/main_flow.py \
+python3 scripts/main_flow.py \
   --artifact runs/<task>_online_ops/<task>_online_ops.npz \
   --prepare-openlane
 ```
 
-Software simulation commands live in:
+The complete software behavior, perturbation, and export CLI is:
 
 ```text
-../01_python_rtl/experiments.py
+inference_engine.py
 ```

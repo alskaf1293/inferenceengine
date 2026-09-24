@@ -3,8 +3,8 @@ set -euo pipefail
 export LC_ALL=C
 export LANG=C
 
-TB="${1:?usage: ./02_scripts/run_test.sh <testbench.sv> <top_module> [verilator args...] -- [sim args...]}"
-TOP="${2:?usage: ./02_scripts/run_test.sh <testbench.sv> <top_module> [verilator args...] -- [sim args...]}"
+TB="${1:?usage: ./scripts/run_test.sh <testbench.sv> <top_module> [verilator args...] -- [sim args...]}"
+TOP="${2:?usage: ./scripts/run_test.sh <testbench.sv> <top_module> [verilator args...] -- [sim args...]}"
 shift 2
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -96,7 +96,7 @@ if [[ -n "${VERILATOR_OUTPUT_SPLIT_CFUNCS:-}" ]]; then
   COMMON_FLAGS+=(--output-split-cfuncs "$VERILATOR_OUTPUT_SPLIT_CFUNCS")
 fi
 
-DPI="$ROOT/02_scripts/dpi_casts.cc"
+DPI="$ROOT/scripts/dpi_casts.cc"
 
 if [[ "${VERILATOR_REUSE_BINARY:-0}" != "1" || ! -x "$BIN" ]]; then
   verilator "${COMMON_FLAGS[@]}" \

@@ -147,14 +147,13 @@ Done criteria for a task to be fully locked:
 ## Files To Study
 
 ```text
-01_python_rtl/experiments.py        artifact runtime and continuous deployment
-01_python_rtl/inference_engine.py   PC equations and streaming engine reference
-01_python_rtl/rl_aif_equivalence.py RL/AIF acquisition and equivalence audits
+scripts/inference_engine.py      PC equations, streaming engine, RL/AIF
+                                 equivalence, Walker protocols, and export
 
-02_scripts/main_flow.py             main Python -> RTL -> GDS driver
-02_scripts/manifest.py              artifact/widths -> local graph manifest
-02_scripts/tb_gen.py                manifest -> equivalence testbench
-02_scripts/run_test.sh              Verilator wrapper
+scripts/main_flow.py             main Python -> RTL -> GDS driver
+scripts/manifest.py              artifact/widths -> local graph manifest
+scripts/tb_gen.py                manifest -> equivalence testbench
+scripts/run_test.sh              Verilator wrapper
 ```
 
 ## Software Story
@@ -256,38 +255,24 @@ Humanoid:
 
 ## Commands
 
+Run the complete five-role Walker recovery experiment:
+
+```bash
+python3 scripts/inference_engine.py --run-local-fall-recovery \
+  --checkpoint runs/rl_aif_equivalence/walker2d_five_role_pc_seed7_500k.zip \
+  --online-local-adaptation --continuous-steps 2000 \
+  --candidate-lanes 65 --model-mediated-candidates
+```
+
+Use `--run-local-damage` for continuous damage/terrain protocols and
+`--export-hardware-artifact` for the complete adaptive hardware artifact.
+
 Run RTL equivalence:
 
 ```bash
-python3 02_scripts/main_flow.py \
+python3 scripts/main_flow.py \
   --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
 ```
-
-Run closed-loop engine simulation:
-
-```bash
-python3 01_python_rtl/experiments.py --closed-loop-engine-sim \
-  --render-task cartpole \
-  --render-artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
-  --steps 200 --render-format gif
-```
-
-Run the partial predictive-model adaptation diagnostic:
-
-```bash
-python3 01_python_rtl/experiments.py --closed-loop-engine-sim \
-  --render-artifact runs/walker2d_fixed_g_h64_online_ops/walker2d_recovered_local_d8_online_ops.npz \
-  --steps 500 --seed 2007 --render-format none \
-  --closed-loop-online-update --closed-loop-perturb-step 100 \
-  --closed-loop-action-scale 0.8 --closed-loop-update-ticks 4 \
-  --closed-loop-update-interval 8 --closed-loop-alpha 0.0009765625 \
-  --closed-loop-gamma 0.05078125 --closed-loop-quantized
-```
-
-This keeps policy and value/G fixed and updates encoder, decoder, and
-transition using current-transition-only local PC updates.  The actuator
-perturbation does not reset the environment or role state. It is a model-loss
-diagnostic, not the authoritative behavioral recovery or hardware artifact.
 
 The canonical all-role handoff is:
 
@@ -298,13 +283,13 @@ runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz
 It contains the transition, twin-G, target-G, eligibility, accumulator, and
 policy state from the complete local update, plus matched online/frozen
 fall-recovery evidence. Regenerate it with
-`rl_aif_equivalence.py --export-hardware-artifact --adaptive-capture ...
+`inference_engine.py --export-hardware-artifact --adaptive-capture ...
 --recovery-evidence ... --frozen-evidence ...`.
 
 Run physical flow:
 
 ```bash
-python3 02_scripts/main_flow.py \
+python3 scripts/main_flow.py \
   --artifact runs/<task>_online_ops/<task>_online_ops.npz \
   --prepare-openlane --run-openlane --prepare-role-parent --run-role-parent
 ```

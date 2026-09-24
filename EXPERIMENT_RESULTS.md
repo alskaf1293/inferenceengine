@@ -615,7 +615,7 @@ The current defensible claim is therefore:
 ```text
 software behavior/checkpoint
 -> five-role .npz artifact
--> 02_scripts/main_flow.py
+-> scripts/main_flow.py
 -> local-neighbor manifest
 -> generated Q4.10 RTL
 -> generated Verilator testbench
@@ -1830,7 +1830,7 @@ ORFS direct-route fallback completed with 0 detailed-route violations
 Fast RTL verification:
 
 ```bash
-python3 02_scripts/main_flow.py --engine artifact \
+python3 scripts/main_flow.py --engine artifact \
   --artifact runs/<artifact_dir>/<artifact>.npz \
   --rtl-style sequential
 ```
@@ -1838,7 +1838,7 @@ python3 02_scripts/main_flow.py --engine artifact \
 Physical role flow:
 
 ```bash
-python3 02_scripts/main_flow.py --engine artifact \
+python3 scripts/main_flow.py --engine artifact \
   --artifact runs/<artifact_dir>/<artifact>.npz \
   --rtl-style sequential --prepare-openlane --openlane-hierarchy roles
 ```
@@ -1846,7 +1846,7 @@ python3 02_scripts/main_flow.py --engine artifact \
 Physical parent flow:
 
 ```bash
-python3 02_scripts/main_flow.py --engine artifact \
+python3 scripts/main_flow.py --engine artifact \
   --artifact runs/<artifact_dir>/<artifact>.npz \
   --rtl-style sequential --reuse-role-macros --run-role-parent
 ```
@@ -1854,7 +1854,7 @@ python3 02_scripts/main_flow.py --engine artifact \
 Humanoid parent fallback:
 
 ```bash
-python3 02_scripts/main_flow.py --engine artifact \
+python3 scripts/main_flow.py --engine artifact \
   --artifact runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz \
   --rtl-style sequential --reuse-role-macros --run-role-parent \
   --role-local-parent --orfs-direct-droute-parent
@@ -1951,7 +1951,7 @@ These pass the configured gait thresholds (`0.15`, `0.10`, `0.25`, `80`,
 Canonical implementation and evidence:
 
 ```text
-01_python_rtl/rl_aif_equivalence.py halfcheetah
+scripts/inference_engine.py halfcheetah
 runs/pc_aif_gait/augmented_algorithm1/verification_summary.json
 runs/pc_aif_gait/augmented_algorithm1/raw_verification_runs.tar.gz
 ```
@@ -2462,8 +2462,7 @@ updates across those full roles, then comparing complete post-update state.
 Keep:
 
 ```text
-01_python_rtl/
-02_scripts/
+scripts/
 tools/sv2v
 PROJECT_GUIDE.md
 EXPERIMENT_RESULTS.md
@@ -2633,7 +2632,7 @@ The corresponding fixed-point adaptive-PC synapse primitive is now generated
 by the existing hardware flow:
 
 ```text
-python 02_scripts/main_flow.py --adaptive-pc-synapse-only
+python scripts/main_flow.py --adaptive-pc-synapse-only
 ```
 
 The Q20 primitive stores local `w`, first moment `m`, second moment `v`, and
@@ -2685,12 +2684,12 @@ the exhaustive adaptive-state audit above; they are not part of deterministic
 action inference. Encoder and decoder remain exact fixed identity roles.
 
 ```text
-python 02_scripts/main_flow.py \
+python scripts/main_flow.py \
   --adaptive-pc-full-engine-only \
   --adaptive-pc-update-capture \
   runs/adaptive_pc_full_engine_flow/real_pc_update_1.npz
 
-python 02_scripts/main_flow.py \
+python scripts/main_flow.py \
   --adaptive-pc-all-role-ticks-only \
   --adaptive-pc-update-capture \
   runs/adaptive_pc_full_engine_flow/real_pc_update_1.npz
@@ -2727,7 +2726,7 @@ failed local-update run. The isolated local Adam update remains exactly matched
 to PyTorch Adam; stability of the coupled transition/G/policy acquisition is
 not yet sufficient for the golden deployment artifact.
 
-`02_scripts/verify_deployment_artifact.py` now enforces the artifact-side gates.
+`scripts/verify_deployment_artifact.py` now enforces the artifact-side gates.
 It rejects the strong transferred Walker artifact because three transition
 values saturate Q4.10, its masks are dense/undeclared, and its deployment and
 continuous-recovery contracts are incomplete. It accepts the sparse h64
