@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Adaptive AIF software simulations for Gym control tasks.
+"""Behavioral experiments for the adaptive inference engine.
 
-This file is the main software-simulation workbench for the adaptive inference
-engine story. Its strongest current path is fixed/pretrained G with online
-world/sensor/policy adaptation. It also preserves the older paper-shaped replay
-baseline as a comparison point.
+This module owns source-policy baselines, fixed-G experiments, artifact-driven
+deployment, perturbations, rendering, and evidence output. Engine equations
+and the artifact contract live in inference_engine.py and artifact.py.
 """
 
 from __future__ import annotations
@@ -359,11 +358,11 @@ def spec_from_artifact_meta(meta: dict[str, object], task_artifact: object) -> o
 
 
 def load_artifact_roles(artifact: Path) -> tuple[dict[str, object], object, dict[str, ArtifactRole]]:
-    import task_artifact
+    import artifact as artifact_schema
 
     with np.load(artifact, allow_pickle=False) as data:
         meta = json.loads(str(data["meta_json"].item()))
-        spec = spec_from_artifact_meta(meta, task_artifact)
+        spec = spec_from_artifact_meta(meta, artifact_schema)
         roles = {}
         for role in meta["roles"]:
             weights = []
@@ -408,7 +407,7 @@ def artifact_observation_state(
     spec: object,
     observation_space: gym.Space,
 ) -> np.ndarray:
-    import task_artifact
+    import artifact as artifact_schema
 
     deployment = meta.get("deployment")
     preprocess = deployment.get("observation_preprocess") if isinstance(deployment, dict) else None
@@ -421,7 +420,7 @@ def artifact_observation_state(
         return state
     if meta.get("artifact_source") == "adaptive_aif_sim_fixed_g_robustness":
         return encode_obs(observation, obs_scale_for(observation_space)).astype(np.float64)
-    return task_artifact.real_gym_state_from_obs(np.asarray(observation, dtype=np.float64), spec)
+    return artifact_schema.real_gym_state_from_obs(np.asarray(observation, dtype=np.float64), spec)
 
 
 def artifact_role_input(role: ArtifactRole, state: np.ndarray, action: np.ndarray) -> np.ndarray:
@@ -508,7 +507,7 @@ def write_adapted_artifact(
 
 def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
     import imageio.v2 as imageio
-    import task_artifact
+    import artifact as artifact_schema
 
     if args.closed_loop_update_ticks < 1 or args.closed_loop_update_interval < 1:
         raise SystemExit("--closed-loop-update-ticks and --closed-loop-update-interval must be positive")
@@ -554,10 +553,10 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
 
         obs_arr = np.asarray(obs, dtype=np.float64)
         state = artifact_observation_state(obs_arr, meta, spec, env.observation_space)
-        action = artifact_policy_action(roles["policy"], state, spec, meta)
         latent = roles["encoder"].predict(state) if "encoder" in roles else state
+        action = artifact_policy_action(roles["policy"], latent, spec, meta)
         reconstruction = roles["decoder"].predict(latent) if "decoder" in roles else state
-        value = float(np.sum(roles["value"].predict(artifact_role_input(roles["value"], state, action)))) if "value" in roles else 0.0
+        value = float(np.sum(roles["value"].predict(artifact_role_input(roles["value"], latent, action)))) if "value" in roles else 0.0
         pred_next = None
         if "transition" in roles:
             trans_in = np.concatenate([latent, action])
@@ -565,7 +564,7 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
 
         perturbed = args.closed_loop_perturb_step >= 0 and step_idx >= args.closed_loop_perturb_step
         env_action = action * (args.closed_loop_action_scale if perturbed else 1.0)
-        next_obs, reward, terminated, truncated, _info = env.step(task_artifact.real_gym_action_for_env(env_action, spec))
+        next_obs, reward, terminated, truncated, _info = env.step(artifact_schema.real_gym_action_for_env(env_action, spec))
         next_state = artifact_observation_state(np.asarray(next_obs, dtype=np.float64), meta, spec, env.observation_space)
         next_latent = roles["encoder"].predict(next_state) if "encoder" in roles else next_state
         transition_mse_before = float(np.mean((pred_next - next_latent) ** 2)) if pred_next is not None and pred_next.shape == next_latent.shape else None
@@ -631,6 +630,7 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
         "artifact": str(artifact),
         "task_name": meta["task_name"],
         "env_id": spec.env_id,
+        "action_path": "observation->encoder->policy->action",
         "steps": len(rows),
         "return": total,
         "continuous_no_reset": True,
@@ -700,7 +700,7 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
 
 def render_real_gym_rollout(args: argparse.Namespace) -> int:
     import imageio.v2 as imageio
-    import task_artifact
+    import artifact as artifact_schema
 
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -710,9 +710,9 @@ def render_real_gym_rollout(args: argparse.Namespace) -> int:
     artifact = artifact if artifact.is_absolute() else ROOT / artifact
     with np.load(artifact, allow_pickle=True) as data:
         meta = json.loads(str(data["meta_json"].item()))
-        spec = task_artifact.REAL_GYM_TASKS[meta["task_name"].replace("_gym", "")]
+        spec = artifact_schema.REAL_GYM_TASKS[meta["task_name"].replace("_gym", "")]
         nets = {
-            role: task_artifact.OnlineRole(
+            role: artifact_schema.OnlineRole(
                 widths=list(role_meta["widths"]),
                 mask0=np.asarray(data[f"{role}_mask0"], dtype=np.float64),
                 mask1=np.asarray(data[f"{role}_mask1"], dtype=np.float64),
@@ -726,7 +726,7 @@ def render_real_gym_rollout(args: argparse.Namespace) -> int:
     online_learning = dict(meta.get("online_learning", {}))
     preference_model = None
     if online_learning.get("preference_source") == "reward_optimized_preference":
-        preference_model = task_artifact.PreferenceModel(
+        preference_model = artifact_schema.PreferenceModel(
             source=str(online_learning["preference_source"]),
             params=dict(online_learning.get("preference_params") or {}),
             summary=dict(online_learning.get("preference_learning") or {}),
@@ -746,8 +746,8 @@ def render_real_gym_rollout(args: argparse.Namespace) -> int:
         if frame is not None and step_idx % max(args.every, 1) == 0:
             frames.append(frame[:: max(args.downsample, 1), :: max(args.downsample, 1), :])
         obs_arr = np.asarray(obs, dtype=np.float64)
-        state = task_artifact.real_gym_state_from_obs(obs_arr, spec)
-        action, _score = task_artifact.real_gym_aif_select_action(
+        state = artifact_schema.real_gym_state_from_obs(obs_arr, spec)
+        action, _score = artifact_schema.real_gym_aif_select_action(
             state,
             nets,
             spec,
@@ -760,7 +760,7 @@ def render_real_gym_rollout(args: argparse.Namespace) -> int:
             step_idx=step_idx,
             preference_model=preference_model,
         )
-        obs, reward, terminated, truncated, _info = env.step(task_artifact.real_gym_action_for_env(action, spec))
+        obs, reward, terminated, truncated, _info = env.step(artifact_schema.real_gym_action_for_env(action, spec))
         total += float(reward)
         length += 1
         if terminated or truncated:

@@ -48,6 +48,8 @@ def load_artifact(path: Path) -> tuple[dict[str, np.ndarray], dict[str, object]]
 def numeric_format(meta: dict[str, object]) -> tuple[int, int, str]:
     transfer = meta.get("transfer")
     raw = transfer.get("numeric", "q4.10") if isinstance(transfer, dict) else "q4.10"
+    if str(raw).startswith("mixed:q7.16_policy,q11.20_roles"):
+        return 32, 20, str(raw)
     match = re.fullmatch(r"q(\d+)\.(\d+)", str(raw))
     if match is None:
         raise ValueError(f"unsupported numeric format: {raw}")
@@ -57,6 +59,26 @@ def numeric_format(meta: dict[str, object]) -> tuple[int, int, str]:
 
 def add_gate(gates: dict[str, dict[str, object]], name: str, passed: bool, details: object) -> None:
     gates[name] = {"passed": bool(passed), "details": details}
+
+
+def behavioral_recovery_details(experiment: object) -> tuple[bool, dict[str, object]]:
+    """Require behavior-level recovery, not merely improving model loss."""
+    if not isinstance(experiment, dict):
+        return False, {"errors": ["continuous_experiment is not an object"]}
+    clean = experiment.get("clean_gate")
+    degradation = experiment.get("degradation_gate")
+    recovery = experiment.get("recovery_gate")
+    errors: list[str] = []
+    for name, gate in (("clean_gate", clean), ("degradation_gate", degradation), ("recovery_gate", recovery)):
+        if not isinstance(gate, dict) or gate.get("passed") is not True:
+            errors.append(f"{name}.passed must be true")
+    if not isinstance(recovery, dict) or recovery.get("behavioral") is not True:
+        errors.append("recovery_gate.behavioral must be true")
+    if not isinstance(recovery, dict) or recovery.get("adaptive_passed") is not True:
+        errors.append("recovery_gate.adaptive_passed must be true")
+    if not isinstance(recovery, dict) or recovery.get("frozen_passed") is not False:
+        errors.append("recovery_gate.frozen_passed must be false")
+    return not errors, {"errors": errors}
 
 
 def centered_window(length: int, center_num: int, center_den: int, count: int) -> list[int]:
@@ -195,8 +217,12 @@ def audit(path: Path) -> dict[str, object]:
     if locality_enabled:
         for name, lower, upper, observed in observed_masks:
             role = name.split(".", 1)[0]
+            layer = int(name.rsplit("layer", 1)[1])
             role_spec = roles.get(role, {})
             degree = role_spec.get("local_degree") if isinstance(role_spec, dict) else None
+            pair_degrees = role_spec.get("pair_degrees") if isinstance(role_spec, dict) else None
+            if isinstance(pair_degrees, list) and layer < len(pair_degrees):
+                degree = pair_degrees[layer]
             if degree is None and isinstance(role_degrees, dict):
                 degree = role_degrees.get(role)
             if degree is None:
@@ -229,14 +255,34 @@ def audit(path: Path) -> dict[str, object]:
         field for field in REQUIRED_DEPLOYMENT_FIELDS
         if not isinstance(deployment, dict) or field not in deployment
     ]
-    add_gate(gates, "deployment_contract", not missing_deployment, {"missing": missing_deployment})
+    role_io = deployment.get("role_io") if isinstance(deployment, dict) else None
+    online_update = deployment.get("online_update") if isinstance(deployment, dict) else None
+    deployment_errors: list[str] = []
+    if not isinstance(role_io, dict) or role_io.get("policy") != "encoded_state_to_raw_action":
+        deployment_errors.append("role_io.policy must be encoded_state_to_raw_action")
+    if not isinstance(online_update, dict) or online_update.get("batch_size") != 1:
+        deployment_errors.append("online_update.batch_size must be 1")
+    if not isinstance(online_update, dict) or online_update.get("memory_size") != 1:
+        deployment_errors.append("online_update.memory_size must be 1")
+    add_gate(
+        gates,
+        "deployment_contract",
+        not missing_deployment and not deployment_errors,
+        {"missing": missing_deployment, "errors": deployment_errors},
+    )
 
     experiment = deployment.get("continuous_experiment") if isinstance(deployment, dict) else None
     missing_experiment = [
         field for field in REQUIRED_EXPERIMENT_FIELDS
         if not isinstance(experiment, dict) or field not in experiment
     ]
-    add_gate(gates, "continuous_recovery_contract", not missing_experiment, {"missing": missing_experiment})
+    behavioral_passed, behavioral_details = behavioral_recovery_details(experiment)
+    add_gate(
+        gates,
+        "continuous_recovery_contract",
+        not missing_experiment and behavioral_passed,
+        {"missing": missing_experiment, **behavioral_details},
+    )
 
     transfer = meta.get("transfer")
     source_paths: dict[str, object] = {}

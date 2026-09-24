@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit task artifacts for the local PC Python->RTL->GDS flow.
+"""Artifact contract and task export for the Python-to-RTL-to-GDS flow.
 
 The shared contract is intentionally small:
 task dynamics -> online batch-size-1 role training -> .npz roles/weights/masks.

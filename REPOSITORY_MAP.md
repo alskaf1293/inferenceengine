@@ -26,8 +26,11 @@ GDS file is not sufficient by itself.
 
 This is the current artifact-driven software-to-RTL-to-physical-flow anchor.
 It uses fixed policy and `G`, with online encoder/decoder/transition updates.
-Its artifact audit and deterministic role equivalence pass. Full physical
-macro composition and post-layout behavioral replay remain incomplete.
+Its schema, quantization, locality, provenance, and deterministic role checks
+pass. The strengthened behavioral recovery contract currently fails because
+the embedded evidence does not establish behavioral degradation, adaptive
+recovery, and a matched frozen failure. Full physical macro composition and
+post-layout behavioral replay also remain incomplete.
 
 ### RL/AIF local-engine path
 
@@ -55,20 +58,17 @@ These paths must not be described as already unified.
 ## Active Source
 
 ```text
-01_python_rtl/pc_network.py
-    Predictive-coding network equations.
+01_python_rtl/inference_engine.py
+    Predictive-coding equations and the compact streaming engine reference.
 
-01_python_rtl/online_pc_engine.py
-    Compact online predictive-coding reference.
-
-01_python_rtl/adaptive_aif_sim.py
+01_python_rtl/experiments.py
     Artifact-driven deployment, retained fixed-G artifact generation,
     source-policy baselines, rendering, and the golden adaptive experiment.
 
 01_python_rtl/rl_aif_equivalence.py
     RL/AIF equivalence, local acquisition, recovery, and update captures.
 
-01_python_rtl/task_artifact.py
+01_python_rtl/artifact.py
     Artifact schema and task export.
 
 02_scripts/main_flow.py

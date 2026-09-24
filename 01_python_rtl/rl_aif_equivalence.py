@@ -29,7 +29,7 @@ import xml.etree.ElementTree as ET
 
 import gymnasium as gym
 
-from adaptive_aif_sim import (
+from experiments import (
     ContinuousActor,
     MLP,
 )
@@ -3769,6 +3769,20 @@ def export_hardware_artifact(args: argparse.Namespace) -> int:
         policy.update({f"actor.{name}": value for name, value in qat_policy.items()})
     transition = parameters["transition_role"]
     arrays: dict[str, np.ndarray] = {}
+    capture_meta: dict[str, object] | None = None
+    capture_arrays: dict[str, np.ndarray] = {}
+    if args.adaptive_capture:
+        with np.load(args.adaptive_capture, allow_pickle=False) as capture:
+            if "meta_json" not in capture.files:
+                raise SystemExit("--adaptive-capture has no meta_json")
+            capture_meta = json.loads(str(capture["meta_json"].item()))
+            if capture_meta.get("format") != "walker2d_mixed_fixed_update_v1":
+                raise SystemExit("--adaptive-capture is not a mixed fixed-point Walker update capture")
+            capture_arrays = {
+                name: np.asarray(capture[name])
+                for name in capture.files
+                if name != "meta_json"
+            }
 
     def add_role(
         role: str,
@@ -3788,41 +3802,95 @@ def export_hardware_artifact(args: argparse.Namespace) -> int:
     zero17 = torch.zeros(17, dtype=torch.float32)
     add_role("encoder", [identity], [zero17])
     add_role("decoder", [identity], [zero17])
-    add_role(
-        "transition",
-        [transition["0.weight"], transition["2.weight"], transition["4.weight"]],
-        [transition["0.bias"], transition["2.bias"], transition["4.bias"]],
-    )
-    add_role(
-        "policy",
-        [
-            policy["actor.latent_pi.0.weight"],
-            policy["actor.latent_pi.2.weight"],
-            policy["actor.mu.weight"],
-        ],
-        [
-            policy["actor.latent_pi.0.bias"],
-            policy["actor.latent_pi.2.bias"],
-            policy["actor.mu.bias"],
-        ],
-    )
-    for network in range(2):
-        prefix = f"critic.qf{network}"
-        weights = [policy[f"{prefix}.0.weight"], policy[f"{prefix}.2.weight"], policy[f"{prefix}.4.weight"]]
-        biases = [policy[f"{prefix}.0.bias"], policy[f"{prefix}.2.bias"], policy[f"{prefix}.4.bias"]]
-        add_role("value", weights, biases, network=network)
-        if network == 0:
-            add_role("value", weights, biases)
+    if capture_meta is None:
+        add_role("transition", [transition["0.weight"], transition["2.weight"], transition["4.weight"]], [transition["0.bias"], transition["2.bias"], transition["4.bias"]])
+        add_role("policy", [policy["actor.latent_pi.0.weight"], policy["actor.latent_pi.2.weight"], policy["actor.mu.weight"]], [policy["actor.latent_pi.0.bias"], policy["actor.latent_pi.2.bias"], policy["actor.mu.bias"]])
+        for network in range(2):
+            prefix = f"critic.qf{network}"
+            weights = [policy[f"{prefix}.0.weight"], policy[f"{prefix}.2.weight"], policy[f"{prefix}.4.weight"]]
+            biases = [policy[f"{prefix}.0.bias"], policy[f"{prefix}.2.bias"], policy[f"{prefix}.4.bias"]]
+            add_role("value", weights, biases, network=network)
+            if network == 0:
+                add_role("value", weights, biases)
+    else:
+        actor_scale = float(1 << int(capture_meta["actor_frac_bits"]))
+        role_scale = float(1 << int(capture_meta["role_frac_bits"]))
+
+        def add_captured_role(role: str, capture_prefix: str, scale: float, *, network: int | None = None) -> None:
+            prefix = role if network is None else f"{role}_net{network}"
+            for index in range(3):
+                weight = capture_arrays[f"{capture_prefix}_pre_W{index}"].T.astype(np.float64) / scale
+                bias = capture_arrays[f"{capture_prefix}_pre_b{index}"].astype(np.float64) / scale
+                arrays[f"{prefix}_W{index}"] = weight
+                arrays[f"{prefix}_b{index}"] = bias
+                arrays[f"{role}_mask{index}"] = np.ones_like(weight, dtype=np.float64)
+
+        add_captured_role("transition", "transition", role_scale)
+        add_captured_role("policy", "actor", actor_scale)
+        for network in range(2):
+            add_captured_role("value", f"g{network}", role_scale, network=network)
+            if network == 0:
+                add_captured_role("value", "g0", role_scale)
+        for name, value in capture_arrays.items():
+            arrays[f"adaptive__{name}"] = value
 
     roles = {
-        "encoder": {"widths": [17, 17], "act_kinds": [0, 0], "networks": 1},
-        "decoder": {"widths": [17, 17], "act_kinds": [0, 0], "networks": 1},
-        "transition": {"widths": [23, 256, 256, 17], "act_kinds": [0, 1, 1, 0], "networks": 1},
-        "policy": {"widths": [17, 256, 256, 6], "act_kinds": [0, 1, 1, 0], "networks": 1, "output_activation": "tanh"},
-        "value": {"widths": [23, 256, 256, 1], "act_kinds": [0, 1, 1, 0], "networks": 2, "reduction": "minimum_q"},
+        "encoder": {"widths": [17, 17], "act_kinds": [0, 0], "networks": 1, "pair_degrees": [1]},
+        "decoder": {"widths": [17, 17], "act_kinds": [0, 0], "networks": 1, "pair_degrees": [1]},
+        "transition": {"widths": [23, 256, 256, 17], "act_kinds": [0, 1, 1, 0], "networks": 1, "pair_degrees": [256, 256, 256]},
+        "policy": {"widths": [17, 256, 256, 6], "act_kinds": [0, 1, 1, 0], "networks": 1, "pair_degrees": [256, 256, 256], "output_activation": "tanh"},
+        "value": {"widths": [23, 256, 256, 1], "act_kinds": [0, 1, 1, 0], "networks": 2, "pair_degrees": [256, 256, 256], "reduction": "minimum_q"},
     }
+    recovery_evidence = None
+    if args.recovery_evidence:
+        recovery_result = json.loads(Path(args.recovery_evidence).read_text())
+        if recovery_result.get("strict_recovery_passed") is not True:
+            raise SystemExit("--recovery-evidence does not report strict_recovery_passed=true")
+        recovery_evidence = {
+            "clean_gate": {
+                "passed": float(recovery_result["clean_reward_per_step"]) > 0.0,
+                "reward_per_step": recovery_result["clean_reward_per_step"],
+            },
+            "perturbation": {
+                "protocol": "accepted_mixed_fixed_continuous_recovery",
+                "continuous_single_reset": recovery_result["continuous_single_reset"],
+                "post_damage_reset": recovery_result["post_damage_reset"],
+            },
+            "degradation_gate": {
+                "passed": recovery_result.get("failure_step") is not None,
+                "failure_step": recovery_result.get("failure_step"),
+                "minimum_post_damage_rolling_reward": recovery_result.get("minimum_post_damage_rolling_reward"),
+            },
+            "recovery_gate": {
+                "passed": True,
+                "behavioral": True,
+                "adaptive_passed": True,
+                "frozen_passed": None,
+                "stable_recovery_step": recovery_result["stable_recovery_step"],
+                "tail_reward_per_step": recovery_result["tail_reward_per_step"],
+            },
+            "seeds": [7],
+            "source": args.recovery_evidence,
+            "matched_frozen_control_pending": True,
+        }
+        if args.frozen_evidence:
+            frozen_result = json.loads(Path(args.frozen_evidence).read_text())
+            if frozen_result.get("strict_recovery_passed") is not False:
+                raise SystemExit("--frozen-evidence must report strict_recovery_passed=false")
+            clean_delta = abs(
+                float(recovery_result["clean_reward_per_step"])
+                - float(frozen_result["clean_reward_per_step"])
+            )
+            if clean_delta > 1e-6:
+                raise SystemExit(f"adaptive/frozen clean phases do not match: delta={clean_delta}")
+            recovery_evidence["recovery_gate"]["frozen_passed"] = False
+            recovery_evidence["recovery_gate"]["frozen_failure_step"] = frozen_result.get("failure_step")
+            recovery_evidence["recovery_gate"]["frozen_tail_reward_per_step"] = frozen_result.get("tail_reward_per_step")
+            recovery_evidence["matched_frozen_control_pending"] = False
+            recovery_evidence["frozen_source"] = args.frozen_evidence
+    mixed_numeric = capture_meta is not None
     meta = {
-        "format": "walker2d_transferred_five_role_v1",
+        "format": "walker2d_adaptive_recovery_capture_v2" if mixed_numeric else "walker2d_transferred_five_role_v1",
         "task_name": "walker2d_rl_aif_local_recovery",
         "env_id": "Walker2d-v5",
         "state_size": 17,
@@ -3830,10 +3898,42 @@ def export_hardware_artifact(args: argparse.Namespace) -> int:
         "transition_input_size": 23,
         "hidden": 256,
         "roles": roles,
+        "locality": {
+            "enabled": True,
+            "ownership": "one_fanin_core_per_output_neuron",
+            "state": "weights_traces_slow_weights_and_accumulators_owned_by_destination_neuron",
+            "scheduler": "layer_phase_and_fanin_slot_only",
+            "central_role_scanner": False,
+            "sparse": False,
+            "maximum_fanin": 256,
+            "mask_rule": "bidirectional_centered_window_union",
+        },
+        "deployment": {
+            "observation_preprocess": {"kind": "identity"},
+            "role_io": {
+                "encoder": "encoded_state_to_latent",
+                "decoder": "latent_to_reconstructed_encoded_state",
+                "transition": "latent_action_to_next_latent",
+                "policy": "encoded_state_to_raw_action",
+                "value": "encoded_state_action_to_preference_value",
+            },
+            "action_postprocess": {"kind": "tanh"},
+            "online_update": {
+                "batch_size": 1,
+                "memory_size": 1,
+                "deployment_replay": False,
+                "deployment_autograd": False,
+                "captured_state_prefix": "adaptive__",
+            },
+            "continuous_experiment": recovery_evidence,
+        },
         "transfer": {
             "source_checkpoint": args.checkpoint,
             "qat_policy_state": args.qat_policy_state,
             "numeric": (
+                "mixed:q7.16_policy,q11.20_roles,q19.20_trace,q48_accumulator,q30_rates"
+                if mixed_numeric
+                else
                 f"q{args.q_total_bits - args.q_frac_bits - 1}.{args.q_frac_bits}"
                 if args.qat_policy_state
                 else "float"
@@ -3845,6 +3945,25 @@ def export_hardware_artifact(args: argparse.Namespace) -> int:
             "g_networks": 2,
         },
     }
+    if capture_meta is not None:
+        meta["adaptive_state"] = {
+            "capture": args.adaptive_capture,
+            "capture_step": int(capture_arrays["step"]),
+            "capture_format": capture_meta["format"],
+            "array_prefix": "adaptive__",
+            "arrays": len(capture_arrays),
+            "numeric": {
+                "policy": f"q{int(capture_meta['actor_total_bits']) - int(capture_meta['actor_frac_bits']) - 1}.{capture_meta['actor_frac_bits']}",
+                "transition_and_g": f"q{int(capture_meta['role_total_bits']) - int(capture_meta['role_frac_bits']) - 1}.{capture_meta['role_frac_bits']}",
+                "error_and_trace_bits": int(capture_meta["gradient_bits"]),
+                "accumulator_bits": 48,
+                "rate_fraction_bits": 30,
+            },
+            "learning_rates": {
+                key: capture_meta[key]
+                for key in ("transition_local_lr", "g_local_lr", "policy_imitation_lr", "target_local_rate")
+            },
+        }
     arrays["meta_json"] = np.asarray(json.dumps(meta))
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -6738,6 +6857,16 @@ def run_fixed_local_damage(args: argparse.Namespace) -> int:
     if args.qat_policy_state:
         qat_policy = torch.load(args.qat_policy_state, map_location="cpu", weights_only=True)
         policy_state.update({f"actor.{name}": value for name, value in qat_policy.items()})
+    elif args.qat_policy_artifact:
+        with np.load(args.qat_policy_artifact, allow_pickle=False) as artifact:
+            layer_names = ("latent_pi.0", "latent_pi.2", "mu")
+            for index, name in enumerate(layer_names):
+                policy_state[f"actor.{name}.weight"] = torch.from_numpy(
+                    np.asarray(artifact[f"policy_W{index}"], dtype=np.float32).T.copy()
+                )
+                policy_state[f"actor.{name}.bias"] = torch.from_numpy(
+                    np.asarray(artifact[f"policy_b{index}"], dtype=np.float32).copy()
+                )
 
     def fixed_from_state(
         state: dict[str, torch.Tensor],
@@ -6816,6 +6945,12 @@ def run_fixed_local_damage(args: argparse.Namespace) -> int:
 
     for step in range(args.continuous_steps):
         capture_this = bool(args.capture_local_update) and step == args.capture_update_step
+        updates_enabled = args.freeze_updates_after_step < 0 or step < args.freeze_updates_after_step
+        transition_local_lr = args.transition_local_lr if updates_enabled else 0.0
+        g_local_lr = args.g_local_lr if updates_enabled else 0.0
+        policy_local_lr = args.policy_local_lr if updates_enabled else 0.0
+        policy_imitation_lr = args.policy_imitation_lr if updates_enabled else 0.0
+        target_local_rate = args.target_local_rate if updates_enabled else 0.0
         if step == args.damage_step:
             env.unwrapped.model.actuator_gear[actuator_indices] *= args.damage_scale
         env.unwrapped.data.qfrc_applied[:] = 0.0
@@ -6846,7 +6981,7 @@ def run_fixed_local_damage(args: argparse.Namespace) -> int:
             prediction_q, prediction_mse = transition.supervised_step(
                 previous_state_action_q,
                 transition.quantize(encoded),
-                args.transition_local_lr,
+                transition_local_lr,
             )
             prediction_error_ema = 0.99 * prediction_error_ema + 0.01 * prediction_mse
             next_action_q = actor.forward_cache(encoded_q, final_tanh=True)[0]
@@ -6899,11 +7034,11 @@ def run_fixed_local_damage(args: argparse.Namespace) -> int:
                 current.apply_gradients(
                     g_weight_traces[net_index],
                     g_bias_traces[net_index],
-                    args.g_local_lr * plasticity_scale,
+                    g_local_lr * plasticity_scale,
                     modulation=-td_error_q / role_scale,
                     clip=args.eligibility_clip,
                 )
-                targets[net_index].polyak_from(current, args.target_local_rate)
+                targets[net_index].polyak_from(current, target_local_rate)
             if capture_this:
                 capture_fixed_network("transition_post", transition)
                 for net_index in range(2):
@@ -6953,7 +7088,7 @@ def run_fixed_local_damage(args: argparse.Namespace) -> int:
             actor.apply_gradients(
                 actor_weight_traces,
                 actor_bias_traces,
-                args.policy_local_lr,
+                policy_local_lr,
                 clip=args.eligibility_clip,
             )
             if capture_this:
@@ -7000,11 +7135,11 @@ def run_fixed_local_damage(args: argparse.Namespace) -> int:
             captured["candidate_radius_q"] = np.asarray(radius_q, dtype=np.int64)
             captured["selected_candidate"] = np.asarray(int(np.argmax(scores_q)), dtype=np.int64)
             captured["inferred_action_q"] = action_q.copy()
-        if args.policy_imitation_lr > 0.0:
+        if policy_imitation_lr > 0.0:
             actor.supervised_step(
                 encoded_q,
                 action_q,
-                args.policy_imitation_lr * plasticity_scale,
+                policy_imitation_lr * plasticity_scale,
                 final_tanh=True,
             )
         if capture_this:
@@ -7355,15 +7490,20 @@ def main() -> int:
     parser.add_argument("--identification-tolerance", type=float, default=1e-4)
     parser.add_argument("--run-local-walker", action="store_true")
     parser.add_argument("--export-hardware-artifact", action="store_true")
+    parser.add_argument("--adaptive-capture", help="Mixed fixed-point local state captured during accepted recovery.")
+    parser.add_argument("--recovery-evidence", help="Continuous behavioral recovery JSON embedded in the exported artifact.")
+    parser.add_argument("--frozen-evidence", help="Matched frozen-control JSON embedded in the exported artifact.")
     parser.add_argument("--qat-policy", action="store_true")
     parser.add_argument("--audit-q4-mac-policy", action="store_true")
     parser.add_argument("--qat-policy-state")
+    parser.add_argument("--qat-policy-artifact", help="Load QAT policy arrays from an exported five-role NPZ.")
     parser.add_argument("--run-local-damage", action="store_true")
     parser.add_argument("--run-terrain-ablation", action="store_true", help="Compare frozen and transition-adaptive local engines after a held-out friction change.")
     parser.add_argument("--run-local-fall-recovery", action="store_true")
     parser.add_argument("--local-fall-height", type=float, default=0.52)
     parser.add_argument("--local-fall-angle", type=float, default=-1.2)
     parser.add_argument("--run-fixed-local-damage", action="store_true")
+    parser.add_argument("--freeze-updates-after-step", type=int, default=-1, help="Ablation: disable all local plasticity at and after this control step.")
     parser.add_argument("--audit-local-update-vector")
     parser.add_argument("--audit-fixed-local-update-vector")
     parser.add_argument("--fixed-update-tolerance-lsb", type=int, default=8)

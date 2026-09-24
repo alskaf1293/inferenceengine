@@ -107,10 +107,10 @@ Done criteria for a task to be fully locked:
 ## Files To Study
 
 ```text
-01_python_rtl/task_artifact.py      task artifact export
-01_python_rtl/adaptive_aif_sim.py   fixed-G/adaptation, source-policy, render, plot
-01_python_rtl/online_pc_engine.py   Python PC engine reference
-01_python_rtl/pc_network.py         PC network math
+01_python_rtl/artifact.py           artifact contract and task export
+01_python_rtl/experiments.py        deployment experiments, baselines, render, plot
+01_python_rtl/inference_engine.py   PC equations and streaming engine reference
+01_python_rtl/rl_aif_equivalence.py RL/AIF acquisition and equivalence audits
 
 02_scripts/main_flow.py             main Python -> RTL -> GDS driver
 02_scripts/manifest.py              artifact/widths -> local graph manifest
@@ -220,7 +220,7 @@ Humanoid:
 Generate a task artifact:
 
 ```bash
-python3 01_python_rtl/task_artifact.py --task cartpole
+python3 01_python_rtl/artifact.py --task cartpole
 ```
 
 Run RTL equivalence:
@@ -233,7 +233,7 @@ python3 02_scripts/main_flow.py \
 Run closed-loop engine simulation:
 
 ```bash
-python3 01_python_rtl/adaptive_aif_sim.py --closed-loop-engine-sim \
+python3 01_python_rtl/experiments.py --closed-loop-engine-sim \
   --render-task cartpole \
   --render-artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
   --steps 200 --render-format gif
@@ -242,7 +242,7 @@ python3 01_python_rtl/adaptive_aif_sim.py --closed-loop-engine-sim \
 Run the hardware-shaped continuous plastic experiment:
 
 ```bash
-python3 01_python_rtl/adaptive_aif_sim.py --closed-loop-engine-sim \
+python3 01_python_rtl/experiments.py --closed-loop-engine-sim \
   --render-artifact runs/walker2d_fixed_g_h64_online_ops/walker2d_recovered_local_d8_online_ops.npz \
   --steps 500 --seed 2007 --render-format none \
   --closed-loop-online-update --closed-loop-perturb-step 100 \
@@ -274,9 +274,9 @@ flat OpenLane mode: old whole-engine-at-once physical path
 PCNet3Layer: unused 3-layer Python reference
 isolated Q7.16 control/MAC/policy/learning modes: superseded by complete local-core tests
 isolated Q11.20 mixed-synapse/role flow: superseded by adaptive-PC captured-update tests
-plot_real_gym_learning.py: merged into adaptive_aif_sim.py --plot-learning
-render_real_gym_rollout.py: merged into adaptive_aif_sim.py --render-rollout
-train_sb3_source_policy.py: merged into adaptive_aif_sim.py --train-sb3-source-policy
+plot_real_gym_learning.py: merged into experiments.py --plot-learning
+render_real_gym_rollout.py: merged into experiments.py --render-rollout
+train_sb3_source_policy.py: merged into experiments.py --train-sb3-source-policy
 PPO-to-G fitting/extraction modes: superseded by the audited RL/AIF equivalence path
 teacher recovery and phase-remap modes: prohibited/superseded recovery paths
 HalfCheetah hand-tuned PC/AIF CLI: superseded gait-search path retained in Git history

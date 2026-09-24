@@ -14,6 +14,80 @@ one versioned deployment artifact
 -> measured area, timing, storage, and power
 ```
 
+## Current Blocking Result (2026-09-23)
+
+The previous sparse Q4.10 Walker artifact is not a behavioral-recovery
+artifact. Its closed-loop runner sent the normalized observation directly to
+the fixed policy while encoder, decoder, and transition adapted on a parallel
+path. Therefore their updates could not affect the action.
+
+The runner now follows the declared role contract:
+
+```text
+observation -> encoder -> policy -> action
+```
+
+With that correction, seed 2007 terminates at step 15 in both frozen and
+adaptive runs, before the actuator perturbation at step 100. The stored encoder
+is not aligned with the stored policy. Model-loss improvement from the old
+bypassed run is not behavioral recovery and no longer passes the deployment
+artifact audit.
+
+The next accepted artifact must demonstrate, with the same role wiring used by
+RTL, that the clean gait survives and that current-transition-only local
+policy/world-model adaptation through fixed G produces better behavioral
+recovery than the matched frozen engine.
+
+## Adaptive Recovery Candidate (2026-09-23)
+
+The accepted recovery engine and its exact adaptive state have been recovered
+from repository history and joined into:
+
+```text
+runs/golden_walker_integration/walker2d_adaptive_recovery_capture.npz
+```
+
+It contains 273 arrays: five forward roles plus the step-2600 transition,
+policy, twin-G, target-G, eligibility-trace, slow-weight, and wide-accumulator
+state used near the accepted recovery boundary. The deployed transition,
+policy, and G weights decode exactly from the captured fixed-point integers.
+
+Current audit:
+
+```text
+five roles                         PASS
+array schema                      PASS
+mixed-precision range             PASS
+batch-1 / memory-1 deployment     PASS
+source provenance                 PASS
+matched frozen behavioral arm     PASS
+neuron-local ownership contract  PASS (dense fan-in up to 256)
+```
+
+This is the active golden candidate. The older sparse Q4.10 artifact remains a
+useful RTL/GDS regression input but is not behavioral-recovery evidence.
+
+The matched frozen arm has now been rerun from the same Q7.16 policy and with
+the same clean phase, fault, push, and fixed-point engine. Plasticity is frozen
+at the fault boundary:
+
+```text
+adaptive clean reward/step:  4.6240
+frozen clean reward/step:    4.6240
+adaptive failure step:       2576
+frozen failure step:         2589
+adaptive recovery step:      2693
+frozen recovery step:        none
+adaptive tail reward/step:   4.9378
+frozen tail reward/step:    -0.00144
+```
+
+The artifact audit now passes every artifact-level gate. This means the
+software-to-hardware contract is complete enough to generate and test RTL; it
+does not yet establish full-role RTL equivalence, post-layout replay, GDS
+signoff, or an efficiency advantage. The exact behavior-preserving graph is
+neuron-local but dense, with fan-in up to 256.
+
 ## Artifact Gate
 
 Run:
