@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Behavioral experiments for the adaptive inference engine.
+"""Artifact execution and predictive-model adaptation experiments.
 
 This module owns artifact I/O, environment boundaries, continuous
-deployment, perturbations, rendering, and evidence output. Engine equations
-live in inference_engine.py.
+deployment, perturbations, rendering, and evidence output. Its local update
+mode adapts encoder/decoder/transition only; the authoritative all-role Walker
+adaptation experiment lives in rl_aif_equivalence.py.
 """
 
 from __future__ import annotations
@@ -352,6 +353,11 @@ def write_adapted_artifact(
     action_high: np.ndarray,
     continuous_evidence: dict[str, object],
 ) -> None:
+    raise RuntimeError(
+        "partial encoder/decoder/transition adaptation cannot be exported as "
+        "a complete adaptive-engine artifact; use rl_aif_equivalence.py "
+        "--export-hardware-artifact with --adaptive-capture and matched evidence"
+    )
     with np.load(source, allow_pickle=False) as data:
         payload = {key: np.asarray(data[key]) for key in data.files}
     meta = json.loads(str(payload["meta_json"].item()))

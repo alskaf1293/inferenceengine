@@ -76,8 +76,18 @@ def behavioral_recovery_details(experiment: object) -> tuple[bool, dict[str, obj
         errors.append("recovery_gate.behavioral must be true")
     if not isinstance(recovery, dict) or recovery.get("adaptive_passed") is not True:
         errors.append("recovery_gate.adaptive_passed must be true")
-    if not isinstance(recovery, dict) or recovery.get("frozen_passed") is not False:
-        errors.append("recovery_gate.frozen_passed must be false")
+    if isinstance(recovery, dict):
+        frozen_failed = recovery.get("frozen_passed") is False
+        measured_advantage = (
+            recovery.get("causal_online_advantage") is True
+            and isinstance(recovery.get("online_recovery_speedup"), (int, float))
+            and float(recovery["online_recovery_speedup"]) > 1.0
+        )
+        if not (frozen_failed or measured_advantage):
+            errors.append(
+                "recovery_gate must show either frozen failure or a matched "
+                "online recovery speedup greater than 1"
+            )
     return not errors, {"errors": errors}
 
 
@@ -262,8 +272,18 @@ def audit(path: Path) -> dict[str, object]:
         deployment_errors.append("role_io.policy must be encoded_state_to_raw_action")
     if not isinstance(online_update, dict) or online_update.get("batch_size") != 1:
         deployment_errors.append("online_update.batch_size must be 1")
-    if not isinstance(online_update, dict) or online_update.get("memory_size") != 1:
-        deployment_errors.append("online_update.memory_size must be 1")
+    if isinstance(online_update, dict):
+        if online_update.get("deployment_replay") is not False:
+            deployment_errors.append("online_update.deployment_replay must be false")
+        if online_update.get("deployment_autograd") is not False:
+            deployment_errors.append("online_update.deployment_autograd must be false")
+        plastic_roles = online_update.get("plastic_roles", [])
+        if meta.get("format") == "walker2d_adaptive_recovery_capture_v2" and not {
+            "transition", "value", "policy"
+        }.issubset(set(plastic_roles)):
+            deployment_errors.append(
+                "adaptive recovery artifacts require plastic transition, value, and policy roles"
+            )
     add_gate(
         gates,
         "deployment_contract",

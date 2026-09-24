@@ -1,8 +1,21 @@
 # Project Guide
 
-Start with `REPOSITORY_MAP.md`. It separates the golden deployment artifact
-from the newer RL/AIF adaptive-PC development path and prevents their evidence
-from being conflated.
+This is the repository map, execution guide, and final acceptance checklist.
+The project has one destination:
+
+```text
+demonstrated online behavior
+-> versioned five-role deployment artifact
+-> bit-exact fixed-point engine
+-> cycle-accurate RTL
+-> synthesis and place-and-route
+-> post-layout behavioral replay
+-> GDS with measured latency, area, power, and traffic
+```
+
+The final claim requires the same implementation to preserve bounded OOD
+adaptation and perturbation recovery. A software result, isolated RTL test, or
+GDS file is not sufficient by itself.
 
 The formal RL-to-AIF-to-local-engine equivalence argument and its evidence
 boundary are maintained in `PROOFS.md`.
@@ -22,6 +35,33 @@ software behavior
 -> role-macro / parent OpenLane flow
 -> GDS
 ```
+
+## Read In This Order
+
+1. `PROJECT_GUIDE.md` - repository map, active flow, and acceptance gates.
+2. `ARCHITECTURE_GUARDRAILS.md` - permanent architecture constraints.
+3. `PROOFS.md` - RL/AIF/local-engine and adaptation bounds.
+4. `EXPERIMENT_RESULTS.md` - chronological accepted, failed, and superseded evidence.
+5. `runs/README.md` - retained artifacts and regeneration commands.
+
+`AGENTS.md` is coding-agent infrastructure, not project evidence.
+
+## Canonical Handoff
+
+```text
+runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz
+```
+
+This is the current software-to-RTL anchor. It contains all five forward roles
+and adaptive transition, twin-G, target-G, eligibility, accumulator, and policy
+state. Its embedded seed-37 comparison recovers a withheld fallen pose at step
+`375` online versus `1510` frozen, a `4.03x` recovery-time advantage. The
+independent artifact audit passes schema, numeric-range, locality, deployment,
+behavioral-recovery, and provenance gates. Full trajectory-equivalent RTL and
+post-layout replay remain open.
+
+The older Q4.10 fixed-policy/fixed-G artifact is a predictive-model and physical
+flow regression input, not the complete adaptive endpoint.
 
 ## Current Task Ladder
 
@@ -232,7 +272,7 @@ python3 01_python_rtl/experiments.py --closed-loop-engine-sim \
   --steps 200 --render-format gif
 ```
 
-Run the hardware-shaped continuous plastic experiment:
+Run the partial predictive-model adaptation diagnostic:
 
 ```bash
 python3 01_python_rtl/experiments.py --closed-loop-engine-sim \
@@ -241,13 +281,25 @@ python3 01_python_rtl/experiments.py --closed-loop-engine-sim \
   --closed-loop-online-update --closed-loop-perturb-step 100 \
   --closed-loop-action-scale 0.8 --closed-loop-update-ticks 4 \
   --closed-loop-update-interval 8 --closed-loop-alpha 0.0009765625 \
-  --closed-loop-gamma 0.05078125 --closed-loop-quantized \
-  --closed-loop-export-artifact runs/golden_walker_integration/walker2d_continuous_adapted_q4_10.npz
+  --closed-loop-gamma 0.05078125 --closed-loop-quantized
 ```
 
 This keeps policy and value/G fixed and updates encoder, decoder, and
 transition using current-transition-only local PC updates.  The actuator
-perturbation does not reset the environment or role state.
+perturbation does not reset the environment or role state. It is a model-loss
+diagnostic, not the authoritative behavioral recovery or hardware artifact.
+
+The canonical all-role handoff is:
+
+```text
+runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz
+```
+
+It contains the transition, twin-G, target-G, eligibility, accumulator, and
+policy state from the complete local update, plus matched online/frozen
+fall-recovery evidence. Regenerate it with
+`rl_aif_equivalence.py --export-hardware-artifact --adaptive-capture ...
+--recovery-evidence ... --frozen-evidence ...`.
 
 Run physical flow:
 
@@ -256,6 +308,52 @@ python3 02_scripts/main_flow.py \
   --artifact runs/<task>_online_ops/<task>_online_ops.npz \
   --prepare-openlane --run-openlane --prepare-role-parent --run-role-parent
 ```
+
+## Final Acceptance Gates
+
+The GDS may be claimed to implement the demonstrated Moravec-regime behavior
+only when one versioned artifact passes this chain:
+
+```text
+bit-exact software oracle
+== local-core RTL
+== synthesized netlist
+== post-layout representative trace replay
+```
+
+The representative traces must include clean behavior, perturbation,
+adaptation, and recovered behavior. LVS must connect the streamed GDS to the
+verified netlist.
+
+For selected control ticks compare:
+
+```text
+quantized observation and preference/reward input
+action output and all five role outputs
+neuron activities and prediction errors
+every changed weight and bias
+eligibility, target-weight, recurrent, and per-synapse optimizer state
+```
+
+The continuous behavioral gate requires one uninterrupted environment and
+engine state, a recorded perturbation, measurable degradation, subsequent
+sustained recovery, and a matched frozen control showing either failure or a
+predeclared positive recovery advantage. No reset, action remap, external
+controller, or hidden checkpoint reload may occur after perturbation.
+
+Report efficiency from that same finalized implementation:
+
+```text
+logical neurons and active synapses
+physical area and maximum clock frequency
+cycles and latency per environment step
+energy per inference and learning tick
+on-chip persistent state and off-chip traffic
+environment steps and wall-clock time to sustained recovery
+```
+
+Any baseline comparison must match task, behavioral threshold, numeric
+precision, process, voltage, and power assumptions.
 
 ## Removed Paths
 

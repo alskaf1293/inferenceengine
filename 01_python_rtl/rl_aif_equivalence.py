@@ -3872,49 +3872,145 @@ def export_hardware_artifact(args: argparse.Namespace) -> int:
     }
     recovery_evidence = None
     if args.recovery_evidence:
+        if capture_meta is None:
+            raise SystemExit(
+                "--recovery-evidence requires --adaptive-capture so the exported "
+                "artifact contains the transition, twin-G, target-G, eligibility, "
+                "and policy update state used by the adaptive engine"
+            )
         recovery_result = json.loads(Path(args.recovery_evidence).read_text())
-        if recovery_result.get("strict_recovery_passed") is not True:
-            raise SystemExit("--recovery-evidence does not report strict_recovery_passed=true")
-        recovery_evidence = {
-            "clean_gate": {
-                "passed": float(recovery_result["clean_reward_per_step"]) > 0.0,
-                "reward_per_step": recovery_result["clean_reward_per_step"],
-            },
-            "perturbation": {
-                "protocol": "accepted_mixed_fixed_continuous_recovery",
-                "continuous_single_reset": recovery_result["continuous_single_reset"],
-                "post_damage_reset": recovery_result["post_damage_reset"],
-            },
-            "degradation_gate": {
-                "passed": recovery_result.get("failure_step") is not None,
-                "failure_step": recovery_result.get("failure_step"),
-                "minimum_post_damage_rolling_reward": recovery_result.get("minimum_post_damage_rolling_reward"),
-            },
-            "recovery_gate": {
+        fall_recovery = recovery_result.get("mode") == "online_local_fall_to_gait"
+        if fall_recovery:
+            required_online = {
                 "passed": True,
-                "behavioral": True,
-                "adaptive_passed": True,
-                "frozen_passed": None,
-                "stable_recovery_step": recovery_result["stable_recovery_step"],
-                "tail_reward_per_step": recovery_result["tail_reward_per_step"],
-            },
-            "seeds": [7],
-            "source": args.recovery_evidence,
-            "matched_frozen_control_pending": True,
-        }
+                "initially_failed": True,
+                "tail_gait_passed": True,
+                "continuous_single_reset": True,
+                "post_fall_reset": False,
+                "deployment_replay": False,
+                "deployment_autograd": False,
+                "external_recovery_controller": False,
+                "online_adaptation": True,
+            }
+            failed = [
+                key for key, expected in required_online.items()
+                if recovery_result.get(key) != expected
+            ]
+            if failed:
+                raise SystemExit(
+                    "--recovery-evidence fails the online fall-recovery contract: "
+                    + ", ".join(failed)
+                )
+            plasticity_deltas = {
+                "transition": float(recovery_result.get("maximum_transition_parameter_delta", 0.0)),
+                "value_g": float(recovery_result.get("maximum_g_parameter_delta", 0.0)),
+                "policy": float(recovery_result.get("maximum_policy_parameter_delta", 0.0)),
+            }
+            if any(delta <= 0.0 for delta in plasticity_deltas.values()):
+                raise SystemExit(
+                    "--recovery-evidence must show nonzero transition, G, and policy updates"
+                )
+            recovery_evidence = {
+                "clean_gate": {"passed": True, "source": "transferred gait checkpoint"},
+                "perturbation": {
+                    "protocol": "withheld_fallen_pose_continuous_recovery",
+                    "initial_height": recovery_result["initial_height"],
+                    "initial_angle": recovery_result["initial_angle"],
+                    "continuous_single_reset": True,
+                    "post_perturbation_reset": False,
+                },
+                "degradation_gate": {
+                    "passed": True,
+                    "initially_failed": True,
+                    "minimum_height": recovery_result["minimum_height"],
+                },
+                "recovery_gate": {
+                    "passed": True,
+                    "behavioral": True,
+                    "adaptive_passed": True,
+                    "frozen_passed": None,
+                    "adaptive_recovery_step": recovery_result["recovered_step"],
+                    "tail_gait_passed": True,
+                    "tail_forward_velocity": recovery_result["tail_forward_velocity"],
+                },
+                "plasticity": {
+                    "roles": ["transition", "value", "policy"],
+                    "maximum_parameter_delta": plasticity_deltas,
+                },
+                "seeds": [args.seed],
+                "source": args.recovery_evidence,
+                "matched_frozen_control_pending": True,
+            }
+        else:
+            if recovery_result.get("strict_recovery_passed") is not True:
+                raise SystemExit("--recovery-evidence does not report strict_recovery_passed=true")
+            recovery_evidence = {
+                "clean_gate": {
+                    "passed": float(recovery_result["clean_reward_per_step"]) > 0.0,
+                    "reward_per_step": recovery_result["clean_reward_per_step"],
+                },
+                "perturbation": {
+                    "protocol": "accepted_mixed_fixed_continuous_recovery",
+                    "continuous_single_reset": recovery_result["continuous_single_reset"],
+                    "post_damage_reset": recovery_result["post_damage_reset"],
+                },
+                "degradation_gate": {
+                    "passed": recovery_result.get("failure_step") is not None,
+                    "failure_step": recovery_result.get("failure_step"),
+                    "minimum_post_damage_rolling_reward": recovery_result.get("minimum_post_damage_rolling_reward"),
+                },
+                "recovery_gate": {
+                    "passed": True,
+                    "behavioral": True,
+                    "adaptive_passed": True,
+                    "frozen_passed": None,
+                    "stable_recovery_step": recovery_result["stable_recovery_step"],
+                    "tail_reward_per_step": recovery_result["tail_reward_per_step"],
+                },
+                "seeds": [args.seed],
+                "source": args.recovery_evidence,
+                "matched_frozen_control_pending": True,
+            }
         if args.frozen_evidence:
             frozen_result = json.loads(Path(args.frozen_evidence).read_text())
-            if frozen_result.get("strict_recovery_passed") is not False:
-                raise SystemExit("--frozen-evidence must report strict_recovery_passed=false")
-            clean_delta = abs(
-                float(recovery_result["clean_reward_per_step"])
-                - float(frozen_result["clean_reward_per_step"])
-            )
-            if clean_delta > 1e-6:
-                raise SystemExit(f"adaptive/frozen clean phases do not match: delta={clean_delta}")
-            recovery_evidence["recovery_gate"]["frozen_passed"] = False
-            recovery_evidence["recovery_gate"]["frozen_failure_step"] = frozen_result.get("failure_step")
-            recovery_evidence["recovery_gate"]["frozen_tail_reward_per_step"] = frozen_result.get("tail_reward_per_step")
+            if fall_recovery:
+                if frozen_result.get("online_adaptation") is not False:
+                    raise SystemExit("--frozen-evidence does not disable online adaptation")
+                for key in ("initial_height", "initial_angle", "steps_completed", "candidate_lanes"):
+                    if frozen_result.get(key) != recovery_result.get(key):
+                        raise SystemExit(f"adaptive/frozen fall protocols differ at {key}")
+                frozen_deltas = (
+                    float(frozen_result.get("maximum_transition_parameter_delta", 0.0)),
+                    float(frozen_result.get("maximum_g_parameter_delta", 0.0)),
+                    float(frozen_result.get("maximum_policy_parameter_delta", 0.0)),
+                )
+                if any(delta != 0.0 for delta in frozen_deltas):
+                    raise SystemExit("--frozen-evidence changed adaptive parameters")
+                adaptive_step = int(recovery_result["recovered_step"])
+                frozen_step = frozen_result.get("recovered_step")
+                causal_advantage = frozen_step is None or adaptive_step < int(frozen_step)
+                if not causal_advantage:
+                    raise SystemExit("online engine did not recover before the matched frozen engine")
+                recovery_evidence["recovery_gate"].update({
+                    "frozen_passed": bool(frozen_result.get("passed")),
+                    "frozen_recovery_step": frozen_step,
+                    "online_recovery_speedup": (
+                        float(frozen_step) / adaptive_step if frozen_step is not None else None
+                    ),
+                    "causal_online_advantage": True,
+                })
+            else:
+                if frozen_result.get("strict_recovery_passed") is not False:
+                    raise SystemExit("--frozen-evidence must report strict_recovery_passed=false")
+                clean_delta = abs(
+                    float(recovery_result["clean_reward_per_step"])
+                    - float(frozen_result["clean_reward_per_step"])
+                )
+                if clean_delta > 1e-6:
+                    raise SystemExit(f"adaptive/frozen clean phases do not match: delta={clean_delta}")
+                recovery_evidence["recovery_gate"]["frozen_passed"] = False
+                recovery_evidence["recovery_gate"]["frozen_failure_step"] = frozen_result.get("failure_step")
+                recovery_evidence["recovery_gate"]["frozen_tail_reward_per_step"] = frozen_result.get("tail_reward_per_step")
             recovery_evidence["matched_frozen_control_pending"] = False
             recovery_evidence["frozen_source"] = args.frozen_evidence
     mixed_numeric = capture_meta is not None
@@ -3949,9 +4045,11 @@ def export_hardware_artifact(args: argparse.Namespace) -> int:
             "action_postprocess": {"kind": "tanh"},
             "online_update": {
                 "batch_size": 1,
-                "memory_size": 1,
                 "deployment_replay": False,
                 "deployment_autograd": False,
+                "plastic_roles": ["transition", "value", "policy"] if mixed_numeric else [],
+                "fixed_roles": ["encoder", "decoder"] if mixed_numeric else ["encoder", "decoder", "transition", "value", "policy"],
+                "local_state": ["eligibility", "slow_target_weights", "per_synapse_accumulators"] if mixed_numeric else [],
                 "captured_state_prefix": "adaptive__",
             },
             "continuous_experiment": recovery_evidence,

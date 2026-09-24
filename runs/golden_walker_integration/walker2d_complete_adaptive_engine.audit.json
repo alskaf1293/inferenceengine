@@ -1,0 +1,129 @@
+{
+  "artifact": "runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz",
+  "sha256": "66ccf8d51d565ac9303038cf8e4fb6155faf281e383099b4e254f9695e189be2",
+  "format": "walker2d_adaptive_recovery_capture_v2",
+  "task_name": "walker2d_rl_aif_local_recovery",
+  "numeric": "mixed:q7.16_policy,q11.20_roles,q19.20_trace,q48_accumulator,q30_rates",
+  "logical_neurons": 2227,
+  "active_edges": 290594,
+  "roles": {
+    "encoder": {
+      "widths": [
+        17,
+        17
+      ],
+      "networks": 1,
+      "logical_neurons": 34,
+      "active_edges": 17,
+      "parameters": 306,
+      "values_outside_numeric_range": 0
+    },
+    "decoder": {
+      "widths": [
+        17,
+        17
+      ],
+      "networks": 1,
+      "logical_neurons": 34,
+      "active_edges": 17,
+      "parameters": 306,
+      "values_outside_numeric_range": 0
+    },
+    "transition": {
+      "widths": [
+        23,
+        256,
+        256,
+        17
+      ],
+      "networks": 1,
+      "logical_neurons": 552,
+      "active_edges": 75776,
+      "parameters": 76305,
+      "values_outside_numeric_range": 0
+    },
+    "policy": {
+      "widths": [
+        17,
+        256,
+        256,
+        6
+      ],
+      "networks": 1,
+      "logical_neurons": 535,
+      "active_edges": 71424,
+      "parameters": 71942,
+      "values_outside_numeric_range": 0
+    },
+    "value": {
+      "widths": [
+        23,
+        256,
+        256,
+        1
+      ],
+      "networks": 2,
+      "logical_neurons": 1072,
+      "active_edges": 143360,
+      "parameters": 144386,
+      "values_outside_numeric_range": 0
+    }
+  },
+  "gates": {
+    "five_roles": {
+      "passed": true,
+      "details": {
+        "missing": []
+      }
+    },
+    "array_schema": {
+      "passed": true,
+      "details": {
+        "errors": []
+      }
+    },
+    "quantization_range": {
+      "passed": true,
+      "details": {
+        "numeric": "mixed:q7.16_policy,q11.20_roles,q19.20_trace,q48_accumulator,q30_rates",
+        "values_outside_range": 0,
+        "values_checked": 293245
+      }
+    },
+    "locality_contract": {
+      "passed": true,
+      "details": {
+        "enabled": true,
+        "declared_degree": null,
+        "role_degrees": {},
+        "mask_rule": "bidirectional_centered_window_union",
+        "mismatched_masks": []
+      }
+    },
+    "deployment_contract": {
+      "passed": true,
+      "details": {
+        "missing": [],
+        "errors": []
+      }
+    },
+    "continuous_recovery_contract": {
+      "passed": true,
+      "details": {
+        "missing": [],
+        "errors": []
+      }
+    },
+    "source_provenance": {
+      "passed": true,
+      "details": {
+        "source_checkpoint": {
+          "path": "runs/rl_aif_equivalence/walker2d_five_role_pc_seed7_500k.zip",
+          "exists": true
+        }
+      }
+    }
+  },
+  "warnings": [],
+  "golden_artifact_ready": true
+}

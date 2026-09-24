@@ -146,4 +146,4 @@ remain recoverable from Git history; their conclusions are recorded in
   attempting role composition.
 
 Detailed historical evidence remains in `EXPERIMENT_RESULTS.md`; the required
-claim/evidence chain remains in `GOLDEN_WALKER_VERIFICATION.md`.
+claim/evidence chain is maintained in `PROJECT_GUIDE.md`.

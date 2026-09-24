@@ -91,6 +91,37 @@ neural reactivation`; it is an augmented local-engine result, not strict
 Millidge Algorithm 1 unless the published algorithm is separately shown to
 contain the same mechanism.
 
+## Augmented Moravec Hardware Mode
+
+Results using candidate action lanes, eligibility, recurrent reactivation, or
+policy amortization must be labeled `moravec_hardware_augmented`, never strict
+Algorithm 1. The allowed mechanism is:
+
+```text
+current belief state
+-> fixed-width local candidate actions
+-> updated transition model predicts candidate consequences
+-> G scores those consequences
+-> fixed reduction selects and emits one action
+-> realized prediction/preference error updates local synaptic state
+-> policy amortizes successful inferred actions online
+-> the same mechanism repeats every control tick
+```
+
+Permitted additions are fixed candidate lanes and reduction, finite causal
+eligibility, bounded slow target weights, continuously error-driven precision,
+local success metaplasticity, and autonomous recurrent neural reactivation.
+Every persistent value must have an explicit neuron/synapse owner.
+
+This mode still forbids a deployed conventional RL controller, addressable
+transition replay, minibatch sampling, autograd, an external optimizer or
+teacher, MPC/future-trajectory search, action remapping, scheduled controller
+switches, episode-triggered rollback, and stitched trajectories.
+
+The formal contraction, model-error, action-regret, recoverability, and
+replay-to-reactivation conditions are maintained in `PROOFS.md`. Passing a
+behavioral run does not waive those stated assumptions.
+
 Permitted persistent local state includes:
 
 ```text

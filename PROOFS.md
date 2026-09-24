@@ -278,7 +278,121 @@ distribution equivalence, local update equivalence, adequate capacity, and the
 same exploration/data support. It is not a universal convergence theorem for
 all environments or initializations.
 
-## 4. Current Evidence Boundary
+## 4. Bounded Online Adaptation
+
+These guarantees use costs, so smaller values are preferred. Let
+
+\[
+M=(\mathcal S,\mathcal A,T,c,\gamma),\qquad 0<\gamma<1,
+\]
+
+with soft value and dynamics-conditioned Bellman/EFE operator
+
+\[
+V_G(s)=-\alpha\log\int_{\mathcal A}\exp[-G(s,a)/\alpha]da,
+\]
+
+\[
+(\mathcal B_TG)(s,a)=c(s,a)+\gamma
+\mathbb E_{s'\sim T(\cdot\mid s,a)}V_G(s').
+\]
+
+For finite actions, replace the integral by a sum.
+
+### Theorem 5: updated-dynamics G convergence
+
+Soft value is non-expansive in the supremum norm, therefore
+
+\[
+\|\mathcal B_TG_1-\mathcal B_TG_2\|_\infty
+\le\gamma\|G_1-G_2\|_\infty.
+\]
+
+Banach's fixed-point theorem gives a unique `G` fixed point for fixed `T` and
+geometric convergence under exact repeated updates. If each local/hardware
+iteration has operator error at most \(\epsilon_{op}\), then
+
+\[
+\|G_k-G_T^*\|_\infty\le
+\gamma^k\|G_0-G_T^*\|_\infty+
+\frac{1-\gamma^k}{1-\gamma}\epsilon_{op}.
+\]
+
+One backup does not generally produce the updated fixed point; the required
+settling ticks and measured operator error are part of the hardware contract.
+
+### Theorem 6: transition error bounds G error
+
+If learned dynamics \(\widehat T\) have uniform candidate-wide total-variation
+error at most \(\epsilon_T\), immediate-cost error is at most
+\(\epsilon_c\), and soft values are bounded by \(V_{max}\), then
+
+\[
+\|G_T^*-G_{\widehat T}^*\|_\infty\le
+\frac{\epsilon_c+2\gamma V_{max}\epsilon_T}{1-\gamma}.
+\]
+
+This follows by adding and subtracting
+\(\mathcal B_TG_{\widehat T}^*\), applying contraction, and rearranging. The
+required model error is over candidate actions, not merely executed actions.
+
+### Lemma 1: Bellman residual certificate
+
+If \(\|G-\mathcal B_TG\|_\infty\le\epsilon_B\), contraction gives
+
+\[
+\|G-G_T^*\|_\infty\le\frac{\epsilon_B}{1-\gamma}.
+\]
+
+Weight movement or declining executed-action prediction loss alone is not an
+accuracy certificate.
+
+### Theorem 7: action-regret bound
+
+If \(\|G-G_T^*\|_\infty\le\epsilon_G\) and selected action \(\hat a\)
+satisfies
+
+\[
+G(s,\hat a)\le\min_aG(s,a)+\epsilon_A,
+\]
+
+then its one-step score regret under \(G_T^*\) is at most
+\(2\epsilon_G+\epsilon_A\). Repeating the bound over visited states gives
+discounted score regret at most
+
+\[
+\frac{2\epsilon_G+\epsilon_A}{1-\gamma}.
+\]
+
+An environment-return statement additionally requires that the declared `G`
+fixed point equals the task's regularized cost-to-go.
+
+### Proposition 3: recoverability envelope
+
+Let \(\mathcal S_{safe}\) be invariant under the exact updated-dynamics
+controller, with exact successors at least margin \(m\) from its boundary. If
+
+\[
+\epsilon_x+L_a\epsilon_a<m,
+\]
+
+where \(\epsilon_x\) bounds successor prediction error and \(L_a\epsilon_a\)
+bounds action-induced successor error, the approximate engine remains inside
+\(\mathcal S_{safe}\) by induction. Adaptation must also converge before the
+recoverability window closes.
+
+No universal guarantee exists for unobservable or uncontrollable shifts. If
+two terrains have identical observation histories but disjoint safe-action
+sets, a controller using only that history must emit the same action
+distribution and cannot be safe on both.
+
+Together these results define the bounded Moravec claim: over a declared,
+observable, controllable, representable, and recoverable perturbation set,
+measure \(\epsilon_T\), \(\epsilon_B\), \(\epsilon_{op}\),
+\(\epsilon_A\), and the safety margin. Hardware parallelism can reduce time
+to the required residual tolerance; it does not remove any error term.
+
+## 5. Current Evidence Boundary
 
 ### Established
 
@@ -340,7 +454,7 @@ The construction scales mathematically with \(N\); its neural/synaptic cost
 also scales with the declared replay support and must be included in hardware
 costing.
 
-## 5. Required Completion Test
+## 6. Required Completion Test
 
 The end-to-end Walker claim is accepted only when one fixed implementation
 passes all of the following:

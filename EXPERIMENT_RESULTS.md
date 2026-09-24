@@ -437,7 +437,7 @@ learning-rate, or assembly-count sweep was performed.
 
 #### Replay-to-reactivation equivalence proof audit
 
-`MORAVEC_HARDWARE_MODE.md` now states and proves the exact equivalence theorem.
+`PROOFS.md` states and proves the exact equivalence theorem.
 For reference transition distribution \(\mu\), neural code \(E\), recurrent
 stationary distribution \(\nu\), reference update \(u_\theta\), and local
 reactivation update \(\tilde u_\theta\), expected updates are identical when:
@@ -2733,7 +2733,7 @@ values saturate Q4.10, its masks are dense/undeclared, and its deployment and
 continuous-recovery contracts are incomplete. It accepts the sparse h64
 artifact's five-role arrays, Q4.10 range, and degree-4 masks, but rejects it as
 golden because source provenance and the continuous behavioral contract are
-missing. See `GOLDEN_WALKER_VERIFICATION.md`.
+missing. See the final acceptance gates in `PROJECT_GUIDE.md`.
 
 The sparse Walker deployment path was subsequently connected and checked using
 `walker2d_recovered_local_d8_online_ops.npz`. Correcting observation preprocessing
@@ -2868,3 +2868,37 @@ Compact GDS and metrics evidence is retained in:
 ```text
 runs/golden_walker_integration/local_compute_macro_proof.tar.gz
 ```
+
+## Canonical Complete Adaptive Artifact (2026-09-24)
+
+The fixed-policy/fixed-G Q4.10 artifact above is retained as a predictive-model
+diagnostic, not as the complete Moravec-regime endpoint. The canonical handoff
+is now:
+
+```text
+runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz
+```
+
+It contains all five roles and the captured mixed-precision local state for
+transition, twin G, slow target G, eligibility traces, per-synapse
+accumulators, and policy updates. Its matched fallen-pose protocol starts from
+height `0.60 m`, torso angle `+1.00 rad`, and seed `37`, with no post-fall
+reset, replay, minibatch, autograd, action remap, or external controller.
+
+```text
+online recovery step:            375
+matched frozen recovery step:   1510
+recovery-time advantage:        4.03x
+online transition max delta:    0.0330709
+online G max delta:             0.00589740
+online policy max delta:        0.00130767
+frozen deltas:                  0 / 0 / 0
+online tail forward velocity:   4.574 m/s
+```
+
+`verify_deployment_artifact.py` passes the five-role, array-schema,
+quantization-range, locality, deployment, continuous-recovery, and provenance
+gates. The generated real-dimension five-role adaptive RTL store passes
+Verilator across `294,787` adaptive states. This closes the previous metadata
+and handoff discrepancy; full trajectory-equivalent RTL and post-layout replay
+remain later gates.
