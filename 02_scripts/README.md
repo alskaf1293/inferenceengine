@@ -71,5 +71,4 @@ Software simulation commands live in:
 
 ```text
 ../01_python_rtl/experiments.py
-../01_python_rtl/artifact.py
 ```

@@ -62,14 +62,11 @@ These paths must not be described as already unified.
     Predictive-coding equations and the compact streaming engine reference.
 
 01_python_rtl/experiments.py
-    Artifact-driven deployment, retained fixed-G artifact generation,
-    source-policy baselines, rendering, and the golden adaptive experiment.
+    Artifact runtime, continuous deployment, rendering, and the golden
+    adaptive experiment.
 
 01_python_rtl/rl_aif_equivalence.py
     RL/AIF equivalence, local acquisition, recovery, and update captures.
-
-01_python_rtl/artifact.py
-    Artifact schema and task export.
 
 02_scripts/main_flow.py
     RTL generation, equivalence tests, and physical-flow orchestration.

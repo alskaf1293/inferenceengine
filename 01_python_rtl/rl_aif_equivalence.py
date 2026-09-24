@@ -29,12 +29,41 @@ import xml.etree.ElementTree as ET
 
 import gymnasium as gym
 
-from experiments import (
-    ContinuousActor,
-    MLP,
-)
-
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class MLP(nn.Module):
+    def __init__(self, in_dim: int, hidden: int, out_dim: int) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, out_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class ContinuousActor(nn.Module):
+    def __init__(
+        self,
+        in_dim: int,
+        hidden: int,
+        action_low: np.ndarray,
+        action_high: np.ndarray,
+    ) -> None:
+        super().__init__()
+        self.net = MLP(in_dim, hidden, int(action_low.shape[0]))
+        center = (action_low + action_high) * 0.5
+        radius = (action_high - action_low) * 0.5
+        self.register_buffer("center", torch.as_tensor(center, dtype=torch.float32))
+        self.register_buffer("radius", torch.as_tensor(radius, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.center + self.radius * torch.tanh(self.net(x))
 
 
 def make_walker_rough_terrain_xml(
