@@ -1,12 +1,12 @@
-# 02 Scripts
+# Scripts
 
 This folder is the bridge from artifact to hardware:
 
 ```text
 .npz artifact
--> manifest.py
+-> integrated local-neighbor manifest
 -> main_flow.py
--> tb_gen.py / run_test.sh
+-> integrated testbench / Verilator runner
 -> openlane_flow.py
 -> GDS
 ```
@@ -14,12 +14,8 @@ This folder is the bridge from artifact to hardware:
 ## Current Files
 
 ```text
-main_flow.py       main driver: artifact -> RTL -> Verilator -> OpenLane
-manifest.py        artifact/widths -> local-neighbor graph manifest
-tb_gen.py          manifest -> Python-reference RTL testbench
+main_flow.py       artifact audit, RTL generation, Verilator, and OpenLane
 openlane_flow.py   OpenLane/GDS setup, role macros, parent wrappers
-run_test.sh        Verilator compile/run wrapper
-dpi_casts.cc       tiny DPI helper for Verilator
 ```
 
 `main_flow.py` intentionally exposes only two hardware branches: the complete

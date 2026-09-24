@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,983 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ARTIFACT = ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz"
 ENGINE_KERNELS = ["encoder", "transition", "decoder", "policy", "value"]
 
+ROLES = ("encoder", "decoder", "transition", "policy", "value")
+REQUIRED_DEPLOYMENT_FIELDS = (
+    "observation_preprocess",
+    "role_io",
+    "action_postprocess",
+    "online_update",
+    "continuous_experiment",
+)
+REQUIRED_EXPERIMENT_FIELDS = (
+    "clean_gate",
+    "perturbation",
+    "degradation_gate",
+    "recovery_gate",
+    "seeds",
+)
+
+
+def load_artifact(path: Path) -> tuple[dict[str, np.ndarray], dict[str, object]]:
+    with np.load(path, allow_pickle=False) as source:
+        if "meta_json" not in source.files:
+            raise ValueError("artifact has no meta_json")
+        arrays = {name: np.asarray(source[name]) for name in source.files if name != "meta_json"}
+        meta = json.loads(str(source["meta_json"].item()))
+    if not isinstance(meta, dict):
+        raise ValueError("meta_json must decode to an object")
+    return arrays, meta
+
+
+def numeric_format(meta: dict[str, object]) -> tuple[int, int, str]:
+    transfer = meta.get("transfer")
+    raw = transfer.get("numeric", "q4.10") if isinstance(transfer, dict) else "q4.10"
+    if str(raw).startswith("mixed:q7.16_policy,q11.20_roles"):
+        return 32, 20, str(raw)
+    match = re.fullmatch(r"q(\d+)\.(\d+)", str(raw))
+    if match is None:
+        raise ValueError(f"unsupported numeric format: {raw}")
+    integer_bits, fraction_bits = (int(value) for value in match.groups())
+    return 1 + integer_bits + fraction_bits, fraction_bits, str(raw)
+
+
+def add_gate(gates: dict[str, dict[str, object]], name: str, passed: bool, details: object) -> None:
+    gates[name] = {"passed": bool(passed), "details": details}
+
+
+def behavioral_recovery_details(experiment: object) -> tuple[bool, dict[str, object]]:
+    """Require behavior-level recovery, not merely improving model loss."""
+    if not isinstance(experiment, dict):
+        return False, {"errors": ["continuous_experiment is not an object"]}
+    clean = experiment.get("clean_gate")
+    degradation = experiment.get("degradation_gate")
+    recovery = experiment.get("recovery_gate")
+    errors: list[str] = []
+    for name, gate in (("clean_gate", clean), ("degradation_gate", degradation), ("recovery_gate", recovery)):
+        if not isinstance(gate, dict) or gate.get("passed") is not True:
+            errors.append(f"{name}.passed must be true")
+    if not isinstance(recovery, dict) or recovery.get("behavioral") is not True:
+        errors.append("recovery_gate.behavioral must be true")
+    if not isinstance(recovery, dict) or recovery.get("adaptive_passed") is not True:
+        errors.append("recovery_gate.adaptive_passed must be true")
+    if isinstance(recovery, dict):
+        frozen_failed = recovery.get("frozen_passed") is False
+        measured_advantage = (
+            recovery.get("causal_online_advantage") is True
+            and isinstance(recovery.get("online_recovery_speedup"), (int, float))
+            and float(recovery["online_recovery_speedup"]) > 1.0
+        )
+        if not (frozen_failed or measured_advantage):
+            errors.append(
+                "recovery_gate must show either frozen failure or a matched "
+                "online recovery speedup greater than 1"
+            )
+    return not errors, {"errors": errors}
+
+
+def centered_window(length: int, center_num: int, center_den: int, count: int) -> list[int]:
+    if length <= 0 or count <= 0:
+        return []
+    if count >= length:
+        return list(range(length))
+    center = int(round(center_num / max(center_den, 1)))
+    start = max(0, min(center - count // 2, length - count))
+    return list(range(start, start + count))
+
+
+def expected_local_mask(lower_width: int, upper_width: int, degree: int) -> np.ndarray:
+    mask = np.zeros((lower_width, upper_width), dtype=bool)
+    for lower in range(lower_width):
+        for upper in centered_window(
+            upper_width,
+            lower * max(upper_width - 1, 0),
+            max(lower_width - 1, 1),
+            degree,
+        ):
+            mask[lower, upper] = True
+    for upper in range(upper_width):
+        for lower in centered_window(
+            lower_width,
+            upper * max(lower_width - 1, 0),
+            max(upper_width - 1, 1),
+            degree,
+        ):
+            mask[lower, upper] = True
+    return mask
+
+
+def audit(path: Path) -> dict[str, object]:
+    arrays, meta = load_artifact(path)
+    gates: dict[str, dict[str, object]] = {}
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    roles = meta.get("roles")
+    if not isinstance(roles, dict):
+        roles = {}
+        errors.append("meta.roles is missing or not an object")
+    missing_roles = [role for role in ROLES if role not in roles]
+    add_gate(gates, "five_roles", not missing_roles, {"missing": missing_roles})
+
+    role_summary: dict[str, object] = {}
+    total_neurons = 0
+    total_active_edges = 0
+    total_saturated = 0
+    total_parameters = 0
+    observed_masks: list[tuple[str, int, int, np.ndarray]] = []
+    try:
+        q_bits, fraction_bits, numeric = numeric_format(meta)
+    except ValueError as exc:
+        errors.append(str(exc))
+        q_bits, fraction_bits, numeric = 14, 10, "invalid"
+    q_min = -(1 << (q_bits - 1))
+    q_max = (1 << (q_bits - 1)) - 1
+    scale = 1 << fraction_bits
+
+    for role in ROLES:
+        spec = roles.get(role)
+        if not isinstance(spec, dict):
+            continue
+        widths_raw = spec.get("widths")
+        activations_raw = spec.get("act_kinds")
+        if not isinstance(widths_raw, list) or len(widths_raw) < 2:
+            errors.append(f"{role}: invalid widths")
+            continue
+        widths = [int(value) for value in widths_raw]
+        if not isinstance(activations_raw, list) or len(activations_raw) != len(widths):
+            errors.append(f"{role}: act_kinds does not match widths")
+        networks = int(spec.get("networks", 1))
+        total_neurons += sum(widths) * networks
+        role_edges = 0
+        role_parameters = 0
+        role_saturated = 0
+        for layer, (lower, upper) in enumerate(zip(widths[:-1], widths[1:], strict=True)):
+            mask_name = f"{role}_mask{layer}"
+            mask = arrays.get(mask_name)
+            if mask is None or mask.shape != (lower, upper):
+                errors.append(f"{role}: {mask_name} missing or has wrong shape")
+                continue
+            if not np.all((mask == 0) | (mask == 1)):
+                errors.append(f"{role}: {mask_name} is not binary")
+            observed_masks.append((f"{role}.layer{layer}", lower, upper, mask.astype(bool)))
+            role_edges += int(np.count_nonzero(mask)) * networks
+            for network in range(networks):
+                prefix = role if networks == 1 else f"{role}_net{network}"
+                weight_name = f"{prefix}_W{layer}"
+                bias_name = f"{prefix}_b{layer}"
+                weight = arrays.get(weight_name)
+                bias = arrays.get(bias_name)
+                if weight is None or weight.shape != (lower, upper):
+                    errors.append(f"{role}: {weight_name} missing or has wrong shape")
+                    continue
+                if bias is None or bias.shape != (upper,):
+                    errors.append(f"{role}: {bias_name} missing or has wrong shape")
+                    continue
+                if not np.all(np.isfinite(weight)) or not np.all(np.isfinite(bias)):
+                    errors.append(f"{role}: non-finite values in layer {layer}")
+                if np.any(weight[mask == 0] != 0):
+                    errors.append(f"{role}: {weight_name} has nonzero weights outside its mask")
+                quantized_weight = np.rint(weight * scale)
+                quantized_bias = np.rint(bias * scale)
+                role_saturated += int(np.count_nonzero((quantized_weight < q_min) | (quantized_weight > q_max)))
+                role_saturated += int(np.count_nonzero((quantized_bias < q_min) | (quantized_bias > q_max)))
+                role_parameters += int(weight.size + bias.size)
+        total_active_edges += role_edges
+        total_saturated += role_saturated
+        total_parameters += role_parameters
+        role_summary[role] = {
+            "widths": widths,
+            "networks": networks,
+            "logical_neurons": sum(widths) * networks,
+            "active_edges": role_edges,
+            "parameters": role_parameters,
+            "values_outside_numeric_range": role_saturated,
+        }
+
+    add_gate(gates, "array_schema", not errors, {"errors": errors})
+    add_gate(
+        gates,
+        "quantization_range",
+        total_saturated == 0,
+        {"numeric": numeric, "values_outside_range": total_saturated, "values_checked": total_parameters},
+    )
+
+    locality = meta.get("locality")
+    declared_degree = locality.get("degree") if isinstance(locality, dict) else None
+    role_degrees = locality.get("role_degrees", {}) if isinstance(locality, dict) else {}
+    locality_enabled = isinstance(locality, dict) and locality.get("enabled") is True
+    mismatched_masks: list[str] = []
+    valid_degrees = True
+    if locality_enabled:
+        for name, lower, upper, observed in observed_masks:
+            role = name.split(".", 1)[0]
+            layer = int(name.rsplit("layer", 1)[1])
+            role_spec = roles.get(role, {})
+            degree = role_spec.get("local_degree") if isinstance(role_spec, dict) else None
+            pair_degrees = role_spec.get("pair_degrees") if isinstance(role_spec, dict) else None
+            if isinstance(pair_degrees, list) and layer < len(pair_degrees):
+                degree = pair_degrees[layer]
+            if degree is None and isinstance(role_degrees, dict):
+                degree = role_degrees.get(role)
+            if degree is None:
+                degree = declared_degree
+            if not isinstance(degree, int) or degree <= 0:
+                valid_degrees = False
+                mismatched_masks.append(name)
+            elif not np.array_equal(observed, expected_local_mask(lower, upper, degree)):
+                mismatched_masks.append(name)
+    locality_passed = (
+        locality_enabled
+        and valid_degrees
+        and not mismatched_masks
+    )
+    add_gate(
+        gates,
+        "locality_contract",
+        locality_passed,
+        {
+            "enabled": locality_enabled,
+            "declared_degree": declared_degree,
+            "role_degrees": role_degrees,
+            "mask_rule": "bidirectional_centered_window_union",
+            "mismatched_masks": mismatched_masks,
+        },
+    )
+
+    deployment = meta.get("deployment")
+    missing_deployment = [
+        field for field in REQUIRED_DEPLOYMENT_FIELDS
+        if not isinstance(deployment, dict) or field not in deployment
+    ]
+    role_io = deployment.get("role_io") if isinstance(deployment, dict) else None
+    online_update = deployment.get("online_update") if isinstance(deployment, dict) else None
+    deployment_errors: list[str] = []
+    if not isinstance(role_io, dict) or role_io.get("policy") != "encoded_state_to_raw_action":
+        deployment_errors.append("role_io.policy must be encoded_state_to_raw_action")
+    if not isinstance(online_update, dict) or online_update.get("batch_size") != 1:
+        deployment_errors.append("online_update.batch_size must be 1")
+    if isinstance(online_update, dict):
+        if online_update.get("deployment_replay") is not False:
+            deployment_errors.append("online_update.deployment_replay must be false")
+        if online_update.get("deployment_autograd") is not False:
+            deployment_errors.append("online_update.deployment_autograd must be false")
+        plastic_roles = online_update.get("plastic_roles", [])
+        if meta.get("format") == "walker2d_adaptive_recovery_capture_v2" and not {
+            "transition", "value", "policy"
+        }.issubset(set(plastic_roles)):
+            deployment_errors.append(
+                "adaptive recovery artifacts require plastic transition, value, and policy roles"
+            )
+    add_gate(
+        gates,
+        "deployment_contract",
+        not missing_deployment and not deployment_errors,
+        {"missing": missing_deployment, "errors": deployment_errors},
+    )
+
+    experiment = deployment.get("continuous_experiment") if isinstance(deployment, dict) else None
+    missing_experiment = [
+        field for field in REQUIRED_EXPERIMENT_FIELDS
+        if not isinstance(experiment, dict) or field not in experiment
+    ]
+    behavioral_passed, behavioral_details = behavioral_recovery_details(experiment)
+    add_gate(
+        gates,
+        "continuous_recovery_contract",
+        not missing_experiment and behavioral_passed,
+        {"missing": missing_experiment, **behavioral_details},
+    )
+
+    transfer = meta.get("transfer")
+    source_paths: dict[str, object] = {}
+    if isinstance(transfer, dict):
+        for field in ("source_checkpoint", "qat_policy_state"):
+            value = transfer.get(field)
+            if value:
+                candidate = Path(str(value))
+                source_paths[field] = {"path": str(candidate), "exists": candidate.exists()}
+    missing_sources = [name for name, item in source_paths.items() if not bool(item["exists"])]
+    add_gate(gates, "source_provenance", bool(source_paths) and not missing_sources, source_paths)
+
+    if not isinstance(deployment, dict):
+        warnings.append("artifact translates parameters but does not completely define deployed behavior")
+
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    required_for_golden = (
+        "five_roles",
+        "array_schema",
+        "quantization_range",
+        "locality_contract",
+        "deployment_contract",
+        "continuous_recovery_contract",
+        "source_provenance",
+    )
+    passed = all(bool(gates[name]["passed"]) for name in required_for_golden)
+    return {
+        "artifact": str(path),
+        "sha256": digest,
+        "format": meta.get("format"),
+        "task_name": meta.get("task_name"),
+        "numeric": numeric,
+        "logical_neurons": total_neurons,
+        "active_edges": total_active_edges,
+        "roles": role_summary,
+        "gates": gates,
+        "warnings": warnings,
+        "golden_artifact_ready": passed,
+    }
+
+
+MANIFEST_Q_BITS = 14
+MANIFEST_FRAC_BITS = 10
+MANIFEST_Q_MIN = -(1 << (MANIFEST_Q_BITS - 1))
+MANIFEST_Q_MAX = (1 << (MANIFEST_Q_BITS - 1)) - 1
+
+
+def manifest_artifact_q_format(meta: dict[str, object]) -> tuple[int, int, str]:
+    transfer = meta.get("transfer")
+    numeric = transfer.get("numeric", "q4.10") if isinstance(transfer, dict) else "q4.10"
+    match = re.fullmatch(r"q(\d+)\.(\d+)", str(numeric))
+    if match is None:
+        return MANIFEST_Q_BITS, MANIFEST_FRAC_BITS, "q4_10"
+    integer_bits, frac_bits = (int(value) for value in match.groups())
+    q_bits = 1 + integer_bits + frac_bits
+    return q_bits, frac_bits, f"q{integer_bits}_{frac_bits}"
+
+
+def manifest_parse_widths(value: str) -> list[int]:
+    widths = [int(part.strip()) for part in value.split(",") if part.strip()]
+    if len(widths) < 2:
+        raise argparse.ArgumentTypeError("expected at least two comma-separated layer widths")
+    if any(width <= 0 for width in widths):
+        raise argparse.ArgumentTypeError("layer widths must be positive")
+    return widths
+
+
+def manifest_centered_window(length: int, center_num: int, center_den: int, count: int) -> list[int]:
+    if length <= 0 or count <= 0:
+        return []
+    if count >= length:
+        return list(range(length))
+    center = int(round(center_num / max(center_den, 1)))
+    start = center - (count // 2)
+    start = max(0, min(start, length - count))
+    return list(range(start, start + count))
+
+
+def manifest_layer_pair_edges(lower_width: int, upper_width: int, degree: int) -> list[dict[str, int]]:
+    """Return bidirectional local-window edges for a lower/upper layer pair.
+
+    Edge entries are unique lower-to-upper weight connections. The bidirectional
+    constraint means every lower neuron chooses nearby upper neurons and every
+    upper neuron chooses nearby lower neurons; the union is used.
+    """
+    edge_set: set[tuple[int, int]] = set()
+    for lower_idx in range(lower_width):
+        center_num = lower_idx * max(upper_width - 1, 0)
+        center_den = max(lower_width - 1, 1)
+        for upper_idx in manifest_centered_window(upper_width, center_num, center_den, degree):
+            edge_set.add((lower_idx, upper_idx))
+    for upper_idx in range(upper_width):
+        center_num = upper_idx * max(lower_width - 1, 0)
+        center_den = max(upper_width - 1, 1)
+        for lower_idx in manifest_centered_window(lower_width, center_num, center_den, degree):
+            edge_set.add((lower_idx, upper_idx))
+    return [
+        {"lower": lower_idx, "upper": upper_idx}
+        for lower_idx, upper_idx in sorted(edge_set)
+    ]
+
+
+def build_local_manifest(widths: list[int], degree: int, networks: int) -> dict[str, object]:
+    pairs = []
+    total_active = 0
+    total_possible = 0
+    for layer_idx in range(len(widths) - 1):
+        lower_width = widths[layer_idx]
+        upper_width = widths[layer_idx + 1]
+        edges = manifest_layer_pair_edges(lower_width, upper_width, degree)
+        possible = lower_width * upper_width
+        active = len(edges)
+        total_active += active
+        total_possible += possible
+        pairs.append(
+            {
+                "from_layer": layer_idx,
+                "to_layer": layer_idx + 1,
+                "lower_width": lower_width,
+                "upper_width": upper_width,
+                "degree": degree,
+                "active_edges": active,
+                "possible_edges": possible,
+                "density": active / possible if possible else 0.0,
+                "edges": edges,
+            }
+        )
+    logical_neurons_per_network = sum(widths)
+    return {
+        "topology": "local_neighbor_pc",
+        "numeric": "q4_10",
+        "widths": widths,
+        "layers": len(widths),
+        "networks": networks,
+        "degree": degree,
+        "logical_neurons_per_network": logical_neurons_per_network,
+        "logical_neurons_total": logical_neurons_per_network * networks,
+        "active_edges_per_network": total_active,
+        "possible_edges_per_network": total_possible,
+        "edge_density": total_active / total_possible if total_possible else 0.0,
+        "preserves": {
+            "pc_equations": True,
+            "q4_10": True,
+            "parallel_neuron_updates": True,
+            "mutable_state_and_weights": True,
+            "shared_arithmetic": False,
+        },
+        "physical_intent": {
+            "placement": "layer rows or columns preserve neuron index order",
+            "routing": "only adjacent-layer local-window wires cross between neighboring physical layers",
+            "main_flow": "main_flow.py",
+        },
+        "layer_pairs": pairs,
+    }
+
+
+def manifest_artifact_role_spec(meta: dict[str, object], kernel: str) -> dict[str, object] | None:
+    roles = meta.get("roles")
+    if not isinstance(roles, dict):
+        return None
+    spec = roles.get(kernel)
+    if not isinstance(spec, dict):
+        return None
+    return spec
+
+
+def manifest_kernel_widths(kernel: str, hidden: int, meta: dict[str, object] | None = None) -> list[int]:
+    if meta is not None:
+        spec = manifest_artifact_role_spec(meta, kernel)
+        if spec is not None and "widths" in spec:
+            widths = [int(v) for v in spec["widths"]]  # type: ignore[index]
+            if len(widths) < 2 or any(width <= 0 for width in widths):
+                raise ValueError(f"invalid widths for artifact role {kernel}: {widths}")
+            return widths
+    if kernel in {"value", "policy"}:
+        return [2, hidden, 4]
+    if kernel in {"transition", "encoder", "decoder"}:
+        top_dim = 6 if kernel == "transition" else 4
+        return [4, hidden, top_dim]
+    raise ValueError(f"unsupported artifact kernel: {kernel}")
+
+
+def manifest_kernel_act_kinds(kernel: str, widths: list[int], meta: dict[str, object] | None = None) -> list[int]:
+    if meta is not None:
+        spec = manifest_artifact_role_spec(meta, kernel)
+        if spec is not None and "act_kinds" in spec:
+            act_kinds = [int(v) for v in spec["act_kinds"]]  # type: ignore[index]
+            if len(act_kinds) != len(widths):
+                raise ValueError(f"act_kinds for {kernel} must match widths")
+            return act_kinds
+    if kernel in {"value", "policy"}:
+        return [1, 0, 0]
+    if kernel in {"transition", "encoder", "decoder"}:
+        return [0, 1, 0]
+    return [1 for _ in widths]
+
+
+def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: int) -> dict[str, object]:
+    data = np.load(artifact, allow_pickle=False)
+    meta = json.loads(str(data["meta_json"]))
+    q_bits, frac_bits, numeric_name = manifest_artifact_q_format(meta)
+    q_min = -(1 << (q_bits - 1))
+    q_max = (1 << (q_bits - 1)) - 1
+
+    def quantize(value: float) -> int:
+        return int(np.clip(np.rint(float(value) * (1 << frac_bits)), q_min, q_max))
+    hidden = int(meta["hidden"])
+    widths = manifest_kernel_widths(kernel, hidden, meta)
+    manifest = build_local_manifest(widths, degree, networks)
+
+    weight_arrays = [
+        np.asarray(data[f"{kernel}_W{idx}"], dtype=np.float64)
+        for idx in range(len(widths) - 1)
+    ]
+    bias_arrays = [
+        np.asarray(data[f"{kernel}_b{idx}"], dtype=np.float64)
+        for idx in range(len(widths) - 1)
+    ]
+    bias_arrays.append(np.zeros(widths[-1], dtype=np.float64))
+    network_weights = []
+    network_biases = []
+    for network in range(networks):
+        net_weights = []
+        net_biases = []
+        for idx in range(len(widths) - 1):
+            weight_name = f"{kernel}_net{network}_W{idx}"
+            bias_name = f"{kernel}_net{network}_b{idx}"
+            net_weights.append(
+                np.asarray(
+                    data[weight_name] if weight_name in data.files else weight_arrays[idx],
+                    dtype=np.float64,
+                )
+            )
+            net_biases.append(
+                np.asarray(
+                    data[bias_name] if bias_name in data.files else bias_arrays[idx],
+                    dtype=np.float64,
+                )
+            )
+        net_biases.append(np.zeros(widths[-1], dtype=np.float64))
+        network_weights.append(net_weights)
+        network_biases.append(net_biases)
+
+    pairs = manifest["layer_pairs"]
+    assert isinstance(pairs, list)
+    total_active = 0
+    total_possible = 0
+    for idx, pair in enumerate(pairs):
+        assert isinstance(pair, dict)
+        weights = weight_arrays[idx]
+        expected_shape = (widths[idx], widths[idx + 1])
+        if weights.shape != expected_shape:
+            raise ValueError(f"{kernel}_W{idx} shape {weights.shape} != {expected_shape}")
+        mask_name = f"{kernel}_mask{idx}"
+        if mask_name in data.files:
+            mask = np.asarray(data[mask_name], dtype=np.float64)
+            if mask.shape != expected_shape:
+                raise ValueError(f"{mask_name} shape {mask.shape} != {expected_shape}")
+            edges = [
+                {"lower": int(lower), "upper": int(upper)}
+                for lower, upper in zip(*np.nonzero(mask))
+            ]
+            pair["edges"] = edges
+            pair["active_edges"] = len(edges)
+            pair["density"] = len(edges) / int(pair["possible_edges"]) if int(pair["possible_edges"]) else 0.0
+        edges = pair["edges"]
+        assert isinstance(edges, list)
+        for edge in edges:
+            assert isinstance(edge, dict)
+            edge["weight_q"] = quantize(weights[int(edge["lower"]), int(edge["upper"])])
+            edge["weight_q_by_network"] = [
+                quantize(
+                    network_weights[network][idx][
+                        int(edge["lower"]), int(edge["upper"])
+                    ]
+                )
+                for network in range(networks)
+            ]
+        total_active += int(pair["active_edges"])
+        total_possible += int(pair["possible_edges"])
+
+    manifest["source_artifact"] = str(artifact)
+    manifest["numeric"] = numeric_name
+    manifest["q_bits"] = q_bits
+    manifest["frac_bits"] = frac_bits
+    manifest["source_kernel"] = kernel
+    manifest["active_edges_per_network"] = total_active
+    manifest["possible_edges_per_network"] = total_possible
+    manifest["edge_density"] = total_active / total_possible if total_possible else 0.0
+    manifest["act_kinds"] = manifest_kernel_act_kinds(kernel, widths, meta)
+    role_spec = manifest_artifact_role_spec(meta, kernel)
+    manifest["output_activation"] = (
+        str(role_spec.get("output_activation", "linear"))
+        if role_spec is not None
+        else "linear"
+    )
+    manifest["init_bias_q"] = [
+        [quantize(value) for value in bias]
+        for bias in bias_arrays
+    ]
+    manifest["init_bias_q_by_network"] = [
+        [
+            [quantize(value) for value in bias]
+            for bias in network_biases[network]
+        ]
+        for network in range(networks)
+    ]
+    return manifest
+
+
+def write_manifest_markdown(path: Path, manifest: dict[str, object]) -> None:
+    pairs = manifest["layer_pairs"]
+    assert isinstance(pairs, list)
+    lines = [
+        "# Local-Neighbor PC Topology",
+        "",
+        f"- topology: `{manifest['topology']}`",
+        f"- numeric: `{manifest['numeric']}`",
+        f"- widths: `{manifest['widths']}`",
+        f"- layers: `{manifest['layers']}`",
+        f"- networks: `{manifest['networks']}`",
+        f"- degree: `{manifest['degree']}`",
+        f"- logical neurons per network: `{manifest['logical_neurons_per_network']}`",
+        f"- logical neurons total: `{manifest['logical_neurons_total']}`",
+        f"- active edges per network: `{manifest['active_edges_per_network']}`",
+        f"- possible edges per network: `{manifest['possible_edges_per_network']}`",
+        f"- edge density: `{manifest['edge_density']}`",
+        "",
+        "This is a graph contract for the local-neighbor PC branch. It does not",
+        "replace the current routed K8-chain baseline.",
+        "",
+        "## Layer Pair Summary",
+        "",
+        "| Pair | Shape | Active Edges | Possible Edges | Density |",
+        "| ---: | --- | ---: | ---: | ---: |",
+    ]
+    for pair in pairs:
+        assert isinstance(pair, dict)
+        lines.append(
+            "| "
+            f"`{pair['from_layer']}->{pair['to_layer']}` | "
+            f"`{pair['lower_width']}x{pair['upper_width']}` | "
+            f"`{pair['active_edges']}` | "
+            f"`{pair['possible_edges']}` | "
+            f"`{pair['density']}` |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Preserved Contract",
+            "",
+            "- PC equations are unchanged.",
+            "- Q4.10 remains the numeric baseline.",
+            "- Neuron/layer updates remain parallel and independent.",
+            "- State and weights remain mutable.",
+            "- Shared arithmetic/MAC serialization is explicitly not part of this branch.",
+        ]
+    )
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
+TB_FRAC_BITS = 10
+TB_Q_ONE = 1 << TB_FRAC_BITS
+TB_Q_MAX = (1 << 13) - 1
+TB_Q_MIN = -(1 << 13)
+
+
+def tb_q_sat(value: int) -> int:
+    return max(TB_Q_MIN, min(TB_Q_MAX, int(value)))
+
+
+def tb_q_add(a: int, b: int) -> int:
+    return tb_q_sat(a + b)
+
+
+def tb_q_sub(a: int, b: int) -> int:
+    return tb_q_sat(a - b)
+
+
+def tb_q_mul(a: int, b: int) -> int:
+    product = int(a) * int(b)
+    half = 1 << (TB_FRAC_BITS - 1)
+    magnitude = (abs(product) + half) >> TB_FRAC_BITS
+    return tb_q_sat(magnitude if product >= 0 else -magnitude)
+
+
+def tb_q_phi(value: int, act_kind: int) -> int:
+    if act_kind == 1:
+        return 0 if value < 0 else value
+    return value
+
+
+def tb_q_phi_prime(value: int, act_kind: int) -> int:
+    if act_kind == 1:
+        return TB_Q_ONE if value > 0 else 0
+    return TB_Q_ONE
+
+
+def tb_q_from_float(value: float) -> int:
+    return tb_q_sat(round(value * TB_Q_ONE))
+
+
+def tb_clog2_width(value: int) -> int:
+    width = 1
+    span = 2
+    while span < max(value, 1):
+        width += 1
+        span <<= 1
+    return width
+
+
+def simulate_reference_tb(
+    manifest: dict[str, object],
+    *,
+    ticks: int,
+    act_kind: int,
+    gamma_q: int,
+    alpha_q: int,
+    learn: bool,
+    initial_x_q: dict[int, list[int]] | None = None,
+) -> tuple[
+    list[list[list[int]]],
+    list[list[list[int]]],
+    list[list[list[int]]],
+    list[list[list[int]]],
+    list[int],
+]:
+    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+    layers = len(widths)
+    max_width = max(widths)
+    pairs = manifest["layer_pairs"]
+    assert isinstance(pairs, list)
+    edge_lists: list[list[tuple[int, int]]] = []
+    for pair in pairs:
+        assert isinstance(pair, dict)
+        edges = pair["edges"]
+        assert isinstance(edges, list)
+        edge_lists.append([(int(edge["lower"]), int(edge["upper"])) for edge in edges])  # type: ignore[index]
+    act_kinds = [int(v) for v in manifest.get("act_kinds", [act_kind for _ in range(layers)])]  # type: ignore[arg-type]
+    if len(act_kinds) != layers:
+        raise ValueError("act_kinds must match layer count")
+
+    x = [[0 for _ in range(max_width)] for _ in range(layers)]
+    eps = [[0 for _ in range(max_width)] for _ in range(layers)]
+    raw_bias = manifest.get("init_bias_q")
+    if raw_bias is None:
+        bias = [[0 for _ in range(max_width)] for _ in range(layers)]
+    else:
+        bias = [
+            [int(v) for v in row] + [0] * (max_width - len(row))  # type: ignore[arg-type]
+            for row in raw_bias  # type: ignore[union-attr]
+        ]
+    weights = [
+        [int(edge.get("weight_q", TB_Q_ONE)) for edge in edges]  # type: ignore[union-attr]
+        for edges in [pair["edges"] for pair in pairs]  # type: ignore[index]
+    ]
+
+    default_init = [
+        tb_q_from_float(1.0),
+        tb_q_from_float(-0.5),
+        tb_q_from_float(0.25),
+        tb_q_from_float(0.0),
+        tb_q_from_float(0.75),
+        tb_q_from_float(-1.0),
+        tb_q_from_float(0.125),
+        tb_q_from_float(0.5),
+    ]
+    init = default_init[: widths[0]]
+    if initial_x_q is None:
+        for idx, value in enumerate(init):
+            x[0][idx] = value
+    else:
+        init = []
+        for layer_idx, values in initial_x_q.items():
+            if layer_idx < 0 or layer_idx >= layers:
+                raise ValueError(f"initial layer {layer_idx} outside layer range")
+            if len(values) > widths[layer_idx]:
+                raise ValueError(f"too many initial values for layer {layer_idx}")
+            for idx, value in enumerate(values):
+                x[layer_idx][idx] = tb_q_sat(value)
+
+    x_trace: list[list[list[int]]] = []
+    eps_trace: list[list[list[int]]] = []
+    bias_trace: list[list[list[int]]] = []
+    weight_trace: list[list[list[int]]] = []
+
+    for _ in range(ticks):
+        mu = [[bias[l][i] for i in range(max_width)] for l in range(layers)]
+        back = [[0 for _ in range(max_width)] for _ in range(layers)]
+        next_eps = [[0 for _ in range(max_width)] for _ in range(layers)]
+        next_x = [[0 for _ in range(max_width)] for _ in range(layers)]
+
+        for lp, edges in enumerate(edge_lists):
+            for edge_idx, (lower, upper) in enumerate(edges):
+                mu[lp + 1][upper] = tb_q_add(
+                    mu[lp + 1][upper],
+                    tb_q_mul(weights[lp][edge_idx], tb_q_phi(x[lp][lower], act_kinds[lp])),
+                )
+
+        for layer_idx, width in enumerate(widths):
+            for idx in range(width):
+                next_eps[layer_idx][idx] = tb_q_sub(x[layer_idx][idx], mu[layer_idx][idx])
+
+        for lp, edges in enumerate(edge_lists):
+            for edge_idx, (lower, upper) in enumerate(edges):
+                back[lp][lower] = tb_q_add(back[lp][lower], tb_q_mul(weights[lp][edge_idx], next_eps[lp + 1][upper]))
+
+        for layer_idx, width in enumerate(widths):
+            for idx in range(width):
+                next_x[layer_idx][idx] = tb_q_add(x[layer_idx][idx], tb_q_mul(gamma_q, tb_q_sub(tb_q_mul(tb_q_phi_prime(x[layer_idx][idx], act_kinds[layer_idx]), back[layer_idx][idx]), next_eps[layer_idx][idx])))
+
+        if learn:
+            for layer_idx, width in enumerate(widths):
+                for idx in range(width):
+                    bias[layer_idx][idx] = tb_q_add(bias[layer_idx][idx], tb_q_mul(alpha_q, next_eps[layer_idx][idx]))
+            for lp, edges in enumerate(edge_lists):
+                for edge_idx, (lower, upper) in enumerate(edges):
+                    weights[lp][edge_idx] = tb_q_add(
+                        weights[lp][edge_idx],
+                        tb_q_mul(tb_q_mul(alpha_q, next_eps[lp + 1][upper]), tb_q_phi(x[lp][lower], act_kinds[lp])),
+                    )
+
+        x = next_x
+        eps = next_eps
+        x_trace.append([row[:] for row in x])
+        eps_trace.append([row[:] for row in eps])
+        bias_trace.append([row[:] for row in bias])
+        weight_trace.append([row[:] for row in weights])
+
+    return x_trace, eps_trace, bias_trace, weight_trace, init[: widths[0]]
+
+
+def tb_sv_q(value: int) -> str:
+    return f"-14'sd{abs(value)}" if value < 0 else f"14'sd{value}"
+
+
+def write_reference_tb(path: Path, *, module: str, manifest: dict[str, object], ticks: int, act_kind: int, gamma_q: int, alpha_q: int, learn: bool) -> None:
+    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+    networks = int(manifest["networks"])
+    max_width = max(widths)
+    net_addr_w = tb_clog2_width(networks)
+    layer_addr_w = tb_clog2_width(len(widths))
+    idx_addr_w = tb_clog2_width(max_width)
+    pairs = manifest["layer_pairs"]
+    assert isinstance(pairs, list)
+    edge_counts = [int(pair["active_edges"]) for pair in pairs]  # type: ignore[index]
+    active_edges_total = int(manifest["active_edges_per_network"])
+    logical_neurons_total = int(manifest["logical_neurons_total"])
+    x_trace, eps_trace, bias_trace, weight_trace, init = simulate_reference_tb(
+        manifest,
+        ticks=ticks,
+        act_kind=act_kind,
+        gamma_q=gamma_q,
+        alpha_q=alpha_q,
+        learn=learn,
+    )
+    tb_module = f"tb_{module}_learn_equiv" if learn else f"tb_{module}_equiv"
+
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        f"module {tb_module};",
+        "  logic clk = 1'b0;",
+        "  logic rst_n = 1'b0;",
+        "  logic state_reset_i = 1'b0;",
+        "  logic tick_i = 1'b0;",
+        f"  logic learn_enable_i = 1'b{1 if learn else 0};",
+        f"  logic signed [13:0] alpha_q_i = {tb_sv_q(alpha_q)};",
+        f"  logic signed [13:0] gamma_q_i = {tb_sv_q(gamma_q)};",
+        "  logic load_x_i = 1'b0;",
+        f"  logic [{net_addr_w - 1}:0] load_network_i = '0;",
+        f"  logic [{layer_addr_w - 1}:0] load_layer_i = '0;",
+        f"  logic [{idx_addr_w - 1}:0] load_index_i = '0;",
+        "  logic signed [13:0] load_value_q_i = 14'sd0;",
+        "  logic tick_o;",
+        f"  logic signed [{networks * max_width * 14 - 1}:0] final_x_flat_q_o;",
+        f"  logic signed [{networks * len(widths) * max_width * 14 - 1}:0] all_x_flat_q_o;",
+        "  logic [31:0] active_edges_per_network_o;",
+        "  logic [31:0] logical_neurons_total_o;",
+        "",
+        "  always #5 clk = ~clk;",
+        "",
+        f"  {module} #(.ACT_KIND({act_kind})) dut (",
+        "    .clk(clk),",
+        "    .rst_n(rst_n),",
+        "    .state_reset_i(state_reset_i),",
+        "    .tick_i(tick_i),",
+        "    .learn_enable_i(learn_enable_i),",
+        "    .alpha_q_i(alpha_q_i),",
+        "    .gamma_q_i(gamma_q_i),",
+        "    .load_x_i(load_x_i),",
+        "    .load_network_i(load_network_i),",
+        "    .load_layer_i(load_layer_i),",
+        "    .load_index_i(load_index_i),",
+        "    .load_value_q_i(load_value_q_i),",
+        "    .tick_o(tick_o),",
+        "    .final_x_flat_q_o(final_x_flat_q_o),",
+        "    .all_x_flat_q_o(all_x_flat_q_o),",
+        "    .active_edges_per_network_o(active_edges_per_network_o),",
+        "    .logical_neurons_total_o(logical_neurons_total_o)",
+        "  );",
+        "",
+        f"  task automatic load_x(input logic [{layer_addr_w - 1}:0] layer, input logic [{idx_addr_w - 1}:0] idx, input logic signed [13:0] value);",
+        "    begin",
+        "      @(negedge clk);",
+        "      load_network_i = '0;",
+        "      load_layer_i = layer;",
+        "      load_index_i = idx;",
+        "      load_value_q_i = value;",
+        "      load_x_i = 1'b1;",
+        "      @(posedge clk);",
+        "      @(negedge clk);",
+        "      load_x_i = 1'b0;",
+        "    end",
+        "  endtask",
+        "",
+        "  task automatic do_tick;",
+        "    begin",
+        "      @(negedge clk);",
+        "      tick_i = 1'b1;",
+        "      @(posedge clk);",
+        "      @(negedge clk);",
+        "      tick_i = 1'b0;",
+        "      for (int wait_cycle = 0; wait_cycle < 100000; wait_cycle++) begin",
+        "        @(posedge clk);",
+        "        if (tick_o) begin",
+        "          @(negedge clk);",
+        "          #1;",
+        "          return;",
+        "        end",
+        "      end",
+        "      $fatal(1, \"timeout waiting for tick_o\");",
+        "      #1;",
+        "    end",
+        "  endtask",
+        "",
+        "  initial begin",
+        "    repeat (2) @(posedge clk);",
+        "    rst_n = 1'b1;",
+        "    repeat (1) @(posedge clk);",
+        "",
+        f"    if (active_edges_per_network_o !== 32'd{active_edges_total}) $fatal(1, \"edge count mismatch\");",
+        f"    if (logical_neurons_total_o !== 32'd{logical_neurons_total}) $fatal(1, \"neuron count mismatch\");",
+    ]
+    for idx, value in enumerate(init):
+        lines.append(f"    load_x({layer_addr_w}'d0, {idx_addr_w}'d{idx}, {tb_sv_q(value)});")
+    lines.append("")
+
+    for tick_idx in range(ticks):
+        lines.extend([f"    do_tick;  // Python reference tick {tick_idx + 1}"])
+        for layer_idx, width in enumerate(widths):
+            for idx in range(width):
+                x_expected = x_trace[tick_idx][layer_idx][idx]
+                eps_expected = eps_trace[tick_idx][layer_idx][idx]
+                lines.append(
+                    f"    if (dut.x_state_q[0][{layer_idx}][{idx}] !== {tb_sv_q(x_expected)}) "
+                    f"$fatal(1, \"x mismatch tick {tick_idx + 1} l{layer_idx} i{idx}: got %0d\", dut.x_state_q[0][{layer_idx}][{idx}]);"
+                )
+                lines.append(
+                    f"    if (dut.eps_q[0][{layer_idx}][{idx}] !== {tb_sv_q(eps_expected)}) "
+                    f"$fatal(1, \"eps mismatch tick {tick_idx + 1} l{layer_idx} i{idx}: got %0d\", dut.eps_q[0][{layer_idx}][{idx}]);"
+                )
+                if learn:
+                    bias_expected = bias_trace[tick_idx][layer_idx][idx]
+                    lines.append(
+                        f"    if (dut.bias_q[0][{layer_idx}][{idx}] !== {tb_sv_q(bias_expected)}) "
+                        f"$fatal(1, \"bias mismatch tick {tick_idx + 1} l{layer_idx} i{idx}: got %0d\", dut.bias_q[0][{layer_idx}][{idx}]);"
+                    )
+        if learn:
+            for pair_idx, edge_count in enumerate(edge_counts):
+                for edge_idx in range(edge_count):
+                    weight_expected = weight_trace[tick_idx][pair_idx][edge_idx]
+                    lines.append(
+                        f"    if (dut.weight_q[0][{pair_idx}][{edge_idx}] !== {tb_sv_q(weight_expected)}) "
+                        f"$fatal(1, \"weight mismatch tick {tick_idx + 1} pair{pair_idx} e{edge_idx}: got %0d\", dut.weight_q[0][{pair_idx}][{edge_idx}]);"
+                    )
+        lines.append("")
+
+    lines.extend(
+        [
+            f"    $display(\"PASS {tb_module}\");",
+            "    $finish;",
+            "  end",
+            "endmodule",
+            "",
+            "`default_nettype wire",
+        ]
+    )
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
 
 def sv_ident(value: str) -> str:
     out = re.sub(r"[^a-zA-Z0-9_$]", "_", value)
@@ -39,6 +1017,60 @@ def sv_ident(value: str) -> str:
 def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
     print("+ " + " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+
+
+def run_verilator(
+    testbench: str,
+    top_module: str,
+    *extra: str,
+    env: dict[str, str] | None = None,
+) -> None:
+    """Build and run one generated SystemVerilog testbench."""
+    effective_env = os.environ.copy() if env is None else env
+    missing = [tool for tool in ("verilator", "g++", "make") if shutil.which(tool) is None]
+    if missing:
+        raise RuntimeError(f"missing RTL test dependencies: {', '.join(missing)}")
+
+    testbench_path = Path(testbench)
+    if not testbench_path.is_absolute():
+        testbench_path = ROOT / testbench_path
+    build_dir = Path(effective_env.get("VERILATOR_MDIR", "obj_dir"))
+    if not build_dir.is_absolute():
+        build_dir = ROOT / build_dir
+    build_dir.mkdir(parents=True, exist_ok=True)
+    binary = build_dir / f"V{top_module}"
+
+    separator = extra.index("--") if "--" in extra else len(extra)
+    verilator_extra = list(extra[:separator])
+    simulation_extra = list(extra[separator + 1 :]) if separator < len(extra) else []
+    flags = [
+        "-sv", "--binary", "--timing", "-Wno-fatal",
+        "-Wno-TIMESCALEMOD", "-Wno-WIDTHTRUNC", "-Wno-WIDTHEXPAND",
+        "-Wno-DECLFILENAME", "-Wno-GENUNNAMED", "-Wno-VARHIDDEN",
+        "-Wno-PROCASSINIT", "-Wno-UNUSEDSIGNAL", "-Wno-UNOPTFLAT",
+        "-Wno-UNSIGNED", "-Wno-UNDRIVEN", "-Wno-LATCH",
+        "-Wno-WIDTHCONCAT", "--Mdir", str(build_dir),
+    ]
+    optional_flags = {
+        "VERILATOR_BUILD_JOBS": "--build-jobs",
+        "VERILATOR_VERILATE_JOBS": "--verilate-jobs",
+        "VERILATOR_THREADS": "--threads",
+        "VERILATOR_OUTPUT_SPLIT": "--output-split",
+        "VERILATOR_OUTPUT_SPLIT_CFUNCS": "--output-split-cfuncs",
+    }
+    for variable, flag in optional_flags.items():
+        if effective_env.get(variable):
+            flags.extend((flag, effective_env[variable]))
+
+    if effective_env.get("VERILATOR_REUSE_BINARY", "0") != "1" or not binary.is_file():
+        run(
+            [
+                "verilator", *flags, *verilator_extra, str(testbench_path),
+                "--top-module", top_module,
+            ],
+            env=effective_env,
+        )
+    run([str(binary), *simulation_extra], env=effective_env)
 
 
 def rel(path: Path) -> str:
@@ -960,7 +1992,7 @@ def physical_fixed_roles(meta: dict[str, object], setting: str) -> set[str]:
 """
 manifest is a hardware recipe for one PC network/role
 .npz artifact
--> manifest.py
+-> integrated local-neighbor manifest generation
 -> manifest JSON
 
 tells RTL generation:
@@ -982,7 +2014,7 @@ def write_role_compare_tb(
     manifest: dict[str, object],
     ticks: int,
 ) -> None:
-    from tb_gen import q_from_float, sv_q
+    q_from_float = tb_q_from_float
 
     widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
     networks = int(manifest["networks"])
@@ -1648,7 +2680,7 @@ def write_engine_equiv_tb(
     total_neurons: int,
     ticks: int,
 ) -> str:
-    from tb_gen import simulate, sv_q
+    simulate = simulate_reference_tb
 
     manifests = {role: manifest for role, _block_module, manifest in blocks}
     role_widths = {
@@ -2665,6 +3697,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Generate a local-neighbor manifest from a Python artifact, generate RTL, generate equivalence testbenches, and run Verilator.")
     legacy_help = argparse.SUPPRESS
     parser.add_argument("--artifact", type=Path, default=DEFAULT_ARTIFACT)
+    parser.add_argument("--audit-artifact-only", action="store_true", help="Validate the deployment artifact and exit before RTL generation.")
+    parser.add_argument("--artifact-audit-report", type=Path, help="Write the deployment-artifact audit as JSON.")
     parser.add_argument("--degree", type=int, default=4)
     parser.add_argument("--emit-local-core-role-rtl", action="store_true", help="Emit local neuron-core role RTL and compare it against reference RTL.")
     parser.add_argument("--module", default=None)
@@ -2699,6 +3733,17 @@ def main() -> int:
     parser.add_argument("--adaptive-pc-transition-tick-only", action="store_true", help="Verify shared-state transition prediction, adaptive PC update, and next prediction.")
     parser.add_argument("--adaptive-pc-all-role-ticks-only", action="store_true", help="Verify shared-state prediction/update/prediction for transition, policy, and twin G.")
     args = parser.parse_args()
+    if args.audit_artifact_only:
+        artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
+        result = audit(artifact)
+        rendered = json.dumps(result, indent=2) + "\n"
+        if args.artifact_audit_report is not None:
+            report = args.artifact_audit_report
+            report = report if report.is_absolute() else ROOT / report
+            report.parent.mkdir(parents=True, exist_ok=True)
+            report.write_text(rendered, encoding="ascii")
+        print(rendered, end="")
+        return 0 if result["golden_artifact_ready"] else 1
     if args.adaptive_pc_all_role_ticks_only:
         if args.adaptive_pc_update_capture is None:
             raise SystemExit("--adaptive-pc-all-role-ticks-only requires --adaptive-pc-update-capture")
@@ -2731,7 +3776,7 @@ def main() -> int:
         if not args.skip_verilator:
             for role,module,tb,role_rtl in tests:
                 env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/f"obj_{role}")
-                run(["./scripts/run_test.sh",rel(tb),f"tb_{module}",rel(synapse_rtl),rel(role_rtl)],env=env)
+                run_verilator(rel(tb),f"tb_{module}",rel(synapse_rtl),rel(role_rtl), env=env)
         print(f"Adaptive all-role tick RTL: {rtl_dir}")
         return 0
     if args.adaptive_pc_transition_tick_only:
@@ -2751,7 +3796,7 @@ def main() -> int:
         write_adaptive_pc_transition_tick_test(tb,role_module,capture,memory_dir)
         if not args.skip_verilator:
             env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
-            run(["./scripts/run_test.sh",rel(tb),f"tb_{role_module}",rel(synapse_rtl),rel(role_rtl)],env=env)
+            run_verilator(rel(tb),f"tb_{role_module}",rel(synapse_rtl),rel(role_rtl), env=env)
         print(f"Adaptive transition tick RTL: {role_rtl}")
         return 0
     if args.adaptive_pc_full_engine_only:
@@ -2774,7 +3819,7 @@ def main() -> int:
         write_adaptive_pc_full_engine_test(tb,engine_module,memory_dir,capture)
         if not args.skip_verilator:
             env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
-            run(["./scripts/run_test.sh",rel(tb),f"tb_{engine_module}",rel(synapse_rtl),rel(store_rtl),rel(engine_rtl)],env=env)
+            run_verilator(rel(tb),f"tb_{engine_module}",rel(synapse_rtl),rel(store_rtl),rel(engine_rtl), env=env)
         print(f"Adaptive full five-role RTL: {engine_rtl}")
         return 0
     if args.adaptive_pc_synapse_only:
@@ -2796,11 +3841,11 @@ def main() -> int:
         write_adaptive_pc_five_role_test(engine_tb,engine_module)
         if not args.skip_verilator:
             env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
-            run(["./scripts/run_test.sh",rel(tb),f"tb_{module}",rel(rtl)],env=env)
+            run_verilator(rel(tb),f"tb_{module}",rel(rtl), env=env)
             env["VERILATOR_MDIR"]=str(out_dir/"obj_neuron")
-            run(["./scripts/run_test.sh",rel(neuron_tb),f"tb_{neuron_module}",rel(rtl),rel(neuron_rtl)],env=env)
+            run_verilator(rel(neuron_tb),f"tb_{neuron_module}",rel(rtl),rel(neuron_rtl), env=env)
             env["VERILATOR_MDIR"]=str(out_dir/"obj_engine")
-            run(["./scripts/run_test.sh",rel(engine_tb),f"tb_{engine_module}",rel(rtl),rel(neuron_rtl),rel(engine_rtl)],env=env)
+            run_verilator(rel(engine_tb),f"tb_{engine_module}",rel(rtl),rel(neuron_rtl),rel(engine_rtl), env=env)
         print(f"Adaptive PC synapse RTL: {rtl}")
         print(f"Adaptive PC neuron RTL:  {neuron_rtl}")
         print(f"Adaptive five-role RTL:  {engine_rtl}")
@@ -2835,16 +3880,15 @@ def main() -> int:
         topology_md = out_dir / f"{block_module}_topology.md"
         role_spec = meta.get("roles", {}).get(kernel, {}) if isinstance(meta.get("roles"), dict) else {}
         role_networks = int(role_spec.get("networks", 1)) if isinstance(role_spec, dict) else 1
-        cmd = [sys.executable, "scripts/manifest.py", "--degree", str(args.degree), "--networks", str(role_networks), "--out-json", str(topology_json), "--out-md", str(topology_md)]
         if f"{kernel}_W0" in keys:
-            cmd.extend(["--artifact", str(artifact), "--kernel", kernel])
+            role_manifest = build_artifact_manifest(artifact, kernel, args.degree, role_networks)
         else:
-            widths = ",".join(str(width) for width in kernel_widths(kernel, hidden, meta))
-            cmd.extend(["--widths", widths])
-        run(cmd)
+            role_manifest = build_local_manifest(kernel_widths(kernel, hidden, meta), args.degree, role_networks)
+        topology_json.parent.mkdir(parents=True, exist_ok=True)
+        topology_json.write_text(json.dumps(role_manifest, indent=2) + "\n", encoding="ascii")
+        write_manifest_markdown(topology_md, role_manifest)
         role_is_fixed = kernel in fixed_roles
         role_learn_mode = "none" if role_is_fixed else args.learn_mode
-        role_manifest = load_json(topology_json)
         rtl_dir.mkdir(parents=True, exist_ok=True)
         write_pkg(rtl_dir / f"{block_module}_pkg.sv", module=block_module, manifest=role_manifest)
         write_reference_role_rtl(rtl_dir / f"{block_module}.sv", module=block_module, manifest=role_manifest, learn_mode=role_learn_mode, frozen_params=role_is_fixed)
@@ -2854,14 +3898,12 @@ def main() -> int:
             tests.append((f"tb_{block_module}_learn_equiv", True))
         for tb_module, learn in tests:
             tb_sv = tb_dir / f"{tb_module}.sv"
-            cmd = [sys.executable, "scripts/tb_gen.py", "--topology-json", str(topology_json), "--module", block_module, "--out-sv", str(tb_sv), "--ticks", str(args.ticks)]
-            if learn:
-                cmd.append("--learn")
-            run(cmd)
+            tb_sv.parent.mkdir(parents=True, exist_ok=True)
+            write_reference_tb(tb_sv, module=block_module, manifest=role_manifest, ticks=args.ticks, act_kind=1, gamma_q=102, alpha_q=102, learn=learn)
             if not args.skip_verilator:
                 env = os.environ.copy()
                 env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-                run(["./scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv")], env=env)
+                run_verilator( rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), env=env)
         blocks.append((kernel, block_module, load_json(topology_json)))
         if args.emit_local_core_role_rtl:
             local_core_module_role = sv_ident(f"{block_module}_local_core")
@@ -2874,21 +3916,19 @@ def main() -> int:
                 local_core_tests.append((f"tb_{local_core_module_role}_learn_equiv", True))
             for tb_module, learn in local_core_tests:
                 tb_sv = tb_dir / f"{tb_module}.sv"
-                cmd = [sys.executable, "scripts/tb_gen.py", "--topology-json", str(topology_json), "--module", local_core_module_role, "--out-sv", str(tb_sv), "--ticks", str(args.ticks)]
-                if learn:
-                    cmd.append("--learn")
-                run(cmd)
+                tb_sv.parent.mkdir(parents=True, exist_ok=True)
+                write_reference_tb(tb_sv, module=local_core_module_role, manifest=role_manifest, ticks=args.ticks, act_kind=1, gamma_q=102, alpha_q=102, learn=learn)
                 if not args.skip_verilator:
                     env = os.environ.copy()
                     env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-                    run(["./scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(local_core_module_role_sv)], env=env)
+                    run_verilator( rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(local_core_module_role_sv), env=env)
             compare_tb = tb_dir / f"tb_{block_module}_vs_local_core_equiv.sv"
             compare_tb_module = f"tb_{block_module}_vs_local_core_equiv"
             write_role_compare_tb(compare_tb, ref_module=block_module, dut_module=local_core_module_role, tb_module=compare_tb_module, manifest=blocks[-1][2], ticks=args.ticks)
             if not args.skip_verilator:
                 env = os.environ.copy()
                 env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
-                run(["./scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), rel(local_core_module_role_sv)], env=env)
+                run_verilator( rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), rel(local_core_module_role_sv), env=env)
     engine_sv = rtl_dir / f"{module}.sv"
     write_engine_top(engine_sv, module=module, blocks=blocks)
     total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
@@ -2899,7 +3939,7 @@ def main() -> int:
         env = os.environ.copy()
         env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
         rtl_sources = [rel(rtl_dir / f"{block_module}.sv") for _, block_module, _ in blocks]
-        run(["./scripts/run_test.sh", rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(engine_sv), *rtl_sources], env=env)
+        run_verilator( rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(engine_sv), *rtl_sources, env=env)
 
     if args.emit_local_core_role_rtl:
         if len(local_core_blocks) != len(blocks):
@@ -2914,7 +3954,7 @@ def main() -> int:
             env = os.environ.copy()
             env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
             rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
-            run(["./scripts/run_test.sh", rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(engine_sv), rel(local_core_engine_sv), *[rel(path) for path in rtl_sources], *[rel(path) for path in local_core_sources]], env=env)
+            run_verilator( rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(engine_sv), rel(local_core_engine_sv), *[rel(path) for path in rtl_sources], *[rel(path) for path in local_core_sources], env=env)
 
     openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
     openlane_run_tag = args.openlane_run_tag or f"{module}_route"

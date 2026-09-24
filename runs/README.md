@@ -43,36 +43,24 @@ Verilator. The paired five-seed decoded next-state MSE improved on all five
 seeds (`1.4864477013 -> 1.4759764548`). Exact-artifact hard local-core macros,
 role composition, and parent GDS are the next uncompleted stage.
 
-Regenerate the adaptive artifact:
+Audit the canonical artifact and regenerate RTL:
 
 ```bash
-python3 01_python_rtl/adaptive_aif_sim.py --closed-loop-engine-sim \
-  --render-artifact runs/walker2d_fixed_g_h64_online_ops/walker2d_recovered_local_d8_online_ops.npz \
-  --steps 500 --seed 2007 --render-format none \
-  --closed-loop-online-update --closed-loop-perturb-step 100 \
-  --closed-loop-action-scale 0.8 --closed-loop-update-ticks 4 \
-  --closed-loop-update-interval 8 --closed-loop-alpha 0.0009765625 \
-  --closed-loop-gamma 0.05078125 --closed-loop-quantized \
-  --closed-loop-export-artifact runs/golden_walker_integration/walker2d_continuous_adapted_q4_10.npz
-```
+python3 scripts/main_flow.py \
+  --artifact runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz \
+  --audit-artifact-only \
+  --artifact-audit-report runs/golden_walker_integration/adapted_artifact_audit.json
 
-Audit and regenerate RTL:
-
-```bash
-python3 02_scripts/verify_deployment_artifact.py \
-  runs/golden_walker_integration/walker2d_continuous_adapted_q4_10.npz \
-  --report runs/golden_walker_integration/adapted_artifact_audit.json
-
-python3 02_scripts/main_flow.py \
-  --artifact runs/golden_walker_integration/walker2d_continuous_adapted_q4_10.npz \
+python3 scripts/main_flow.py \
+  --artifact runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz \
   --out-dir runs/golden_walker_integration/adapted_rtl_flow
 ```
 
 Run the exact-artifact physical flow:
 
 ```bash
-python3 02_scripts/main_flow.py \
-  --artifact runs/golden_walker_integration/walker2d_continuous_adapted_q4_10.npz \
+python3 scripts/main_flow.py \
+  --artifact runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz \
   --out-dir runs/golden_walker_integration/adapted_rtl_flow \
   --prepare-openlane --run-openlane --prepare-role-parent --run-role-parent
 ```

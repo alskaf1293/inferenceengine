@@ -2726,7 +2726,7 @@ failed local-update run. The isolated local Adam update remains exactly matched
 to PyTorch Adam; stability of the coupled transition/G/policy acquisition is
 not yet sufficient for the golden deployment artifact.
 
-`scripts/verify_deployment_artifact.py` now enforces the artifact-side gates.
+`scripts/main_flow.py --audit-artifact-only` now enforces the artifact-side gates.
 It rejects the strong transferred Walker artifact because three transition
 values saturate Q4.10, its masks are dense/undeclared, and its deployment and
 continuous-recovery contracts are incomplete. It accepts the sparse h64
@@ -2741,7 +2741,8 @@ action comparison is within `1.7e-7`. Five deployment seeds returned `1069.24`,
 `895.67`, `862.73`, `519.05`, and `447.41`, all above the historical `300` gate.
 
 The generic Q4.10 equivalence test also exposed a negative-product rounding
-mismatch in `tb_gen.py`. After matching the RTL's symmetric signed rounding,
+mismatch in the testbench generator now integrated into `main_flow.py`. After
+matching the RTL's symmetric signed rounding,
 all five reference roles, all five local-core roles, every role-to-role compare,
 and the full five-role engine compare passed for the same sparse artifact.
 ## 2026-09-23: Continuous Artifact-Driven Online Adaptation
@@ -2895,7 +2896,7 @@ frozen deltas:                  0 / 0 / 0
 online tail forward velocity:   4.574 m/s
 ```
 
-`verify_deployment_artifact.py` passes the five-role, array-schema,
+The integrated `main_flow.py` artifact audit passes the five-role, array-schema,
 quantization-range, locality, deployment, continuous-recovery, and provenance
 gates. The generated real-dimension five-role adaptive RTL store passes
 Verilator across `294,787` adaptive states. This closes the previous metadata

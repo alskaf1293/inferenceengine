@@ -150,10 +150,8 @@ Done criteria for a task to be fully locked:
 scripts/inference_engine.py      PC equations, streaming engine, RL/AIF
                                  equivalence, Walker protocols, and export
 
-scripts/main_flow.py             main Python -> RTL -> GDS driver
-scripts/manifest.py              artifact/widths -> local graph manifest
-scripts/tb_gen.py                manifest -> equivalence testbench
-scripts/run_test.sh              Verilator wrapper
+scripts/main_flow.py             artifact audit, manifest/testbench generation,
+                                 Verilator, RTL, OpenLane, and GDS driver
 ```
 
 ## Software Story
