@@ -34,10 +34,11 @@ real/sim environment
   transition/world model
   policy Q(a|s)
   value/G preference model
-+ replay/minibatches are allowed only in the labeled software acquisition bridge
-+ the accepted neuron-local deployment/adaptation result has no addressable
++ active gait acquisition and deployment have no addressable replay buffer,
+  replay sampler, or reconstructed minibatch
++ the accepted neuron-local acquisition/adaptation result has no addressable
   replay storage, sampler, or reconstructed minibatch
-+ replay use, batch size, and the exact transfer boundary must be reported
++ historical replay-trained transfer artifacts must remain explicitly labeled
 + pure online learning required for any claim described as online learning
 + fixed/prelearned G allowed when explicitly stated
 + fixed/source policy allowed when explicitly stated
@@ -185,10 +186,9 @@ gate, candidate-action search controller, advantage update, or actor-through-
 critic gradient and call the result exact Algorithm 1. Replay memory,
 minibatches, and target networks used as later implementation stabilizers in the
 paper are not steps in the published Algorithm 1 pseudocode and are not required
-for the strict Algorithm 1 claim. Replay and minibatches are permitted in the
-explicitly labeled augmented software acquisition/reference bridge, but those
-results must not be labeled as strict Algorithm 1 or as the neuron-local
-deployment/adaptation endpoint.
+for the strict Algorithm 1 claim. They are prohibited from the active gait
+acquisition path. Historical transfer evidence may remain documented, but its
+replay trainer is not part of the active implementation.
 
 ## Always-Online Engine Boundary
 
@@ -258,9 +258,9 @@ be labeled as replay, inspection, or ablation. The separately defined
 transferred-gait deployment claim below is the sole exception and must preserve
 one uninterrupted engine state after the declared transfer boundary.
 
-### Transferred-Gait Local Deployment Claim
+### Historical Transferred-Gait Evidence
 
-A separate, explicitly labeled transfer claim is permitted:
+A retained historical artifact may support the explicitly labeled transfer claim:
 
 ```text
 replay-based RL-equivalent AIF acquires a gait in software
@@ -272,7 +272,7 @@ replay-based RL-equivalent AIF acquires a gait in software
 -> recovery is measured without reset or state reload
 ```
 
-This establishes gait preservation and neuron-local deployment/adaptation. It
+This evidence establishes gait preservation and neuron-local deployment/adaptation. It
 must not be described as replay-free or hardware-local gait acquisition from
 random initialization. Loading only a conventional RL action policy while a
 separate controller performs recovery remains forbidden. The transferred state
@@ -490,9 +490,9 @@ realized preference / free-energy term
 -> policy update through the Algorithm 1 variational action objective
 ```
 
-Replay, minibatches, target networks, and autograd are permitted only in the
-explicitly labeled software acquisition/reference bridge. They are forbidden
-in the accepted neuron-local deployment/adaptation loop. Temporal credit in the
+Replay, minibatches, and autograd are forbidden in the active acquisition and
+deployment loop. Historical reference/transfer evidence must remain labeled as
+such and is not an active training path. Temporal credit in the
 local endpoint must be carried by current/recurrent neural state, local
 prediction errors, synaptic eligibility traces, and other explicitly declared
 per-neuron or per-synapse state.

@@ -82,11 +82,8 @@ LunarLanderContinuous work. They were removed from the active ladder.
 Current hardware-facing claim:
 
 ```text
-fixed/prelearned G preference circuit
-fixed or guarded starting policy Q(a|s)
-online encoder/decoder/transition learning
-replay allowed only in the labeled software acquisition bridge
-no-addressable-replay neuron-local deployment/adaptation endpoint; distributed
+from-neutral five-role local acquisition is the active gait-learning path
+no-addressable-replay neuron-local acquisition/adaptation endpoint; distributed
 recurrent neural reactivation is permitted under `ARCHITECTURE_GUARDRAILS.md`
 real Gym perturbation tests
 same artifact shape feeds RTL/GDS
@@ -159,11 +156,9 @@ scripts/main_flow.py             artifact audit, manifest/testbench generation,
 Current strongest software claim:
 
 ```text
-fixed G / preference circuit
-fixed starting policy Q(a|s)
-online encoder/decoder/transition updates
-replay allowed only in the labeled software acquisition bridge
-no-addressable-replay neuron-local deployment/adaptation endpoint; distributed
+from-neutral five-role local gait acquisition
+online encoder/decoder/transition/G/policy updates
+no-addressable-replay neuron-local acquisition/adaptation endpoint; distributed
 recurrent neural reactivation is permitted under `ARCHITECTURE_GUARDRAILS.md`
 real Gym perturbation tests
 ```
@@ -253,17 +248,23 @@ Humanoid:
 
 ## Commands
 
-Run the complete five-role Walker recovery experiment:
+Acquire Walker behavior from neutral parameters with the canonical local engine:
 
 ```bash
-python3 scripts/inference_engine.py --run-local-fall-recovery \
-  --checkpoint runs/rl_aif_equivalence/walker2d_five_role_pc_seed7_500k.zip \
-  --online-local-adaptation --continuous-steps 2000 \
-  --candidate-lanes 65 --model-mediated-candidates
+python3 scripts/inference_engine.py --train-local-walker \
+  --pc-transition --pc-g --pc-policy \
+  --output runs/local_walker/acquisition
 ```
 
-Use `--run-local-damage` for continuous damage/terrain protocols and
-`--export-hardware-artifact` for the complete adaptive hardware artifact.
+Continue from the learned local parameters by adding
+`--load-checkpoint runs/local_walker/acquisition.local.pt`. Export those exact
+parameters with:
+
+```bash
+python3 scripts/inference_engine.py --export-hardware-artifact \
+  --checkpoint runs/local_walker/acquisition.local.pt \
+  --output runs/local_walker/acquisition.npz
+```
 
 Run RTL equivalence:
 
@@ -272,17 +273,17 @@ python3 scripts/main_flow.py \
   --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
 ```
 
-The canonical all-role handoff is:
+The retained historical all-role recovery artifact is:
 
 ```text
 runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz
 ```
 
 It contains the transition, twin-G, target-G, eligibility, accumulator, and
-policy state from the complete local update, plus matched online/frozen
-fall-recovery evidence. Regenerate it with
-`inference_engine.py --export-hardware-artifact --adaptive-capture ...
---recovery-evidence ... --frozen-evidence ...`.
+policy state from the former transferred-recovery path, plus matched
+online/frozen fall-recovery evidence. It remains historical evidence; it is not
+the active acquisition implementation. New hardware artifacts are exported
+directly from the canonical local learner's `.local.pt` checkpoint.
 
 Run physical flow:
 
