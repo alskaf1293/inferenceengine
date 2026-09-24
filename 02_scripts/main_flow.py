@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -22,7 +21,6 @@ from openlane_flow import (
     run_openlane_docker,
     run_orfs_direct_droute_parent,
     write_role_macro_manifest,
-    write_openlane_config,
 )
 
 
@@ -258,6 +256,7 @@ def write_reference_role_rtl(
     pairs = manifest["layer_pairs"]
     assert isinstance(pairs, list)
     max_edges = max((int(pair["active_edges"]) for pair in pairs), default=1)  # type: ignore[index]
+    act_kinds = [int(v) for v in manifest["act_kinds"]]  # type: ignore[index]
     final_flat_bits = networks * max_width * 14
     all_flat_bits = networks * layers * max_width * 14
     net_addr_w = clog2_width(networks)
@@ -570,6 +569,8 @@ def write_reference_role_rtl(
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+
+
 def write_local_core_role_rtl(
     path: Path,
     *,
@@ -588,6 +589,7 @@ def write_local_core_role_rtl(
     pairs = manifest["layer_pairs"]
     assert isinstance(pairs, list)
     max_edges = max((int(pair["active_edges"]) for pair in pairs), default=1)  # type: ignore[index]
+    act_kinds = [int(v) for v in manifest["act_kinds"]]  # type: ignore[index]
     net_addr_w = clog2_width(networks)
     layer_addr_w = clog2_width(layers)
     idx_addr_w = clog2_width(max_width)
@@ -596,6 +598,7 @@ def write_local_core_role_rtl(
     role_latency = 4 * total_neurons + 2 * active_edges + 1
     latency_w = clog2_width(role_latency + 1)
     core_module = sv_ident(f"{module}_neuron_core")
+    synapse_module = sv_ident(f"{module}_synapse_core")
 
     wire_lines: list[str] = []
     inst_lines: list[str] = []
@@ -609,6 +612,41 @@ def write_local_core_role_rtl(
     debug_lines: list[str] = []
     can_learn_bias = (not frozen_params) and learn_mode in {"full", "bias-only"}
     can_learn_weight = (not frozen_params) and learn_mode == "full"
+    synapse_wrapper_lines: list[str] = []
+    neuron_wrapper_lines: list[str] = []
+    for act_kind in sorted(set(act_kinds)):
+        synapse_wrapper = sv_ident(f"{synapse_module}_act{act_kind}")
+        synapse_wrapper_lines.extend(
+            [
+                "(* keep_hierarchy *)",
+                f"module {synapse_wrapper} (",
+                "    input logic clk, input logic rst_n, input logic state_reset_i, input logic update_i,",
+                "    input logic signed [13:0] alpha_q_i, input logic signed [13:0] init_weight_q_i,",
+                "    input logic signed [13:0] lower_x_q_i, input logic signed [13:0] upper_eps_q_i,",
+                "    output logic signed [13:0] weight_q_o, output logic signed [13:0] pred_q_o,",
+                "    output logic signed [13:0] back_q_o",
+                ");",
+                f"  {synapse_module} #(.ACT_KIND_LOCAL({act_kind})) u_core (.*);",
+                "endmodule",
+                "",
+            ]
+        )
+        neuron_wrapper = sv_ident(f"{core_module}_act{act_kind}")
+        neuron_wrapper_lines.extend(
+            [
+                "(* keep_hierarchy *)",
+                f"module {neuron_wrapper} (",
+                "    input logic clk, input logic rst_n, input logic state_reset_i, input logic load_i,",
+                "    input logic signed [13:0] load_value_q_i, input logic update_i,",
+                "    input logic signed [13:0] gamma_q_i, input logic signed [13:0] mu_q_i,",
+                "    input logic signed [13:0] back_q_i, output logic signed [13:0] x_q_o,",
+                "    output logic signed [13:0] eps_q_o, output logic signed [13:0] eps_state_q_o",
+                ");",
+                f"  {core_module} #(.ACT_KIND_LOCAL({act_kind})) u_core (.*);",
+                "endmodule",
+                "",
+            ]
+        )
     for n in range(networks):
         for l, width in enumerate(widths):
             for i in range(max_width):
@@ -621,9 +659,10 @@ def write_local_core_role_rtl(
                 dst = (n * layers * max_width + l * max_width + i) * 14
                 final_dst = (n * max_width + i) * 14
                 if i < width:
+                    neuron_macro = sv_ident(f"{core_module}_act{act_kinds[l]}")
                     inst_lines.extend(
                         [
-                            f"  {core_module} #(.ACT_KIND_LOCAL(ACT_KINDS[{l}])) u_core_n{n}_l{l}_i{i} (",
+                            f"  {neuron_macro} u_core_n{n}_l{l}_i{i} (",
                             "    .clk(clk),",
                             "    .rst_n(rst_n),",
                             "    .state_reset_i(state_reset_i),",
@@ -649,7 +688,7 @@ def write_local_core_role_rtl(
                     output_lines.append(f"  assign all_x_flat_q_o[{dst} +: 14] = Q_ZERO;")
                     if l == layers - 1:
                         output_lines.append(f"  assign final_x_flat_q_o[{final_dst} +: 14] = Q_ZERO;")
-                if i < width and not frozen_params:
+                if i < width:
                     bias_name = sv_ident(f"bias_n{n}_l{l}_i{i}")
                     param_lines.append(f"  q_t {bias_name};")
                     param_reset_lines.append(f"      {bias_name} <= INIT_BIAS_Q[{n}][{l}][{i}];")
@@ -661,7 +700,7 @@ def write_local_core_role_rtl(
                 mu_init_lines.append(f"    {back_name} = Q_ZERO;")
                 debug_lines.append(f"  assign x_state_q[{n}][{l}][{i}] = {x_name if i < width else 'Q_ZERO'};")
                 debug_lines.append(f"  assign eps_q[{n}][{l}][{i}] = {eps_state_name if i < width else 'Q_ZERO'};")
-                if i < width and not frozen_params:
+                if i < width:
                     debug_lines.append(f"  assign bias_q[{n}][{l}][{i}] = {bias_name};")
                 else:
                     debug_lines.append(f"  assign bias_q[{n}][{l}][{i}] = {'INIT_BIAS_Q[%d][%d][%d]' % (n, l, i) if i < width else 'Q_ZERO'};")
@@ -678,16 +717,31 @@ def write_local_core_role_rtl(
                 upper_mu = sv_ident(f"mu_n{n}_l{pair_idx + 1}_i{upper}")
                 upper_eps = sv_ident(f"eps_n{n}_l{pair_idx + 1}_i{upper}")
                 lower_back = sv_ident(f"back_n{n}_l{pair_idx}_i{lower}")
-                if frozen_params:
-                    weight_ref = f"INIT_WEIGHT_Q[{n}][{pair_idx}][{edge_idx}]"
-                else:
-                    weight_ref = sv_ident(f"weight_n{n}_p{pair_idx}_e{edge_idx}")
-                    param_lines.append(f"  q_t {weight_ref};")
-                    param_reset_lines.append(f"      {weight_ref} <= INIT_WEIGHT_Q[{n}][{pair_idx}][{edge_idx}];")
-                    if can_learn_weight:
-                        param_update_lines.append(f"      if (learn_enable_i && update_cores) {weight_ref} <= q_add({weight_ref}, q_mul(q_mul(alpha_q_i, {upper_eps}), q_phi({lower_x}, ACT_KINDS[{pair_idx}])));")
-                pred_lines.append(f"    {upper_mu} = q_add({upper_mu}, q_mul({weight_ref}, q_phi({lower_x}, ACT_KINDS[{pair_idx}])));")
-                back_lines.append(f"    {lower_back} = q_add({lower_back}, q_mul({weight_ref}, {upper_eps}));")
+                weight_ref = sv_ident(f"weight_n{n}_p{pair_idx}_e{edge_idx}")
+                pred_contrib = sv_ident(f"pred_n{n}_p{pair_idx}_e{edge_idx}")
+                back_contrib = sv_ident(f"edge_back_n{n}_p{pair_idx}_e{edge_idx}")
+                synapse_macro = sv_ident(f"{synapse_module}_act{act_kinds[pair_idx]}")
+                wire_lines.extend([f"  q_t {weight_ref};", f"  q_t {pred_contrib};", f"  q_t {back_contrib};"])
+                inst_lines.extend(
+                    [
+                        f"  {synapse_macro} u_synapse_n{n}_p{pair_idx}_e{edge_idx} (",
+                        "    .clk(clk),",
+                        "    .rst_n(rst_n),",
+                        "    .state_reset_i(state_reset_i),",
+                        f"    .update_i(learn_enable_i && update_cores && 1'b{int(can_learn_weight)}),",
+                        "    .alpha_q_i(alpha_q_i),",
+                        f"    .init_weight_q_i(INIT_WEIGHT_Q[{n}][{pair_idx}][{edge_idx}]),",
+                        f"    .lower_x_q_i({lower_x}),",
+                        f"    .upper_eps_q_i({upper_eps}),",
+                        f"    .weight_q_o({weight_ref}),",
+                        f"    .pred_q_o({pred_contrib}),",
+                        f"    .back_q_o({back_contrib})",
+                        "  );",
+                        "",
+                    ]
+                )
+                pred_lines.append(f"    {upper_mu} = q_add({upper_mu}, {pred_contrib});")
+                back_lines.append(f"    {lower_back} = q_add({lower_back}, {back_contrib});")
                 debug_lines.append(f"  assign weight_q[{n}][{pair_idx}][{edge_idx}] = {weight_ref};")
     for n in range(networks):
         for pair_idx, pair in enumerate(pairs):
@@ -704,6 +758,39 @@ def write_local_core_role_rtl(
         "`timescale 1ns/1ps",
         "`default_nettype none",
         "",
+        "(* keep_hierarchy *)",
+        f"module {synapse_module} #(",
+        "    parameter int ACT_KIND_LOCAL = 1",
+        ") (",
+        "    input  logic clk,",
+        "    input  logic rst_n,",
+        "    input  logic state_reset_i,",
+        "    input  logic update_i,",
+        "    input  logic signed [13:0] alpha_q_i,",
+        "    input  logic signed [13:0] init_weight_q_i,",
+        "    input  logic signed [13:0] lower_x_q_i,",
+        "    input  logic signed [13:0] upper_eps_q_i,",
+        "    output logic signed [13:0] weight_q_o,",
+        "    output logic signed [13:0] pred_q_o,",
+        "    output logic signed [13:0] back_q_o",
+        ");",
+        f"  import {pkg_module}_pkg::*;",
+        "  q_t weight_q;",
+        "  q_t activated_q;",
+        "  q_t delta_q;",
+        "  assign activated_q = q_phi(lower_x_q_i, ACT_KIND_LOCAL);",
+        "  assign pred_q_o = q_mul(weight_q, activated_q);",
+        "  assign back_q_o = q_mul(weight_q, upper_eps_q_i);",
+        "  assign delta_q = q_mul(q_mul(alpha_q_i, upper_eps_q_i), activated_q);",
+        "  assign weight_q_o = weight_q;",
+        "  always_ff @(posedge clk) begin",
+        "    if (!rst_n || state_reset_i) weight_q <= init_weight_q_i;",
+        "    else if (update_i) weight_q <= q_add(weight_q, delta_q);",
+        "  end",
+        "endmodule",
+        "",
+        *synapse_wrapper_lines,
+        "(* keep_hierarchy *)",
         f"module {core_module} #(",
         "    parameter int ACT_KIND_LOCAL = 1",
         ") (",
@@ -744,6 +831,7 @@ def write_local_core_role_rtl(
         "  end",
         "endmodule",
         "",
+        *neuron_wrapper_lines,
         f"module {module} #(",
         "    parameter int ACT_KIND = 1",
         ") (",
@@ -1758,1054 +1846,259 @@ def write_engine_equiv_tb(
     return tb_module
 
 
-def write_moravec_control_rtl(path: Path, module: str, candidates: int) -> None:
-    """Emit the fixed-lane comparator and neuron-local temporal state block."""
-    index_width = max(1, (candidates - 1).bit_length())
-    text = f'''`timescale 1ns/1ps
-`default_nettype none
-module {module} #(
-  parameter integer CANDIDATES = {candidates},
-  parameter integer SCORE_W = 32,
-  parameter integer STATE_W = 32,
-  parameter integer Q = 10,
-  parameter integer ELIG_DECAY_Q = 973,
-  parameter integer SUCCESS_DECAY_Q = 1014
-) (
-  input  logic clk,
-  input  logic rst_n,
-  input  logic tick_i,
-  input  logic signed [CANDIDATES*SCORE_W-1:0] score_q_i,
-  input  logic signed [STATE_W-1:0] local_gradient_q_i,
-  input  logic signed [STATE_W-1:0] reward_q_i,
-  input  logic signed [STATE_W-1:0] prediction_error_q_i,
-  output logic [{index_width - 1}:0] best_index_o,
-  output logic signed [SCORE_W-1:0] best_score_q_o,
-  output logic signed [STATE_W-1:0] eligibility_q_o,
-  output logic signed [STATE_W-1:0] success_q_o,
-  output logic signed [STATE_W-1:0] precision_q_o
-);
-  integer lane;
-  logic signed [SCORE_W-1:0] lane_score;
-  logic signed [2*STATE_W-1:0] eligibility_product;
-  logic signed [2*STATE_W-1:0] success_product;
-  logic signed [2*STATE_W-1:0] reward_product;
-
-  always_comb begin
-    best_index_o = '0;
-    best_score_q_o = $signed(score_q_i[0 +: SCORE_W]);
-    for (lane = 1; lane < CANDIDATES; lane = lane + 1) begin
-      lane_score = $signed(score_q_i[lane*SCORE_W +: SCORE_W]);
-      if (lane_score > best_score_q_o) begin
-        best_score_q_o = lane_score;
-        best_index_o = lane[{index_width - 1}:0];
-      end
-    end
-  end
-
-  always_comb begin
-    eligibility_product = eligibility_q_o * ELIG_DECAY_Q;
-    success_product = success_q_o * SUCCESS_DECAY_Q;
-    reward_product = reward_q_i * ((1 << Q) - SUCCESS_DECAY_Q);
-  end
-
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      eligibility_q_o <= '0;
-      success_q_o <= '0;
-      precision_q_o <= '0;
-    end else if (tick_i) begin
-      eligibility_q_o <= (eligibility_product >>> Q) + local_gradient_q_i;
-      success_q_o <= (success_product >>> Q) + (reward_product >>> Q);
-      precision_q_o <= prediction_error_q_i;
-    end
-  end
-endmodule
-`default_nettype wire
-'''
-    path.write_text(text, encoding="ascii")
 
 
-def write_moravec_control_tb(path: Path, module: str, candidates: int) -> None:
-    index_width = max(1, (candidates - 1).bit_length())
-    text = f'''`timescale 1ns/1ps
-`default_nettype none
-module tb_{module};
-  localparam integer CANDIDATES = {candidates};
-  logic clk = 0;
-  logic rst_n = 0;
-  logic tick_i = 0;
-  logic signed [CANDIDATES*32-1:0] scores = '0;
-  logic signed [31:0] gradient = 0;
-  logic signed [31:0] reward_q = 0;
-  logic signed [31:0] prediction_error = 0;
-  logic [{index_width - 1}:0] best_index;
-  logic signed [31:0] best_score;
-  logic signed [31:0] eligibility;
-  logic signed [31:0] success;
-  logic signed [31:0] precision;
-  always #5 clk = ~clk;
-  {module} #(.CANDIDATES(CANDIDATES)) dut (
-    .clk, .rst_n, .tick_i,
-    .score_q_i(scores), .local_gradient_q_i(gradient),
-    .reward_q_i(reward_q), .prediction_error_q_i(prediction_error),
-    .best_index_o(best_index), .best_score_q_o(best_score),
-    .eligibility_q_o(eligibility), .success_q_o(success),
-    .precision_q_o(precision)
-  );
-  initial begin
-    scores[0 +: 32] = 32'sd10;
-    scores[17*32 +: 32] = 32'sd900;
-    scores[64*32 +: 32] = 32'sd899;
-    gradient = 32'sd128;
-    reward_q = 32'sd5120;
-    prediction_error = 32'sd77;
-    #2;
-    if (best_index !== {index_width}'d17 || best_score !== 32'sd900)
-      $fatal(1, "candidate reduction mismatch");
-    #8 rst_n = 1;
-    #5 tick_i = 1;
-    #10 tick_i = 0;
-    if (eligibility !== 32'sd128) $fatal(1, "eligibility update mismatch");
-    if (success !== 32'sd50) $fatal(1, "success update mismatch");
-    if (precision !== 32'sd77) $fatal(1, "precision update mismatch");
-    $display("PASS tb_{module}");
-    $finish;
-  end
-endmodule
-`default_nettype wire
-'''
-    path.write_text(text, encoding="ascii")
+def _trunc_div(numerator: int, denominator: int) -> int:
+    if denominator == 0:
+        raise ZeroDivisionError("fixed-point adaptive update denominator is zero")
+    sign = -1 if (numerator < 0) != (denominator < 0) else 1
+    return sign * (abs(numerator) // abs(denominator))
 
 
-def write_local_fanin_mac_rtl(
-    path: Path,
-    module: str,
-    lanes: int,
-    fanin: int,
+def _adaptive_pc_fixed_step(
+    state: tuple[int, int, int, int, int],
+    gradient: int,
     *,
-    q_width: int = 24,
-    frac_bits: int = 16,
-) -> None:
-    """Emit parallel neuron-local MAC lanes with local fan-in weight banks."""
-    lane_w = clog2_width(lanes)
-    slot_w = clog2_width(fanin)
-    text = f'''`timescale 1ns/1ps
+    beta1: int,
+    beta2: int,
+    learning_rate: int,
+    epsilon: int,
+    frac_bits: int = 20,
+    beta_frac_bits: int = 30,
+) -> tuple[int, int, int, int, int]:
+    """Independent integer reference for one local adaptive-PC synapse."""
+    weight, first, second, beta1_power, beta2_power = state
+    beta_one = 1 << beta_frac_bits
+    first = (
+        beta1 * first + (beta_one - beta1) * gradient
+    ) >> beta_frac_bits
+    gradient_square = (gradient * gradient) >> frac_bits
+    second = (
+        beta2 * second + (beta_one - beta2) * gradient_square
+    ) >> beta_frac_bits
+    beta1_power = (beta1_power * beta1) >> beta_frac_bits
+    beta2_power = (beta2_power * beta2) >> beta_frac_bits
+    correction1 = beta_one - beta1_power
+    correction2 = beta_one - beta2_power
+    first_hat = _trunc_div(first << beta_frac_bits, correction1)
+    second_hat = (second << beta_frac_bits) // correction2
+    root = math.isqrt(max(second_hat, 0) << frac_bits)
+    normalized = _trunc_div(first_hat << frac_bits, root + epsilon)
+    delta = (learning_rate * normalized) >> frac_bits
+    return weight - delta, first, second, beta1_power, beta2_power
+
+
+def write_adaptive_pc_synapse_rtl(path: Path, module: str) -> None:
+    """Emit a local fixed-point w/m/v adaptive predictive-coding synapse."""
+    path.write_text(f'''`timescale 1ns/1ps
 `default_nettype none
 module {module} #(
-  parameter integer LANES = {lanes},
-  parameter integer FANIN = {fanin},
-  parameter integer Q_WIDTH = {q_width},
-  parameter integer FRAC_BITS = {frac_bits},
-  parameter integer LANE_INDEX_WIDTH = LANES > 1 ? $clog2(LANES) : 1,
-  parameter integer SLOT_INDEX_WIDTH = FANIN > 1 ? $clog2(FANIN) : 1,
-  parameter integer ACC_WIDTH = 2*Q_WIDTH+$clog2(FANIN)+2
-) (
-  input  logic clk,
-  input  logic rst_n,
-  input  logic start_i,
-  input  logic load_weight_i,
-  input  logic [LANE_INDEX_WIDTH-1:0] load_lane_i,
-  input  logic [SLOT_INDEX_WIDTH-1:0] load_slot_i,
-  input  logic signed [Q_WIDTH-1:0] load_weight_q_i,
-  input  logic load_bias_i,
-  input  logic signed [Q_WIDTH-1:0] load_bias_q_i,
-  input  logic signed [FANIN*Q_WIDTH-1:0] source_q_i,
-  output logic done_o,
-  output logic signed [LANES*Q_WIDTH-1:0] result_q_o
+  parameter integer FRAC_BITS=20,
+  parameter integer BETA_FRAC_BITS=30
+)(
+  input logic clk,input logic rst_n,input logic load_i,input logic update_i,
+  input logic signed[63:0] weight_i,first_i,
+  input logic[63:0] second_i,
+  input logic[31:0] beta1_power_i,beta2_power_i,
+  input logic signed[47:0] gradient_i,
+  input logic[31:0] beta1_i,beta2_i,
+  input logic signed[31:0] learning_rate_i,
+  input logic[31:0] epsilon_i,
+  output logic signed[63:0] weight_o,first_o,
+  output logic[63:0] second_o,
+  output logic[31:0] beta1_power_o,beta2_power_o
 );
-  localparam logic signed [Q_WIDTH-1:0] Q_MAX = {{1'b0, {{(Q_WIDTH-1){{1'b1}}}}}};
-  localparam logic signed [Q_WIDTH-1:0] Q_MIN = {{1'b1, {{(Q_WIDTH-1){{1'b0}}}}}};
-  logic [SLOT_INDEX_WIDTH-1:0] slot_q;
-  logic running_q;
-  logic signed [Q_WIDTH-1:0] weight_q [0:LANES*FANIN-1];
-  logic signed [Q_WIDTH-1:0] bias_q [0:LANES-1];
-  logic signed [ACC_WIDTH-1:0] accum_q [0:LANES-1];
-  logic signed [Q_WIDTH-1:0] result_q [0:LANES-1];
+  localparam logic[31:0] BETA_ONE=32'(1<<BETA_FRAC_BITS);
+  localparam logic[63:0] FRAC_ONE=64'(1<<FRAC_BITS);
+  logic signed[63:0] weight_q,first_q;
+  logic[63:0] second_q; logic[31:0] beta1_power_q,beta2_power_q;
+  logic signed[127:0] first_mix,gradient_square,first_extended,first_hat_num,norm_extended,norm_num,delta_product,correction1_extended,denominator_extended;
+  logic[127:0] second_mix,second_extended,second_hat_num,root_extended,root_input;
+  logic signed[63:0] first_next,first_hat,normalized,delta,weight_next;
+  logic[63:0] gradient_square_q,second_next,second_hat,root,denominator;
+  logic[63:0] beta1_power_product,beta2_power_product;
+  logic[31:0] beta1_power_next,beta2_power_next,correction1,correction2;
 
-  function automatic logic signed [Q_WIDTH-1:0] q_from_acc(
-    input logic signed [ACC_WIDTH-1:0] value
-  );
-    logic signed [ACC_WIDTH-1:0] shifted;
-    logic [ACC_WIDTH-1:0] magnitude;
-    logic [ACC_WIDTH-1:0] quotient;
-    logic [FRAC_BITS-1:0] remainder;
-    logic increment;
+  function automatic [63:0] isqrt128(input logic[127:0] value);
+    logic[127:0] remainder,result,bit_value;
+    integer index;
     begin
-      magnitude = value < 0 ? -value : value;
-      quotient = magnitude >> FRAC_BITS;
-      remainder = magnitude[FRAC_BITS-1:0];
-      increment = (remainder > (1 << (FRAC_BITS-1))) ||
-                  ((remainder == (1 << (FRAC_BITS-1))) && quotient[0]);
-      shifted = value < 0 ? -$signed(quotient + increment) :
-                            $signed(quotient + increment);
-      if (shifted > $signed(Q_MAX)) q_from_acc = Q_MAX;
-      else if (shifted < $signed(Q_MIN)) q_from_acc = Q_MIN;
-      else q_from_acc = shifted[Q_WIDTH-1:0];
-    end
-  endfunction
-
-  generate
-    for (genvar lane = 0; lane < LANES; lane++) begin : G_LANE
-      logic signed [Q_WIDTH-1:0] source_q;
-      logic signed [2*Q_WIDTH-1:0] product_wide_q;
-      logic signed [ACC_WIDTH-1:0] sum_wide_q;
-      assign source_q = source_q_i[slot_q*Q_WIDTH +: Q_WIDTH];
-      assign product_wide_q = weight_q[lane*FANIN + slot_q] * source_q;
-      assign sum_wide_q = accum_q[lane] + product_wide_q;
-      assign result_q_o[lane*Q_WIDTH +: Q_WIDTH] = result_q[lane];
-      always_ff @(posedge clk) begin
-        if (!rst_n) begin
-          accum_q[lane] <= '0;
-          result_q[lane] <= '0;
-          bias_q[lane] <= '0;
-          for (integer slot = 0; slot < FANIN; slot++)
-            weight_q[lane*FANIN + slot] <= '0;
-        end else begin
-          if (load_weight_i && load_lane_i == lane) weight_q[lane*FANIN + load_slot_i] <= load_weight_q_i;
-          if (load_bias_i && load_lane_i == lane) bias_q[lane] <= load_bias_q_i;
-          if (start_i && !running_q) accum_q[lane] <= $signed(bias_q[lane]) <<< FRAC_BITS;
-          else if (running_q) begin
-            accum_q[lane] <= sum_wide_q;
-            if (slot_q == FANIN-1) result_q[lane] <= q_from_acc(sum_wide_q);
-          end
+      remainder=value; result='0; bit_value=128'(1)<<126;
+      for(index=0;index<64;index=index+1) begin
+        if(bit_value>remainder) bit_value=bit_value>>2;
+      end
+      for(index=0;index<64;index=index+1) begin
+        if(bit_value!=0) begin
+          if(remainder>=result+bit_value) begin
+            remainder=remainder-(result+bit_value);
+            result=(result>>1)+bit_value;
+          end else result=result>>1;
+          bit_value=bit_value>>2;
         end
       end
-    end
-  endgenerate
-
-  always_ff @(posedge clk) begin
-    if (!rst_n) begin
-      slot_q <= '0;
-      running_q <= 1'b0;
-      done_o <= 1'b0;
-    end else begin
-      done_o <= 1'b0;
-      if (start_i && !running_q) begin
-        slot_q <= '0;
-        running_q <= 1'b1;
-      end else if (running_q) begin
-        if (slot_q == FANIN-1) begin
-          running_q <= 1'b0;
-          done_o <= 1'b1;
-        end else slot_q <= slot_q + 1'b1;
-      end
-    end
-  end
-endmodule
-`default_nettype wire
-'''
-    path.write_text(text, encoding="ascii")
-
-
-def write_local_fanin_mac_tb(
-    path: Path,
-    module: str,
-    lanes: int,
-    fanin: int,
-    *,
-    q_width: int = 24,
-    frac_bits: int = 16,
-) -> None:
-    scale_up = 1 << (frac_bits - 10)
-    weights = [[256, -128, 512, 64], [-256, 384, 128, -64], [96, 192, -320, 448]]
-    weights = [[value * scale_up for value in row] for row in weights]
-    biases = [value * scale_up for value in [32, -48, 80]]
-    sources = [value * scale_up for value in [1024, -512, 256, 768]]
-    if lanes != 3 or fanin != 4:
-        raise ValueError("local fan-in MAC test currently requires 3 lanes and fan-in 4")
-
-    def q_sat(value: int) -> int:
-        return max(-(1 << (q_width - 1)), min((1 << (q_width - 1)) - 1, value))
-
-    def round_even(value: int) -> int:
-        magnitude = abs(value)
-        quotient, remainder = divmod(magnitude, 1 << frac_bits)
-        half = 1 << (frac_bits - 1)
-        quotient += remainder > half or (remainder == half and quotient & 1)
-        return -quotient if value < 0 else quotient
-
-    expected = []
-    for lane in range(lanes):
-        value = biases[lane] * (1 << frac_bits)
-        for slot in range(fanin):
-            value += weights[lane][slot] * sources[slot]
-        expected.append(q_sat(round_even(value)))
-    q_literal = lambda value: f"-{q_width}'sd{abs(value)}" if value < 0 else f"{q_width}'sd{value}"
-    lines = [
-        "`timescale 1ns/1ps", "`default_nettype none", f"module tb_{module};",
-        "  logic clk = 0;", "  logic rst_n = 0;", "  logic start_i = 0;",
-        "  logic load_weight_i = 0;", "  logic [1:0] load_lane_i = 0;",
-        "  logic [1:0] load_slot_i = 0;", f"  logic signed [{q_width - 1}:0] load_weight_q_i = 0;",
-        "  logic load_bias_i = 0;", f"  logic signed [{q_width - 1}:0] load_bias_q_i = 0;",
-        f"  logic signed [{fanin * q_width - 1}:0] source_q_i = '0;", "  logic done_o;",
-        f"  logic signed [{lanes * q_width - 1}:0] result_q_o;", "  always #5 clk = ~clk;",
-        f"  {module} #(.Q_WIDTH({q_width}), .FRAC_BITS({frac_bits})) dut (.*);",
-        "  task automatic load_weight(input integer lane, input integer slot, input integer value);",
-        "    begin @(negedge clk); load_lane_i=lane; load_slot_i=slot; load_weight_q_i=value; load_weight_i=1;",
-        "      @(negedge clk); load_weight_i=0; end", "  endtask",
-        "  task automatic load_bias(input integer lane, input integer value);",
-        "    begin @(negedge clk); load_lane_i=lane; load_bias_q_i=value; load_bias_i=1;",
-        "      @(negedge clk); load_bias_i=0; end", "  endtask", "  initial begin",
-    ]
-    for slot, value in enumerate(sources):
-        lines.append(f"    source_q_i[{slot * q_width} +: {q_width}] = {q_literal(value)};")
-    lines.extend(["    repeat (2) @(posedge clk); rst_n=1;"])
-    for lane in range(lanes):
-        lines.append(f"    load_bias({lane}, {biases[lane]});")
-        for slot in range(fanin):
-            lines.append(f"    load_weight({lane}, {slot}, {weights[lane][slot]});")
-    lines.extend([
-        "    @(negedge clk); start_i=1; @(negedge clk); start_i=0;",
-        "    wait(done_o); @(negedge clk); #1;",
-    ])
-    for lane, value in enumerate(expected):
-        lines.append(
-            f"    if ($signed(result_q_o[{lane * q_width} +: {q_width}]) !== {q_literal(value)}) "
-            f"$fatal(1, \"lane {lane} mismatch: got %0d\", $signed(result_q_o[{lane * q_width} +: {q_width}]));"
-        )
-    lines.extend([f"    $display(\"PASS tb_{module}\");", "    $finish;", "  end", "endmodule", "`default_nettype wire"])
-    path.write_text("\n".join(lines) + "\n", encoding="ascii")
-
-
-def write_local_policy_rtl(path: Path, module: str, bank_module: str) -> None:
-    """Chain three neuron-local fan-in banks into the Walker actor."""
-    tanh_cases = "\n".join(
-        f"      11'd{index}: tanh_abs_q = 24'sd{int(np.rint(np.tanh(index / 256.0) * (1 << 16)))};"
-        for index in range(1025)
-    )
-    text = f'''`timescale 1ns/1ps
-`default_nettype none
-module {module} (
-  input logic clk,
-  input logic rst_n,
-  input logic start_i,
-  input logic signed [17*24-1:0] observation_q_i,
-  output logic done_o,
-  output logic signed [6*24-1:0] logits_q_o,
-  output logic signed [6*24-1:0] action_q_o
-);
-  typedef enum logic [2:0] {{IDLE, START0, WAIT0, START1, WAIT1, START2, WAIT2}} state_t;
-  state_t state_q;
-  logic done0, done1, done2;
-  logic signed [256*24-1:0] result0, result1;
-  logic signed [6*24-1:0] result2;
-  logic signed [256*24-1:0] hidden0_q, hidden1_q;
-
-  for (genvar i = 0; i < 256; i++) begin : G_RELU
-    assign hidden0_q[i*24 +: 24] = result0[i*24+23] ? 24'sd0 : result0[i*24 +: 24];
-    assign hidden1_q[i*24 +: 24] = result1[i*24+23] ? 24'sd0 : result1[i*24 +: 24];
-  end
-  assign logits_q_o = result2;
-
-  function automatic logic signed [23:0] tanh_abs_q(input logic [10:0] index);
-    case (index)
-{tanh_cases}
-      default: tanh_abs_q = 24'sd65536;
-    endcase
-  endfunction
-
-  for (genvar axis = 0; axis < 6; axis++) begin : G_TANH
-    logic signed [23:0] logit;
-    logic [23:0] magnitude;
-    logic [10:0] index;
-    logic signed [23:0] positive;
-    assign logit = result2[axis*24 +: 24];
-    assign magnitude = logit[23] ? (~logit + 24'd1) : logit;
-    assign index = magnitude >= 24'd262144 ? 11'd1024 : magnitude[18:8];
-    assign positive = tanh_abs_q(index);
-    assign action_q_o[axis*24 +: 24] = logit[23] ? -positive : positive;
-  end
-
-  {bank_module} #(.LANES(256), .FANIN(17), .Q_WIDTH(24), .FRAC_BITS(16)) u_l0 (
-    .clk, .rst_n, .start_i(state_q == START0),
-    .load_weight_i(1'b0), .load_lane_i('0), .load_slot_i('0), .load_weight_q_i('0),
-    .load_bias_i(1'b0), .load_bias_q_i('0), .source_q_i(observation_q_i),
-    .done_o(done0), .result_q_o(result0));
-  {bank_module} #(.LANES(256), .FANIN(256), .Q_WIDTH(24), .FRAC_BITS(16)) u_l1 (
-    .clk, .rst_n, .start_i(state_q == START1),
-    .load_weight_i(1'b0), .load_lane_i('0), .load_slot_i('0), .load_weight_q_i('0),
-    .load_bias_i(1'b0), .load_bias_q_i('0), .source_q_i(hidden0_q),
-    .done_o(done1), .result_q_o(result1));
-  {bank_module} #(.LANES(6), .FANIN(256), .Q_WIDTH(24), .FRAC_BITS(16)) u_l2 (
-    .clk, .rst_n, .start_i(state_q == START2),
-    .load_weight_i(1'b0), .load_lane_i('0), .load_slot_i('0), .load_weight_q_i('0),
-    .load_bias_i(1'b0), .load_bias_q_i('0), .source_q_i(hidden1_q),
-    .done_o(done2), .result_q_o(result2));
-
-  always_ff @(posedge clk) begin
-    if (!rst_n) begin state_q <= IDLE; done_o <= 1'b0; end
-    else begin
-      done_o <= 1'b0;
-      case (state_q)
-        IDLE: if (start_i) state_q <= START0;
-        START0: state_q <= WAIT0;
-        WAIT0: if (done0) state_q <= START1;
-        START1: state_q <= WAIT1;
-        WAIT1: if (done1) state_q <= START2;
-        START2: state_q <= WAIT2;
-        WAIT2: if (done2) begin state_q <= IDLE; done_o <= 1'b1; end
-        default: state_q <= IDLE;
-      endcase
-    end
-  end
-endmodule
-`default_nettype wire
-'''
-    path.write_text(text, encoding="ascii")
-
-
-def write_local_three_layer_role_rtl(
-    path: Path,
-    module: str,
-    bank_module: str,
-    *,
-    input_size: int,
-    output_size: int,
-    q_width: int = 32,
-    frac_bits: int = 20,
-) -> None:
-    """Emit a 256x256 three-layer role from parallel local fan-in banks."""
-    text = f'''`timescale 1ns/1ps
-`default_nettype none
-module {module} (
-  input logic clk,input logic rst_n,input logic start_i,
-  input logic signed [{input_size*q_width-1}:0] input_q_i,
-  output logic done_o,
-  output logic signed [{output_size*q_width-1}:0] output_q_o
-);
-  typedef enum logic[2:0]{{IDLE,START0,WAIT0,START1,WAIT1,START2,WAIT2}} state_t;
-  state_t state_q; logic done0,done1,done2;
-  logic signed [{256*q_width-1}:0] result0,result1,hidden0_q,hidden1_q;
-  logic signed [{output_size*q_width-1}:0] result2;
-  for(genvar i=0;i<256;i++)begin:G_RELU
-    assign hidden0_q[i*{q_width}+:{q_width}]=result0[i*{q_width}+{q_width-1}]?'0:result0[i*{q_width}+:{q_width}];
-    assign hidden1_q[i*{q_width}+:{q_width}]=result1[i*{q_width}+{q_width-1}]?'0:result1[i*{q_width}+:{q_width}];
-  end
-  assign output_q_o=result2;
-  {bank_module} #(.LANES(256),.FANIN({input_size}),.Q_WIDTH({q_width}),.FRAC_BITS({frac_bits})) u_l0(
-    .clk,.rst_n,.start_i(state_q==START0),.load_weight_i(1'b0),.load_lane_i('0),.load_slot_i('0),.load_weight_q_i('0),.load_bias_i(1'b0),.load_bias_q_i('0),.source_q_i(input_q_i),.done_o(done0),.result_q_o(result0));
-  {bank_module} #(.LANES(256),.FANIN(256),.Q_WIDTH({q_width}),.FRAC_BITS({frac_bits})) u_l1(
-    .clk,.rst_n,.start_i(state_q==START1),.load_weight_i(1'b0),.load_lane_i('0),.load_slot_i('0),.load_weight_q_i('0),.load_bias_i(1'b0),.load_bias_q_i('0),.source_q_i(hidden0_q),.done_o(done1),.result_q_o(result1));
-  {bank_module} #(.LANES({output_size}),.FANIN(256),.Q_WIDTH({q_width}),.FRAC_BITS({frac_bits})) u_l2(
-    .clk,.rst_n,.start_i(state_q==START2),.load_weight_i(1'b0),.load_lane_i('0),.load_slot_i('0),.load_weight_q_i('0),.load_bias_i(1'b0),.load_bias_q_i('0),.source_q_i(hidden1_q),.done_o(done2),.result_q_o(result2));
-  always_ff@(posedge clk)begin
-    if(!rst_n)begin state_q<=IDLE;done_o<=0;end else begin done_o<=0;case(state_q)
-      IDLE:if(start_i)state_q<=START0; START0:state_q<=WAIT0;
-      WAIT0:if(done0)state_q<=START1; START1:state_q<=WAIT1;
-      WAIT1:if(done1)state_q<=START2; START2:state_q<=WAIT2;
-      WAIT2:if(done2)begin state_q<=IDLE;done_o<=1;end default:state_q<=IDLE;
-    endcase end end
-endmodule
-`default_nettype wire
-'''
-    path.write_text(text, encoding="ascii")
-
-
-def write_mixed_role_test(
-    out_dir: Path, artifact: Path, capture: Path, modules: dict[str, str]
-) -> Path:
-    """Load real transition/twin-G weights and verify captured-step outputs."""
-    with np.load(artifact, allow_pickle=False) as source:
-        artifact_data = {name: np.asarray(source[name]) for name in source.files}
-    with np.load(capture, allow_pickle=False) as source:
-        capture_data = {name: np.asarray(source[name]) for name in source.files}
-    q_width, frac_bits, scale = 32, 20, 1 << 20
-    q_min, q_max = -(1 << 31), (1 << 31) - 1
-
-    def quantize(value: np.ndarray) -> np.ndarray:
-        return np.clip(np.rint(value * scale), q_min, q_max).astype(np.int64)
-
-    def round_shift(value: np.ndarray) -> np.ndarray:
-        magnitude=np.abs(value); quotient=magnitude>>frac_bits
-        remainder=magnitude&(scale-1); half=scale>>1
-        quotient+=((remainder>half)|((remainder==half)&((quotient&1)!=0)))
-        return np.where(value<0,-quotient,quotient)
-
-    memory_dir=out_dir/"mem"; memory_dir.mkdir(parents=True,exist_ok=True)
-    role_specs=[("transition","transition",17),("g0","value_net0",1),("g1","value_net1",1)]
-    expected: dict[str,np.ndarray]={}
-    role_input=quantize(capture_data["previous_state_action"])
-    for label,prefix,_output_size in role_specs:
-        activation=role_input
-        for layer in range(3):
-            weight=quantize(artifact_data[f"{prefix}_W{layer}"].T)
-            bias=quantize(artifact_data[f"{prefix}_b{layer}"])
-            (memory_dir/f"{label}_w{layer}.mem").write_text("\n".join(f"{int(v)&0xffffffff:08x}" for v in weight.ravel())+"\n")
-            (memory_dir/f"{label}_b{layer}.mem").write_text("\n".join(f"{int(v)&0xffffffff:08x}" for v in bias)+"\n")
-            wide=(weight*activation[None,:]).sum(axis=1)+(bias<<frac_bits)
-            activation=np.clip(round_shift(wide),q_min,q_max)
-            if layer<2:activation=np.maximum(activation,0)
-        expected[label]=activation
-    literal=lambda v:f"-32'sd{abs(int(v))}" if v<0 else f"32'sd{int(v)}"
-    tb=out_dir/"tb"/"tb_walker2d_mixed_roles_q11_20.sv"
-    lines=["`timescale 1ns/1ps","`default_nettype none","module tb_walker2d_mixed_roles_q11_20;","logic clk=0,rst_n=0,start_i=0;","logic signed [735:0] input_q_i='0;","logic done_t,done_g0,done_g1;","logic signed [543:0] transition_o;","logic signed [31:0] g0_o,g1_o;","always #5 clk=~clk;",f"{modules['transition']} dut_t(.clk,.rst_n,.start_i,.input_q_i,.done_o(done_t),.output_q_o(transition_o));",f"{modules['g0']} dut_g0(.clk,.rst_n,.start_i,.input_q_i,.done_o(done_g0),.output_q_o(g0_o));",f"{modules['g1']} dut_g1(.clk,.rst_n,.start_i,.input_q_i,.done_o(done_g1),.output_q_o(g1_o));","initial begin"]
-    for index,value in enumerate(role_input):lines.append(f"input_q_i[{index*32}+:32]={literal(value)};")
-    lines.extend(["repeat(2)@(posedge clk);rst_n=1;@(negedge clk);"])
-    for label,dut in (("transition","dut_t"),("g0","dut_g0"),("g1","dut_g1")):
-        for layer in range(3):
-            lines.append(f"$readmemh(\"{memory_dir/f'{label}_w{layer}.mem'}\",{dut}.u_l{layer}.weight_q);")
-            lines.append(f"$readmemh(\"{memory_dir/f'{label}_b{layer}.mem'}\",{dut}.u_l{layer}.bias_q);")
-    lines.extend(["start_i=1;@(negedge clk);start_i=0;wait(done_t&&done_g0&&done_g1);@(negedge clk);#1;"])
-    for index,value in enumerate(expected["transition"]):lines.append(f"if($signed(transition_o[{index*32}+:32])!=={literal(value)})$fatal(1,\"transition {index} %0d\",$signed(transition_o[{index*32}+:32]));")
-    lines.append(f"if($signed(g0_o)!=={literal(expected['g0'][0])})$fatal(1,\"g0 %0d\",$signed(g0_o));")
-    lines.append(f"if($signed(g1_o)!=={literal(expected['g1'][0])})$fatal(1,\"g1 %0d\",$signed(g1_o));")
-    lines.extend(["$display(\"PASS tb_walker2d_mixed_roles_q11_20\");$finish;end","endmodule","`default_nettype wire"])
-    tb.write_text("\n".join(lines)+"\n",encoding="ascii"); return tb
-
-
-def write_local_policy_test(
-    out_dir: Path, module: str, bank_module: str, artifact: Path
-) -> Path:
-    """Write real Walker policy memories and an exact-logit RTL testbench."""
-    import gymnasium as gym
-
-    with np.load(artifact, allow_pickle=False) as data:
-        weights = [np.asarray(data[f"policy_W{i}"], dtype=np.float64) for i in range(3)]
-        biases = [np.asarray(data[f"policy_b{i}"], dtype=np.float64) for i in range(3)]
-    scale = 1 << 16
-    q_min, q_max = -(1 << 23), (1 << 23) - 1
-
-    def quantize(values: np.ndarray) -> np.ndarray:
-        return np.clip(np.rint(values * scale), q_min, q_max).astype(np.int64)
-
-    memory_dir = out_dir / "mem"
-    memory_dir.mkdir(parents=True, exist_ok=True)
-    weight_q = [quantize(weight).T.copy() for weight in weights]
-    bias_q = [quantize(bias) for bias in biases]
-    for layer in range(3):
-        (memory_dir / f"policy_w{layer}.mem").write_text(
-            "\n".join(f"{int(value) & 0xffffff:06x}" for value in weight_q[layer].ravel()) + "\n"
-        )
-        (memory_dir / f"policy_b{layer}.mem").write_text(
-            "\n".join(f"{int(value) & 0xffffff:06x}" for value in bias_q[layer]) + "\n"
-        )
-
-    env = gym.make("Walker2d-v5")
-    observation, _ = env.reset(seed=100_007)
-    env.close()
-    activation = quantize(np.asarray(observation, dtype=np.float64))
-
-    def round_even(values: np.ndarray) -> np.ndarray:
-        magnitude = np.abs(values)
-        quotient = magnitude >> 16
-        remainder = magnitude & 0xffff
-        quotient += ((remainder > 0x8000) | ((remainder == 0x8000) & ((quotient & 1) == 1)))
-        return np.where(values < 0, -quotient, quotient)
-
-    for layer in range(3):
-        wide = (weight_q[layer] * activation[None, :]).sum(axis=1) + (bias_q[layer] << 16)
-        activation = np.clip(round_even(wide), q_min, q_max)
-        if layer < 2:
-            activation = np.maximum(activation, 0)
-    expected = activation
-    tanh_index = np.minimum(np.abs(expected) >> 8, 1024)
-    expected_action = np.rint(np.tanh(tanh_index / 256.0) * scale).astype(np.int64)
-    expected_action = np.where(expected < 0, -expected_action, expected_action)
-    q_literal = lambda value: f"-24'sd{abs(int(value))}" if value < 0 else f"24'sd{int(value)}"
-    tb = out_dir / "tb" / f"tb_{module}.sv"
-    lines = [
-        "`timescale 1ns/1ps", "`default_nettype none", f"module tb_{module};",
-        "logic clk=0, rst_n=0, start_i=0, done_o;", "logic signed [407:0] observation_q_i='0;",
-        "logic signed [143:0] logits_q_o, action_q_o;", "always #5 clk=~clk;", f"{module} dut(.*);",
-        "initial begin",
-    ]
-    for index, value in enumerate(quantize(observation)):
-        lines.append(f"  observation_q_i[{index * 24} +: 24] = {q_literal(value)};")
-    lines.extend([
-        "  repeat(2) @(posedge clk); rst_n=1; @(negedge clk);",
-        f"  $readmemh(\"{memory_dir / 'policy_w0.mem'}\", dut.u_l0.weight_q);",
-        f"  $readmemh(\"{memory_dir / 'policy_b0.mem'}\", dut.u_l0.bias_q);",
-        f"  $readmemh(\"{memory_dir / 'policy_w1.mem'}\", dut.u_l1.weight_q);",
-        f"  $readmemh(\"{memory_dir / 'policy_b1.mem'}\", dut.u_l1.bias_q);",
-        f"  $readmemh(\"{memory_dir / 'policy_w2.mem'}\", dut.u_l2.weight_q);",
-        f"  $readmemh(\"{memory_dir / 'policy_b2.mem'}\", dut.u_l2.bias_q);",
-        "  start_i=1; @(negedge clk); start_i=0;", "  wait(done_o); @(negedge clk); #1;"
-    ])
-    for index, value in enumerate(expected):
-        lines.append(f"  if ($signed(logits_q_o[{index * 24} +: 24]) !== {q_literal(value)}) $fatal(1, \"logit {index} mismatch: %0d\", $signed(logits_q_o[{index * 24} +: 24]));")
-    for index, value in enumerate(expected_action):
-        lines.append(f"  if ($signed(action_q_o[{index * 24} +: 24]) !== {q_literal(value)}) $fatal(1, \"action {index} mismatch: %0d\", $signed(action_q_o[{index * 24} +: 24]));")
-    lines.extend([f"  $display(\"PASS tb_{module}\");", "  $finish;", "end", "endmodule", "`default_nettype wire"])
-    tb.write_text("\n".join(lines) + "\n", encoding="ascii")
-    return tb
-
-
-def write_local_learning_synapse_rtl(path: Path, module: str) -> None:
-    """Emit one Q7.16 synapse with local eligibility and slow-target state."""
-    text = f'''`timescale 1ns/1ps
-`default_nettype none
-module {module} #(
-  parameter integer Q_WIDTH = 24,
-  parameter integer FRAC_BITS = 16
-) (
-  input logic clk,
-  input logic rst_n,
-  input logic load_i,
-  input logic update_i,
-  input logic signed [Q_WIDTH-1:0] weight_i,
-  input logic signed [Q_WIDTH-1:0] target_weight_i,
-  input logic signed [31:0] trace_i,
-  input logic signed [31:0] gradient_i,
-  input logic signed [Q_WIDTH-1:0] modulation_i,
-  input logic signed [Q_WIDTH-1:0] trace_decay_i,
-  input logic signed [31:0] learning_rate_i,
-  input logic signed [31:0] target_rate_i,
-  input logic signed [Q_WIDTH-1:0] trace_clip_i,
-  output logic signed [Q_WIDTH-1:0] weight_o,
-  output logic signed [Q_WIDTH-1:0] target_weight_o,
-  output logic signed [31:0] trace_o
-);
-  localparam integer WIDE = 3*Q_WIDTH;
-  logic signed [55:0] modulation_product, trace_product;
-  logic signed [31:0] modulated_trace;
-  logic signed [79:0] update_product;
-  logic signed [87:0] target_product;
-  logic signed [55:0] weight_acc_q, target_weight_acc_q;
-  logic signed [55:0] update_delta_acc, target_delta_acc;
-  logic signed [31:0] next_trace, clipped_trace;
-  logic signed [Q_WIDTH-1:0] delta, target_delta;
-
-  function automatic logic signed [Q_WIDTH-1:0] qsat(input logic signed [WIDE-1:0] value);
-    logic signed [WIDE-1:0] maximum, minimum;
-    begin
-      maximum = ({{{{(WIDE-Q_WIDTH){{1'b0}}}}, 1'b0, {{(Q_WIDTH-1){{1'b1}}}}}});
-      minimum = -($signed({{{{(WIDE-Q_WIDTH){{1'b0}}}}, 1'b1, {{(Q_WIDTH-1){{1'b0}}}}}}));
-      if (value > maximum) qsat = {{1'b0, {{(Q_WIDTH-1){{1'b1}}}}}};
-      else if (value < minimum) qsat = {{1'b1, {{(Q_WIDTH-1){{1'b0}}}}}};
-      else qsat = value[Q_WIDTH-1:0];
-    end
-  endfunction
-
-  function automatic logic signed [Q_WIDTH-1:0] qround(input logic signed [WIDE-1:0] value, input integer shift);
-    logic negative;
-    logic signed [WIDE-1:0] magnitude, quotient, remainder, half, rounded;
-    begin
-      negative = value < 0;
-      magnitude = negative ? -value : value;
-      quotient = magnitude >>> shift;
-      remainder = magnitude - (quotient <<< shift);
-      half = $signed({{{{(WIDE-1){{1'b0}}}}, 1'b1}}) <<< (shift-1);
-      if ((remainder > half) || ((remainder == half) && quotient[0])) quotient = quotient + 1;
-      rounded = negative ? -quotient : quotient;
-      qround = qsat(rounded);
-    end
-  endfunction
-
-  function automatic logic signed [55:0] qround80(input logic signed [79:0] value, input integer shift);
-    logic negative;
-    logic signed [79:0] magnitude, quotient, remainder, half;
-    begin
-      negative = value < 0; magnitude = negative ? -value : value;
-      quotient = magnitude >>> shift; remainder = magnitude - (quotient <<< shift);
-      half = 80'sd1 <<< (shift-1);
-      if ((remainder > half) || ((remainder == half) && quotient[0])) quotient = quotient + 1;
-      qround80 = negative ? -quotient[55:0] : quotient[55:0];
-    end
-  endfunction
-
-  function automatic logic signed [31:0] qround56_to_trace(input logic signed [55:0] value, input integer shift);
-    logic negative;
-    logic signed [55:0] magnitude, quotient, remainder, half;
-    begin
-      negative = value < 0; magnitude = negative ? -value : value;
-      quotient = magnitude >>> shift; remainder = magnitude - (quotient <<< shift);
-      half = 56'sd1 <<< (shift-1);
-      if ((remainder > half) || ((remainder == half) && quotient[0])) quotient = quotient + 1;
-      qround56_to_trace = negative ? -quotient[31:0] : quotient[31:0];
-    end
-  endfunction
-
-  function automatic logic signed [55:0] qround88(input logic signed [87:0] value, input integer shift);
-    logic negative;
-    logic signed [87:0] magnitude, quotient, remainder, half;
-    begin
-      negative = value < 0; magnitude = negative ? -value : value;
-      quotient = magnitude >>> shift; remainder = magnitude - (quotient <<< shift);
-      half = 88'sd1 <<< (shift-1);
-      if ((remainder > half) || ((remainder == half) && quotient[0])) quotient = quotient + 1;
-      qround88 = negative ? -quotient[55:0] : quotient[55:0];
+      isqrt128=result[63:0];
     end
   endfunction
 
   always_comb begin
-    trace_product = trace_o * trace_decay_i;
-    next_trace = qround56_to_trace(trace_product, FRAC_BITS) + gradient_i;
-    modulation_product = next_trace * modulation_i;
-    modulated_trace = qround56_to_trace(modulation_product, FRAC_BITS);
-    if (modulated_trace > $signed(trace_clip_i)) clipped_trace = $signed(trace_clip_i);
-    else if (modulated_trace < -$signed(trace_clip_i)) clipped_trace = -$signed(trace_clip_i);
-    else clipped_trace = modulated_trace;
-    update_product = modulated_trace * learning_rate_i;
-    update_delta_acc = qround80(update_product, 14);
-    target_product = ($signed(weight_acc_q - update_delta_acc) - $signed(target_weight_acc_q)) * target_rate_i;
-    target_delta_acc = qround88(target_product, 30);
-    weight_o = qround(weight_acc_q, 16);
-    target_weight_o = qround(target_weight_acc_q, 16);
+    first_mix=$signed(first_q)*$signed({{1'b0,beta1_i}})
+      +$signed(gradient_i)*$signed({{1'b0,(BETA_ONE-beta1_i)}});
+    first_next=first_mix>>>BETA_FRAC_BITS;
+    gradient_square=$signed(gradient_i)*$signed(gradient_i);
+    gradient_square_q=gradient_square>>>FRAC_BITS;
+    second_mix=second_q*beta2_i+gradient_square_q*(BETA_ONE-beta2_i);
+    second_next=second_mix>>BETA_FRAC_BITS;
+    beta1_power_product=beta1_power_q*beta1_i;
+    beta2_power_product=beta2_power_q*beta2_i;
+    beta1_power_next=beta1_power_product>>BETA_FRAC_BITS;
+    beta2_power_next=beta2_power_product>>BETA_FRAC_BITS;
+    correction1=BETA_ONE-beta1_power_next;
+    correction2=BETA_ONE-beta2_power_next;
+    correction1_extended=$signed({{96'd0,correction1}});
+    first_extended={{{{64{{first_next[63]}}}},first_next}};
+    first_hat_num=first_extended<<<BETA_FRAC_BITS;
+    if(correction1==0) first_hat='0;
+    else first_hat=$signed(first_hat_num)/$signed(correction1_extended);
+    second_extended={{64'd0,second_next}};
+    second_hat_num=second_extended<<BETA_FRAC_BITS;
+    second_hat=(correction2==0)?'0:second_hat_num/correction2;
+    root_extended={{64'd0,second_hat}};
+    root_input=root_extended<<FRAC_BITS;
+    root=isqrt128(root_input); denominator=root+epsilon_i;
+    denominator_extended=$signed({{64'd0,denominator}});
+    norm_extended={{{{64{{first_hat[63]}}}},first_hat}};
+    norm_num=norm_extended<<<FRAC_BITS;
+    if(denominator==0) normalized='0;
+    else normalized=$signed(norm_num)/$signed(denominator_extended);
+    delta_product=$signed(learning_rate_i)*$signed(normalized);
+    delta=delta_product>>>FRAC_BITS; weight_next=weight_q-delta;
+    weight_o=weight_q;first_o=first_q;second_o=second_q;
+    beta1_power_o=beta1_power_q;beta2_power_o=beta2_power_q;
   end
-
   always_ff @(posedge clk) begin
-    if (!rst_n) begin weight_acc_q <= '0; target_weight_acc_q <= '0; trace_o <= '0; end
-    else if (load_i) begin weight_acc_q <= $signed(weight_i) <<< 16; target_weight_acc_q <= $signed(target_weight_i) <<< 16; trace_o <= trace_i; end
-    else if (update_i) begin
-      trace_o <= next_trace;
-      weight_acc_q <= weight_acc_q - update_delta_acc;
-      target_weight_acc_q <= target_weight_acc_q + target_delta_acc;
+    if(!rst_n) begin
+      weight_q<='0;first_q<='0;second_q<='0;
+      beta1_power_q<=BETA_ONE;beta2_power_q<=BETA_ONE;
+    end else if(load_i) begin
+      weight_q<=weight_i;first_q<=first_i;second_q<=second_i;
+      beta1_power_q<=beta1_power_i;beta2_power_q<=beta2_power_i;
+    end else if(update_i) begin
+      weight_q<=weight_next;first_q<=first_next;second_q<=second_next;
+      beta1_power_q<=beta1_power_next;beta2_power_q<=beta2_power_next;
     end
   end
 endmodule
 `default_nettype wire
-'''
-    path.write_text(text, encoding="ascii")
+''',encoding="ascii")
 
 
-def write_local_learning_synapse_test(path: Path, module: str) -> None:
-    """Exercise trace, modulated update, and target-bank movement exactly."""
+def write_adaptive_pc_synapse_test(path: Path, module: str) -> None:
+    frac_bits,beta_frac_bits=20,30
+    beta1=round(.9*(1<<beta_frac_bits));beta2=round(.999*(1<<beta_frac_bits))
+    learning_rate=round(3e-4*(1<<frac_bits));epsilon=1
+    gradients=[round(value*(1<<frac_bits)) for value in (.25,-.5,.125,.75,-.2,.05)]
+    state=(round(.1*(1<<frac_bits)),0,0,1<<beta_frac_bits,1<<beta_frac_bits)
+    expected=[]
+    for gradient in gradients:
+        state=_adaptive_pc_fixed_step(
+            state,gradient,beta1=beta1,beta2=beta2,
+            learning_rate=learning_rate,epsilon=epsilon,
+            frac_bits=frac_bits,beta_frac_bits=beta_frac_bits,
+        );expected.append(state)
+    def signed_literal(width: int, value: int) -> str:
+        return f"-{width}'sd{abs(value)}" if value < 0 else f"{width}'sd{value}"
+    gradient_text=", ".join(signed_literal(48,value) for value in gradients)
+    checks=[]
+    for index,(weight,first,second,power1,power2) in enumerate(expected):
+        checks.append(
+            f'''gradient_i=gradients[{index}];update_i=1;@(negedge clk);update_i=0;
+    if(weight_o!=={signed_literal(64,weight)})$fatal(1,"weight step {index}: %0d first=%0d second=%0d p1=%0d p2=%0d next_first_hat=%0d next_root=%0d next_norm=%0d next_delta=%0d",weight_o,first_o,second_o,beta1_power_o,beta2_power_o,dut.first_hat,dut.root,dut.normalized,dut.delta);
+    if(first_o!=={signed_literal(64,first)})$fatal(1,"first step {index}: %0d",first_o);
+    if(second_o!==64'd{second})$fatal(1,"second step {index}: %0d",second_o);
+    if(beta1_power_o!==32'd{power1})$fatal(1,"beta1 power step {index}: %0d",beta1_power_o);
+    if(beta2_power_o!==32'd{power2})$fatal(1,"beta2 power step {index}: %0d",beta2_power_o);'''
+        )
     path.write_text(f'''`timescale 1ns/1ps
-`default_nettype none
 module tb_{module};
-  logic clk=0, rst_n=0, load_i=0, update_i=0;
-  logic signed [23:0] weight_i, target_weight_i;
-  logic signed [31:0] trace_i, gradient_i;
-  logic signed [23:0] modulation_i, trace_decay_i, trace_clip_i;
-  logic signed [31:0] learning_rate_i, target_rate_i;
-  logic signed [23:0] weight_o, target_weight_o;
-  logic signed [31:0] trace_o;
-  always #5 clk=~clk;
+  logic clk=0,rst_n=0,load_i=0,update_i=0;always #5 clk=~clk;
+  logic signed[63:0]weight_i,first_i,weight_o,first_o;
+  logic[63:0]second_i,second_o;logic[31:0]beta1_power_i,beta2_power_i,beta1_power_o,beta2_power_o;
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{learning_rate};logic[31:0]epsilon_i=32'd{epsilon};
+  logic signed[47:0]gradients[0:{len(gradients)-1}]='{{{gradient_text}}};
   {module} dut(.*);
   initial begin
-    weight_i=24'sd32768; target_weight_i=24'sd26214; trace_i=24'sd6554;
-    gradient_i=-24'sd13107; modulation_i=-24'sd98304; trace_decay_i=24'sd62259;
-    learning_rate_i=32'sd10737418; target_rate_i=32'sd21474836; trace_clip_i=24'sd655360;
-    repeat(2) @(posedge clk); rst_n=1; @(negedge clk); load_i=1;
-    @(negedge clk); load_i=0; update_i=1; @(negedge clk); update_i=0; #1;
-    if (trace_o !== -24'sd6881) $fatal(1, "trace mismatch %0d", trace_o);
-    if (weight_o !== 24'sd32665) $fatal(1, "weight mismatch %0d", weight_o);
-    if (target_weight_o !== 24'sd26343) $fatal(1, "target mismatch %0d", target_weight_o);
-    @(negedge clk); weight_i=24'sd32768; target_weight_i=24'sd32768; trace_i=24'sd65536;
-    gradient_i=0; modulation_i=24'sd65536; trace_decay_i=24'sd65536;
-    learning_rate_i=32'sd10737; target_rate_i=0; load_i=1;
-    @(negedge clk); load_i=0;
-    repeat(10) begin update_i=1; @(negedge clk); update_i=0; @(negedge clk); end #1;
-    if (weight_o !== 24'sd32761) $fatal(1, "sub-LSB accumulation mismatch %0d", weight_o);
-    $display("PASS tb_{module}"); $finish;
+    repeat(2)@(negedge clk);rst_n=1;weight_i=64'sd{round(.1*(1<<frac_bits))};first_i=0;second_i=0;
+    beta1_power_i=32'd{1<<beta_frac_bits};beta2_power_i=32'd{1<<beta_frac_bits};load_i=1;@(negedge clk);load_i=0;
+    {''.join(checks)}
+    $display("PASS tb_{module} ({len(gradients)} consecutive local adaptive updates)");$finish;
   end
 endmodule
-`default_nettype wire
-''', encoding="ascii")
+''',encoding="ascii")
 
 
-def write_wide_local_learning_synapse_rtl(path: Path, module: str) -> None:
-    """Emit the accepted Q11.20/Q19.20 transition/G synapse."""
-    path.write_text(f'''`timescale 1ns/1ps
-`default_nettype none
-module {module} (
-  input logic clk, input logic rst_n, input logic load_i, input logic update_i,
-  input logic signed [31:0] weight_i, target_weight_i,
-  input logic signed [47:0] weight_acc_i, target_weight_acc_i,
-  input logic load_acc_i,
-  input logic signed [39:0] trace_i, gradient_i,
-  input logic signed [31:0] modulation_i, trace_decay_i,
-  input logic [5:0] trace_decay_shift_i,
-  input logic signed [31:0] learning_rate_i, target_rate_i,
-  input logic signed [31:0] trace_clip_i,
-  output logic signed [31:0] weight_o, target_weight_o,
-  output logic signed [47:0] weight_acc_o, target_weight_acc_o,
-  output logic signed [39:0] trace_o
-);
-  logic signed [47:0] weight_acc_q, target_weight_acc_q;
-  logic signed [71:0] trace_product, modulation_product, update_product;
-  logic signed [71:0] next_trace_wide, modulated_trace_wide;
-  logic signed [79:0] target_product;
-  logic signed [39:0] next_trace, modulated_trace, clipped_update;
-  logic signed [47:0] update_delta, target_delta;
-
-  function signed [71:0] round72_wide(input signed [71:0] value, input integer shift);
-    logic neg; logic signed [71:0] mag, quo, rem, half;
-    begin neg=value<0; mag=neg ? -value:value; quo=mag>>>shift;
-      rem=mag-(quo<<<shift); half=72'sd1<<<(shift-1);
-      if ((rem>half)||((rem==half)&&quo[0])) quo=quo+1;
-      round72_wide=neg ? -quo:quo; end
-  endfunction
-  function signed [39:0] saturate40(input signed [71:0] value);
-    begin
-      if(value > 72'sd549755813887) saturate40=40'sd549755813887;
-      else if(value < -72'sd549755813888) saturate40=-40'sd549755813888;
-      else saturate40=value[39:0];
-    end
-  endfunction
-  function signed [47:0] round72_acc(input signed [71:0] value, input integer shift);
-    logic neg; logic signed [71:0] mag, quo, rem, half;
-    begin neg=value<0; mag=neg ? -value:value; quo=mag>>>shift;
-      rem=mag-(quo<<<shift); half=72'sd1<<<(shift-1);
-      if ((rem>half)||((rem==half)&&quo[0])) quo=quo+1;
-      round72_acc=neg ? -quo[47:0]:quo[47:0]; end
-  endfunction
-  function signed [47:0] round80_acc(input signed [79:0] value, input integer shift);
-    logic neg; logic signed [79:0] mag, quo, rem, half;
-    begin neg=value<0; mag=neg ? -value:value; quo=mag>>>shift;
-      rem=mag-(quo<<<shift); half=80'sd1<<<(shift-1);
-      if ((rem>half)||((rem==half)&&quo[0])) quo=quo+1;
-      round80_acc=neg ? -quo[47:0]:quo[47:0]; end
-  endfunction
-  function signed [31:0] round48_weight(input signed [47:0] value);
-    logic neg; logic signed [47:0] mag, quo, rem;
-    begin neg=value<0; mag=neg ? -value:value; quo=mag>>>16; rem=mag-(quo<<<16);
-      if ((rem>48'sd32768)||((rem==48'sd32768)&&quo[0])) quo=quo+1;
-      round48_weight=neg ? -quo[31:0]:quo[31:0]; end
-  endfunction
-
-  always_comb begin
-    trace_product=trace_o*trace_decay_i;
-    next_trace_wide=round72_wide(trace_product,trace_decay_shift_i)+gradient_i;
-    next_trace=saturate40(next_trace_wide);
-    modulation_product=next_trace*modulation_i;
-    modulated_trace_wide=round72_wide(modulation_product,20);
-    modulated_trace=saturate40(modulated_trace_wide);
-    if (modulated_trace_wide>$signed(trace_clip_i)) clipped_update=$signed(trace_clip_i);
-    else if (modulated_trace_wide<-$signed(trace_clip_i)) clipped_update=-$signed(trace_clip_i);
-    else clipped_update=modulated_trace_wide[39:0];
-    update_product=clipped_update*learning_rate_i;
-    update_delta=round72_acc(update_product,14);
-    target_product=((weight_acc_q-update_delta)-target_weight_acc_q)*target_rate_i;
-    target_delta=round80_acc(target_product,30);
-    weight_o=round48_weight(weight_acc_q);
-    target_weight_o=round48_weight(target_weight_acc_q);
-    weight_acc_o=weight_acc_q; target_weight_acc_o=target_weight_acc_q;
-  end
-  always_ff @(posedge clk) begin
-    if(!rst_n) begin weight_acc_q<='0; target_weight_acc_q<='0; trace_o<='0; end
-    else if(load_acc_i) begin weight_acc_q<=weight_acc_i;target_weight_acc_q<=target_weight_acc_i;trace_o<=trace_i;end
-    else if(load_i) begin weight_acc_q<=$signed(weight_i)<<<16; target_weight_acc_q<=$signed(target_weight_i)<<<16; trace_o<=trace_i; end
-    else if(update_i) begin trace_o<=next_trace; weight_acc_q<=weight_acc_q-update_delta; target_weight_acc_q<=target_weight_acc_q+target_delta; end
-  end
-endmodule
-`default_nettype wire
-''', encoding="ascii")
-
-
-def write_wide_local_learning_synapse_test(path: Path, module: str) -> None:
-    """Verify the accepted wide role synapse and its sub-LSB residue."""
-    path.write_text(f'''`timescale 1ns/1ps
-`default_nettype none
-module tb_{module};
-  logic clk=0,rst_n=0,load_i=0,load_acc_i=0,update_i=0;
-  logic signed [31:0] weight_i,target_weight_i,modulation_i,trace_decay_i,learning_rate_i,target_rate_i,trace_clip_i;
-  logic [5:0] trace_decay_shift_i=20;
-  logic signed [47:0] weight_acc_i,target_weight_acc_i;
-  logic signed [39:0] trace_i,gradient_i,trace_o;
-  logic signed [31:0] weight_o,target_weight_o;
-  logic signed [47:0] weight_acc_o,target_weight_acc_o;
-  always #5 clk=~clk; {module} dut(.*);
-  initial begin
-    weight_acc_i=0;target_weight_acc_i=0;weight_i=32'sd524288; target_weight_i=32'sd419430; trace_i=40'sd104858;
-    gradient_i=-40'sd209715; modulation_i=-32'sd1572864; trace_decay_i=32'sd996147;
-    learning_rate_i=32'sd10737418; target_rate_i=32'sd21474836; trace_clip_i=32'sd10485760;
-    repeat(2) @(posedge clk);rst_n=1;@(negedge clk);load_i=1;
-    @(negedge clk);load_i=0;update_i=1;@(negedge clk);update_i=0;#1;
-    if(trace_o!==-40'sd110100)$fatal(1,"trace %0d",trace_o);
-    if(weight_o!==32'sd522637)$fatal(1,"weight %0d",weight_o);
-    if(target_weight_o!==32'sd421494)$fatal(1,"target %0d",target_weight_o);
-    @(negedge clk);weight_i=32'sd524288;target_weight_i=32'sd524288;trace_i=40'sd1048576;
-    gradient_i=0;modulation_i=32'sd1048576;trace_decay_i=32'sd1048576;
-    learning_rate_i=32'sd10737;target_rate_i=0;load_i=1;
-    @(negedge clk);load_i=0;repeat(10)begin update_i=1;@(negedge clk);update_i=0;@(negedge clk);end #1;
-    if(weight_o!==32'sd524183)$fatal(1,"sub-LSB %0d",weight_o);
-    $display("PASS tb_{module}");$finish;
-  end
-endmodule
-`default_nettype wire
-''', encoding="ascii")
-
-
-def write_captured_wide_synapse_test(
-    path: Path, module: str, capture_path: Path
+def write_adaptive_pc_neuron_rtl(
+    path: Path, module: str, synapse_module: str, fanin: int = 4
 ) -> None:
-    """Verify one real G synapse from the accepted recovery update."""
-    with np.load(capture_path, allow_pickle=False) as data:
-        weight_acc = int(data["g0_pre_Wacc0"][0, 0])
-        target_acc = int(data["target_g0_pre_Wacc0"][0, 0])
-        trace = int(data["g0_trace_W0_pre"][0, 0])
-        gradient = int(data["g0_gradient_W0"][0, 0])
-        td_error = int(data["g0_td_error_q"])
-        plasticity = float(data["plasticity_scale"])
-        expected_weight_acc = int(data["g0_post_Wacc0"][0, 0])
-        expected_target_acc = int(data["target_g0_post_Wacc0"][0, 0])
-        expected_trace = int(data["g0_trace_W0_post"][0, 0])
-    lr_q30 = int(np.rint(3e-6 * plasticity * (1 << 30)))
-    decay_q = int(np.rint(0.95 * (1 << 20)))
-    target_rate_q30 = int(np.rint(0.005 * (1 << 30)))
-    clip_q = 10 << 20
-    lit = lambda width, value: f"-{width}'sd{abs(value)}" if value < 0 else f"{width}'sd{value}"
-    path.write_text(f'''`timescale 1ns/1ps
-`default_nettype none
-module tb_{module}_captured;
-  logic clk=0,rst_n=0,load_i=0,load_acc_i=0,update_i=0;
-  logic signed[31:0]weight_i=0,target_weight_i=0,modulation_i,trace_decay_i,learning_rate_i,target_rate_i,trace_clip_i;
-  logic [5:0]trace_decay_shift_i=16;
-  logic signed[47:0]weight_acc_i,target_weight_acc_i,weight_acc_o,target_weight_acc_o;
-  logic signed[39:0]trace_i,gradient_i,trace_o;logic signed[31:0]weight_o,target_weight_o;
-  always #5 clk=~clk;{module} dut(.*);
-  initial begin
-    weight_acc_i={lit(48,weight_acc)};target_weight_acc_i={lit(48,target_acc)};
-    trace_i={lit(40,trace)};gradient_i={lit(40,gradient)};modulation_i={lit(32,-td_error)};
-    trace_decay_i={lit(32,decay_q)};learning_rate_i={lit(32,lr_q30)};
-    target_rate_i={lit(32,target_rate_q30)};trace_clip_i={lit(32,clip_q)};
-    repeat(2)@(posedge clk);rst_n=1;@(negedge clk);load_acc_i=1;
-    @(negedge clk);load_acc_i=0;update_i=1;@(negedge clk);update_i=0;#1;
-    if(weight_acc_o!=={lit(48,expected_weight_acc)})$fatal(1,"weight acc %0d",weight_acc_o);
-    if(target_weight_acc_o!=={lit(48,expected_target_acc)})$fatal(1,"target acc %0d",target_weight_acc_o);
-    if(trace_o!=={lit(40,expected_trace)})$fatal(1,"trace %0d",trace_o);
-    $display("PASS tb_{module}_captured");$finish;
-  end
-endmodule
-`default_nettype wire
-''', encoding="ascii")
-
-
-def write_captured_wide_layer_test(
-    path: Path, module: str, capture_path: Path
-) -> None:
-    """Exhaustively verify every synapse in captured G0 layer zero."""
-    with np.load(capture_path, allow_pickle=False) as data:
-        vectors = {
-            "pre_weight": np.asarray(data["g0_pre_Wacc0"], dtype=np.int64),
-            "pre_target": np.asarray(data["target_g0_pre_Wacc0"], dtype=np.int64),
-            "pre_trace": np.asarray(data["g0_trace_W0_pre"], dtype=np.int64),
-            "gradient": np.asarray(data["g0_gradient_W0"], dtype=np.int64),
-            "post_weight": np.asarray(data["g0_post_Wacc0"], dtype=np.int64),
-            "post_target": np.asarray(data["target_g0_post_Wacc0"], dtype=np.int64),
-            "post_trace": np.asarray(data["g0_trace_W0_post"], dtype=np.int64),
-        }
-        td_error = int(data["g0_td_error_q"])
-        plasticity = float(data["plasticity_scale"])
-    shape = vectors["pre_weight"].shape
-    if shape != (256, 23) or any(value.shape != shape for value in vectors.values()):
-        raise ValueError(f"unexpected captured G0 layer shape: {shape}")
-    widths = {
-        "pre_weight": 48, "pre_target": 48, "pre_trace": 40,
-        "gradient": 40, "post_weight": 48, "post_target": 48,
-        "post_trace": 40,
-    }
-    memory_paths: dict[str, Path] = {}
-    for name, values in vectors.items():
-        memory_path = path.parent / f"{name}.mem"
-        mask = (1 << widths[name]) - 1
-        digits = (widths[name] + 3) // 4
-        memory_path.write_text(
-            "".join(f"{int(value) & mask:0{digits}x}\n" for value in values.reshape(-1)),
-            encoding="ascii",
-        )
-        memory_paths[name] = memory_path.resolve()
-    count = int(np.prod(shape))
-    lr_q30 = int(np.rint(3e-6 * plasticity * (1 << 30)))
-    target_rate_q30 = int(np.rint(0.005 * (1 << 30)))
-    path.write_text(f'''`timescale 1ns/1ps
-`default_nettype none
-module tb_{module}_captured_layer;
-  localparam integer COUNT={count};
-  logic clk=0,rst_n=0,load_i=0,load_acc_i=0,update_i=0;
-  logic signed[31:0]weight_i=0,target_weight_i=0;
-  logic signed[31:0]modulation_i=-32'sd{abs(td_error)},trace_decay_i=32'sd996147;
-  logic signed[31:0]learning_rate_i=32'sd{lr_q30},target_rate_i=32'sd{target_rate_q30};
-  logic signed[31:0]trace_clip_i=32'sd10485760;
-  logic[5:0]trace_decay_shift_i=16;
-  logic signed[47:0]weight_acc_i,target_weight_acc_i,weight_acc_o,target_weight_acc_o;
-  logic signed[39:0]trace_i,gradient_i,trace_o;
-  logic signed[31:0]weight_o,target_weight_o;
-  logic signed[47:0]pre_weight[0:COUNT-1],pre_target[0:COUNT-1];
-  logic signed[47:0]post_weight[0:COUNT-1],post_target[0:COUNT-1];
-  logic signed[39:0]pre_trace[0:COUNT-1],gradient[0:COUNT-1],post_trace[0:COUNT-1];
-  integer i;
-  always #5 clk=~clk; {module} dut(.*);
-  initial begin
-    $readmemh("{memory_paths['pre_weight']}",pre_weight);
-    $readmemh("{memory_paths['pre_target']}",pre_target);
-    $readmemh("{memory_paths['pre_trace']}",pre_trace);
-    $readmemh("{memory_paths['gradient']}",gradient);
-    $readmemh("{memory_paths['post_weight']}",post_weight);
-    $readmemh("{memory_paths['post_target']}",post_target);
-    $readmemh("{memory_paths['post_trace']}",post_trace);
-    repeat(2)@(posedge clk);rst_n=1;
-    for(i=0;i<COUNT;i=i+1)begin
-      @(negedge clk);weight_acc_i=pre_weight[i];target_weight_acc_i=pre_target[i];
-      trace_i=pre_trace[i];gradient_i=gradient[i];load_acc_i=1;
-      @(negedge clk);load_acc_i=0;update_i=1;
-      @(negedge clk);update_i=0;#1;
-      if(weight_acc_o!==post_weight[i])$fatal(1,"weight[%0d] got %0d expected %0d",i,weight_acc_o,post_weight[i]);
-      if(target_weight_acc_o!==post_target[i])$fatal(1,"target[%0d] got %0d expected %0d",i,target_weight_acc_o,post_target[i]);
-      if(trace_o!==post_trace[i])$fatal(1,"trace[%0d] got %0d expected %0d",i,trace_o,post_trace[i]);
-    end
-    $display("PASS tb_{module}_captured_layer (%0d synapses)",COUNT);$finish;
-  end
-endmodule
-`default_nettype wire
-''', encoding="ascii")
-
-
-def write_local_learning_neuron_rtl(
-    path: Path, module: str, synapse_module: str, fanin: int = 23
-) -> None:
-    """Emit a neuron-owned synapse bank with one local arithmetic lane."""
-    index_width = max(1, (fanin - 1).bit_length())
+    """Emit one neuron-owned adaptive synapse bank and local arithmetic lane."""
+    index_width=max(1,(fanin-1).bit_length())
     path.write_text(f'''`timescale 1ns/1ps
 `default_nettype none
 module {module} #(
-  parameter integer FANIN={fanin}, parameter integer INDEX_WIDTH={index_width}
-) (
+  parameter integer FANIN={fanin},parameter integer INDEX_WIDTH={index_width}
+)(
   input logic clk,input logic rst_n,
   input logic load_i,input logic[INDEX_WIDTH-1:0]load_index_i,
-  input logic signed[47:0]load_weight_acc_i,load_target_acc_i,
-  input logic signed[39:0]load_trace_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
   input logic update_i,input logic[INDEX_WIDTH-1:0]update_index_i,
-  input logic signed[39:0]gradient_i,
-  input logic signed[31:0]modulation_i,trace_decay_i,learning_rate_i,target_rate_i,trace_clip_i,
-  input logic[5:0]trace_decay_shift_i,
+  input logic signed[47:0]gradient_i,input logic[31:0]beta1_i,beta2_i,
+  input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
   input logic[INDEX_WIDTH-1:0]read_index_i,
-  output logic signed[47:0]read_weight_acc_o,read_target_acc_o,
-  output logic signed[39:0]read_trace_o,output logic busy_o,done_o
+  output logic signed[63:0]read_weight_o,read_first_o,output logic[63:0]read_second_o,
+  output logic[31:0]read_beta1_power_o,read_beta2_power_o,
+  output logic busy_o,done_o
 );
-  logic signed[47:0]weight_mem[0:FANIN-1],target_mem[0:FANIN-1];
-  logic signed[39:0]trace_mem[0:FANIN-1];
-  logic[INDEX_WIDTH-1:0]active_index_q;
-  logic[1:0]state_q;
+  logic signed[63:0]weight_mem[0:FANIN-1],first_mem[0:FANIN-1];
+  logic[63:0]second_mem[0:FANIN-1];
+  logic[31:0]beta1_power_mem[0:FANIN-1],beta2_power_mem[0:FANIN-1];
+  logic[INDEX_WIDTH-1:0]active_index_q;logic[1:0]state_q;
   logic primitive_load,primitive_update;
-  logic signed[31:0]unused_weight_i='0,unused_target_weight_i='0;
-  logic signed[31:0]unused_weight_o,unused_target_weight_o;
-  logic signed[47:0]primitive_weight_acc_o,primitive_target_acc_o;
-  logic signed[39:0]primitive_trace_o;
-  assign primitive_load=(state_q==2'd0)&&update_i;
-  assign primitive_update=(state_q==2'd1);
-  assign busy_o=(state_q!=2'd0);
-  assign read_weight_acc_o=weight_mem[read_index_i];
-  assign read_target_acc_o=target_mem[read_index_i];
-  assign read_trace_o=trace_mem[read_index_i];
+  logic signed[63:0]primitive_weight_o,primitive_first_o;logic[63:0]primitive_second_o;
+  logic[31:0]primitive_beta1_power_o,primitive_beta2_power_o;
+  assign primitive_load=(state_q==0)&&update_i;
+  assign primitive_update=(state_q==1);
+  assign busy_o=(state_q!=0);
+  assign read_weight_o=weight_mem[read_index_i];assign read_first_o=first_mem[read_index_i];
+  assign read_second_o=second_mem[read_index_i];
+  assign read_beta1_power_o=beta1_power_mem[read_index_i];
+  assign read_beta2_power_o=beta2_power_mem[read_index_i];
   {synapse_module} arithmetic(
-    .clk(clk),.rst_n(rst_n),.load_i(1'b0),.update_i(primitive_update),
-    .weight_i(unused_weight_i),.target_weight_i(unused_target_weight_i),
-    .weight_acc_i(weight_mem[update_index_i]),.target_weight_acc_i(target_mem[update_index_i]),
-    .load_acc_i(primitive_load),.trace_i(trace_mem[update_index_i]),.gradient_i(gradient_i),
-    .modulation_i(modulation_i),.trace_decay_i(trace_decay_i),
-    .trace_decay_shift_i(trace_decay_shift_i),.learning_rate_i(learning_rate_i),
-    .target_rate_i(target_rate_i),.trace_clip_i(trace_clip_i),
-    .weight_o(unused_weight_o),.target_weight_o(unused_target_weight_o),
-    .weight_acc_o(primitive_weight_acc_o),.target_weight_acc_o(primitive_target_acc_o),
-    .trace_o(primitive_trace_o));
+    .clk(clk),.rst_n(rst_n),.load_i(primitive_load),.update_i(primitive_update),
+    .weight_i(weight_mem[update_index_i]),.first_i(first_mem[update_index_i]),
+    .second_i(second_mem[update_index_i]),
+    .beta1_power_i(beta1_power_mem[update_index_i]),.beta2_power_i(beta2_power_mem[update_index_i]),
+    .gradient_i(gradient_i),.beta1_i(beta1_i),.beta2_i(beta2_i),
+    .learning_rate_i(learning_rate_i),.epsilon_i(epsilon_i),
+    .weight_o(primitive_weight_o),.first_o(primitive_first_o),.second_o(primitive_second_o),
+    .beta1_power_o(primitive_beta1_power_o),.beta2_power_o(primitive_beta2_power_o));
   integer i;
   always_ff@(posedge clk)begin
     if(!rst_n)begin state_q<=0;active_index_q<=0;done_o<=0;
-      for(i=0;i<FANIN;i=i+1)begin weight_mem[i]<=0;target_mem[i]<=0;trace_mem[i]<=0;end
+      for(i=0;i<FANIN;i=i+1)begin weight_mem[i]<=0;first_mem[i]<=0;second_mem[i]<=0;
+        beta1_power_mem[i]<=32'(1<<30);beta2_power_mem[i]<=32'(1<<30);end
     end else begin
       done_o<=0;
-      if(load_i && state_q==0)begin
-        weight_mem[load_index_i]<=load_weight_acc_i;
-        target_mem[load_index_i]<=load_target_acc_i;trace_mem[load_index_i]<=load_trace_i;
-      end
+      if(load_i&&state_q==0)begin weight_mem[load_index_i]<=load_weight_i;
+        first_mem[load_index_i]<=load_first_i;second_mem[load_index_i]<=load_second_i;
+        beta1_power_mem[load_index_i]<=load_beta1_power_i;beta2_power_mem[load_index_i]<=load_beta2_power_i;end
       case(state_q)
-        2'd0:if(update_i)begin active_index_q<=update_index_i;state_q<=2'd1;end
-        2'd1:state_q<=2'd2;
-        2'd2:begin weight_mem[active_index_q]<=primitive_weight_acc_o;
-          target_mem[active_index_q]<=primitive_target_acc_o;
-          trace_mem[active_index_q]<=primitive_trace_o;done_o<=1;state_q<=0;end
+        0:if(update_i)begin active_index_q<=update_index_i;state_q<=1;end
+        1:state_q<=2;
+        2:begin weight_mem[active_index_q]<=primitive_weight_o;
+          first_mem[active_index_q]<=primitive_first_o;second_mem[active_index_q]<=primitive_second_o;
+          beta1_power_mem[active_index_q]<=primitive_beta1_power_o;
+          beta2_power_mem[active_index_q]<=primitive_beta2_power_o;done_o<=1;state_q<=0;end
         default:state_q<=0;
       endcase
     end
@@ -2815,56 +2108,563 @@ endmodule
 ''',encoding="ascii")
 
 
-def write_captured_neuron_test(
-    path: Path, module: str, capture_path: Path, memory_dir: Path
+def write_adaptive_pc_neuron_test(path: Path, module: str, fanin: int = 4) -> None:
+    frac_bits,beta_frac_bits=20,30
+    beta1=round(.9*(1<<beta_frac_bits));beta2=round(.999*(1<<beta_frac_bits))
+    learning_rate=round(3e-4*(1<<frac_bits));epsilon=1
+    states=[(round((.05*(index+1))*(1<<frac_bits)),0,0,1<<beta_frac_bits,1<<beta_frac_bits) for index in range(fanin)]
+    gradient_rounds=(
+        (.25,-.5,.125,.75),
+        (-.2,.05,.4,-.1),
+        (.1,.2,-.3,.6),
+    )
+    quantized_rounds=[]
+    for values in gradient_rounds:
+        quantized=[round(value*(1<<frac_bits)) for value in values]
+        quantized_rounds.append(quantized)
+        states=[_adaptive_pc_fixed_step(state,gradient,beta1=beta1,beta2=beta2,
+            learning_rate=learning_rate,epsilon=epsilon,frac_bits=frac_bits,
+            beta_frac_bits=beta_frac_bits) for state,gradient in zip(states,quantized,strict=True)]
+    def lit(width: int,value: int) -> str:
+        return f"-{width}'sd{abs(value)}" if value<0 else f"{width}'sd{value}"
+    initial_weights=[round((.05*(index+1))*(1<<frac_bits)) for index in range(fanin)]
+    loads="".join(
+        f"load_index_i={index};load_weight_i={lit(64,weight)};load_i=1;@(negedge clk);load_i=0;"
+        for index,weight in enumerate(initial_weights)
+    )
+    updates=""
+    for gradients in quantized_rounds:
+        updates += "".join(
+            f"update_index_i={index};gradient_i={lit(48,gradient)};update_i=1;@(negedge clk);update_i=0;wait(done_o);@(negedge clk);"
+            for index,gradient in enumerate(gradients)
+        )
+    checks="".join(
+        f'''read_index_i={index};#1;
+    if(read_weight_o!=={lit(64,state[0])})$fatal(1,"weight[{index}] %0d",read_weight_o);
+    if(read_first_o!=={lit(64,state[1])})$fatal(1,"first[{index}] %0d",read_first_o);
+    if(read_second_o!==64'd{state[2]})$fatal(1,"second[{index}] %0d",read_second_o);
+    if(read_beta1_power_o!==32'd{state[3]})$fatal(1,"p1[{index}] %0d",read_beta1_power_o);
+    if(read_beta2_power_o!==32'd{state[4]})$fatal(1,"p2[{index}] %0d",read_beta2_power_o);'''
+        for index,state in enumerate(states)
+    )
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};
+  logic clk=0,rst_n=0,load_i=0,update_i=0;always #5 clk=~clk;
+  logic[1:0]load_index_i,update_index_i,read_index_i;
+  logic signed[63:0]load_weight_i,load_first_i=0,read_weight_o,read_first_o;
+  logic[63:0]load_second_i=0,read_second_o;
+  logic[31:0]load_beta1_power_i=32'd{1<<beta_frac_bits},load_beta2_power_i=32'd{1<<beta_frac_bits};
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{learning_rate};logic[31:0]epsilon_i=1;
+  logic[31:0]read_beta1_power_o,read_beta2_power_o;logic busy_o,done_o;
+  {module} dut(.*);
+  initial begin repeat(2)@(negedge clk);rst_n=1;{loads}{updates}{checks}
+    $display("PASS tb_{module} ({fanin} local synapses, {len(gradient_rounds)} update rounds)");$finish;end
+endmodule
+''',encoding="ascii")
+
+
+def write_adaptive_pc_five_role_rtl(
+    path: Path, module: str, neuron_module: str
 ) -> None:
-    """Verify the neuron-owned 23-synapse tile against all 256 captured rows."""
-    with np.load(capture_path, allow_pickle=False) as data:
-        td_error=int(data["g0_td_error_q"]);plasticity=float(data["plasticity_scale"])
-    names=("pre_weight","pre_target","pre_trace","gradient","post_weight","post_target","post_trace")
-    paths={name:(memory_dir/f"{name}.mem").resolve() for name in names}
-    lr_q30=int(np.rint(3e-6*plasticity*(1<<30)));target_rate_q30=int(np.rint(.005*(1<<30)))
+    """Emit fixed routing across the five adaptive PC role banks."""
     path.write_text(f'''`timescale 1ns/1ps
 `default_nettype none
-module tb_{module};
-  localparam integer ROWS=256,FANIN=23,COUNT=ROWS*FANIN;
-  logic clk=0,rst_n=0,load_i=0,update_i=0;logic[4:0]load_index_i,update_index_i,read_index_i;
-  logic signed[47:0]load_weight_acc_i,load_target_acc_i,read_weight_acc_o,read_target_acc_o;
-  logic signed[39:0]load_trace_i,gradient_i,read_trace_o;
-  logic signed[31:0]modulation_i=-32'sd{abs(td_error)},trace_decay_i=32'sd996147;
-  logic signed[31:0]learning_rate_i=32'sd{lr_q30},target_rate_i=32'sd{target_rate_q30},trace_clip_i=32'sd10485760;
-  logic[5:0]trace_decay_shift_i=16;logic busy_o,done_o;
-  logic signed[47:0]pre_weight[0:COUNT-1],pre_target[0:COUNT-1],post_weight[0:COUNT-1],post_target[0:COUNT-1];
-  logic signed[39:0]pre_trace[0:COUNT-1],gradient[0:COUNT-1],post_trace[0:COUNT-1];integer row,col,offset;
-  always #5 clk=~clk;{module} dut(.*);
-  initial begin
-    $readmemh("{paths['pre_weight']}",pre_weight);$readmemh("{paths['pre_target']}",pre_target);
-    $readmemh("{paths['pre_trace']}",pre_trace);$readmemh("{paths['gradient']}",gradient);
-    $readmemh("{paths['post_weight']}",post_weight);$readmemh("{paths['post_target']}",post_target);
-    $readmemh("{paths['post_trace']}",post_trace);repeat(2)@(posedge clk);rst_n=1;
-    for(row=0;row<ROWS;row=row+1)begin
-      for(col=0;col<FANIN;col=col+1)begin offset=row*FANIN+col;@(negedge clk);
-        load_index_i=col;load_weight_acc_i=pre_weight[offset];load_target_acc_i=pre_target[offset];
-        load_trace_i=pre_trace[offset];load_i=1;@(negedge clk);load_i=0;end
-      for(col=0;col<FANIN;col=col+1)begin offset=row*FANIN+col;@(negedge clk);
-        update_index_i=col;gradient_i=gradient[offset];update_i=1;@(negedge clk);update_i=0;
-        wait(done_o);@(negedge clk);end
-      for(col=0;col<FANIN;col=col+1)begin offset=row*FANIN+col;read_index_i=col;#1;
-        if(read_weight_acc_o!==post_weight[offset])$fatal(1,"weight row=%0d col=%0d",row,col);
-        if(read_target_acc_o!==post_target[offset])$fatal(1,"target row=%0d col=%0d",row,col);
-        if(read_trace_o!==post_trace[offset])$fatal(1,"trace row=%0d col=%0d",row,col);end
-    end
-    $display("PASS tb_{module} (256 neuron rows, 5888 synapses)");$finish;
+module {module}(
+  input logic clk,input logic rst_n,input logic[2:0]role_i,
+  input logic load_i,input logic[1:0]load_index_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
+  input logic update_i,input logic[1:0]update_index_i,input logic signed[47:0]gradient_i,
+  input logic[31:0]beta1_i,beta2_i,input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
+  input logic[1:0]read_index_i,
+  output logic signed[63:0]read_weight_o,read_first_o,output logic[63:0]read_second_o,
+  output logic[31:0]read_beta1_power_o,read_beta2_power_o,output logic busy_o,done_o
+);
+  logic signed[63:0]role_weight[0:4],role_first[0:4];logic[63:0]role_second[0:4];
+  logic[31:0]role_power1[0:4],role_power2[0:4];logic role_busy[0:4],role_done[0:4];
+  genvar role;
+  generate for(role=0;role<5;role=role+1)begin:roles
+    {neuron_module} bank(
+      .clk(clk),.rst_n(rst_n),.load_i(load_i&&(role_i==role)),.load_index_i(load_index_i),
+      .load_weight_i(load_weight_i),.load_first_i(load_first_i),.load_second_i(load_second_i),
+      .load_beta1_power_i(load_beta1_power_i),.load_beta2_power_i(load_beta2_power_i),
+      .update_i(update_i&&(role_i==role)),.update_index_i(update_index_i),.gradient_i(gradient_i),
+      .beta1_i(beta1_i),.beta2_i(beta2_i),.learning_rate_i(learning_rate_i),.epsilon_i(epsilon_i),
+      .read_index_i(read_index_i),.read_weight_o(role_weight[role]),.read_first_o(role_first[role]),
+      .read_second_o(role_second[role]),.read_beta1_power_o(role_power1[role]),
+      .read_beta2_power_o(role_power2[role]),.busy_o(role_busy[role]),.done_o(role_done[role]));
+  end endgenerate
+  always_comb begin
+    if(role_i<5)begin read_weight_o=role_weight[role_i];read_first_o=role_first[role_i];
+      read_second_o=role_second[role_i];read_beta1_power_o=role_power1[role_i];
+      read_beta2_power_o=role_power2[role_i];busy_o=role_busy[role_i];done_o=role_done[role_i];end
+    else begin read_weight_o=0;read_first_o=0;read_second_o=0;read_beta1_power_o=0;
+      read_beta2_power_o=0;busy_o=0;done_o=0;end
   end
 endmodule
 `default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_five_role_test(path: Path, module: str) -> None:
+    frac_bits,beta_frac_bits=20,30
+    beta1=round(.9*(1<<beta_frac_bits));beta2=round(.999*(1<<beta_frac_bits))
+    learning_rate=round(3e-4*(1<<frac_bits));epsilon=1
+    initial=[];gradients=[];expected=[]
+    for role in range(5):
+        weight=round((.1+.02*role)*(1<<frac_bits));gradient=round((.1*(role+1))*(1<<frac_bits))
+        initial.append(weight);gradients.append(gradient)
+        expected.append(_adaptive_pc_fixed_step((weight,0,0,1<<beta_frac_bits,1<<beta_frac_bits),gradient,
+            beta1=beta1,beta2=beta2,learning_rate=learning_rate,epsilon=epsilon,
+            frac_bits=frac_bits,beta_frac_bits=beta_frac_bits))
+    def lit(width: int,value: int) -> str:
+        return f"-{width}'sd{abs(value)}" if value<0 else f"{width}'sd{value}"
+    sequence=""
+    for role,(weight,gradient) in enumerate(zip(initial,gradients,strict=True)):
+        sequence+=f"role_i={role};load_weight_i={lit(64,weight)};load_i=1;@(negedge clk);load_i=0;gradient_i={lit(48,gradient)};update_i=1;@(negedge clk);update_i=0;wait(done_o);@(negedge clk);"
+    for role,state in enumerate(expected):
+        sequence+=f'''role_i={role};#1;
+    if(read_weight_o!=={lit(64,state[0])})$fatal(1,"role {role} weight %0d",read_weight_o);
+    if(read_first_o!=={lit(64,state[1])})$fatal(1,"role {role} first %0d",read_first_o);
+    if(read_second_o!==64'd{state[2]})$fatal(1,"role {role} second %0d",read_second_o);'''
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};
+  logic clk=0,rst_n=0,load_i=0,update_i=0;always #5 clk=~clk;logic[2:0]role_i;
+  logic[1:0]load_index_i=0,update_index_i=0,read_index_i=0;
+  logic signed[63:0]load_weight_i,load_first_i=0,read_weight_o,read_first_o;
+  logic[63:0]load_second_i=0,read_second_o;logic[31:0]load_beta1_power_i=32'd{1<<beta_frac_bits};
+  logic[31:0]load_beta2_power_i=32'd{1<<beta_frac_bits},read_beta1_power_o,read_beta2_power_o;
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{learning_rate};logic[31:0]epsilon_i=1;logic busy_o,done_o;
+  {module} dut(.*);
+  initial begin repeat(2)@(negedge clk);rst_n=1;{sequence}
+    $display("PASS tb_{module} (encoder/decoder/transition/policy/G local banks)");$finish;end
+endmodule
+''',encoding="ascii")
+
+
+def write_adaptive_pc_role_store_rtl(
+    path: Path, module: str, synapse_module: str
+) -> None:
+    """Emit a complete role-local parameter store with one adaptive lane."""
+    path.write_text(f'''`timescale 1ns/1ps
+`default_nettype none
+module {module} #(
+  parameter integer PARAMETERS=306,
+  parameter integer ADDRESS_WIDTH=PARAMETERS>1?$clog2(PARAMETERS):1
+)(
+  input logic clk,input logic rst_n,
+  input logic load_i,input logic[ADDRESS_WIDTH-1:0]load_address_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
+  input logic update_i,input logic[ADDRESS_WIDTH-1:0]update_address_i,
+  input logic signed[47:0]gradient_i,input logic[31:0]beta1_i,beta2_i,
+  input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
+  input logic[ADDRESS_WIDTH-1:0]read_address_i,
+  output logic signed[63:0]read_weight_o,read_first_o,output logic[63:0]read_second_o,
+  output logic[31:0]read_beta1_power_o,read_beta2_power_o,output logic busy_o,done_o
+);
+  logic signed[63:0]weight_mem[0:PARAMETERS-1],first_mem[0:PARAMETERS-1];
+  logic[63:0]second_mem[0:PARAMETERS-1];
+  logic[31:0]beta1_power_mem[0:PARAMETERS-1],beta2_power_mem[0:PARAMETERS-1];
+  logic[ADDRESS_WIDTH-1:0]active_address_q;logic[1:0]state_q;
+  logic primitive_load,primitive_update;logic signed[47:0]gradient_q;
+  logic signed[63:0]primitive_weight_o,primitive_first_o;logic[63:0]primitive_second_o;
+  logic[31:0]primitive_beta1_power_o,primitive_beta2_power_o;
+  assign primitive_load=(state_q==0)&&update_i;assign primitive_update=(state_q==1);
+  assign busy_o=(state_q!=0);
+  assign read_weight_o=weight_mem[read_address_i];assign read_first_o=first_mem[read_address_i];
+  assign read_second_o=second_mem[read_address_i];
+  assign read_beta1_power_o=beta1_power_mem[read_address_i];
+  assign read_beta2_power_o=beta2_power_mem[read_address_i];
+  {synapse_module} arithmetic(
+    .clk,.rst_n,.load_i(primitive_load),.update_i(primitive_update),
+    .weight_i(weight_mem[update_address_i]),.first_i(first_mem[update_address_i]),
+    .second_i(second_mem[update_address_i]),.beta1_power_i(beta1_power_mem[update_address_i]),
+    .beta2_power_i(beta2_power_mem[update_address_i]),.gradient_i(gradient_q),
+    .beta1_i,.beta2_i,.learning_rate_i,.epsilon_i,
+    .weight_o(primitive_weight_o),.first_o(primitive_first_o),.second_o(primitive_second_o),
+    .beta1_power_o(primitive_beta1_power_o),.beta2_power_o(primitive_beta2_power_o));
+  always_ff@(posedge clk)begin
+    if(!rst_n)begin state_q<=0;active_address_q<=0;gradient_q<=0;done_o<=0;end
+    else begin
+      done_o<=0;
+      if(load_i&&state_q==0)begin weight_mem[load_address_i]<=load_weight_i;
+        first_mem[load_address_i]<=load_first_i;second_mem[load_address_i]<=load_second_i;
+        beta1_power_mem[load_address_i]<=load_beta1_power_i;
+        beta2_power_mem[load_address_i]<=load_beta2_power_i;end
+      case(state_q)
+        0:if(update_i)begin active_address_q<=update_address_i;gradient_q<=gradient_i;state_q<=1;end
+        1:state_q<=2;
+        2:begin weight_mem[active_address_q]<=primitive_weight_o;
+          first_mem[active_address_q]<=primitive_first_o;second_mem[active_address_q]<=primitive_second_o;
+          beta1_power_mem[active_address_q]<=primitive_beta1_power_o;
+          beta2_power_mem[active_address_q]<=primitive_beta2_power_o;done_o<=1;state_q<=0;end
+        default:state_q<=0;
+      endcase
+    end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_full_engine_rtl(
+    path: Path, module: str, store_module: str
+) -> None:
+    """Emit real-dimension adaptive stores for all five inference-engine roles."""
+    counts=(306,306,76305,73484,144386)
+    instances=[]
+    for role,count in enumerate(counts):
+        instances.append(f'''  {store_module} #(.PARAMETERS({count}),.ADDRESS_WIDTH(18)) role_{role}(
+    .clk,.rst_n,.load_i(load_i&&(role_i==3'd{role})),.load_address_i(load_address_i),
+    .load_weight_i,.load_first_i,.load_second_i,.load_beta1_power_i,.load_beta2_power_i,
+    .update_i(update_i&&(role_i==3'd{role})),.update_address_i(update_address_i),.gradient_i,
+    .beta1_i,.beta2_i,.learning_rate_i,.epsilon_i,.read_address_i,
+    .read_weight_o(role_weight[{role}]),.read_first_o(role_first[{role}]),
+    .read_second_o(role_second[{role}]),.read_beta1_power_o(role_power1[{role}]),
+    .read_beta2_power_o(role_power2[{role}]),.busy_o(role_busy[{role}]),.done_o(role_done[{role}]));''')
+    path.write_text(f'''`timescale 1ns/1ps
+`default_nettype none
+module {module}(
+  input logic clk,input logic rst_n,input logic[2:0]role_i,
+  input logic load_i,input logic[17:0]load_address_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
+  input logic update_i,input logic[17:0]update_address_i,input logic signed[47:0]gradient_i,
+  input logic[31:0]beta1_i,beta2_i,input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
+  input logic[17:0]read_address_i,
+  output logic signed[63:0]read_weight_o,read_first_o,output logic[63:0]read_second_o,
+  output logic[31:0]read_beta1_power_o,read_beta2_power_o,output logic busy_o,done_o
+);
+  logic signed[63:0]role_weight[0:4],role_first[0:4];logic[63:0]role_second[0:4];
+  logic[31:0]role_power1[0:4],role_power2[0:4];logic role_busy[0:4],role_done[0:4];
+{chr(10).join(instances)}
+  always_comb begin
+    if(role_i<5)begin read_weight_o=role_weight[role_i];read_first_o=role_first[role_i];
+      read_second_o=role_second[role_i];read_beta1_power_o=role_power1[role_i];
+      read_beta2_power_o=role_power2[role_i];busy_o=role_busy[role_i];done_o=role_done[role_i];end
+    else begin read_weight_o=0;read_first_o=0;read_second_o=0;read_beta1_power_o=0;
+      read_beta2_power_o=0;busy_o=0;done_o=0;end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_full_engine_test(
+    path: Path, module: str, memory_dir: Path, capture_path: Path | None = None
+) -> None:
+    """Exercise every adaptive state location in the real five-role topology."""
+    counts=(306,306,76305,73484,144386);total=sum(counts)
+    frac_bits,beta_frac_bits=20,30
+    beta1=round(.9*(1<<beta_frac_bits));beta2=round(.999*(1<<beta_frac_bits))
+    learning_rate=round(3e-4*(1<<frac_bits));epsilon=1
+    initial_values: list[int] = []
+    gradient_values: list[int] = []
+    captured_mode=capture_path is not None
+    if capture_path is not None:
+        with np.load(capture_path,allow_pickle=False) as source:
+            capture={name:np.asarray(source[name]) for name in source.files}
+
+        def captured_role(prefixes: tuple[str,...]) -> tuple[list[int],list[int]]:
+            weights: list[int]=[];gradients: list[int]=[]
+            for prefix in prefixes:
+                index=0
+                while f"{prefix}_parameter_{index}_pre" in capture:
+                    parameter=np.asarray(capture[f"{prefix}_parameter_{index}_pre"],dtype=np.float64).reshape(-1)
+                    gradient=np.asarray(capture[f"{prefix}_gradient_{index}"],dtype=np.float64).reshape(-1)
+                    weights.extend(np.rint(parameter*(1<<frac_bits)).astype(np.int64).tolist())
+                    gradients.extend(np.rint(gradient*(1<<frac_bits)).astype(np.int64).tolist())
+                    index+=1
+            return weights,gradients
+
+        identity=np.eye(17,dtype=np.float64).reshape(-1).tolist()+[0.0]*17
+        identity_q=np.rint(np.asarray(identity)*(1<<frac_bits)).astype(np.int64).tolist()
+        for weights,gradients in (
+            (identity_q,[0]*306),(identity_q,[0]*306),
+            captured_role(("transition",)),captured_role(("policy",)),captured_role(("g0","g1")),
+        ):
+            initial_values.extend(weights);gradient_values.extend(gradients)
+        if len(initial_values)!=total or len(gradient_values)!=total:
+            raise ValueError(
+                f"captured adaptive topology mismatch: {len(initial_values)} states, expected {total}"
+            )
+    else:
+        for role,count in enumerate(counts):
+            for index in range(count):
+                initial_values.append(((index%257)-128)*1024)
+                gradient=(((index*17+role*13)%511)-255)*4096
+                gradient_values.append(4096 if gradient==0 else gradient)
+
+    expected=[[],[],[],[],[]]
+    for weight,gradient in zip(initial_values,gradient_values,strict=True):
+            state=_adaptive_pc_fixed_step((weight,0,0,1<<beta_frac_bits,1<<beta_frac_bits),gradient,
+                beta1=beta1,beta2=beta2,learning_rate=learning_rate,epsilon=epsilon,
+                frac_bits=frac_bits,beta_frac_bits=beta_frac_bits)
+            for values,value in zip(expected,state,strict=True):values.append(value)
+    memory_dir.mkdir(parents=True,exist_ok=True)
+    widths=(64,48,64,64,64,32,32)
+    names=("initial","gradient","weight","first","second","power1","power2")
+    all_values=(initial_values,gradient_values,*expected)
+    paths=[]
+    for name,width,values in zip(names,widths,all_values,strict=True):
+        target=(memory_dir/f"full_engine_expected_{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{value&mask:0{width//4}x}\n" for value in values),encoding="ascii")
+        paths.append(target)
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};
+  localparam integer TOTAL={total};logic clk=0,rst_n=0,load_i=0,update_i=0;always #1 clk=~clk;
+  logic[2:0]role_i;logic[17:0]load_address_i,update_address_i,read_address_i;
+  logic signed[63:0]load_weight_i,load_first_i=0,read_weight_o,read_first_o;
+  logic[63:0]load_second_i=0,read_second_o;logic[31:0]load_beta1_power_i=32'd{1<<beta_frac_bits};
+  logic[31:0]load_beta2_power_i=32'd{1<<beta_frac_bits},read_beta1_power_o,read_beta2_power_o;
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{learning_rate};logic[31:0]epsilon_i=1;logic busy_o,done_o;
+  logic signed[63:0]initial_weight[0:TOTAL-1];logic signed[47:0]captured_gradient[0:TOTAL-1];
+  logic signed[63:0]expected_weight[0:TOTAL-1],expected_first[0:TOTAL-1];
+  logic[63:0]expected_second[0:TOTAL-1];logic[31:0]expected_power1[0:TOTAL-1],expected_power2[0:TOTAL-1];
+  integer role,index,offset,count;{module} dut(.*);
+  initial begin
+    $readmemh("{paths[0]}",initial_weight);$readmemh("{paths[1]}",captured_gradient);
+    $readmemh("{paths[2]}",expected_weight);$readmemh("{paths[3]}",expected_first);
+    $readmemh("{paths[4]}",expected_second);$readmemh("{paths[5]}",expected_power1);
+    $readmemh("{paths[6]}",expected_power2);repeat(2)@(negedge clk);rst_n=1;offset=0;
+    for(role=0;role<5;role=role+1)begin
+      case(role)0:count=306;1:count=306;2:count=76305;3:count=73484;default:count=144386;endcase
+      role_i=role;
+      for(index=0;index<count;index=index+1)begin
+        load_address_i=index;load_weight_i=initial_weight[offset+index];load_i=1;@(negedge clk);load_i=0;
+        gradient_i=captured_gradient[offset+index];
+        update_address_i=index;update_i=1;@(negedge clk);update_i=0;wait(done_o);@(negedge clk);
+        read_address_i=index;#1;
+        if(read_weight_o!==expected_weight[offset+index])$fatal(1,"role %0d weight %0d",role,index);
+        if(read_first_o!==expected_first[offset+index])$fatal(1,"role %0d first %0d",role,index);
+        if(read_second_o!==expected_second[offset+index])$fatal(1,"role %0d second %0d",role,index);
+        if(read_beta1_power_o!==expected_power1[offset+index])$fatal(1,"role %0d p1 %0d",role,index);
+        if(read_beta2_power_o!==expected_power2[offset+index])$fatal(1,"role %0d p2 %0d",role,index);
+      end
+      offset=offset+count;
+    end
+    $display("PASS tb_{module} (294787 real-dimension adaptive states{', captured PC gradients' if captured_mode else ''})");$finish;
+  end
+endmodule
+''',encoding="ascii")
+
+
+def write_adaptive_pc_trainable_mlp_rtl(
+    path: Path, module: str, synapse_module: str
+) -> None:
+    """Emit a 256-hidden-layer MLP whose forward and update paths share weights."""
+    path.write_text(f'''`timescale 1ns/1ps
+`default_nettype none
+module {module} #(
+  parameter integer INPUTS=23,parameter integer OUTPUTS=17,parameter integer HIDDEN=256,
+  parameter integer PARAMETERS=HIDDEN*INPUTS+HIDDEN+HIDDEN*HIDDEN+HIDDEN+OUTPUTS*HIDDEN+OUTPUTS,
+  parameter integer ADDRESS_WIDTH=$clog2(PARAMETERS),parameter integer FRAC_BITS=20
+)(
+  input logic clk,input logic rst_n,input logic start_i,
+  input logic signed[INPUTS*64-1:0]input_q_i,output logic done_o,
+  output logic signed[OUTPUTS*64-1:0]output_q_o,
+  input logic load_i,input logic[ADDRESS_WIDTH-1:0]load_address_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
+  input logic update_i,input logic[ADDRESS_WIDTH-1:0]update_address_i,
+  input logic signed[47:0]gradient_i,input logic[31:0]beta1_i,beta2_i,
+  input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
+  output logic busy_o,update_done_o
+);
+  localparam integer W0=0,B0=HIDDEN*INPUTS,W1=B0+HIDDEN,B1=W1+HIDDEN*HIDDEN;
+  localparam integer W2=B1+HIDDEN,B2=W2+OUTPUTS*HIDDEN;
+  typedef enum logic[2:0]{{IDLE,L0,L1,L2,UWAIT,UAPPLY}} state_t;state_t state_q;
+  logic signed[63:0]weight_mem[0:PARAMETERS-1],first_mem[0:PARAMETERS-1];
+  logic[63:0]second_mem[0:PARAMETERS-1];logic[31:0]power1_mem[0:PARAMETERS-1],power2_mem[0:PARAMETERS-1];
+  logic signed[63:0]hidden0[0:HIDDEN-1],hidden1[0:HIDDEN-1],result[0:OUTPUTS-1];
+  integer row_q,col_q;logic signed[127:0]accum_q;logic[ADDRESS_WIDTH-1:0]active_address_q;
+  logic signed[47:0]gradient_q;logic primitive_load,primitive_update;
+  logic signed[63:0]primitive_weight,primitive_first;logic[63:0]primitive_second;
+  logic[31:0]primitive_power1,primitive_power2;
+  logic signed[63:0]source_q,current_weight,q_product;logic signed[127:0]sum_q;
+  function automatic logic signed[63:0]qmul(input logic signed[63:0]a,input logic signed[63:0]b);
+    logic signed[127:0]wide;begin wide=a*b;qmul=wide>>>FRAC_BITS;end
+  endfunction
+  always_comb begin
+    source_q=0;current_weight=0;
+    case(state_q)
+      L0:begin source_q=$signed(input_q_i[col_q*64+:64]);current_weight=weight_mem[W0+row_q*INPUTS+col_q];end
+      L1:begin source_q=hidden0[col_q];current_weight=weight_mem[W1+row_q*HIDDEN+col_q];end
+      L2:begin source_q=hidden1[col_q];current_weight=weight_mem[W2+row_q*HIDDEN+col_q];end
+      default:begin source_q=0;current_weight=0;end
+    endcase
+    q_product=qmul(source_q,current_weight);sum_q=accum_q+q_product;
+  end
+  generate for(genvar o=0;o<OUTPUTS;o++)assign output_q_o[o*64+:64]=result[o];endgenerate
+  assign primitive_load=(state_q==IDLE)&&update_i;assign primitive_update=(state_q==UWAIT);
+  assign busy_o=(state_q!=IDLE);
+  {synapse_module} arithmetic(.clk,.rst_n,.load_i(primitive_load),.update_i(primitive_update),
+    .weight_i(weight_mem[update_address_i]),.first_i(first_mem[update_address_i]),
+    .second_i(second_mem[update_address_i]),.beta1_power_i(power1_mem[update_address_i]),
+    .beta2_power_i(power2_mem[update_address_i]),.gradient_i(gradient_q),
+    .beta1_i,.beta2_i,.learning_rate_i,.epsilon_i,.weight_o(primitive_weight),
+    .first_o(primitive_first),.second_o(primitive_second),
+    .beta1_power_o(primitive_power1),.beta2_power_o(primitive_power2));
+  always_ff@(posedge clk)begin
+    if(!rst_n)begin state_q<=IDLE;row_q<=0;col_q<=0;accum_q<=0;done_o<=0;update_done_o<=0;end
+    else begin done_o<=0;update_done_o<=0;
+      if(load_i&&state_q==IDLE)begin weight_mem[load_address_i]<=load_weight_i;
+        first_mem[load_address_i]<=load_first_i;second_mem[load_address_i]<=load_second_i;
+        power1_mem[load_address_i]<=load_beta1_power_i;power2_mem[load_address_i]<=load_beta2_power_i;end
+      case(state_q)
+        IDLE:begin
+          if(start_i)begin row_q<=0;col_q<=0;accum_q<=$signed(weight_mem[B0]);state_q<=L0;end
+          else if(update_i)begin active_address_q<=update_address_i;gradient_q<=gradient_i;state_q<=UWAIT;end
+        end
+        L0:if(col_q==INPUTS-1)begin hidden0[row_q]<=sum_q[63]?0:sum_q[63:0];col_q<=0;
+          if(row_q==HIDDEN-1)begin row_q<=0;accum_q<=$signed(weight_mem[B1]);state_q<=L1;end
+          else begin row_q<=row_q+1;accum_q<=$signed(weight_mem[B0+row_q+1]);end end
+          else begin col_q<=col_q+1;accum_q<=sum_q;end
+        L1:if(col_q==HIDDEN-1)begin hidden1[row_q]<=sum_q[63]?0:sum_q[63:0];col_q<=0;
+          if(row_q==HIDDEN-1)begin row_q<=0;accum_q<=$signed(weight_mem[B2]);state_q<=L2;end
+          else begin row_q<=row_q+1;accum_q<=$signed(weight_mem[B1+row_q+1]);end end
+          else begin col_q<=col_q+1;accum_q<=sum_q;end
+        L2:if(col_q==HIDDEN-1)begin result[row_q]<=sum_q[63:0];col_q<=0;
+          if(row_q==OUTPUTS-1)begin row_q<=0;state_q<=IDLE;done_o<=1;end
+          else begin row_q<=row_q+1;accum_q<=$signed(weight_mem[B2+row_q+1]);end end
+          else begin col_q<=col_q+1;accum_q<=sum_q;end
+        UWAIT:state_q<=UAPPLY;
+        UAPPLY:begin weight_mem[active_address_q]<=primitive_weight;first_mem[active_address_q]<=primitive_first;
+          second_mem[active_address_q]<=primitive_second;power1_mem[active_address_q]<=primitive_power1;
+          power2_mem[active_address_q]<=primitive_power2;state_q<=IDLE;update_done_o<=1;end
+        default:state_q<=IDLE;
+      endcase
+    end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_transition_tick_test(
+    path: Path,module: str,capture_path: Path,memory_dir: Path
+) -> None:
+    """Verify prediction -> captured PC update -> next prediction in shared RTL state."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        data={name:np.asarray(source[name]) for name in source.files}
+    frac=20;scale=1<<frac
+    arrays=[];gradients=[];index=0
+    while f"transition_parameter_{index}_pre" in data:
+        arrays.append(data[f"transition_parameter_{index}_pre"].reshape(-1))
+        gradients.append(data[f"transition_gradient_{index}"].reshape(-1));index+=1
+    weight=np.rint(np.concatenate(arrays)*scale).astype(np.int64)
+    gradient=np.rint(np.concatenate(gradients)*scale).astype(np.int64)
+    beta1=round(.9*(1<<30));beta2=round(.999*(1<<30));lr=round(3e-4*scale)
+    post=np.asarray([_adaptive_pc_fixed_step((int(w),0,0,1<<30,1<<30),int(g),
+        beta1=beta1,beta2=beta2,learning_rate=lr,epsilon=1)[0]
+        for w,g in zip(weight,gradient,strict=True)],dtype=np.int64)
+    sample=np.rint(data["transition_input_batch"][0]*scale).astype(np.int64)
+    def forward(flat: np.ndarray) -> np.ndarray:
+        offset=0
+        w0=flat[offset:offset+256*23].reshape(256,23);offset+=256*23
+        b0=flat[offset:offset+256];offset+=256
+        w1=flat[offset:offset+256*256].reshape(256,256);offset+=256*256
+        b1=flat[offset:offset+256];offset+=256
+        w2=flat[offset:offset+17*256].reshape(17,256);offset+=17*256
+        b2=flat[offset:offset+17]
+        def layer(w: np.ndarray,b: np.ndarray,x: np.ndarray,relu: bool) -> np.ndarray:
+            y=np.asarray([int(b[r])+sum((int(w[r,c])*int(x[c]))>>frac for c in range(x.size)) for r in range(w.shape[0])],dtype=np.int64)
+            return np.maximum(y,0) if relu else y
+        return layer(w2,b2,layer(w1,b1,layer(w0,b0,sample,True),True),False)
+    before,after=forward(weight),forward(post)
+    memory_dir.mkdir(parents=True,exist_ok=True)
+    vectors=(("weight",64,weight),("gradient",48,gradient),("input",64,sample),("before",64,before),("after",64,after))
+    paths={}
+    for name,width,values in vectors:
+        target=(memory_dir/f"transition_tick_{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(v)&mask:0{width//4}x}\n" for v in values),encoding="ascii");paths[name]=target
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam integer PARAMETERS=76305;logic clk=0,rst_n=0,start_i=0,done_o;
+  logic signed[1471:0]input_q_i;logic signed[1087:0]output_q_o;logic load_i=0,update_i=0;
+  logic[16:0]load_address_i,update_address_i;logic signed[63:0]load_weight_i,load_first_i=0;
+  logic[63:0]load_second_i=0;logic[31:0]load_beta1_power_i=32'd{1<<30},load_beta2_power_i=32'd{1<<30};
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{lr};logic[31:0]epsilon_i=1;logic busy_o,update_done_o;
+  logic signed[63:0]weights[0:PARAMETERS-1],inputs[0:22],expected_before[0:16],expected_after[0:16];
+  logic signed[47:0]gradients[0:PARAMETERS-1];integer i;always #1 clk=~clk;{module} dut(.*);
+  task run_and_check(input integer phase);begin start_i=1;@(negedge clk);start_i=0;wait(done_o);@(negedge clk);
+    for(i=0;i<17;i=i+1)if($signed(output_q_o[i*64+:64])!==(phase==0?expected_before[i]:expected_after[i]))$fatal(1,"phase %0d output %0d",phase,i);end endtask
+  initial begin $readmemh("{paths['weight']}",weights);$readmemh("{paths['gradient']}",gradients);
+    $readmemh("{paths['input']}",inputs);$readmemh("{paths['before']}",expected_before);$readmemh("{paths['after']}",expected_after);
+    for(i=0;i<23;i=i+1)input_q_i[i*64+:64]=inputs[i];repeat(2)@(negedge clk);rst_n=1;
+    for(i=0;i<PARAMETERS;i=i+1)begin load_address_i=i;load_weight_i=weights[i];load_i=1;@(negedge clk);load_i=0;end
+    run_and_check(0);
+    for(i=0;i<PARAMETERS;i=i+1)begin update_address_i=i;gradient_i=gradients[i];update_i=1;@(negedge clk);update_i=0;wait(update_done_o);@(negedge clk);end
+    run_and_check(1);$display("PASS tb_{module} (shared-state prediction/update/prediction)");$finish;end
+endmodule
+''',encoding="ascii")
+
+
+def write_adaptive_pc_role_tick_test(
+    path: Path,module: str,capture_path: Path,memory_dir: Path,*,
+    role: str,input_key: str,inputs: int,outputs: int,parameter_arrays: int
+) -> None:
+    """Generate the shared-state tick audit for policy or one G network."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        data={name:np.asarray(source[name]) for name in source.files}
+    frac=20;scale=1<<frac
+    weight=np.rint(np.concatenate([data[f"{role}_parameter_{i}_pre"].reshape(-1)
+        for i in range(parameter_arrays)])*scale).astype(np.int64)
+    gradient=np.rint(np.concatenate([data[f"{role}_gradient_{i}"].reshape(-1)
+        for i in range(parameter_arrays)])*scale).astype(np.int64)
+    beta1=round(.9*(1<<30));beta2=round(.999*(1<<30));lr=round(3e-4*scale)
+    post=np.asarray([_adaptive_pc_fixed_step((int(w),0,0,1<<30,1<<30),int(g),
+        beta1=beta1,beta2=beta2,learning_rate=lr,epsilon=1)[0]
+        for w,g in zip(weight,gradient,strict=True)],dtype=np.int64)
+    sample=np.rint(data[input_key][0]*scale).astype(np.int64)
+    parameters=256*inputs+256+256*256+256+outputs*256+outputs
+    if weight.size!=parameters:
+        raise ValueError(f"{role} captured {weight.size} parameters, expected {parameters}")
+    def forward(flat: np.ndarray) -> np.ndarray:
+        offset=0;w0=flat[offset:offset+256*inputs].reshape(256,inputs);offset+=256*inputs
+        b0=flat[offset:offset+256];offset+=256;w1=flat[offset:offset+256*256].reshape(256,256);offset+=256*256
+        b1=flat[offset:offset+256];offset+=256;w2=flat[offset:offset+outputs*256].reshape(outputs,256);offset+=outputs*256
+        b2=flat[offset:offset+outputs]
+        def layer(w: np.ndarray,b: np.ndarray,x: np.ndarray,relu: bool) -> np.ndarray:
+            y=np.asarray([int(b[r])+sum((int(w[r,c])*int(x[c]))>>frac for c in range(x.size)) for r in range(w.shape[0])],dtype=np.int64)
+            return np.maximum(y,0) if relu else y
+        return layer(w2,b2,layer(w1,b1,layer(w0,b0,sample,True),True),False)
+    before,after=forward(weight),forward(post);memory_dir.mkdir(parents=True,exist_ok=True)
+    vectors=(("weight",64,weight),("gradient",48,gradient),("input",64,sample),("before",64,before),("after",64,after));paths={}
+    for name,width,values in vectors:
+        target=(memory_dir/f"{role}_tick_{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(v)&mask:0{width//4}x}\n" for v in values),encoding="ascii");paths[name]=target
+    address_width=max(1,(parameters-1).bit_length())
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam integer PARAMETERS={parameters};logic clk=0,rst_n=0,start_i=0,done_o;
+  logic signed[{inputs*64-1}:0]input_q_i;logic signed[{outputs*64-1}:0]output_q_o;logic load_i=0,update_i=0;
+  logic[{address_width-1}:0]load_address_i,update_address_i;logic signed[63:0]load_weight_i,load_first_i=0;
+  logic[63:0]load_second_i=0;logic[31:0]load_beta1_power_i=32'd{1<<30},load_beta2_power_i=32'd{1<<30};
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{lr};logic[31:0]epsilon_i=1;logic busy_o,update_done_o;
+  logic signed[63:0]weights[0:PARAMETERS-1],inputs_mem[0:{inputs-1}],expected_before[0:{outputs-1}],expected_after[0:{outputs-1}];
+  logic signed[47:0]gradients[0:PARAMETERS-1];integer i;always #1 clk=~clk;
+  {module} #(.INPUTS({inputs}),.OUTPUTS({outputs}),.PARAMETERS(PARAMETERS),.ADDRESS_WIDTH({address_width})) dut(.*);
+  task run_and_check(input integer phase);begin start_i=1;@(negedge clk);start_i=0;wait(done_o);@(negedge clk);
+    for(i=0;i<{outputs};i=i+1)if($signed(output_q_o[i*64+:64])!==(phase==0?expected_before[i]:expected_after[i]))$fatal(1,"phase %0d output %0d",phase,i);end endtask
+  initial begin $readmemh("{paths['weight']}",weights);$readmemh("{paths['gradient']}",gradients);
+    $readmemh("{paths['input']}",inputs_mem);$readmemh("{paths['before']}",expected_before);$readmemh("{paths['after']}",expected_after);
+    for(i=0;i<{inputs};i=i+1)input_q_i[i*64+:64]=inputs_mem[i];repeat(2)@(negedge clk);rst_n=1;
+    for(i=0;i<PARAMETERS;i=i+1)begin load_address_i=i;load_weight_i=weights[i];load_i=1;@(negedge clk);load_i=0;end
+    run_and_check(0);for(i=0;i<PARAMETERS;i=i+1)begin update_address_i=i;gradient_i=gradients[i];update_i=1;
+      @(negedge clk);update_i=0;wait(update_done_o);@(negedge clk);end
+    run_and_check(1);$display("PASS tb_{module} ({role} shared-state prediction/update/prediction)");$finish;end
+endmodule
 ''',encoding="ascii")
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate a local-neighbor manifest from a Python artifact, generate RTL, generate equivalence testbenches, and run Verilator.")
     legacy_help = argparse.SUPPRESS
     parser.add_argument("--artifact", type=Path, default=DEFAULT_ARTIFACT)
-    parser.add_argument("--engine", choices=["cartpole", "artifact"], default="artifact")
     parser.add_argument("--degree", type=int, default=4)
     parser.add_argument("--emit-local-core-role-rtl", action="store_true", help="Emit local neuron-core role RTL and compare it against reference RTL.")
     parser.add_argument("--module", default=None)
@@ -2885,173 +2685,125 @@ def main() -> int:
     parser.add_argument("--openlane-heuristic-diodes", action="store_true", help=legacy_help)
     parser.add_argument("--openlane-diode-on-ports", choices=["none", "in", "out", "both"], default="none", help=legacy_help)
     parser.add_argument("--openlane-grt-ant-iters", type=int, default=8, help=legacy_help)
+    parser.add_argument("--openlane-grt-ant-margin", type=int, default=10, help=legacy_help)
     parser.add_argument("--openlane-core-util", type=int, default=6)
     parser.add_argument("--openlane-density", type=float, default=None)
     parser.add_argument("--prepare-role-parent", action="store_true")
     parser.add_argument("--run-role-parent", action="store_true")
-    parser.add_argument("--reuse-role-macros", action="store_true", help="Skip role hardening and reuse existing hardened role macro artifacts for parent composition.")
     parser.add_argument("--role-local-parent", action="store_true", help="Expose one external access port group per role instead of a shared serialized parent bus.")
     parser.add_argument("--orfs-direct-droute-parent", action="store_true", help="After parent global routing, finish detailed route with openroad/orfs:latest and stream out GDS.")
     parser.add_argument("--role-macro-work-dir", type=Path, default=None, help="OpenLane work dir containing hardened whole-role runs.")
-    parser.add_argument("--moravec-control-only", action="store_true", help="Generate and verify the neuron-local Moravec candidate/trace control block.")
-    parser.add_argument("--moravec-candidates", type=int, default=65)
-    parser.add_argument("--local-fanin-mac-only", action="store_true", help="Generate and verify the parallel neuron-local fan-in MAC bank.")
-    parser.add_argument("--local-policy-only", action="store_true", help="Generate and verify the real Q7.16 Walker policy from local fan-in banks.")
-    parser.add_argument("--local-learning-only", action="store_true", help="Generate and verify the Q7.16 synapse-local eligibility/update primitive.")
-    parser.add_argument("--mixed-learning-only", action="store_true", help="Generate and verify the Q11.20/Q19.20 transition/G synapse.")
-    parser.add_argument("--prepare-mixed-neuron-openlane", action="store_true", help="Prepare OpenLane for the verified Q11.20 neuron-local learning tile.")
-    parser.add_argument("--run-mixed-neuron-openlane", action="store_true", help="Run OpenLane for the verified Q11.20 neuron-local learning tile.")
-    parser.add_argument("--mixed-roles-only", action="store_true", help="Generate and verify the real Q11.20 transition and twin-G roles.")
-    parser.add_argument("--update-capture", type=Path, default=Path("runs/rl_aif_equivalence/walker2d_local_update_step2600.npz"))
+    parser.add_argument("--adaptive-pc-synapse-only", action="store_true", help="Generate and verify the fixed-point synapse-local w/m/v adaptive PC primitive.")
+    parser.add_argument("--adaptive-pc-full-engine-only", action="store_true", help="Generate and verify all adaptive states at the real five-role Walker dimensions.")
+    parser.add_argument("--adaptive-pc-update-capture", type=Path, default=None, help="Captured real PC update used by the full-engine adaptive RTL audit.")
+    parser.add_argument("--adaptive-pc-transition-tick-only", action="store_true", help="Verify shared-state transition prediction, adaptive PC update, and next prediction.")
+    parser.add_argument("--adaptive-pc-all-role-ticks-only", action="store_true", help="Verify shared-state prediction/update/prediction for transition, policy, and twin G.")
     args = parser.parse_args()
-    if args.mixed_roles_only:
-        artifact=args.artifact if args.artifact.is_absolute() else ROOT/args.artifact
-        capture=args.update_capture if args.update_capture.is_absolute() else ROOT/args.update_capture
-        out_dir=args.out_dir or Path("runs/mixed_roles_flow"); out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
-        rtl_dir,tb_dir=out_dir/"generated",out_dir/"tb";rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
-        bank_module="local_fanin_mac_bank_q11_20";bank_rtl=rtl_dir/f"{bank_module}.sv"
-        write_local_fanin_mac_rtl(bank_rtl,bank_module,lanes=3,fanin=4,q_width=32,frac_bits=20)
-        modules={"transition":"walker2d_transition_q11_20","g0":"walker2d_g0_q11_20","g1":"walker2d_g1_q11_20"}
-        sources=[bank_rtl]
-        for label,module in modules.items():
-            path=rtl_dir/f"{module}.sv";write_local_three_layer_role_rtl(path,module,bank_module,input_size=23,output_size=17 if label=="transition" else 1);sources.append(path)
-        tb=write_mixed_role_test(out_dir,artifact,capture,modules)
+    if args.adaptive_pc_all_role_ticks_only:
+        if args.adaptive_pc_update_capture is None:
+            raise SystemExit("--adaptive-pc-all-role-ticks-only requires --adaptive-pc-update-capture")
+        capture=args.adaptive_pc_update_capture
+        capture=capture if capture.is_absolute() else ROOT/capture
+        out_dir=args.out_dir or Path("runs/adaptive_pc_all_role_ticks_flow")
+        out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
+        rtl_dir,tb_dir,memory_dir=out_dir/"generated",out_dir/"tb",out_dir/"mem"
+        rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
+        synapse_module="adaptive_pc_synapse_q20";role_module="adaptive_pc_trainable_mlp_q20"
+        synapse_rtl=rtl_dir/f"{synapse_module}.sv"
+        write_adaptive_pc_synapse_rtl(synapse_rtl,synapse_module)
+        specs=(
+            ("transition","transition_input_batch",23,17,6),
+            ("policy","observation_batch",17,6,6),
+            ("g0","transition_input_batch",23,1,6),
+            ("g1","transition_input_batch",23,1,6),
+        )
+        tests=[]
+        for role,input_key,inputs,outputs,parameter_arrays in specs:
+            module=f"{role_module}_{role}";role_rtl=rtl_dir/f"{module}.sv"
+            tb=tb_dir/f"tb_{module}.sv"
+            write_adaptive_pc_trainable_mlp_rtl(role_rtl,module,synapse_module)
+            if role=="transition":
+                write_adaptive_pc_transition_tick_test(tb,module,capture,memory_dir)
+            else:
+                write_adaptive_pc_role_tick_test(tb,module,capture,memory_dir,role=role,
+                    input_key=input_key,inputs=inputs,outputs=outputs,parameter_arrays=parameter_arrays)
+            tests.append((role,module,tb,role_rtl))
+        if not args.skip_verilator:
+            for role,module,tb,role_rtl in tests:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/f"obj_{role}")
+                run(["./02_scripts/run_test.sh",rel(tb),f"tb_{module}",rel(synapse_rtl),rel(role_rtl)],env=env)
+        print(f"Adaptive all-role tick RTL: {rtl_dir}")
+        return 0
+    if args.adaptive_pc_transition_tick_only:
+        if args.adaptive_pc_update_capture is None:
+            raise SystemExit("--adaptive-pc-transition-tick-only requires --adaptive-pc-update-capture")
+        capture=args.adaptive_pc_update_capture
+        capture=capture if capture.is_absolute() else ROOT/capture
+        out_dir=args.out_dir or Path("runs/adaptive_pc_transition_tick_flow")
+        out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
+        rtl_dir,tb_dir,memory_dir=out_dir/"generated",out_dir/"tb",out_dir/"mem"
+        rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
+        synapse_module="adaptive_pc_synapse_q20";role_module="adaptive_pc_trainable_transition_q20"
+        synapse_rtl=rtl_dir/f"{synapse_module}.sv";role_rtl=rtl_dir/f"{role_module}.sv"
+        tb=tb_dir/f"tb_{role_module}.sv"
+        write_adaptive_pc_synapse_rtl(synapse_rtl,synapse_module)
+        write_adaptive_pc_trainable_mlp_rtl(role_rtl,role_module,synapse_module)
+        write_adaptive_pc_transition_tick_test(tb,role_module,capture,memory_dir)
         if not args.skip_verilator:
             env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
-            run(["./02_scripts/run_test.sh",rel(tb),"tb_walker2d_mixed_roles_q11_20",*[rel(path) for path in sources]],env=env)
-        print(f"Mixed role RTL: {rtl_dir}");return 0
-    if args.mixed_learning_only:
-        capture = args.update_capture if args.update_capture.is_absolute() else ROOT / args.update_capture
-        out_dir = args.out_dir or Path("runs/mixed_learning_flow")
-        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
-        rtl_dir, tb_dir = out_dir / "generated", out_dir / "tb"
-        rtl_dir.mkdir(parents=True, exist_ok=True); tb_dir.mkdir(parents=True, exist_ok=True)
-        module = "local_learning_synapse_q11_20"
-        rtl, tb = rtl_dir / f"{module}.sv", tb_dir / f"tb_{module}.sv"
-        captured_tb = tb_dir / f"tb_{module}_captured.sv"
-        layer_tb = tb_dir / f"tb_{module}_captured_layer.sv"
-        neuron_module = "local_learning_neuron_q11_20"
-        neuron_rtl = rtl_dir / f"{neuron_module}.sv"
-        neuron_tb = tb_dir / f"tb_{neuron_module}.sv"
-        write_wide_local_learning_synapse_rtl(rtl, module)
-        write_wide_local_learning_synapse_test(tb, module)
-        write_captured_wide_synapse_test(captured_tb, module, capture)
-        write_captured_wide_layer_test(layer_tb, module, capture)
-        write_local_learning_neuron_rtl(neuron_rtl, neuron_module, module)
-        write_captured_neuron_test(neuron_tb, neuron_module, capture, tb_dir)
+            run(["./02_scripts/run_test.sh",rel(tb),f"tb_{role_module}",rel(synapse_rtl),rel(role_rtl)],env=env)
+        print(f"Adaptive transition tick RTL: {role_rtl}")
+        return 0
+    if args.adaptive_pc_full_engine_only:
+        out_dir=args.out_dir or Path("runs/adaptive_pc_full_engine_flow")
+        out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
+        rtl_dir,tb_dir,memory_dir=out_dir/"generated",out_dir/"tb",out_dir/"mem"
+        rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
+        synapse_module="adaptive_pc_synapse_q20";store_module="adaptive_pc_role_store_q20"
+        engine_module="adaptive_pc_full_five_role_q20"
+        synapse_rtl=rtl_dir/f"{synapse_module}.sv";store_rtl=rtl_dir/f"{store_module}.sv"
+        engine_rtl=rtl_dir/f"{engine_module}.sv";tb=tb_dir/f"tb_{engine_module}.sv"
+        write_adaptive_pc_synapse_rtl(synapse_rtl,synapse_module)
+        write_adaptive_pc_role_store_rtl(store_rtl,store_module,synapse_module)
+        write_adaptive_pc_full_engine_rtl(engine_rtl,engine_module,store_module)
+        capture=(
+            args.adaptive_pc_update_capture
+            if args.adaptive_pc_update_capture is None or args.adaptive_pc_update_capture.is_absolute()
+            else ROOT/args.adaptive_pc_update_capture
+        )
+        write_adaptive_pc_full_engine_test(tb,engine_module,memory_dir,capture)
         if not args.skip_verilator:
-            env=os.environ.copy(); env["VERILATOR_MDIR"]=str(out_dir/"obj")
+            env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
+            run(["./02_scripts/run_test.sh",rel(tb),f"tb_{engine_module}",rel(synapse_rtl),rel(store_rtl),rel(engine_rtl)],env=env)
+        print(f"Adaptive full five-role RTL: {engine_rtl}")
+        return 0
+    if args.adaptive_pc_synapse_only:
+        out_dir=args.out_dir or Path("runs/adaptive_pc_synapse_flow")
+        out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
+        rtl_dir,tb_dir=out_dir/"generated",out_dir/"tb"
+        rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
+        module="adaptive_pc_synapse_q20"
+        rtl,tb=rtl_dir/f"{module}.sv",tb_dir/f"tb_{module}.sv"
+        neuron_module="adaptive_pc_neuron_q20"
+        neuron_rtl,neuron_tb=rtl_dir/f"{neuron_module}.sv",tb_dir/f"tb_{neuron_module}.sv"
+        engine_module="adaptive_pc_five_role_update_q20"
+        engine_rtl,engine_tb=rtl_dir/f"{engine_module}.sv",tb_dir/f"tb_{engine_module}.sv"
+        write_adaptive_pc_synapse_rtl(rtl,module)
+        write_adaptive_pc_synapse_test(tb,module)
+        write_adaptive_pc_neuron_rtl(neuron_rtl,neuron_module,module)
+        write_adaptive_pc_neuron_test(neuron_tb,neuron_module)
+        write_adaptive_pc_five_role_rtl(engine_rtl,engine_module,neuron_module)
+        write_adaptive_pc_five_role_test(engine_tb,engine_module)
+        if not args.skip_verilator:
+            env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
             run(["./02_scripts/run_test.sh",rel(tb),f"tb_{module}",rel(rtl)],env=env)
-            env["VERILATOR_MDIR"]=str(out_dir/"obj_captured")
-            run(["./02_scripts/run_test.sh",rel(captured_tb),f"tb_{module}_captured",rel(rtl)],env=env)
-            env["VERILATOR_MDIR"]=str(out_dir/"obj_captured_layer")
-            run(["./02_scripts/run_test.sh",rel(layer_tb),f"tb_{module}_captured_layer",rel(rtl)],env=env)
             env["VERILATOR_MDIR"]=str(out_dir/"obj_neuron")
             run(["./02_scripts/run_test.sh",rel(neuron_tb),f"tb_{neuron_module}",rel(rtl),rel(neuron_rtl)],env=env)
-        if args.prepare_mixed_neuron_openlane or args.run_mixed_neuron_openlane:
-            physical_dir=out_dir/"openlane_neuron";src_dir=physical_dir/"src"
-            src_dir.mkdir(parents=True,exist_ok=True)
-            lowered=src_dir/f"{neuron_module}.v"
-            with lowered.open("w",encoding="ascii") as handle:
-                subprocess.run(
-                    [str(ROOT/"tools"/"sv2v"),f"--top={neuron_module}",str(rtl),str(neuron_rtl)],
-                    cwd=ROOT,check=True,stdout=handle,
-                )
-            pin_order=physical_dir/"pin_order.cfg"
-            pin_order.write_text(
-                "#N\nclk\nrst_n\nbusy_o\ndone_o\n\n"
-                "#W\nload_i\nload_index_i.*\nload_weight_acc_i.*\nload_target_acc_i.*\nload_trace_i.*\n\n"
-                "#E\nread_index_i.*\nread_weight_acc_o.*\nread_target_acc_o.*\nread_trace_o.*\n\n"
-                "#S\nupdate_i\nupdate_index_i.*\ngradient_i.*\nmodulation_i.*\ntrace_decay_i.*\n"
-                "trace_decay_shift_i.*\nlearning_rate_i.*\ntarget_rate_i.*\ntrace_clip_i.*\n",
-                encoding="ascii",
-            )
-            write_openlane_config(
-                work_dir=physical_dir,module=neuron_module,verilog_files=[lowered],pin_order=pin_order,
-                die_area="0 0 4000 4000",core_area="100 100 3900 3900",density=.20,
-                clock_period=100.0,core_util=20,heuristic_diodes=args.openlane_heuristic_diodes,
-                diode_on_ports=args.openlane_diode_on_ports,
-                grt_ant_iters=8,grt_ant_margin=10,placement_density=None,
-                extra_config={"SYNTH_FLAT_TOP":True,"FP_PDN_VPITCH":100,"FP_PDN_HPITCH":100},
-            )
-            if args.run_mixed_neuron_openlane:
-                run_openlane_docker(work_dir=physical_dir,run_tag="mixed_neuron",cpus=args.openlane_cpus,memory=args.openlane_memory,timeout_min=args.openlane_timeout_min)
-        print(f"Wide local learning RTL: {rtl}"); return 0
-    if args.local_learning_only:
-        out_dir = args.out_dir or Path("runs/local_learning_flow")
-        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
-        rtl_dir, tb_dir = out_dir / "generated", out_dir / "tb"
-        rtl_dir.mkdir(parents=True, exist_ok=True)
-        tb_dir.mkdir(parents=True, exist_ok=True)
-        module = "local_learning_synapse_q7_16"
-        rtl = rtl_dir / f"{module}.sv"
-        tb = tb_dir / f"tb_{module}.sv"
-        write_local_learning_synapse_rtl(rtl, module)
-        write_local_learning_synapse_test(tb, module)
-        if not args.skip_verilator:
-            env = os.environ.copy()
-            env["VERILATOR_MDIR"] = str(out_dir / "obj")
-            run(["./02_scripts/run_test.sh", rel(tb), f"tb_{module}", rel(rtl)], env=env)
-        print(f"Local learning RTL: {rtl}")
-        return 0
-    if args.local_policy_only:
-        artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
-        out_dir = args.out_dir or Path("runs/local_policy_flow")
-        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
-        rtl_dir = out_dir / "generated"
-        (out_dir / "tb").mkdir(parents=True, exist_ok=True)
-        rtl_dir.mkdir(parents=True, exist_ok=True)
-        bank_module = "local_fanin_mac_bank"
-        module = "walker2d_local_policy_q7_16"
-        bank_rtl = rtl_dir / f"{bank_module}.sv"
-        policy_rtl = rtl_dir / f"{module}.sv"
-        write_local_fanin_mac_rtl(bank_rtl, bank_module, lanes=3, fanin=4)
-        write_local_policy_rtl(policy_rtl, module, bank_module)
-        tb = write_local_policy_test(out_dir, module, bank_module, artifact)
-        if not args.skip_verilator:
-            env = os.environ.copy()
-            env["VERILATOR_MDIR"] = str(out_dir / "obj")
-            run(["./02_scripts/run_test.sh", rel(tb), f"tb_{module}", rel(bank_rtl), rel(policy_rtl)], env=env)
-        print(f"Local policy RTL: {policy_rtl}")
-        print(f"Local policy TB:  {tb}")
-        return 0
-    if args.local_fanin_mac_only:
-        out_dir = args.out_dir or Path("runs/local_fanin_mac_flow")
-        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
-        rtl_dir = out_dir / "generated"
-        tb_dir = out_dir / "tb"
-        rtl_dir.mkdir(parents=True, exist_ok=True)
-        tb_dir.mkdir(parents=True, exist_ok=True)
-        module = "local_fanin_mac_bank"
-        rtl = rtl_dir / f"{module}.sv"
-        tb = tb_dir / f"tb_{module}.sv"
-        write_local_fanin_mac_rtl(rtl, module, lanes=3, fanin=4)
-        write_local_fanin_mac_tb(tb, module, lanes=3, fanin=4)
-        if not args.skip_verilator:
-            env = os.environ.copy()
-            env["VERILATOR_MDIR"] = str(out_dir / "obj")
-            run(["./02_scripts/run_test.sh", rel(tb), f"tb_{module}", rel(rtl)], env=env)
-        print(f"Local fan-in MAC RTL: {rtl}")
-        print(f"Local fan-in MAC TB:  {tb}")
-        return 0
-    if args.moravec_control_only:
-        out_dir = args.out_dir or Path("runs/moravec_local_control_flow")
-        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
-        rtl_dir = out_dir / "generated"
-        tb_dir = out_dir / "tb"
-        rtl_dir.mkdir(parents=True, exist_ok=True)
-        tb_dir.mkdir(parents=True, exist_ok=True)
-        module = "moravec_local_control"
-        rtl = rtl_dir / f"{module}.sv"
-        tb = tb_dir / f"tb_{module}.sv"
-        write_moravec_control_rtl(rtl, module, args.moravec_candidates)
-        write_moravec_control_tb(tb, module, args.moravec_candidates)
-        if not args.skip_verilator:
-            env = os.environ.copy()
-            env["VERILATOR_MDIR"] = str(out_dir / "obj")
-            run(["./02_scripts/run_test.sh", rel(tb), f"tb_{module}", rel(rtl)], env=env)
-        print(f"Moravec control RTL: {rtl}")
-        print(f"Moravec control TB:  {tb}")
+            env["VERILATOR_MDIR"]=str(out_dir/"obj_engine")
+            run(["./02_scripts/run_test.sh",rel(engine_tb),f"tb_{engine_module}",rel(rtl),rel(neuron_rtl),rel(engine_rtl)],env=env)
+        print(f"Adaptive PC synapse RTL: {rtl}")
+        print(f"Adaptive PC neuron RTL:  {neuron_rtl}")
+        print(f"Adaptive five-role RTL:  {engine_rtl}")
         return 0
     if args.prepare_openlane or args.run_openlane or args.prepare_role_parent or args.run_role_parent:
         args.emit_local_core_role_rtl = True
@@ -3060,7 +2812,7 @@ def main() -> int:
         raise SystemExit(f"artifact not found: {artifact}")
 
     meta = artifact_meta(artifact)
-    task_name = sv_ident(str(meta.get("task_name", args.engine or "cartpole")))
+    task_name = sv_ident(str(meta.get("task_name", "artifact_engine")))
     module = sv_ident(args.module or f"{task_name}_engine_local_q4_10")
     out_dir = args.out_dir if args.out_dir is not None else Path("runs") / f"{module}_flow"
     out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir

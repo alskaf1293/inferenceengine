@@ -2,10 +2,9 @@
 """Canonical augmented-AIF equivalence, gait, and local-deployment runner.
 
 The default audit expresses a soft actor-critic update in both Q and
-expected-free-energy notation with G = -Q / temperature. The ``halfcheetah``
-subcommand owns the replay-free augmented Algorithm 1 gait-acquisition path;
-the remaining modes cover Walker transfer, local adaptation, and hardware
-equivalence checks.
+expected-free-energy notation with G = -Q / temperature. The active modes
+cover Walker transfer, local adaptation, distributed reactivation, and
+hardware-equivalence checks.
 """
 
 from __future__ import annotations
@@ -24,12 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import csv
 import math
-import os
-import random
-import re
-import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
@@ -38,11 +32,6 @@ import gymnasium as gym
 from adaptive_aif_sim import (
     ContinuousActor,
     MLP,
-    annotate_rgb_frame,
-    encode_obs,
-    load_actor_checkpoint,
-    obs_scale_for,
-    parse_action_scale,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1692,6 +1681,79 @@ def run_policy_pc_audit(
     )
 
 
+def run_local_adam_audit(seed: int, tolerance: float, device: torch.device) -> dict[str, object]:
+    """Compare the synapse-local implementation with PyTorch Adam."""
+    torch.manual_seed(seed)
+    reference = nn.Sequential(nn.Linear(11, 17), nn.ReLU(), nn.Linear(17, 5)).to(device)
+    local = copy.deepcopy(reference)
+    optimizer = torch.optim.Adam(
+        reference.parameters(), lr=3e-4, betas=(0.9, 0.999), eps=1e-8
+    )
+    updater = LocalPCWeightUpdater(
+        rule="local_adam",
+        learning_rate=3e-4,
+        weight_clip=0.0,
+        beta=0.9,
+        beta2=0.999,
+        epsilon=1e-8,
+    )
+    maximum_parameter_error = 0.0
+    maximum_first_moment_error = 0.0
+    maximum_second_moment_error = 0.0
+    for _step in range(64):
+        local_gradients: list[torch.Tensor] = []
+        optimizer.zero_grad(set_to_none=True)
+        for reference_parameter, local_parameter in zip(
+            reference.parameters(), local.parameters(), strict=True
+        ):
+            gradient = torch.randn_like(reference_parameter)
+            reference_parameter.grad = gradient.clone()
+            local_gradients.append(gradient)
+            if reference_parameter.shape != local_parameter.shape:
+                raise RuntimeError("local Adam audit parameter mismatch")
+        optimizer.step()
+        updater.step(local.parameters(), local_gradients)
+        for reference_parameter, local_parameter in zip(
+            reference.parameters(), local.parameters(), strict=True
+        ):
+            maximum_parameter_error = max(
+                maximum_parameter_error,
+                float((reference_parameter - local_parameter).abs().max().cpu()),
+            )
+            state = optimizer.state[reference_parameter]
+            maximum_first_moment_error = max(
+                maximum_first_moment_error,
+                float(
+                    (
+                        state["exp_avg"]
+                        - updater.local_state[id(local_parameter)]
+                    ).abs().max().cpu()
+                ),
+            )
+            maximum_second_moment_error = max(
+                maximum_second_moment_error,
+                float(
+                    (
+                        state["exp_avg_sq"]
+                        - updater.local_second_state[id(local_parameter)]
+                    ).abs().max().cpu()
+                ),
+            )
+    passed = max(
+        maximum_parameter_error,
+        maximum_first_moment_error,
+        maximum_second_moment_error,
+    ) <= tolerance
+    return {
+        "steps": 64,
+        "maximum_parameter_error": maximum_parameter_error,
+        "maximum_first_moment_error": maximum_first_moment_error,
+        "maximum_second_moment_error": maximum_second_moment_error,
+        "tolerance": tolerance,
+        "passed": passed,
+    }
+
+
 def run_audit(seed: int, tolerance: float, device: torch.device) -> AuditResult:
     torch.manual_seed(seed)
     batch_size, state_dim, action_dim, hidden = 64, 17, 6, 32
@@ -2288,16 +2350,20 @@ class LocalPCWeightUpdater:
         learning_rate: float,
         weight_clip: float,
         beta: float,
+        beta2: float = 0.999,
         epsilon: float = 1e-8,
     ) -> None:
-        if rule not in {"wup", "momentum", "rms_precision"}:
+        if rule not in {"wup", "momentum", "rms_precision", "local_adam"}:
             raise ValueError(f"unsupported local PC update rule: {rule}")
         self.rule = rule
         self.learning_rate = float(learning_rate)
         self.weight_clip = float(weight_clip)
         self.beta = float(beta)
+        self.beta2 = float(beta2)
         self.epsilon = float(epsilon)
         self.local_state: dict[int, torch.Tensor] = {}
+        self.local_second_state: dict[int, torch.Tensor] = {}
+        self.local_step: dict[int, int] = {}
 
     @torch.no_grad()
     def step(
@@ -2325,7 +2391,31 @@ class LocalPCWeightUpdater:
                     gradient, gradient, value=1.0 - self.beta
                 )
                 update = gradient / (state.sqrt() + self.epsilon)
-            parameter.add_(update, alpha=-self.learning_rate)
+            elif self.rule == "local_adam":
+                first = self.local_state.setdefault(
+                    id(parameter), torch.zeros_like(parameter)
+                )
+                second = self.local_second_state.setdefault(
+                    id(parameter), torch.zeros_like(parameter)
+                )
+                step = self.local_step.get(id(parameter), 0) + 1
+                self.local_step[id(parameter)] = step
+                first.lerp_(gradient, 1.0 - self.beta)
+                second.mul_(self.beta2).addcmul_(
+                    gradient, gradient, value=1.0 - self.beta2
+                )
+                bias_correction1 = 1.0 - self.beta ** step
+                bias_correction2_sqrt = math.sqrt(1.0 - self.beta2 ** step)
+                denominator = second.sqrt().div_(bias_correction2_sqrt).add_(
+                    self.epsilon
+                )
+                parameter.addcdiv_(
+                    first,
+                    denominator,
+                    value=-self.learning_rate / bias_correction1,
+                )
+            if self.rule != "local_adam":
+                parameter.add_(update, alpha=-self.learning_rate)
             if self.weight_clip > 0.0:
                 parameter.clamp_(-self.weight_clip, self.weight_clip)
 
@@ -2390,18 +2480,21 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
         learning_rate=args.local_engine_model_alpha,
         weight_clip=args.local_engine_weight_clip,
         beta=args.local_engine_update_beta,
+        beta2=args.local_engine_update_beta2,
     )
     g_updater = LocalPCWeightUpdater(
         rule=args.local_engine_update_rule,
         learning_rate=args.local_engine_g_alpha,
         weight_clip=args.local_engine_weight_clip,
         beta=args.local_engine_update_beta,
+        beta2=args.local_engine_update_beta2,
     )
     policy_updater = LocalPCWeightUpdater(
         rule=args.local_engine_update_rule,
         learning_rate=args.local_engine_policy_alpha,
         weight_clip=args.local_engine_weight_clip,
         beta=args.local_engine_update_beta,
+        beta2=args.local_engine_update_beta2,
     )
     circuit = AutonomousNeuralReactivationCircuit(
         capacity=args.local_engine_reactivation_capacity,
@@ -2427,6 +2520,38 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     acquisition_snapshots: list[dict[str, object]] = []
+    captured_adaptive_update: dict[str, np.ndarray] = {}
+
+    def capture_adaptive_role(
+        role: str,
+        parameters: list[torch.Tensor],
+        gradients: list[torch.Tensor],
+        updater: LocalPCWeightUpdater,
+        *,
+        post: bool,
+    ) -> None:
+        suffix = "post" if post else "pre"
+        for index, (parameter, gradient) in enumerate(
+            zip(parameters, gradients, strict=True)
+        ):
+            key = id(parameter)
+            captured_adaptive_update[f"{role}_parameter_{index}_{suffix}"] = (
+                parameter.detach().cpu().numpy().copy()
+            )
+            captured_adaptive_update[f"{role}_gradient_{index}"] = (
+                gradient.detach().cpu().numpy().copy()
+            )
+            state = updater.local_state.get(key)
+            second = updater.local_second_state.get(key)
+            captured_adaptive_update[f"{role}_first_{index}_{suffix}"] = (
+                torch.zeros_like(parameter) if state is None else state
+            ).detach().cpu().numpy().copy()
+            captured_adaptive_update[f"{role}_second_{index}_{suffix}"] = (
+                torch.zeros_like(parameter) if second is None else second
+            ).detach().cpu().numpy().copy()
+            captured_adaptive_update[f"{role}_step_{index}_{suffix}"] = np.asarray(
+                updater.local_step.get(key, 0), dtype=np.int64
+            )
     if args.acquisition_snapshot_every:
         neutral_snapshot = Path(f"{args.output}_step000000")
         model.save(neutral_snapshot)
@@ -2465,10 +2590,34 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
                 transition_loss, transition_gradients = fixed_prediction_pc_gradients(
                     transition, transition_input, next_obs_t
                 )
+                capture_this_update = bool(args.capture_local_update) and (
+                    update_count + 1 == args.capture_update_step
+                )
+                if capture_this_update:
+                    captured_adaptive_update["observation_batch"] = obs.copy()
+                    captured_adaptive_update["action_batch"] = actions.copy()
+                    captured_adaptive_update["reward_batch"] = rewards.copy()
+                    captured_adaptive_update["next_observation_batch"] = next_obs.copy()
+                    captured_adaptive_update["done_batch"] = dones.copy()
+                    captured_adaptive_update["transition_input_batch"] = (
+                        transition_input.detach().cpu().numpy().copy()
+                    )
+                transition_parameters = list(transition.parameters())
+                transition_gradients = list(transition_gradients)
+                if capture_this_update:
+                    capture_adaptive_role(
+                        "transition", transition_parameters, transition_gradients,
+                        model_updater, post=False,
+                    )
                 model_updater.step(
-                    transition.parameters(),
+                    transition_parameters,
                     transition_gradients,
                 )
+                if capture_this_update:
+                    capture_adaptive_role(
+                        "transition", transition_parameters, transition_gradients,
+                        model_updater, post=True,
+                    )
 
                 with torch.no_grad():
                     next_action, next_log_probability = model.actor.action_log_prob(
@@ -2480,18 +2629,36 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
                     target_q = rewards_t + (1.0 - dones_t) * args.discount * (
                         next_q - temperature * next_log_probability.reshape(-1, 1)
                     )
+                    if capture_this_update:
+                        captured_adaptive_update["target_q_batch"] = (
+                            target_q.detach().cpu().numpy().copy()
+                        )
 
                 critic_input = torch.cat((obs_t, actions_t), dim=1)
                 critic_loss_value = 0.0
-                for q_network in model.critic.q_networks:
+                for q_index, q_network in enumerate(model.critic.q_networks):
                     local_loss, local_gradients = fixed_prediction_pc_gradients(
                         q_network, critic_input, target_q
                     )
+                    q_parameters = list(q_network.parameters())
+                    local_gradients = [
+                        0.5 * gradient for gradient in local_gradients
+                    ]
+                    if capture_this_update:
+                        capture_adaptive_role(
+                            f"g{q_index}", q_parameters, local_gradients,
+                            g_updater, post=False,
+                        )
                     critic_loss_value += float(local_loss.cpu())
                     g_updater.step(
-                        q_network.parameters(),
-                        (0.5 * gradient for gradient in local_gradients),
+                        q_parameters,
+                        local_gradients,
                     )
+                    if capture_this_update:
+                        capture_adaptive_role(
+                            f"g{q_index}", q_parameters, local_gradients,
+                            g_updater, post=True,
+                        )
 
                 policy_noise = torch.randn(
                     (obs_t.shape[0], action_dim), device=device
@@ -2506,10 +2673,22 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
                     policy_cache,
                     temperature,
                 )
+                actor_parameters = list(model.actor.parameters())
+                actor_gradients = list(actor_gradients)
+                if capture_this_update:
+                    capture_adaptive_role(
+                        "policy", actor_parameters, actor_gradients,
+                        policy_updater, post=False,
+                    )
                 policy_updater.step(
-                    model.actor.parameters(),
+                    actor_parameters,
                     actor_gradients,
                 )
+                if capture_this_update:
+                    capture_adaptive_role(
+                        "policy", actor_parameters, actor_gradients,
+                        policy_updater, post=True,
+                    )
                 polyak_update(
                     model.critic.parameters(),
                     model.critic_target.parameters(),
@@ -2589,6 +2768,26 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
     env.close()
 
     model.save(output)
+    if args.capture_local_update:
+        if not captured_adaptive_update:
+            raise SystemExit(
+                f"adaptive update {args.capture_update_step} was not reached"
+            )
+        capture_path = Path(args.capture_local_update)
+        capture_path.parent.mkdir(parents=True, exist_ok=True)
+        captured_adaptive_update["meta_json"] = np.asarray(json.dumps({
+            "format": "walker2d_adaptive_pc_update_v1",
+            "update": args.capture_update_step,
+            "rule": args.local_engine_update_rule,
+            "beta1": args.local_engine_update_beta,
+            "beta2": args.local_engine_update_beta2,
+            "learning_rate": args.local_engine_learning_rate,
+            "model_alpha": args.local_engine_model_alpha,
+            "g_alpha": args.local_engine_g_alpha,
+            "policy_alpha": args.local_engine_policy_alpha,
+            "gradient_transport": "fixed_prediction_predictive_coding_local",
+        }))
+        np.savez_compressed(capture_path, **captured_adaptive_update)
     result = {
         "method": "five_role_local_engine_neural_reactivation_from_neutral",
         "env_id": "Walker2d-v5",
@@ -2604,10 +2803,15 @@ def train_local_walker_from_neutral(args: argparse.Namespace) -> int:
         "weight_update": (
             "native_predictive_coding_wup"
             if args.local_engine_update_rule == "wup"
-            else f"diagnostic_local_{args.local_engine_update_rule}"
+            else (
+                "synapse_local_adaptive_pc"
+                if args.local_engine_update_rule == "local_adam"
+                else f"diagnostic_local_{args.local_engine_update_rule}"
+            )
         ),
         "local_update_rule": args.local_engine_update_rule,
         "local_update_beta": args.local_engine_update_beta,
+        "local_update_beta2": args.local_engine_update_beta2,
         "optimizer": None,
         "optimizer_auxiliary_state": args.local_engine_update_rule != "wup",
         "weight_clip": args.local_engine_weight_clip,
@@ -7109,1624 +7313,8 @@ def gait_credit_np(
         * max_angle_credit
     )
 
-def locomotion_preference_torch(
-    state: torch.Tensor,
-    action: torch.Tensor,
-    *,
-    velocity_idx: int,
-    target_velocity: float,
-    height_idx: int | None,
-    height_target: float,
-    angle_idx: int | None,
-    stall_weight: float,
-    upright_weight: float,
-    angle_weight: float,
-    action_weight: float,
-) -> torch.Tensor:
-    forward_velocity = state[:, velocity_idx]
-    score = forward_velocity - stall_weight * F.relu(target_velocity - forward_velocity)
-    if height_idx is not None and upright_weight > 0.0:
-        score = score - upright_weight * F.relu(height_target - state[:, height_idx])
-    if angle_idx is not None and angle_weight > 0.0:
-        score = score - angle_weight * torch.abs(state[:, angle_idx])
-    if action_weight > 0.0:
-        score = score - action_weight * action.pow(2).mean(dim=1)
-    return score
-
-def pc_aif_preference_torch(
-    state: torch.Tensor,
-    action: torch.Tensor,
-    *,
-    velocity_idx: int,
-    target_velocity: float,
-    height_idx: int | None,
-    height_target: float,
-    angle_idx: int | None,
-    stall_weight: float,
-    upright_weight: float,
-    angle_weight: float,
-    action_weight: float,
-    preference: str,
-) -> torch.Tensor:
-    forward_velocity = state[:, velocity_idx]
-    if preference == "halfcheetah_reward":
-        return forward_velocity - action_weight * action.pow(2).sum(dim=1)
-    return locomotion_preference_torch(
-        state,
-        action,
-        velocity_idx=velocity_idx,
-        target_velocity=target_velocity,
-        height_idx=height_idx,
-        height_target=height_target,
-        angle_idx=angle_idx,
-        stall_weight=stall_weight,
-        upright_weight=upright_weight,
-        angle_weight=angle_weight,
-        action_weight=action_weight,
-    )
-
-def int_list_arg(spec: str) -> set[int]:
-    if not str(spec).strip():
-        return set()
-    return {int(part.strip()) for part in str(spec).split(",") if part.strip()}
-
-def write_rgb_video(out: Path, frames: list[np.ndarray], fps: int) -> None:
-    import imageio.v2 as imageio
-
-    out.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        imageio.mimsave(out, frames, fps=fps, macro_block_size=1)
-    except Exception:
-        with tempfile.TemporaryDirectory(prefix="rgb_video_frames_") as tmpdir:
-            tmp = Path(tmpdir)
-            try:
-                from PIL import Image
-            except Exception as exc:
-                raise SystemExit(f"imageio failed and PIL is unavailable: {exc}") from exc
-            for idx, frame in enumerate(frames):
-                Image.fromarray(frame).save(tmp / f"frame_{idx:06d}.png")
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-framerate",
-                    str(fps),
-                    "-i",
-                    str(tmp / "frame_%06d.png"),
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-movflags",
-                    "+faststart",
-                    str(out),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
-def run_pc_aif_gait_acquisition(args: argparse.Namespace, device: torch.device) -> int:
-    if args.pc_aif_strict_main:
-        banned_values = {
-            "--pc-aif-random-steps": float(args.pc_aif_random_steps),
-            "--pc-aif-action-prior": float(args.pc_aif_action_prior),
-            "--action-inference-warmup-steps": float(args.action_inference_warmup_steps),
-            "--pc-aif-sequence-policy-weight": float(args.pc_aif_sequence_policy_weight),
-            "--pc-aif-random-sequence-frac": float(args.pc_aif_random_sequence_frac),
-            "--front-leg-use-weight": float(args.front_leg_use_weight),
-            "--limb-action-balance-weight": float(args.limb_action_balance_weight),
-            "--front-foot-clearance-weight": float(args.front_foot_clearance_weight),
-            "--front-foot-lift-weight": float(args.front_foot_lift_weight),
-            "--front-foot-drag-weight": float(args.front_foot_drag_weight),
-            "--foot-clearance-imbalance-weight": float(args.foot_clearance_imbalance_weight),
-        }
-        nonzero = [name for name, value in banned_values.items() if abs(value) > 1e-12]
-        if nonzero:
-            raise SystemExit("--pc-aif-strict-main forbids crutch flags: " + ", ".join(nonzero))
-        if args.pc_aif_action_selection != "g":
-            raise SystemExit("--pc-aif-strict-main requires --pc-aif-action-selection g")
-        if abs(args.sigma_decay - 1.0) > 1e-12:
-            raise SystemExit("--pc-aif-strict-main requires --sigma-decay 1.0")
-        if args.pc_aif_precision_mode != "error":
-            raise SystemExit("--pc-aif-strict-main requires --pc-aif-precision-mode error")
-
-    make_kwargs: dict[str, object] = {"max_episode_steps": args.steps}
-    if args.pc_aif_disable_health_termination:
-        make_kwargs["terminate_when_unhealthy"] = False
-    render_episode_set = int_list_arg(args.recovery_render_episodes)
-    render_requested = args.recovery_render_out is not None and bool(render_episode_set)
-    render_frames: list[np.ndarray] = []
-    if render_requested and len(render_episode_set) != 1:
-        raise SystemExit(
-            "--recovery-render-episodes must contain exactly one episode for PC/AIF gait acquisition. "
-            "Stitching multiple reset episodes into one recovery video is forbidden by ARCHITECTURE_GUARDRAILS.md."
-        )
-    if render_requested:
-        make_kwargs.update({"render_mode": "rgb_array", "width": args.width, "height": args.height})
-    env = gym.make(args.env_id, **make_kwargs)
-    if not isinstance(env.action_space, gym.spaces.Box):
-        raise SystemExit("--pc-aif-gait-acquisition requires a Box action space")
-    obs_scale = obs_scale_for(env.observation_space)
-    action_low = np.asarray(env.action_space.low, dtype=np.float32).reshape(-1)
-    action_high = np.asarray(env.action_space.high, dtype=np.float32).reshape(-1)
-    obs_dim = int(obs_scale.shape[0])
-    state_dim = obs_dim + 1
-    action_dim = int(action_low.shape[0])
-    recurrent_dim = max(args.pc_aif_recurrent_state_dim, 0)
-    controller_state_dim = state_dim + recurrent_dim
-    action_scale_after = parse_action_scale(args.action_scale_after, action_dim)
-    posture_height_idx = 0 if args.upright_weight > 0.0 else None
-    posture_angle_idx = 1 if args.angle_weight > 0.0 else None
-    if "HalfCheetah" in args.env_id:
-        floor_geom_id = int(env.unwrapped.model.geom("floor").id)
-        front_foot_geom_id = int(env.unwrapped.model.geom("ffoot").id)
-        back_foot_geom_id = int(env.unwrapped.model.geom("bfoot").id)
-    elif "Walker2d" in args.env_id:
-        floor_geom_id = int(env.unwrapped.model.geom("floor").id)
-        front_foot_geom_id = int(env.unwrapped.model.geom("foot_left_geom").id)
-        back_foot_geom_id = int(env.unwrapped.model.geom("foot_geom").id)
-    else:
-        floor_geom_id = None
-        front_foot_geom_id = None
-        back_foot_geom_id = None
-
-    encoder = MLP(state_dim, args.hidden, state_dim).to(device)
-    decoder = MLP(state_dim, args.hidden, state_dim).to(device)
-    transition_model = MLP(state_dim + action_dim, args.hidden, state_dim).to(device)
-    recurrent_cell = (
-        nn.GRUCell(state_dim + action_dim + state_dim, recurrent_dim).to(device)
-        if recurrent_dim > 0
-        else None
-    )
-    recurrent_predictor = (
-        MLP(recurrent_dim, args.hidden, state_dim).to(device)
-        if recurrent_dim > 0
-        else None
-    )
-    g_value = ContinuousG(
-        controller_state_dim,
-        action_dim,
-        args.hidden,
-        bilinear_action_head=args.pc_aif_bilinear_g,
-    ).to(device)
-    if args.pc_aif_neutral_g:
-        g_output = g_value.net.net[-1]
-        assert isinstance(g_output, nn.Linear)
-        nn.init.zeros_(g_output.weight)
-        nn.init.zeros_(g_output.bias)
-    actor = ContinuousActor(controller_state_dim, args.hidden, action_low, action_high).to(device)
-    if args.pc_aif_neutral_policy:
-        actor_output = actor.net.net[-1]
-        assert isinstance(actor_output, nn.Linear)
-        nn.init.zeros_(actor_output.weight)
-        nn.init.zeros_(actor_output.bias)
-    policy_load_mode: str | None = None
-    if args.load_policy is not None:
-        checkpoint = torch.load(args.load_policy, map_location=device, weights_only=False)
-        policy_load_mode = load_actor_state_into_controller(
-            actor,
-            checkpoint,
-            controller_state_dim=controller_state_dim,
-            action_dim=action_dim,
-            hidden=args.hidden,
-        )
-    model_opt = torch.optim.Adam(
-        list(encoder.parameters()) + list(decoder.parameters()) + list(transition_model.parameters())
-        + ([] if recurrent_cell is None else list(recurrent_cell.parameters()))
-        + ([] if recurrent_predictor is None else list(recurrent_predictor.parameters())),
-        lr=args.lr_model,
-    )
-    g_opt = torch.optim.Adam(g_value.parameters(), lr=args.lr_value)
-    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr_policy)
-
-    low = torch.as_tensor(action_low, dtype=torch.float32, device=device)
-    high = torch.as_tensor(action_high, dtype=torch.float32, device=device)
-
-    args.out_csv.parent.mkdir(parents=True, exist_ok=True)
-    history: list[dict[str, object]] = []
-    total_steps = 0
-    best_episode_return = -float("inf")
-    best_episode_velocity = -float("inf")
-    best_actor_state: dict[str, torch.Tensor] | None = None
-    best_actor_episode: int | None = None
-    consolidated_actor_state: dict[str, torch.Tensor] | None = (
-        {name: parameter.detach().clone() for name, parameter in actor.named_parameters()}
-        if args.pc_aif_consolidation_weight > 0.0
-        else None
-    )
-    consolidated_g_state: dict[str, torch.Tensor] | None = (
-        {name: parameter.detach().clone() for name, parameter in g_value.named_parameters()}
-        if args.pc_aif_g_consolidation_weight > 0.0
-        else None
-    )
-    actor_eligibility: dict[str, torch.Tensor] | None = (
-        {name: torch.zeros_like(parameter.detach()) for name, parameter in actor.named_parameters()}
-        if args.pc_aif_actor_eligibility_lr > 0.0
-        else None
-    )
-    g_eligibility: dict[str, torch.Tensor] | None = (
-        {name: torch.zeros_like(parameter.detach()) for name, parameter in g_value.named_parameters()}
-        if args.pc_aif_episode_g_eligibility_lr > 0.0
-        else None
-    )
-    prediction_error_ema = 0.0
-    g_error_ema = 0.0
-    preference_ema = 0.0
-    preference_var_ema = 0.0
-    velocity_ema = 0.0
-    gait_success_ema = 0.0
-    gait_success_memory = 0.0
-    episode_consolidation_active = not args.pc_aif_episode_consolidation_dormant_until_pass
-    consolidation_weight_current = args.pc_aif_consolidation_weight
-    g_consolidation_active = not args.pc_aif_g_consolidation_dormant_until_pass
-    g_consolidation_weight_current = args.pc_aif_g_consolidation_weight
-    gait_pass_seen = False
-
-    with args.out_csv.open("w", newline="", encoding="ascii") as handle:
-        fieldnames = [
-            "episode",
-            "perturbed",
-            "steps",
-            "return",
-            "mean_forward_velocity",
-            "x_displacement",
-            "mean_torso_height",
-            "min_torso_height",
-            "mean_abs_torso_angle",
-            "max_abs_torso_angle",
-            "mean_joint_angle_range",
-            "min_joint_angle_range",
-            "right_leg_range",
-            "left_leg_range",
-            "min_leg_group_range",
-            "leg_range_balance",
-            "front_foot_contact_fraction",
-            "back_foot_contact_fraction",
-            "dual_foot_contact_fraction",
-            "no_foot_contact_fraction",
-            "nonfoot_floor_contact_fraction",
-            "contact_switches",
-            "alternating_contact_switches",
-            "contact_alternation_score",
-            "transition_loss",
-            "reconstruction_loss",
-            "policy_loss",
-            "candidate_advantage",
-            "action_sigma",
-            "g_error",
-            "success_signal",
-            "g_success_signal",
-            "actor_success_signal",
-            "success_fast",
-            "success_memory",
-        ]
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for episode in range(args.episodes):
-            episode_perturbed = episode >= args.perturb_after_episodes
-            row_perturbed = episode_perturbed
-            obs, _info = env.reset(seed=args.seed + episode)
-            prev_x = float(env.unwrapped.data.qpos[0]) if hasattr(env.unwrapped, "data") else 0.0
-            prev_front_foot_z = (
-                float(env.unwrapped.data.geom_xpos[front_foot_geom_id][2])
-                if front_foot_geom_id is not None
-                else 0.0
-            )
-            x0 = prev_x
-            last_forward_velocity = 0.0
-            episode_return = 0.0
-            velocities: list[float] = []
-            torso_heights: list[float] = []
-            torso_abs_angles: list[float] = []
-            joint_angle_samples: list[np.ndarray] = []
-            front_contact_samples: list[bool] = []
-            back_contact_samples: list[bool] = []
-            nonfoot_contact_samples: list[bool] = []
-            transition_losses: list[float] = []
-            reconstruction_losses: list[float] = []
-            policy_losses: list[float] = []
-            candidate_advantages: list[float] = []
-            action_sigmas: list[float] = []
-            g_errors: list[float] = []
-            success_signals: list[float] = []
-            g_success_signals: list[float] = []
-            actor_success_signals: list[float] = []
-            success_fast_values: list[float] = []
-            success_memory_values: list[float] = []
-            g_trace: list[tuple[torch.Tensor, torch.Tensor]] = []
-            bootstrap_eligibility = {
-                name: torch.zeros_like(parameter.detach())
-                for name, parameter in g_value.named_parameters()
-            }
-            actor_trace: list[tuple[torch.Tensor, torch.Tensor]] = []
-            previous_action_t = torch.zeros(1, action_dim, dtype=torch.float32, device=device)
-            recurrent_hidden = (
-                torch.zeros(1, recurrent_dim, dtype=torch.float32, device=device)
-                if recurrent_dim > 0
-                else None
-            )
-
-            for step in range(args.steps):
-                step_perturbed = args.perturb_after_steps >= 0 and total_steps >= args.perturb_after_steps
-                perturbed = episode_perturbed or step_perturbed
-                row_perturbed = row_perturbed or perturbed
-                encoded = np.concatenate(
-                    [encode_obs(obs, obs_scale), np.asarray([last_forward_velocity], dtype=np.float32)],
-                )
-                state = torch.as_tensor(encoded[None, :], dtype=torch.float32, device=device)
-                controller_state = (
-                    torch.cat([state, recurrent_hidden], dim=1)
-                    if recurrent_hidden is not None
-                    else state
-                )
-                with torch.no_grad():
-                    policy_action = actor(controller_state)
-                    if (
-                        gait_pass_seen
-                        and consolidated_actor_state is not None
-                        and args.pc_aif_consolidated_action_prior_weight > 0.0
-                    ):
-                        prior_weight = float(np.clip(args.pc_aif_consolidated_action_prior_weight, 0.0, 1.0))
-                        consolidated_action = torch.func.functional_call(
-                            actor,
-                            consolidated_actor_state,
-                            (controller_state,),
-                        )
-                        policy_action = (
-                            (1.0 - prior_weight) * policy_action
-                            + prior_weight * consolidated_action
-                        )
-                    sequence_states_for_update: torch.Tensor | None = None
-                    sequence_actions_for_update: torch.Tensor | None = None
-                    if total_steps < args.pc_aif_random_steps:
-                        action_t = low + torch.rand_like(policy_action) * (high - low)
-                        inferred_target = action_t
-                    elif args.pc_aif_action_selection == "g":
-                        tiled_state = controller_state.repeat_interleave(args.policy_perturb_candidates, dim=0)
-                        motor_center = (
-                            args.pc_aif_motor_momentum * previous_action_t
-                            + (1.0 - args.pc_aif_motor_momentum) * policy_action
-                        )
-                        center = motor_center.repeat_interleave(args.policy_perturb_candidates, dim=0)
-                        if args.pc_aif_precision_mode == "error":
-                            stall_error = max(args.velocity_target - velocity_ema, 0.0)
-                            preference_std = math.sqrt(max(preference_var_ema, 0.0))
-                            imprecision = (
-                                1.0
-                                + args.pc_aif_prediction_error_gain * prediction_error_ema
-                                + args.pc_aif_g_error_gain * g_error_ema
-                                + args.pc_aif_stall_error_gain * stall_error
-                                + args.pc_aif_preference_var_gain * preference_std
-                            )
-                            if args.pc_aif_success_precision_gain > 0.0:
-                                imprecision = imprecision / (
-                                    1.0 + args.pc_aif_success_precision_gain * gait_success_ema
-                                )
-                            sigma = float(np.clip(
-                                args.policy_perturb_sigma * imprecision,
-                                args.pc_aif_sigma_min,
-                                args.pc_aif_sigma_max,
-                            ))
-                        else:
-                            sigma = args.policy_perturb_sigma * max(
-                                args.sigma_decay ** max(total_steps - args.pc_aif_random_steps, 0),
-                                0.1,
-                            )
-                        candidate = center + sigma * torch.randn_like(center)
-                        action_prior = args.pc_aif_action_prior * (
-                            args.sigma_decay ** max(total_steps - args.pc_aif_random_steps, 0)
-                        )
-                        if action_prior > 1e-6:
-                            random_candidate = low + torch.rand_like(candidate) * (high - low)
-                            candidate = action_prior * random_candidate + (1.0 - action_prior) * candidate
-                        candidate = torch.maximum(torch.minimum(candidate, high), low)
-                        scores = g_value(tiled_state, candidate).reshape(1, args.policy_perturb_candidates)
-                        candidates = candidate.reshape(1, args.policy_perturb_candidates, action_dim)
-                        best_idx = torch.argmax(scores, dim=1)
-                        inferred_target = candidates[torch.arange(1, device=device), best_idx]
-                        with torch.no_grad():
-                            policy_score = g_value(controller_state, policy_action).reshape(-1)[0]
-                            selected_score = scores.reshape(-1)[int(best_idx.item())]
-                            candidate_advantages.append(float((selected_score - policy_score).cpu()))
-                        action_sigmas.append(float(sigma))
-                        if args.pc_aif_g_settle_steps > 0:
-                            with torch.enable_grad():
-                                base_action = inferred_target.detach()
-                                action_activity = nn.Parameter(base_action.clone())
-                                settle_opt = torch.optim.SGD([action_activity], lr=args.pc_aif_g_settle_lr)
-                                settle_state = controller_state.detach()
-                                policy_anchor = motor_center.detach()
-                                for _settle_idx in range(args.pc_aif_g_settle_steps):
-                                    settled_action = torch.maximum(torch.minimum(action_activity, high), low)
-                                    trust_loss = F.mse_loss(settled_action, policy_anchor)
-                                    settle_loss = (
-                                        -g_value(settle_state, settled_action).mean()
-                                        + args.pc_aif_g_settle_trust * trust_loss
-                                    )
-                                    settle_opt.zero_grad()
-                                    settle_loss.backward()
-                                    if args.grad_clip > 0.0:
-                                        torch.nn.utils.clip_grad_norm_([action_activity], args.grad_clip)
-                                    settle_opt.step()
-                                    with torch.no_grad():
-                                        action_activity.clamp_(low, high)
-                                inferred_target = torch.maximum(torch.minimum(action_activity.detach(), high), low)
-                        blend_error = max(args.velocity_target - (velocities[-1] if velocities else 0.0), 0.0)
-                        blend = min(
-                            args.action_inference_blend_max,
-                            args.action_inference_blend_min + args.action_inference_blend_gain * blend_error,
-                        )
-                        if total_steps < args.action_inference_warmup_steps:
-                            blend = 0.0
-                        action_t = (1.0 - blend) * policy_action + blend * inferred_target
-                        if args.pc_aif_motor_momentum > 0.0:
-                            action_t = (
-                                args.pc_aif_motor_momentum * previous_action_t
-                                + (1.0 - args.pc_aif_motor_momentum) * action_t
-                            )
-                    else:
-                        rollout_state = state.repeat_interleave(args.policy_perturb_candidates, dim=0)
-                        rollout_controller_state = controller_state.repeat_interleave(args.policy_perturb_candidates, dim=0)
-                        first_actions: torch.Tensor | None = None
-                        sequence_states: list[torch.Tensor] = []
-                        sequence_actions: list[torch.Tensor] = []
-                        total_scores = torch.zeros(rollout_state.shape[0], dtype=state.dtype, device=device)
-                        sequence_noise = torch.zeros(rollout_state.shape[0], action_dim, dtype=state.dtype, device=device)
-                        random_sequence_mask: torch.Tensor | None = None
-                        if args.pc_aif_random_sequence_frac > 0.0:
-                            random_sequence_mask = (
-                                torch.rand(rollout_state.shape[0], 1, dtype=state.dtype, device=device)
-                                < args.pc_aif_random_sequence_frac
-                            )
-                        for horizon_idx in range(max(args.horizon, 1)):
-                            center = actor(rollout_controller_state)
-                            sigma = args.policy_perturb_sigma * max(args.sigma_decay ** max(total_steps - args.pc_aif_random_steps, 0), 0.1)
-                            fresh_noise = torch.randn_like(center)
-                            rho = min(max(args.pc_aif_sequence_noise_rho, 0.0), 0.999)
-                            if rho > 0.0:
-                                sequence_noise = rho * sequence_noise + math.sqrt(max(1.0 - rho * rho, 1e-8)) * fresh_noise
-                                noise = sequence_noise
-                            else:
-                                noise = fresh_noise
-                            candidate = center + sigma * noise
-                            if random_sequence_mask is not None:
-                                random_candidate = low + torch.rand_like(center) * (high - low)
-                                candidate = torch.where(random_sequence_mask, random_candidate, candidate)
-                            action_prior = args.pc_aif_action_prior * (
-                                args.sigma_decay ** max(total_steps - args.pc_aif_random_steps, 0)
-                            )
-                            if action_prior > 1e-6 and horizon_idx == 0:
-                                random_candidate = low + torch.rand_like(center) * (high - low)
-                                candidate = (
-                                    action_prior * random_candidate
-                                    + (1.0 - action_prior) * candidate
-                                )
-                            candidate = torch.maximum(torch.minimum(candidate, high), low)
-                            if first_actions is None:
-                                first_actions = candidate
-                            predicted_delta = transition_model(torch.cat([rollout_state, candidate], dim=1))
-                            rollout_state = (rollout_state + predicted_delta).clamp(-5.0, 5.0)
-                            if recurrent_dim > 0:
-                                recurrent_part = rollout_controller_state[:, state_dim:]
-                                recurrent_input = torch.cat([rollout_state, candidate, predicted_delta], dim=1)
-                                assert recurrent_cell is not None
-                                recurrent_part = recurrent_cell(recurrent_input, recurrent_part)
-                                rollout_controller_state = torch.cat([rollout_state, recurrent_part], dim=1)
-                            else:
-                                rollout_controller_state = rollout_state
-                            sequence_states.append(rollout_controller_state)
-                            sequence_actions.append(candidate)
-                            total_scores = total_scores + pc_aif_preference_torch(
-                                rollout_state,
-                                candidate,
-                                velocity_idx=state_dim - 1,
-                                target_velocity=args.velocity_target,
-                                height_idx=posture_height_idx,
-                                height_target=args.height_target,
-                                angle_idx=posture_angle_idx,
-                                stall_weight=args.stall_weight,
-                                upright_weight=args.upright_weight,
-                                angle_weight=args.angle_weight,
-                                action_weight=args.action_penalty_weight,
-                                preference=args.pc_aif_preference,
-                            )
-                            if args.pc_aif_model_uncertainty_weight > 0.0:
-                                total_scores = total_scores - args.pc_aif_model_uncertainty_weight * predicted_delta.pow(2).mean(dim=1)
-                        assert first_actions is not None
-                        scores = total_scores.reshape(1, args.policy_perturb_candidates)
-                        candidates = first_actions.reshape(1, args.policy_perturb_candidates, action_dim)
-                        best_idx = torch.argmax(scores, dim=1)
-                        inferred_target = candidates[torch.arange(1, device=device), best_idx]
-                        if args.pc_aif_sequence_policy_weight > 0.0:
-                            best_scalar = int(best_idx.item())
-                            sequence_states_for_update = torch.stack(
-                                [item.reshape(1, args.policy_perturb_candidates, controller_state_dim)[0, best_scalar] for item in sequence_states],
-                                dim=0,
-                            )
-                            sequence_actions_for_update = torch.stack(
-                                [item.reshape(1, args.policy_perturb_candidates, action_dim)[0, best_scalar] for item in sequence_actions],
-                                dim=0,
-                            )
-                        blend_error = max(args.velocity_target - (velocities[-1] if velocities else 0.0), 0.0)
-                        blend = min(
-                            args.action_inference_blend_max,
-                            args.action_inference_blend_min + args.action_inference_blend_gain * blend_error,
-                        )
-                        if total_steps < args.action_inference_warmup_steps:
-                            blend = 0.0
-                        action_t = (1.0 - blend) * policy_action + blend * inferred_target
-                policy_action_for_update = actor(controller_state)
-                action = action_t.detach().cpu().numpy()[0].astype(np.float32)
-                action_delta_penalty = float(
-                    torch.mean((action_t.detach() - previous_action_t) ** 2).cpu()
-                )
-                next_obs, reward, terminated, truncated, _info = env.step(action)
-                x_after = float(env.unwrapped.data.qpos[0]) if hasattr(env.unwrapped, "data") else 0.0
-                forward_velocity = (x_after - prev_x) / 0.008
-                if obs_dim >= 2:
-                    torso_heights.append(float(next_obs[0]))
-                    torso_abs_angles.append(abs(float(next_obs[1])))
-                if hasattr(env.unwrapped, "data") and env.unwrapped.data.qpos.shape[0] > 3:
-                    joint_stop = min(int(env.unwrapped.data.qpos.shape[0]), 9)
-                    joint_angle_samples.append(
-                        np.asarray(
-                            env.unwrapped.data.qpos[3:joint_stop],
-                            dtype=np.float32,
-                        ).copy()
-                    )
-                front_contact, back_contact, nonfoot_contact = floor_contact_flags(
-                    env,
-                    floor_geom_id=floor_geom_id,
-                    front_foot_geom_id=front_foot_geom_id,
-                    back_foot_geom_id=back_foot_geom_id,
-                )
-                front_contact_samples.append(front_contact)
-                back_contact_samples.append(back_contact)
-                nonfoot_contact_samples.append(nonfoot_contact)
-                if (
-                    render_requested
-                    and episode in render_episode_set
-                    and step < args.recovery_render_steps
-                    and step % max(args.recovery_render_stride, 1) == 0
-                ):
-                    caption = (
-                        f"Augmented Algorithm 1 | episode {episode + 1} | "
-                        f"step {step} | velocity {forward_velocity:.2f} m/s"
-                    )
-                    render_frames.append(annotate_rgb_frame(env.render(), caption))
-                prev_x = x_after
-                last_forward_velocity = forward_velocity
-                velocities.append(forward_velocity)
-                episode_return += float(reward)
-
-                next_encoded = np.concatenate(
-                    [encode_obs(next_obs, obs_scale), np.asarray([forward_velocity], dtype=np.float32)],
-                )
-                next_state = torch.as_tensor(next_encoded[None, :], dtype=torch.float32, device=device)
-                action_for_model = torch.as_tensor(action[None, :], dtype=torch.float32, device=device)
-
-                for _update in range(args.model_updates_per_step):
-                    latent = encoder(state)
-                    reconstructed = decoder(latent)
-                    predicted_delta = transition_model(torch.cat([state, action_for_model], dim=1))
-                    transition_loss = F.smooth_l1_loss(predicted_delta, next_state - state)
-                    reconstruction_loss = F.smooth_l1_loss(reconstructed, state)
-                    recurrent_loss = torch.as_tensor(0.0, dtype=state.dtype, device=device)
-                    if (
-                        recurrent_hidden is not None
-                        and recurrent_cell is not None
-                        and recurrent_predictor is not None
-                        and args.pc_aif_recurrent_loss_weight > 0.0
-                    ):
-                        recurrent_error = (next_state - state) - predicted_delta.detach()
-                        proposed_hidden = recurrent_cell(
-                            torch.cat([state.detach(), action_for_model.detach(), recurrent_error.detach()], dim=1),
-                            recurrent_hidden.detach(),
-                        )
-                        recurrent_delta = recurrent_predictor(proposed_hidden)
-                        recurrent_loss = F.smooth_l1_loss(recurrent_delta, next_state - state)
-                    model_loss = (
-                        transition_loss
-                        + reconstruction_loss
-                        + args.pc_aif_recurrent_loss_weight * recurrent_loss
-                    )
-                    model_opt.zero_grad()
-                    model_loss.backward()
-                    if args.grad_clip > 0.0:
-                        model_parameters = (
-                            list(encoder.parameters())
-                            + list(decoder.parameters())
-                            + list(transition_model.parameters())
-                            + ([] if recurrent_cell is None else list(recurrent_cell.parameters()))
-                            + ([] if recurrent_predictor is None else list(recurrent_predictor.parameters()))
-                        )
-                        torch.nn.utils.clip_grad_norm_(
-                            model_parameters,
-                            args.grad_clip,
-                        )
-                    model_opt.step()
-                transition_losses.append(float(transition_loss.detach().cpu()))
-                reconstruction_losses.append(float(reconstruction_loss.detach().cpu()))
-
-                if recurrent_hidden is not None:
-                    with torch.no_grad():
-                        recurrent_delta = transition_model(torch.cat([state, action_for_model], dim=1))
-                        recurrent_error = (next_state - state) - recurrent_delta
-                        assert recurrent_cell is not None
-                        recurrent_hidden = recurrent_cell(
-                            torch.cat([state, action_for_model, recurrent_error], dim=1),
-                            recurrent_hidden,
-                        ).detach()
-
-                preference_baseline_before = preference_ema
-                if args.pc_aif_preference == "env_reward":
-                    realized_preference = float(reward)
-                else:
-                    realized_preference = continuous_recovery_preference_np(next_obs, action, forward_velocity, args)
-                if args.action_smoothness_weight > 0.0:
-                    realized_preference -= (
-                        args.action_smoothness_weight * action_delta_penalty
-                    )
-                if nonfoot_contact:
-                    realized_preference -= args.pc_aif_nonfoot_contact_penalty
-                if obs_dim >= 2 and args.pc_aif_torso_angle_penalty > 0.0:
-                    angle_excess = max(
-                        abs(float(next_obs[1])) - args.pc_aif_torso_angle_target,
-                        0.0,
-                    )
-                    realized_preference -= (
-                        args.pc_aif_torso_angle_penalty * angle_excess * angle_excess
-                    )
-                if front_foot_geom_id is not None:
-                    front_foot_z = float(env.unwrapped.data.geom_xpos[front_foot_geom_id][2])
-                    back_foot_z = (
-                        float(env.unwrapped.data.geom_xpos[back_foot_geom_id][2])
-                        if back_foot_geom_id is not None
-                        else front_foot_z
-                    )
-                    front_foot_dz = front_foot_z - prev_front_foot_z
-                    clearance = max(front_foot_z - args.front_foot_clearance_target, 0.0)
-                    drag = max(args.front_foot_clearance_target - front_foot_z, 0.0)
-                    lift = abs(front_foot_dz)
-                    realized_preference += (
-                        args.front_foot_clearance_weight * min(clearance, args.front_foot_clearance_cap)
-                        + args.front_foot_lift_weight * min(lift, args.front_foot_lift_cap)
-                        - args.front_foot_drag_weight * drag * max(forward_velocity, 0.0)
-                        - args.foot_clearance_imbalance_weight * abs(front_foot_z - back_foot_z)
-                    )
-                    prev_front_foot_z = front_foot_z
-                with torch.no_grad():
-                    current_g_pred = float(g_value(controller_state.detach(), action_for_model.detach()).detach().cpu().reshape(-1)[0])
-                alpha = float(np.clip(args.pc_aif_error_ema, 0.0, 1.0))
-                prediction_error_scalar = float(transition_loss.detach().cpu())
-                success_signal = max(gait_success_ema, gait_success_memory)
-                coupled_success_signal = math.sqrt(
-                    max(gait_success_ema, 0.0) * max(gait_success_memory, 0.0)
-                )
-                g_success_signal = success_signal
-                if args.pc_aif_g_success_modulation_mode == "coupled":
-                    g_success_signal = coupled_success_signal
-                actor_success_signal = (
-                    coupled_success_signal
-                    if args.pc_aif_actor_success_modulation_mode == "coupled"
-                    else success_signal
-                )
-                raw_preference_blend = 0.0
-                if args.pc_aif_success_raw_preference_blend_gain > 0.0:
-                    success_excess = max(
-                        success_signal - args.pc_aif_success_raw_preference_min_credit,
-                        0.0,
-                    )
-                    success_span = max(
-                        1.0 - args.pc_aif_success_raw_preference_min_credit,
-                        1e-6,
-                    )
-                    raw_preference_blend = float(np.clip(
-                        args.pc_aif_success_raw_preference_blend_gain
-                        * success_excess
-                        / success_span,
-                        0.0,
-                        1.0,
-                    ))
-                g_baseline_preference = realized_preference - preference_baseline_before
-                g_target_preference = (
-                    (1.0 - raw_preference_blend) * g_baseline_preference
-                    + raw_preference_blend * realized_preference
-                    if args.pc_aif_g_use_preference_baseline
-                    else realized_preference
-                )
-                if g_target_preference < 0.0:
-                    g_target_preference *= args.pc_aif_g_negative_preference_scale
-                    if args.pc_aif_success_negative_damping_gain > 0.0:
-                        g_target_preference /= (
-                            1.0
-                            + args.pc_aif_success_negative_damping_gain
-                            * g_success_signal
-                        )
-                g_error_scalar = abs(g_target_preference - current_g_pred)
-                g_errors.append(g_error_scalar)
-                success_signals.append(success_signal)
-                g_success_signals.append(g_success_signal)
-                actor_success_signals.append(actor_success_signal)
-                success_fast_values.append(gait_success_ema)
-                success_memory_values.append(gait_success_memory)
-                preference_delta = realized_preference - preference_ema
-                prediction_error_ema = (1.0 - alpha) * prediction_error_ema + alpha * prediction_error_scalar
-                g_error_ema = (1.0 - alpha) * g_error_ema + alpha * g_error_scalar
-                preference_ema = preference_ema + alpha * preference_delta
-                preference_var_ema = (1.0 - alpha) * preference_var_ema + alpha * preference_delta * preference_delta
-                velocity_ema = (1.0 - alpha) * velocity_ema + alpha * forward_velocity
-                step_gait_credit = 0.0
-                if obs_dim >= 2:
-                    step_gait_credit = gait_credit_np(
-                        forward_velocity=forward_velocity,
-                        torso_height=float(next_obs[0]),
-                        abs_torso_angle=abs(float(next_obs[1])),
-                        args=args,
-                    )
-                    gait_success_ema = (1.0 - alpha) * gait_success_ema + alpha * step_gait_credit
-                    gait_success_memory = max(
-                        args.pc_aif_success_memory_decay * gait_success_memory,
-                        step_gait_credit,
-                    )
-                g_trace.append((controller_state.detach(), action_for_model.detach()))
-                max_trace = max(args.pc_aif_g_trace_steps, 1)
-                if len(g_trace) > max_trace:
-                    g_trace = g_trace[-max_trace:]
-                if args.pc_aif_actor_trace_steps > 0:
-                    actor_trace.append((controller_state.detach(), action_for_model.detach()))
-                    if len(actor_trace) > args.pc_aif_actor_trace_steps:
-                        actor_trace = actor_trace[-args.pc_aif_actor_trace_steps:]
-                if args.pc_aif_action_selection == "g" and total_steps >= args.pc_aif_random_steps:
-                    g_losses_for_step: list[torch.Tensor] = []
-                    bootstrap_error: torch.Tensor | None = None
-                    bootstrap_mix = args.pc_aif_bootstrap_mix
-                    if args.pc_aif_bootstrap_ramp_end_episode > 0:
-                        ramp_span = max(
-                            args.pc_aif_bootstrap_ramp_end_episode
-                            - args.pc_aif_bootstrap_ramp_start_episode,
-                            1,
-                        )
-                        bootstrap_mix = float(np.clip(
-                            (
-                                episode
-                                - args.pc_aif_bootstrap_ramp_start_episode
-                            )
-                            / ramp_span,
-                            0.0,
-                            1.0,
-                        )) * args.pc_aif_bootstrap_max_mix
-                    if bootstrap_mix > 0.0:
-                        with torch.no_grad():
-                            next_controller_state = next_state.detach()
-                            if recurrent_hidden is not None:
-                                next_controller_state = torch.cat(
-                                    [next_state.detach(), recurrent_hidden.detach()], dim=1
-                                )
-                            next_policy_center = actor(next_controller_state)
-                            next_count = args.pc_aif_bootstrap_action_samples
-                            next_candidates = next_policy_center.expand(
-                                next_count, -1
-                            ) + args.policy_perturb_sigma * torch.randn(
-                                next_count,
-                                action_dim,
-                                dtype=next_policy_center.dtype,
-                                device=device,
-                            )
-                            next_candidates = torch.maximum(
-                                torch.minimum(next_candidates, high), low
-                            )
-                            next_values = g_value(
-                                next_controller_state.expand(next_count, -1),
-                                next_candidates,
-                            )
-                            next_q = torch.softmax(
-                                next_values
-                                / args.pc_aif_bootstrap_policy_temperature,
-                                dim=0,
-                            )
-                            next_value = torch.sum(next_q * next_values)
-                            if args.pc_aif_bootstrap_continuation_bound > 0.0:
-                                bound = args.pc_aif_bootstrap_continuation_bound
-                                next_value = bound * torch.tanh(next_value / bound)
-                            continuation = 0.0 if (terminated or truncated) else 1.0
-                            # This implementation stores V=-G_EFE, so the
-                            # Algorithm 1 EFE bootstrap has reward-positive sign.
-                            bootstrap_target = torch.as_tensor(
-                                args.pc_aif_bootstrap_reward_scale
-                                * g_target_preference,
-                                dtype=torch.float32,
-                                device=device,
-                            ) + continuation * args.pc_aif_bootstrap_discount * next_value
-                        current_bootstrap_prediction = g_value(
-                            controller_state.detach(), action_for_model.detach()
-                        )
-                        bootstrap_error = (
-                            bootstrap_target.detach()
-                            - current_bootstrap_prediction.detach().mean()
-                        )
-                        if args.pc_aif_bootstrap_error_clip > 0.0:
-                            bootstrap_error = bootstrap_error.clamp(
-                                -args.pc_aif_bootstrap_error_clip,
-                                args.pc_aif_bootstrap_error_clip,
-                            )
-                        g_opt.zero_grad()
-                        current_bootstrap_prediction.mean().backward()
-                        trace_decay = (
-                            args.pc_aif_bootstrap_discount
-                            * args.pc_aif_g_trace_decay
-                        )
-                        with torch.no_grad():
-                            for name, parameter in g_value.named_parameters():
-                                bootstrap_eligibility[name].mul_(trace_decay)
-                                if parameter.grad is not None:
-                                    bootstrap_eligibility[name].add_(parameter.grad)
-                    if bootstrap_mix < 1.0:
-                        for age, (trace_state, trace_action) in enumerate(reversed(g_trace)):
-                            weight = args.pc_aif_g_trace_decay ** age
-                            target = torch.as_tensor(
-                                g_target_preference * weight,
-                                dtype=torch.float32,
-                                device=device,
-                            )
-                            g_pred = g_value(trace_state, trace_action)
-                            g_losses_for_step.append(
-                                (1.0 - bootstrap_mix)
-                                * weight
-                                * F.smooth_l1_loss(
-                                    g_pred, target.expand_as(g_pred)
-                                )
-                            )
-                    if g_losses_for_step:
-                        g_consolidation_loss = torch.as_tensor(0.0, dtype=torch.float32, device=device)
-                        if consolidated_g_state is not None and g_consolidation_active:
-                            for name, parameter in g_value.named_parameters():
-                                g_consolidation_loss = g_consolidation_loss + F.mse_loss(
-                                    parameter,
-                                    consolidated_g_state[name],
-                                )
-                        g_plasticity_scale = 1.0
-                        if args.pc_aif_success_g_plasticity_damping_gain > 0.0:
-                            g_plasticity_scale = 1.0 / (
-                                1.0
-                                + args.pc_aif_success_g_plasticity_damping_gain
-                                * g_success_signal
-                            )
-                        g_loss = (
-                            g_plasticity_scale * torch.stack(g_losses_for_step).sum()
-                            + g_consolidation_weight_current * g_consolidation_loss
-                        )
-                        g_opt.zero_grad()
-                        g_loss.backward()
-                        if args.grad_clip > 0.0:
-                            torch.nn.utils.clip_grad_norm_(g_value.parameters(), args.grad_clip)
-                        if g_eligibility is not None:
-                            g_decay = float(np.clip(args.pc_aif_g_eligibility_decay, 0.0, 1.0))
-                            g_eligibility_good = (
-                                not args.pc_aif_gate_g_eligibility
-                                or (g_target_preference > 0.0 and gait_success_ema > 0.0)
-                            )
-                            with torch.no_grad():
-                                for name, parameter in g_value.named_parameters():
-                                    if parameter.grad is None or not g_eligibility_good:
-                                        g_eligibility[name].mul_(g_decay)
-                                    else:
-                                        g_eligibility[name].mul_(g_decay).add_(parameter.grad.detach())
-                        g_opt.step()
-                    if bootstrap_error is not None:
-                        bootstrap_lr = (
-                            args.lr_value
-                            if args.pc_aif_bootstrap_eligibility_lr < 0.0
-                            else args.pc_aif_bootstrap_eligibility_lr
-                        )
-                        bootstrap_plasticity_scale = 1.0
-                        if args.pc_aif_success_g_plasticity_damping_gain > 0.0:
-                            bootstrap_plasticity_scale = 1.0 / (
-                                1.0
-                                + args.pc_aif_success_g_plasticity_damping_gain
-                                * g_success_signal
-                            )
-                        update_scale = (
-                            bootstrap_mix
-                            * bootstrap_lr
-                            * bootstrap_plasticity_scale
-                            * float(bootstrap_error.detach().cpu())
-                        )
-                        with torch.no_grad():
-                            for name, parameter in g_value.named_parameters():
-                                parameter.add_(
-                                    bootstrap_eligibility[name], alpha=update_scale
-                                )
-
-                if total_steps >= args.pc_aif_random_steps and args.lr_policy > 0.0:
-                    actor_baseline_preference = realized_preference - preference_baseline_before
-                    actual_preference = (
-                        (1.0 - raw_preference_blend) * actor_baseline_preference
-                        + raw_preference_blend * realized_preference
-                        if args.pc_aif_policy_use_preference_baseline
-                        else realized_preference
-                    )
-                    preference_weight = float(np.clip(actual_preference, -args.bandit_adv_clip, args.bandit_adv_clip))
-                    if preference_weight < 0.0:
-                        preference_weight *= args.pc_aif_negative_preference_scale
-                        if args.pc_aif_success_negative_damping_gain > 0.0:
-                            preference_weight /= (
-                                1.0 + args.pc_aif_success_negative_damping_gain * actor_success_signal
-                            )
-                    posture_update_good = True
-                    if obs_dim >= 2:
-                        current_torso_height = float(next_obs[0])
-                        current_abs_torso_angle = abs(float(next_obs[1]))
-                        posture_update_good = (
-                            current_torso_height >= args.gait_min_torso_height
-                            and current_abs_torso_angle <= args.gait_max_abs_torso_angle
-                        )
-                    policy_update_good = (
-                        preference_weight > 0.0
-                        and realized_preference >= args.pc_aif_policy_min_realized_preference
-                        and posture_update_good
-                    )
-                    target_action = torch.as_tensor(action[None, :], dtype=torch.float32, device=device)
-                    inferred_loss = F.mse_loss(policy_action_for_update, inferred_target.detach())
-                    actual_loss = F.mse_loss(policy_action_for_update, target_action)
-                    if (
-                        args.pc_aif_sequence_policy_weight > 0.0
-                        and sequence_states_for_update is not None
-                        and sequence_actions_for_update is not None
-                    ):
-                        sequence_policy = actor(sequence_states_for_update.detach())
-                        sequence_loss = F.mse_loss(sequence_policy, sequence_actions_for_update.detach())
-                    else:
-                        sequence_loss = torch.as_tensor(0.0, dtype=torch.float32, device=device)
-                    if args.pc_aif_policy_trust_radius > 0.0:
-                        trust_gate = torch.exp(
-                            -actual_loss.detach() / max(args.pc_aif_policy_trust_radius * args.pc_aif_policy_trust_radius, 1e-8)
-                        )
-                    else:
-                        trust_gate = torch.as_tensor(1.0, dtype=torch.float32, device=device)
-                    policy_g_loss = torch.as_tensor(0.0, dtype=torch.float32, device=device)
-                    if (
-                        args.pc_aif_policy_g_gradient_weight > 0.0
-                        and (not args.pc_aif_gate_policy_g_gradient or policy_update_good)
-                    ):
-                        current_policy_action = actor(controller_state.detach())
-                        policy_g_loss = -g_value(controller_state.detach(), current_policy_action).mean()
-                    actor_trace_loss = torch.as_tensor(0.0, dtype=torch.float32, device=device)
-                    if (
-                        args.pc_aif_actor_trace_weight > 0.0
-                        and policy_update_good
-                        and actor_trace
-                    ):
-                        trace_losses: list[torch.Tensor] = []
-                        for age, (trace_state, trace_action) in enumerate(reversed(actor_trace)):
-                            trace_weight = args.pc_aif_actor_trace_decay ** age
-                            trace_losses.append(
-                                trace_weight * F.mse_loss(actor(trace_state), trace_action)
-                            )
-                        actor_trace_loss = torch.stack(trace_losses).sum()
-                    consolidation_loss = torch.as_tensor(0.0, dtype=torch.float32, device=device)
-                    if consolidated_actor_state is not None and episode_consolidation_active:
-                        for name, parameter in actor.named_parameters():
-                            consolidation_loss = consolidation_loss + F.mse_loss(
-                                parameter,
-                                consolidated_actor_state[name],
-                            )
-                    inferred_imitation_weight = args.pc_aif_inferred_imitation_weight
-                    if args.pc_aif_gate_inferred_imitation:
-                        inferred_imitation_weight *= max(preference_weight, 0.0) if policy_update_good else 0.0
-                    variational_policy_mix = args.pc_aif_variational_policy_mix
-                    if args.pc_aif_variational_policy_ramp_end_episode > 0:
-                        ramp_span = max(
-                            args.pc_aif_variational_policy_ramp_end_episode
-                            - args.pc_aif_variational_policy_ramp_start_episode,
-                            1,
-                        )
-                        variational_policy_mix = float(np.clip(
-                            (
-                                episode
-                                - args.pc_aif_variational_policy_ramp_start_episode
-                            )
-                            / ramp_span,
-                            0.0,
-                            1.0,
-                        )) * args.pc_aif_variational_policy_max_mix
-                    legacy_actor_loss = (
-                        inferred_imitation_weight * inferred_loss
-                        + args.pc_aif_sequence_policy_weight * sequence_loss
-                        + torch.as_tensor(preference_weight, dtype=torch.float32, device=device) * trust_gate * actual_loss
-                        + args.pc_aif_policy_g_gradient_weight * policy_g_loss
-                        + args.pc_aif_actor_trace_weight * max(preference_weight, 0.0) * actor_trace_loss
-                    )
-                    variational_actor_loss = torch.as_tensor(
-                        0.0, dtype=torch.float32, device=device
-                    )
-                    if variational_policy_mix > 0.0:
-                        variational_mean = actor(controller_state.detach())
-                        variational_count = max(
-                            args.pc_aif_bootstrap_action_samples, 2
-                        )
-                        variational_std = max(
-                            args.pc_aif_variational_policy_std, 1e-6
-                        )
-                        with torch.no_grad():
-                            variational_actions = variational_mean.detach().expand(
-                                variational_count, -1
-                            ) + variational_std * torch.randn(
-                                variational_count,
-                                action_dim,
-                                dtype=variational_mean.dtype,
-                                device=device,
-                            )
-                            variational_actions = torch.maximum(
-                                torch.minimum(variational_actions, high), low
-                            )
-                            variational_values = g_value(
-                                controller_state.detach().expand(
-                                    variational_count, -1
-                                ),
-                                variational_actions,
-                            ).reshape(-1)
-                        variational_log_probability = torch.distributions.Normal(
-                            variational_mean.expand(variational_count, -1),
-                            variational_std,
-                        ).log_prob(variational_actions).sum(dim=1)
-                        variational_signal = (
-                            variational_values
-                            - args.pc_aif_variational_entropy_weight
-                            * variational_log_probability.detach()
-                        )
-                        variational_signal = (
-                            variational_signal - variational_signal.mean()
-                        )
-                        variational_actor_loss = -(
-                            variational_signal.detach()
-                            * variational_log_probability
-                        ).mean()
-                    fast_actor_loss = (
-                        (1.0 - variational_policy_mix)
-                        * legacy_actor_loss
-                        + variational_policy_mix
-                        * variational_actor_loss
-                    )
-                    actor_plasticity_scale = 1.0
-                    if args.pc_aif_success_actor_plasticity_damping_gain > 0.0:
-                        actor_plasticity_scale = 1.0 / (
-                            1.0 + args.pc_aif_success_actor_plasticity_damping_gain * actor_success_signal
-                        )
-                    policy_loss = (
-                        actor_plasticity_scale * fast_actor_loss
-                        + consolidation_weight_current * consolidation_loss
-                    )
-                    actor_opt.zero_grad()
-                    policy_loss.backward()
-                    if args.grad_clip > 0.0:
-                        torch.nn.utils.clip_grad_norm_(actor.parameters(), args.grad_clip)
-                    if actor_eligibility is not None:
-                        decay = float(np.clip(args.pc_aif_actor_eligibility_decay, 0.0, 1.0))
-                        actor_eligibility_good = (
-                            not args.pc_aif_gate_actor_eligibility
-                            or policy_update_good
-                        )
-                        with torch.no_grad():
-                            for name, parameter in actor.named_parameters():
-                                if parameter.grad is None or not actor_eligibility_good:
-                                    actor_eligibility[name].mul_(decay)
-                                else:
-                                    actor_eligibility[name].mul_(decay).add_(parameter.grad.detach())
-                    actor_opt.step()
-                    if actor_eligibility is not None and preference_weight > 0.0:
-                        scale = (
-                            args.pc_aif_actor_eligibility_lr
-                            * min(max(preference_weight, 0.0), args.bandit_adv_clip)
-                            if policy_update_good
-                            else 0.0
-                        )
-                        with torch.no_grad():
-                            for name, parameter in actor.named_parameters():
-                                parameter.add_(actor_eligibility[name], alpha=-scale)
-                    if (
-                        consolidated_actor_state is not None
-                        and episode_consolidation_active
-                        and actual_preference > args.pc_aif_consolidation_threshold
-                        and realized_preference >= args.pc_aif_policy_min_realized_preference
-                    ):
-                        rate = float(np.clip(args.pc_aif_consolidation_lr, 0.0, 1.0))
-                        with torch.no_grad():
-                            for name, parameter in actor.named_parameters():
-                                consolidated_actor_state[name].mul_(1.0 - rate).add_(
-                                    parameter.detach(),
-                                    alpha=rate,
-                                )
-                    policy_losses.append(float(policy_loss.detach().cpu()))
-
-                obs = next_obs
-                previous_action_t = action_t.detach()
-                total_steps += 1
-                if terminated or truncated:
-                    break
-
-            mean_velocity = float(np.mean(velocities)) if velocities else 0.0
-            x_displacement = float(prev_x - x0)
-            mean_torso_height = float(np.mean(torso_heights)) if torso_heights else 0.0
-            min_torso_height = float(np.min(torso_heights)) if torso_heights else 0.0
-            mean_abs_torso_angle = float(np.mean(torso_abs_angles)) if torso_abs_angles else 0.0
-            max_abs_torso_angle = float(np.max(torso_abs_angles)) if torso_abs_angles else 0.0
-            if joint_angle_samples:
-                joint_stack = np.stack(joint_angle_samples, axis=0)
-                joint_ranges = np.ptp(joint_stack, axis=0)
-                mean_joint_angle_range = float(np.mean(joint_ranges))
-                min_joint_angle_range = float(np.min(joint_ranges))
-                right_leg_range = float(np.mean(joint_ranges[:3]))
-                left_leg_range = float(np.mean(joint_ranges[3:]))
-                min_leg_group_range = min(right_leg_range, left_leg_range)
-                leg_range_balance = min_leg_group_range / max(max(right_leg_range, left_leg_range), 1e-6)
-            else:
-                mean_joint_angle_range = 0.0
-                min_joint_angle_range = 0.0
-                right_leg_range = 0.0
-                left_leg_range = 0.0
-                min_leg_group_range = 0.0
-                leg_range_balance = 0.0
-            if front_contact_samples and back_contact_samples:
-                front_contact_arr = np.asarray(front_contact_samples, dtype=bool)
-                back_contact_arr = np.asarray(back_contact_samples, dtype=bool)
-                nonfoot_contact_arr = np.asarray(nonfoot_contact_samples, dtype=bool)
-                front_foot_contact_fraction = float(np.mean(front_contact_arr))
-                back_foot_contact_fraction = float(np.mean(back_contact_arr))
-                dual_foot_contact_fraction = float(np.mean(front_contact_arr & back_contact_arr))
-                no_foot_contact_fraction = float(np.mean(~front_contact_arr & ~back_contact_arr))
-                nonfoot_floor_contact_fraction = float(np.mean(nonfoot_contact_arr))
-                contact_state = np.where(
-                    front_contact_arr & ~back_contact_arr,
-                    1,
-                    np.where(back_contact_arr & ~front_contact_arr, 2, np.where(front_contact_arr & back_contact_arr, 3, 0)),
-                )
-                contact_switches = int(np.sum(contact_state[1:] != contact_state[:-1])) if contact_state.shape[0] > 1 else 0
-                alternating_contact_switches = 0
-                for prev_state, next_state in zip(contact_state[:-1], contact_state[1:]):
-                    if (int(prev_state), int(next_state)) in ((1, 2), (2, 1)):
-                        alternating_contact_switches += 1
-                contact_alternation_score = float(alternating_contact_switches / max(contact_switches, 1))
-            else:
-                front_foot_contact_fraction = 0.0
-                back_foot_contact_fraction = 0.0
-                dual_foot_contact_fraction = 0.0
-                no_foot_contact_fraction = 0.0
-                nonfoot_floor_contact_fraction = 0.0
-                contact_switches = 0
-                alternating_contact_switches = 0
-                contact_alternation_score = 0.0
-            if mean_velocity > best_episode_velocity:
-                best_episode_velocity = mean_velocity
-                best_episode_return = episode_return
-                best_actor_state = copy.deepcopy(actor.state_dict())
-                best_actor_episode = episode
-            else:
-                best_episode_return = max(best_episode_return, episode_return)
-            row = {
-                "episode": episode,
-                "perturbed": row_perturbed,
-                "steps": total_steps,
-                "return": episode_return,
-                "mean_forward_velocity": mean_velocity,
-                "x_displacement": x_displacement,
-                "mean_torso_height": mean_torso_height,
-                "min_torso_height": min_torso_height,
-                "mean_abs_torso_angle": mean_abs_torso_angle,
-                "max_abs_torso_angle": max_abs_torso_angle,
-                "mean_joint_angle_range": mean_joint_angle_range,
-                "min_joint_angle_range": min_joint_angle_range,
-                "right_leg_range": right_leg_range,
-                "left_leg_range": left_leg_range,
-                "min_leg_group_range": min_leg_group_range,
-                "leg_range_balance": leg_range_balance,
-                "front_foot_contact_fraction": front_foot_contact_fraction,
-                "back_foot_contact_fraction": back_foot_contact_fraction,
-                "dual_foot_contact_fraction": dual_foot_contact_fraction,
-                "no_foot_contact_fraction": no_foot_contact_fraction,
-                "nonfoot_floor_contact_fraction": nonfoot_floor_contact_fraction,
-                "contact_switches": contact_switches,
-                "alternating_contact_switches": alternating_contact_switches,
-                "contact_alternation_score": contact_alternation_score,
-                "transition_loss": float(np.mean(transition_losses)) if transition_losses else 0.0,
-                "reconstruction_loss": float(np.mean(reconstruction_losses)) if reconstruction_losses else 0.0,
-                "policy_loss": float(np.mean(policy_losses)) if policy_losses else 0.0,
-                "candidate_advantage": float(np.mean(candidate_advantages)) if candidate_advantages else 0.0,
-                "action_sigma": float(np.mean(action_sigmas)) if action_sigmas else 0.0,
-                "g_error": float(np.mean(g_errors)) if g_errors else 0.0,
-                "success_signal": float(np.mean(success_signals)) if success_signals else 0.0,
-                "g_success_signal": float(np.mean(g_success_signals)) if g_success_signals else 0.0,
-                "actor_success_signal": float(np.mean(actor_success_signals)) if actor_success_signals else 0.0,
-                "success_fast": float(np.mean(success_fast_values)) if success_fast_values else 0.0,
-                "success_memory": float(np.mean(success_memory_values)) if success_memory_values else 0.0,
-            }
-            episode_gait_good = (
-                mean_velocity >= args.velocity_target
-                and mean_torso_height >= args.gait_min_mean_torso_height
-                and min_torso_height >= args.gait_min_torso_height
-                and mean_abs_torso_angle <= args.gait_max_mean_abs_torso_angle
-                and max_abs_torso_angle <= args.gait_max_abs_torso_angle
-                and mean_joint_angle_range >= args.gait_min_mean_joint_angle_range
-                and min_leg_group_range >= args.gait_min_leg_group_joint_range
-                and leg_range_balance >= args.gait_min_leg_range_balance
-                and contact_switches >= args.gait_min_contact_switches
-                and contact_alternation_score >= args.gait_min_contact_alternation
-                and nonfoot_floor_contact_fraction <= args.gait_max_nonfoot_floor_contact_fraction
-            )
-            if args.pc_aif_soft_episode_credit:
-                episode_gait_credit = gait_credit_np(
-                    forward_velocity=mean_velocity,
-                    torso_height=min(mean_torso_height, min_torso_height),
-                    abs_torso_angle=max(mean_abs_torso_angle, max_abs_torso_angle),
-                    args=args,
-                )
-            else:
-                episode_gait_credit = 1.0 if episode_gait_good else 0.0
-            episode_credit_good = episode_gait_credit >= args.pc_aif_episode_credit_threshold
-            if (
-                consolidated_actor_state is not None
-                and args.pc_aif_episode_consolidation_lr > 0.0
-                and episode_credit_good
-            ):
-                gait_pass_seen = True
-                episode_consolidation_active = True
-                if args.pc_aif_post_episode_consolidation_weight >= 0.0:
-                    consolidation_weight_current = args.pc_aif_post_episode_consolidation_weight
-                rate = float(np.clip(args.pc_aif_episode_consolidation_lr * episode_gait_credit, 0.0, 1.0))
-                with torch.no_grad():
-                    for name, parameter in actor.named_parameters():
-                        consolidated_actor_state[name].mul_(1.0 - rate).add_(
-                            parameter.detach(),
-                            alpha=rate,
-                        )
-                if consolidated_g_state is not None and args.pc_aif_episode_g_consolidation_lr > 0.0:
-                    g_consolidation_active = True
-                    if args.pc_aif_post_episode_g_consolidation_weight >= 0.0:
-                        g_consolidation_weight_current = args.pc_aif_post_episode_g_consolidation_weight
-                    g_rate = float(np.clip(args.pc_aif_episode_g_consolidation_lr * episode_gait_credit, 0.0, 1.0))
-                    with torch.no_grad():
-                        for name, parameter in g_value.named_parameters():
-                            consolidated_g_state[name].mul_(1.0 - g_rate).add_(
-                                parameter.detach(),
-                                alpha=g_rate,
-                            )
-            if (
-                actor_eligibility is not None
-                and args.pc_aif_episode_actor_eligibility_lr > 0.0
-                and episode_credit_good
-            ):
-                with torch.no_grad():
-                    for name, parameter in actor.named_parameters():
-                        parameter.add_(
-                            actor_eligibility[name],
-                            alpha=-args.pc_aif_episode_actor_eligibility_lr * episode_gait_credit,
-                        )
-            if (
-                g_eligibility is not None
-                and args.pc_aif_episode_g_eligibility_lr > 0.0
-                and episode_credit_good
-            ):
-                with torch.no_grad():
-                    for name, parameter in g_value.named_parameters():
-                        parameter.add_(
-                            g_eligibility[name],
-                            alpha=-args.pc_aif_episode_g_eligibility_lr * episode_gait_credit,
-                        )
-            writer.writerow(row)
-            handle.flush()
-            history.append(row)
-            if args.log_every > 0 and (episode == 0 or (episode + 1) % args.log_every == 0):
-                print(
-                    f"episode={episode + 1}/{args.episodes} return={episode_return:.2f} "
-                    f"vel={mean_velocity:.3f} best_vel={best_episode_velocity:.3f}",
-                    flush=True,
-                )
-
-    env.close()
-    tail = history[-max(1, min(args.robustness_window, len(history))) :]
-    tail_velocity = float(np.mean([float(row["mean_forward_velocity"]) for row in tail])) if tail else 0.0
-    tail_return = float(np.mean([float(row["return"]) for row in tail])) if tail else 0.0
-    tail_mean_torso_height = float(np.mean([float(row["mean_torso_height"]) for row in tail])) if tail else 0.0
-    tail_min_torso_height = float(np.min([float(row["min_torso_height"]) for row in tail])) if tail else 0.0
-    tail_mean_abs_torso_angle = float(np.mean([float(row["mean_abs_torso_angle"]) for row in tail])) if tail else 0.0
-    tail_max_abs_torso_angle = float(np.max([float(row["max_abs_torso_angle"]) for row in tail])) if tail else 0.0
-    tail_mean_joint_angle_range = float(np.mean([float(row["mean_joint_angle_range"]) for row in tail])) if tail else 0.0
-    tail_min_joint_angle_range = float(np.min([float(row["min_joint_angle_range"]) for row in tail])) if tail else 0.0
-    tail_min_leg_group_range = float(np.min([float(row["min_leg_group_range"]) for row in tail])) if tail else 0.0
-    tail_leg_range_balance = float(np.mean([float(row["leg_range_balance"]) for row in tail])) if tail else 0.0
-    tail_contact_switches = float(np.mean([float(row["contact_switches"]) for row in tail])) if tail else 0.0
-    tail_contact_alternation_score = float(np.mean([float(row["contact_alternation_score"]) for row in tail])) if tail else 0.0
-    tail_nonfoot_floor_contact_fraction = float(np.mean([float(row["nonfoot_floor_contact_fraction"]) for row in tail])) if tail else 0.0
-    gait_status = (
-        tail_velocity >= args.velocity_target
-        and tail_mean_torso_height >= args.gait_min_mean_torso_height
-        and tail_min_torso_height >= args.gait_min_torso_height
-        and tail_mean_abs_torso_angle <= args.gait_max_mean_abs_torso_angle
-        and tail_max_abs_torso_angle <= args.gait_max_abs_torso_angle
-        and tail_mean_joint_angle_range >= args.gait_min_mean_joint_angle_range
-        and tail_min_leg_group_range >= args.gait_min_leg_group_joint_range
-        and tail_leg_range_balance >= args.gait_min_leg_range_balance
-        and tail_contact_switches >= args.gait_min_contact_switches
-        and tail_contact_alternation_score >= args.gait_min_contact_alternation
-        and tail_nonfoot_floor_contact_fraction <= args.gait_max_nonfoot_floor_contact_fraction
-    )
-    clean_rows = [row for row in history if not bool(row["perturbed"])]
-    perturbed_rows = [row for row in history if bool(row["perturbed"])]
-    immediate_rows = perturbed_rows[: max(1, min(args.robustness_window, len(perturbed_rows)))]
-    recovered_rows = perturbed_rows[-max(1, min(args.robustness_window, len(perturbed_rows))) :] if perturbed_rows else []
-    clean_tail_rows = clean_rows[-max(1, min(args.robustness_window, len(clean_rows))) :] if clean_rows else []
-    def row_mean(rows: list[dict[str, object]], key: str) -> float | None:
-        if not rows:
-            return None
-        return float(np.mean([float(row[key]) for row in rows]))
-    summary = {
-        "status": "pass" if gait_status else "fail",
-        "mode": "pc_aif_gait_acquisition",
-        "env_id": args.env_id,
-        "controller": "pc_aif_from_tick_0",
-        "conventional_rl_controller": False,
-        "load_policy": str(args.load_policy) if args.load_policy is not None else None,
-        "policy_load_mode": policy_load_mode,
-        "episodes": args.episodes,
-        "steps": total_steps,
-        "tail_velocity": tail_velocity,
-        "tail_return": tail_return,
-        "tail_mean_torso_height": tail_mean_torso_height,
-        "tail_min_torso_height": tail_min_torso_height,
-        "tail_mean_abs_torso_angle": tail_mean_abs_torso_angle,
-        "tail_max_abs_torso_angle": tail_max_abs_torso_angle,
-        "tail_mean_joint_angle_range": tail_mean_joint_angle_range,
-        "tail_min_joint_angle_range": tail_min_joint_angle_range,
-        "tail_min_leg_group_range": tail_min_leg_group_range,
-        "tail_leg_range_balance": tail_leg_range_balance,
-        "tail_contact_switches": tail_contact_switches,
-        "tail_contact_alternation_score": tail_contact_alternation_score,
-        "tail_nonfoot_floor_contact_fraction": tail_nonfoot_floor_contact_fraction,
-        "best_episode_velocity": best_episode_velocity,
-        "best_episode_return": best_episode_return,
-        "best_actor_episode": best_actor_episode,
-        "velocity_target": args.velocity_target,
-        "gait_min_mean_torso_height": args.gait_min_mean_torso_height,
-        "gait_min_torso_height": args.gait_min_torso_height,
-        "gait_max_mean_abs_torso_angle": args.gait_max_mean_abs_torso_angle,
-        "gait_max_abs_torso_angle": args.gait_max_abs_torso_angle,
-        "gait_min_mean_joint_angle_range": args.gait_min_mean_joint_angle_range,
-        "gait_min_leg_group_joint_range": args.gait_min_leg_group_joint_range,
-        "gait_min_leg_range_balance": args.gait_min_leg_range_balance,
-        "gait_min_contact_switches": args.gait_min_contact_switches,
-        "gait_min_contact_alternation": args.gait_min_contact_alternation,
-        "gait_max_nonfoot_floor_contact_fraction": args.gait_max_nonfoot_floor_contact_fraction,
-        "perturb_after_episodes": args.perturb_after_episodes,
-        "action_scale_after": args.action_scale_after,
-        "clean_tail_velocity": row_mean(clean_tail_rows, "mean_forward_velocity"),
-        "immediate_damaged_velocity": row_mean(immediate_rows, "mean_forward_velocity"),
-        "recovered_tail_velocity": row_mean(recovered_rows, "mean_forward_velocity"),
-        "clean_tail_return": row_mean(clean_tail_rows, "return"),
-        "immediate_damaged_return": row_mean(immediate_rows, "return"),
-        "recovered_tail_return": row_mean(recovered_rows, "return"),
-        "clean_tail_mean_torso_height": row_mean(clean_tail_rows, "mean_torso_height"),
-        "immediate_damaged_mean_torso_height": row_mean(immediate_rows, "mean_torso_height"),
-        "recovered_tail_mean_torso_height": row_mean(recovered_rows, "mean_torso_height"),
-        "clean_tail_mean_abs_torso_angle": row_mean(clean_tail_rows, "mean_abs_torso_angle"),
-        "immediate_damaged_mean_abs_torso_angle": row_mean(immediate_rows, "mean_abs_torso_angle"),
-        "recovered_tail_mean_abs_torso_angle": row_mean(recovered_rows, "mean_abs_torso_angle"),
-        "csv": str(args.out_csv),
-        "final_transition_loss": history[-1]["transition_loss"] if history else None,
-        "final_reconstruction_loss": history[-1]["reconstruction_loss"] if history else None,
-    }
-    if args.save_policy is not None and best_actor_state is not None:
-        args.save_policy.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "env_id": args.env_id,
-                "obs_dim": controller_state_dim,
-                "raw_obs_dim": obs_dim,
-                "physical_state_dim": state_dim,
-                "recurrent_state_dim": recurrent_dim,
-                "action_dim": action_dim,
-                "hidden": args.hidden,
-                "normalize_obs": False,
-                "obs_norm": None,
-                "actor_state_dict": best_actor_state,
-                "controller": "pc_aif_from_tick_0",
-                "conventional_rl_controller": False,
-                "best_actor_episode": best_actor_episode,
-                "best_episode_velocity": best_episode_velocity,
-                "best_episode_return": best_episode_return,
-                "state_extra": "forward_velocity",
-            },
-            args.save_policy,
-        )
-        summary["save_policy"] = str(args.save_policy)
-    if render_requested:
-        if not render_frames:
-            raise SystemExit("PC/AIF gait render requested, but no frames were captured")
-        assert args.recovery_render_out is not None
-        recovery_render_out = args.recovery_render_out if args.recovery_render_out.is_absolute() else ROOT / args.recovery_render_out
-        write_rgb_video(recovery_render_out, render_frames, args.fps)
-        summary["recovery_render_out"] = str(recovery_render_out)
-        summary["recovery_render_episodes"] = sorted(render_episode_set)
-        summary["recovery_render_frames"] = len(render_frames)
-        summary["recovery_render_duration_s"] = len(render_frames) / max(args.fps, 1)
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
-    print(json.dumps(summary, indent=2))
-    return 0 if summary["status"] == "pass" else 1
-
-def run_halfcheetah_cli(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog=f"{Path(__file__).name} halfcheetah")
-    parser.add_argument("--env-id", default="Pendulum-v1")
-    parser.add_argument("--episodes", type=int, default=1000)
-    parser.add_argument("--steps", type=int, default=200)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--hidden", type=int, default=128)
-    parser.add_argument("--lr-value", type=float, default=1e-3)
-    parser.add_argument("--lr-policy", type=float, default=1e-3)
-    parser.add_argument("--lr-model", type=float, default=1e-3)
-    parser.add_argument("--model-updates-per-step", type=int, default=1)
-    parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--load-policy", type=Path, default=None, help="Load an extracted continuous policy checkpoint.")
-    parser.add_argument("--save-policy", type=Path, default=None)
-    parser.add_argument("--perturb-after-episodes", type=int, default=20)
-    parser.add_argument("--perturb-after-steps", type=int, default=-1, help="For single continuous PC/AIF rollouts, start perturbation after this global control tick; -1 disables step-based perturbation.")
-    parser.add_argument("--action-scale-after", default="0.8")
-    parser.add_argument("--robustness-window", type=int, default=5)
-    parser.add_argument("--policy-perturb-candidates", type=int, default=32)
-    parser.add_argument("--policy-perturb-sigma", type=float, default=0.1)
-    parser.add_argument("--sigma-decay", type=float, default=0.92)
-    parser.add_argument("--velocity-target", type=float, default=1.0)
-    parser.add_argument("--height-target", type=float, default=0.9)
-    parser.add_argument("--gait-min-mean-torso-height", type=float, default=0.0, help="Minimum tail-window mean torso height required for PC/AIF gait success.")
-    parser.add_argument("--gait-min-torso-height", type=float, default=-float("inf"), help="Minimum tail-window episode-min torso height required for PC/AIF gait success.")
-    parser.add_argument("--gait-max-mean-abs-torso-angle", type=float, default=float("inf"), help="Maximum tail-window mean absolute torso angle required for PC/AIF gait success.")
-    parser.add_argument("--gait-max-abs-torso-angle", type=float, default=float("inf"), help="Maximum tail-window episode-max absolute torso angle required for PC/AIF gait success.")
-    parser.add_argument("--gait-min-mean-joint-angle-range", type=float, default=0.0, help="Minimum tail-window mean joint-angle range required to reject locked-body sliding artifacts.")
-    parser.add_argument("--gait-min-leg-group-joint-range", type=float, default=0.0, help="Minimum tail-window range for each Walker2d leg group required to count as bipedal gait.")
-    parser.add_argument("--gait-min-leg-range-balance", type=float, default=0.0, help="Minimum left/right leg motion balance ratio required to count as bipedal gait.")
-    parser.add_argument("--gait-min-contact-switches", type=float, default=0.0, help="Minimum mean foot-contact state switches per tail-window episode required for gait validation.")
-    parser.add_argument("--gait-min-contact-alternation", type=float, default=0.0, help="Minimum fraction of contact switches that alternate front-only/back-only support.")
-    parser.add_argument("--gait-max-nonfoot-floor-contact-fraction", type=float, default=1.0, help="Maximum fraction of tail-window steps with non-foot floor contact, used to reject dragging artifacts.")
-    parser.add_argument("--stall-weight", type=float, default=2.0)
-    parser.add_argument("--upright-weight", type=float, default=1.0)
-    parser.add_argument("--angle-weight", type=float, default=1.0)
-    parser.add_argument("--upright-velocity-gate-weight", type=float, default=0.0, help="Penalty for forward velocity that occurs outside an upright body posture gate.")
-    parser.add_argument("--upright-velocity-height-margin", type=float, default=0.2, help="Height margin below target over which forward velocity is suppressed by the upright gate.")
-    parser.add_argument("--upright-velocity-angle-gain", type=float, default=2.0, help="Angle sensitivity for suppressing forward velocity outside upright posture.")
-    parser.add_argument("--height-velocity-weight", type=float, default=0.0)
-    parser.add_argument("--angular-velocity-weight", type=float, default=0.0)
-    parser.add_argument("--joint-velocity-weight", type=float, default=0.0)
-    parser.add_argument("--front-leg-use-weight", type=float, default=0.0, help="HalfCheetah online preference bonus for using front-leg joint velocities; soft anti-dead-limb term.")
-    parser.add_argument("--limb-action-balance-weight", type=float, default=0.0, help="HalfCheetah online preference penalty for strong back/front action-use imbalance.")
-    parser.add_argument("--front-foot-clearance-target", type=float, default=0.08, help="HalfCheetah front-foot z target used by online G foot-clearance shaping.")
-    parser.add_argument("--front-foot-clearance-weight", type=float, default=0.0, help="Online G bonus for front-foot clearance above target, capped by --front-foot-clearance-cap.")
-    parser.add_argument("--front-foot-clearance-cap", type=float, default=0.2)
-    parser.add_argument("--front-foot-lift-weight", type=float, default=0.0, help="Online G bonus for front-foot vertical motion.")
-    parser.add_argument("--front-foot-lift-cap", type=float, default=0.08)
-    parser.add_argument("--front-foot-drag-weight", type=float, default=0.0, help="Online G penalty for low front foot while moving forward.")
-    parser.add_argument("--foot-clearance-imbalance-weight", type=float, default=0.0, help="Online G penalty for large front/back foot height imbalance.")
-    parser.add_argument("--action-penalty-weight", type=float, default=0.01)
-    parser.add_argument("--action-smoothness-weight", type=float, default=0.0)
-    parser.add_argument("--bandit-adv-clip", type=float, default=2.0)
-    parser.add_argument("--action-inference-blend-min", type=float, default=1.0, help="Minimum continuous blend from policy action toward inferred action.")
-    parser.add_argument("--action-inference-blend-max", type=float, default=1.0, help="Maximum continuous blend from policy action toward inferred action.")
-    parser.add_argument("--action-inference-blend-gain", type=float, default=0.0, help="Increase inferred-action blend in proportion to velocity preference error.")
-    parser.add_argument("--action-inference-warmup-steps", type=int, default=0, help="Keep inferred-action blend at zero until this many streaming steps have trained the world model.")
-    parser.add_argument("--pc-aif-random-steps", type=int, default=1000, help="Initial streaming exploration steps for PC/AIF world-model acquisition before model-based action inference dominates.")
-    parser.add_argument("--pc-aif-action-prior", type=float, default=0.0, help="Blend random candidate actions into inferred-action candidates during PC/AIF gait acquisition.")
-    parser.add_argument("--pc-aif-disable-health-termination", action="store_true", help="Keep Walker episodes alive after unhealthy states during clean PC/AIF acquisition.")
-    parser.add_argument("--pc-aif-inferred-imitation-weight", type=float, default=1.0, help="Weight for imitating internally inferred actions during PC/AIF gait acquisition.")
-    parser.add_argument("--pc-aif-gate-inferred-imitation", action="store_true", help="Only imitate internally inferred actions when realized preference advantage is positive.")
-    parser.add_argument("--pc-aif-sequence-policy-weight", type=float, default=0.0, help="Weight for imitating the full internally inferred action sequence over predicted states during PC/AIF gait acquisition.")
-    parser.add_argument("--pc-aif-preference", choices=["locomotion", "halfcheetah_reward", "env_reward"], default="locomotion", help="Preference/free-energy score used during PC/AIF gait acquisition.")
-    parser.add_argument("--pc-aif-action-selection", choices=["rollout", "g"], default="rollout", help="Action selection mechanism for PC/AIF gait acquisition; 'g' reads the online expected-free-energy model directly.")
-    parser.add_argument("--pc-aif-g-trace-steps", type=int, default=32, help="Number of recent state/action activations updated by online G eligibility traces.")
-    parser.add_argument("--pc-aif-g-trace-decay", type=float, default=0.95, help="Eligibility decay for online G updates in PC/AIF gait acquisition.")
-    parser.add_argument("--pc-aif-bootstrap-mix", type=float, default=0.0)
-    parser.add_argument("--pc-aif-bootstrap-max-mix", type=float, default=1.0)
-    parser.add_argument("--pc-aif-bootstrap-ramp-start-episode", type=int, default=-1)
-    parser.add_argument("--pc-aif-bootstrap-ramp-end-episode", type=int, default=-1)
-    parser.add_argument("--pc-aif-bootstrap-discount", type=float, default=0.99)
-    parser.add_argument("--pc-aif-bootstrap-reward-scale", type=float, default=0.01)
-    parser.add_argument("--pc-aif-bootstrap-action-samples", type=int, default=64)
-    parser.add_argument("--pc-aif-bootstrap-policy-temperature", type=float, default=1.0)
-    parser.add_argument("--pc-aif-bootstrap-eligibility-lr", type=float, default=-1.0)
-    parser.add_argument("--pc-aif-bootstrap-continuation-bound", type=float, default=0.0)
-    parser.add_argument("--pc-aif-bootstrap-error-clip", type=float, default=0.0)
-    parser.add_argument("--pc-aif-nonfoot-contact-penalty", type=float, default=0.0)
-    parser.add_argument("--pc-aif-torso-angle-penalty", type=float, default=0.0)
-    parser.add_argument("--pc-aif-torso-angle-target", type=float, default=0.5)
-    parser.add_argument("--pc-aif-neutral-g", action="store_true")
-    parser.add_argument("--pc-aif-neutral-policy", action="store_true", help="Initialize the policy output at the action-space center without prescribing any behavior.")
-    parser.add_argument("--pc-aif-bilinear-g", action="store_true")
-    parser.add_argument("--pc-aif-variational-policy-mix", type=float, default=0.0)
-    parser.add_argument("--pc-aif-variational-policy-max-mix", type=float, default=1.0)
-    parser.add_argument("--pc-aif-variational-policy-ramp-start-episode", type=int, default=-1)
-    parser.add_argument("--pc-aif-variational-policy-ramp-end-episode", type=int, default=-1)
-    parser.add_argument("--pc-aif-variational-policy-std", type=float, default=0.15)
-    parser.add_argument("--pc-aif-variational-entropy-weight", type=float, default=0.05)
-    parser.add_argument("--pc-aif-g-consolidation-weight", type=float, default=0.0, help="Dual-timescale synaptic consolidation strength for the online G / expected-free-energy model.")
-    parser.add_argument("--pc-aif-episode-g-consolidation-lr", type=float, default=0.0, help="Rate for consolidating G into its slow trace after an experienced episode clears gait gates.")
-    parser.add_argument("--pc-aif-post-episode-g-consolidation-weight", type=float, default=-1.0, help="Optional G slow-trace pull weight after an experienced episode clears gait gates; negative keeps --pc-aif-g-consolidation-weight.")
-    parser.add_argument("--pc-aif-g-consolidation-dormant-until-pass", action="store_true", help="Keep G slow-trace consolidation inactive until the first experienced episode clears gait gates.")
-    parser.add_argument("--pc-aif-episode-g-eligibility-lr", type=float, default=0.0, help="Additional neuromodulated G eligibility update after an experienced episode clears gait gates.")
-    parser.add_argument("--pc-aif-g-eligibility-decay", type=float, default=0.99, help="Decay for online G synaptic eligibility traces.")
-    parser.add_argument("--pc-aif-recurrent-state-dim", type=int, default=0, help="Streaming recurrent predictive-state width for PC/AIF gait acquisition; 0 disables recurrence.")
-    parser.add_argument("--pc-aif-recurrent-loss-weight", type=float, default=0.0, help="Train recurrent predictive state from streaming transition-error loss during PC/AIF gait acquisition.")
-    parser.add_argument("--pc-aif-g-settle-steps", type=int, default=0, help="Local action-activity settling steps through online G after candidate selection.")
-    parser.add_argument("--pc-aif-g-settle-lr", type=float, default=0.05, help="Step size for local action-activity settling through online G.")
-    parser.add_argument("--pc-aif-g-settle-trust", type=float, default=0.1, help="Trust penalty keeping G-settled action near the current policy action.")
-    parser.add_argument("--pc-aif-motor-momentum", type=float, default=0.0, help="Continuous motor-activity persistence for temporally coherent action inference.")
-    parser.add_argument("--pc-aif-strict-main", action="store_true", help="Hard-fail if PC/AIF gait acquisition uses random warmup, time schedules, rollout planning, limb shaping, remaps, or other crutches.")
-    parser.add_argument("--pc-aif-precision-mode", choices=["fixed", "error"], default="fixed", help="Action-candidate variability source for G selection: fixed/time-decayed legacy sigma or online error/precision.")
-    parser.add_argument("--pc-aif-error-ema", type=float, default=0.02, help="Streaming EMA rate for prediction/G/preference errors used by error precision.")
-    parser.add_argument("--pc-aif-prediction-error-gain", type=float, default=0.0, help="Increase action-candidate imprecision from transition prediction error.")
-    parser.add_argument("--pc-aif-g-error-gain", type=float, default=0.0, help="Increase action-candidate imprecision from online G prediction error.")
-    parser.add_argument("--pc-aif-stall-error-gain", type=float, default=0.0, help="Increase action-candidate imprecision when realized velocity is below preference.")
-    parser.add_argument("--pc-aif-preference-var-gain", type=float, default=0.0, help="Increase action-candidate imprecision from streaming preference volatility.")
-    parser.add_argument("--pc-aif-success-precision-gain", type=float, default=0.0, help="Sharpen action-candidate precision from recent local gait-success credit.")
-    parser.add_argument("--pc-aif-success-negative-damping-gain", type=float, default=0.0, help="Dampen negative G/policy plasticity in proportion to recent local gait-success credit.")
-    parser.add_argument("--pc-aif-success-memory-decay", type=float, default=0.0, help="Local decaying memory of recent gait-success credit for PC/AIF metaplasticity.")
-    parser.add_argument("--pc-aif-g-success-modulation-mode", choices=["peak", "coupled"], default="peak", help="G-only metaplasticity: peak uses the strongest fast/slow success state; coupled requires their continuous agreement while policy protection remains slow.")
-    parser.add_argument("--pc-aif-actor-success-modulation-mode", choices=["peak", "coupled"], default="peak", help="Policy metaplasticity: peak uses the strongest fast/slow success state; coupled continuously releases plasticity when current success diverges from memory.")
-    parser.add_argument("--pc-aif-success-raw-preference-min-credit", type=float, default=0.0, help="Minimum local gait-success memory before blending baseline-relative preference toward absolute preference.")
-    parser.add_argument("--pc-aif-success-raw-preference-blend-gain", type=float, default=0.0, help="Blend baseline-relative preference toward absolute realized preference as local gait-success memory rises.")
-    parser.add_argument("--pc-aif-success-actor-plasticity-damping-gain", type=float, default=0.0, help="Dampen fast actor plasticity as local gait-success memory rises, while leaving slow consolidation active.")
-    parser.add_argument("--pc-aif-success-g-plasticity-damping-gain", type=float, default=0.0, help="Dampen online G plasticity continuously as local gait-success memory rises.")
-    parser.add_argument("--pc-aif-sigma-min", type=float, default=0.0, help="Minimum action-candidate sigma for error precision.")
-    parser.add_argument("--pc-aif-sigma-max", type=float, default=1.0, help="Maximum action-candidate sigma for error precision.")
-    parser.add_argument("--pc-aif-sequence-noise-rho", type=float, default=0.0, help="Temporal correlation for inferred action-sequence exploration noise; 0 gives independent tick noise.")
-    parser.add_argument("--pc-aif-random-sequence-frac", type=float, default=0.0, help="Fraction of sequence candidates sampled as broad random action sequences instead of local policy perturbations.")
-    parser.add_argument("--pc-aif-model-uncertainty-weight", type=float, default=0.0, help="Penalty on predicted transition magnitude during sequence action inference to avoid unreliable imagined rollouts.")
-    parser.add_argument("--pc-aif-negative-preference-scale", type=float, default=1.0, help="Scale negative preference weights during PC/AIF acquisition; 0 means imitate good actions without repelling from bad actions.")
-    parser.add_argument("--pc-aif-policy-use-preference-baseline", action="store_true", help="Use streaming realized-preference advantage for online policy plasticity while G still learns raw realized preference.")
-    parser.add_argument("--pc-aif-policy-min-realized-preference", type=float, default=-float("inf"), help="Minimum absolute realized preference required before policy/consolidation absorbs a sequence.")
-    parser.add_argument("--pc-aif-g-use-preference-baseline", action="store_true", help="Train online G on streaming realized-preference advantage instead of raw realized preference.")
-    parser.add_argument("--pc-aif-g-negative-preference-scale", type=float, default=1.0, help="Scale negative preference advantages for online G updates.")
-    parser.add_argument("--pc-aif-policy-trust-radius", type=float, default=0.0, help="Locality radius for preference-gated PC/AIF policy plasticity; >0 weakens updates from far-off actions.")
-    parser.add_argument("--pc-aif-policy-g-gradient-weight", type=float, default=0.0, help="Update policy Q(a|s) directly through the online G / expected-free-energy surface.")
-    parser.add_argument("--pc-aif-gate-policy-g-gradient", action="store_true", help="Apply policy-through-G plasticity only when the realized streaming preference gate is satisfied.")
-    parser.add_argument("--pc-aif-consolidation-weight", type=float, default=0.0, help="Dual-timescale actor synaptic consolidation strength for successful online gait fragments.")
-    parser.add_argument("--pc-aif-consolidation-lr", type=float, default=0.01, help="Rate at which positive-preference actor weights enter the slow consolidated trace.")
-    parser.add_argument("--pc-aif-consolidation-threshold", type=float, default=0.0, help="Minimum realized preference advantage needed to update the slow actor trace.")
-    parser.add_argument("--pc-aif-episode-consolidation-lr", type=float, default=0.0, help="Rate for consolidating the current actor into the slow trace after an experienced episode clears gait gates.")
-    parser.add_argument("--pc-aif-post-episode-consolidation-weight", type=float, default=-1.0, help="Optional slow-trace pull weight after an experienced episode clears gait gates; negative keeps --pc-aif-consolidation-weight.")
-    parser.add_argument("--pc-aif-episode-consolidation-dormant-until-pass", action="store_true", help="Keep slow-trace consolidation inactive until the first experienced episode clears gait gates.")
-    parser.add_argument("--pc-aif-soft-episode-credit", action="store_true", help="Use graded episode-level neuromodulation from forward velocity and posture instead of binary gait-pass credit.")
-    parser.add_argument("--pc-aif-episode-credit-threshold", type=float, default=1.0, help="Minimum episode gait credit required for episode-level consolidation/eligibility updates.")
-    parser.add_argument("--pc-aif-consolidated-action-prior-weight", type=float, default=0.0, help="After a gait-pass episode, blend action inference around the engine's consolidated slow actor trace.")
-    parser.add_argument("--pc-aif-actor-eligibility-lr", type=float, default=0.0, help="Positive-preference modulation strength for online actor synaptic eligibility traces.")
-    parser.add_argument("--pc-aif-actor-eligibility-decay", type=float, default=0.98, help="Decay for online actor synaptic eligibility traces.")
-    parser.add_argument("--pc-aif-actor-trace-steps", type=int, default=0, help="Recent online state/action activity trace length for sequence-level actor consolidation.")
-    parser.add_argument("--pc-aif-actor-trace-decay", type=float, default=0.98, help="Decay for sequence-level actor trace consolidation.")
-    parser.add_argument("--pc-aif-actor-trace-weight", type=float, default=0.0, help="Weight for positive-preference sequence-level actor trace consolidation.")
-    parser.add_argument("--pc-aif-episode-actor-eligibility-lr", type=float, default=0.0, help="Additional neuromodulated actor eligibility update after an experienced episode clears gait gates.")
-    parser.add_argument("--pc-aif-gate-actor-eligibility", action="store_true", help="Accumulate actor eligibility only from locally successful PC/AIF ticks.")
-    parser.add_argument("--pc-aif-gate-g-eligibility", action="store_true", help="Accumulate G eligibility only from locally successful PC/AIF ticks.")
-    parser.add_argument("--log-every", type=int, default=0)
-    parser.add_argument("--recovery-render-out", type=Path, default=None, help="During fixed-G robustness, write an RGB MP4/GIF from selected online recovery episodes.")
-    parser.add_argument("--recovery-render-episodes", default="", help="Single episode index to render during fixed-G robustness; multiple reset episodes are forbidden.")
-    parser.add_argument("--recovery-render-steps", type=int, default=250, help="Maximum control steps to render from each selected episode.")
-    parser.add_argument("--recovery-render-stride", type=int, default=1, help="Capture every Nth frame during recovery rendering.")
-    parser.add_argument("--width", type=int, default=960)
-    parser.add_argument("--height", type=int, default=540)
-    parser.add_argument("--fps", type=int, default=20)
-    parser.add_argument("--horizon", type=int, default=3)
-    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-    parser.add_argument("--out-csv", type=Path, default=ROOT / "runs" / "adaptive_aif_sim.csv")
-    parser.add_argument("--out-json", type=Path, default=ROOT / "runs" / "adaptive_aif_sim.json")
-    args = parser.parse_args(argv)
-    np.random.seed(args.seed)
-    random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if args.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        device = torch.device(args.device)
-    return run_pc_aif_gait_acquisition(args, device)
 
 def main() -> int:
-    if len(sys.argv) > 1 and sys.argv[1] == "halfcheetah":
-        return run_halfcheetah_cli(sys.argv[2:])
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--tolerance", type=float, default=1e-5)
@@ -8754,6 +7342,7 @@ def main() -> int:
     parser.add_argument("--render-walker-acquisition", action="store_true")
     parser.add_argument("--audit-pc-transition", action="store_true")
     parser.add_argument("--audit-pc-policy", action="store_true")
+    parser.add_argument("--audit-local-adam", action="store_true")
     parser.add_argument("--audit-local-deployment", action="store_true")
     parser.add_argument("--audit-model-mediated-action", action="store_true", help="Run deterministic transition-causality, bootstrap, and future-sensitivity checks.")
     parser.add_argument("--audit-local-dynamics-identification", action="store_true", help="Verify one-sample local residual identification on unexecuted nearby actions.")
@@ -8797,10 +7386,11 @@ def main() -> int:
     parser.add_argument("--local-engine-policy-alpha", type=float, default=None)
     parser.add_argument(
         "--local-engine-update-rule",
-        choices=("wup", "momentum", "rms_precision"),
+        choices=("wup", "momentum", "rms_precision", "local_adam"),
         default="wup",
     )
     parser.add_argument("--local-engine-update-beta", type=float, default=0.9)
+    parser.add_argument("--local-engine-update-beta2", type=float, default=0.999)
     parser.add_argument(
         "--local-engine-weight-clip",
         type=float,
@@ -8998,6 +7588,12 @@ def main() -> int:
         )
         print(json.dumps(asdict(result), indent=2, sort_keys=True))
         return 0 if result.passed else 1
+    if args.audit_local_adam:
+        result = run_local_adam_audit(
+            args.seed, args.tolerance, torch.device(args.device)
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["passed"] else 1
     if args.audit_local_deployment:
         return audit_local_deployment(args)
     if args.audit_model_mediated_action:

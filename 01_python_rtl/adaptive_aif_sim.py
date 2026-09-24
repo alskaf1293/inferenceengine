@@ -15,8 +15,6 @@ import json
 import os
 import random
 import re
-import subprocess
-import tempfile
 import time
 from pathlib import Path
 
@@ -265,9 +263,12 @@ def default_real_gym_artifact(task: str) -> Path:
 
 
 class ArtifactRole:
-    def __init__(self, weights: list[np.ndarray], biases: list[np.ndarray]) -> None:
+    def __init__(self, weights: list[np.ndarray], biases: list[np.ndarray], masks: list[np.ndarray], act_kinds: list[int]) -> None:
         self.weights = weights
         self.biases = biases
+        self.masks = masks
+        self.act_kinds = act_kinds
+        self.pc_state = [np.zeros(weights[0].shape[0], dtype=np.float64)] + [np.zeros(weight.shape[1], dtype=np.float64) for weight in weights]
 
     def predict(self, x: np.ndarray) -> np.ndarray:
         y = np.asarray(x, dtype=np.float64)
@@ -276,6 +277,73 @@ class ArtifactRole:
             if idx < len(self.weights) - 1:
                 y = np.maximum(y, 0.0)
         return y
+
+    @staticmethod
+    def _activation(x: np.ndarray, kind: int) -> tuple[np.ndarray, np.ndarray]:
+        if kind == 0:
+            return x, np.ones_like(x)
+        if kind == 1:
+            return np.maximum(x, 0.0), (x > 0.0).astype(np.float64)
+        if kind == 2:
+            value = np.tanh(x)
+            return value, 1.0 - value * value
+        raise ValueError(f"unsupported artifact activation kind {kind}")
+
+    @staticmethod
+    def _q4_10(x: np.ndarray) -> np.ndarray:
+        return np.clip(np.rint(x * 1024.0), -8192.0, 8191.0) / 1024.0
+
+    def quantize_parameters(self) -> None:
+        for idx in range(len(self.weights)):
+            self.weights[idx] = self._q4_10(self.weights[idx]) * self.masks[idx]
+            self.biases[idx] = self._q4_10(self.biases[idx])
+
+    def local_pc_train_one(self, x: np.ndarray, target: np.ndarray, *, ticks: int, alpha: float, gamma: float, quantized: bool) -> tuple[float, float]:
+        """Apply hardware-shaped, batch-1 local PC updates to one role."""
+        x = np.asarray(x, dtype=np.float64)
+        target = np.asarray(target, dtype=np.float64)
+        if x.shape != self.pc_state[0].shape or target.shape != self.pc_state[-1].shape:
+            raise ValueError(f"PC clamp shape mismatch: input {x.shape}, target {target.shape}")
+        first_energy = 0.0
+        for tick_idx in range(ticks):
+            previous = [state.copy() for state in self.pc_state]
+            previous[0] = x
+            previous[-1] = target
+            predictions = [np.zeros_like(previous[0])]
+            errors = [np.zeros_like(previous[0])]
+            for idx, (weight, bias) in enumerate(zip(self.weights, self.biases)):
+                activated, _derivative = self._activation(previous[idx], self.act_kinds[idx])
+                prediction = activated @ weight + bias
+                predictions.append(prediction)
+                errors.append(previous[idx + 1] - prediction)
+            if tick_idx == 0:
+                first_energy = float(sum(np.mean(error * error) for error in errors[1:]))
+            updated = [state.copy() for state in previous]
+            updated[0] = x
+            updated[-1] = target
+            for layer in range(1, len(previous) - 1):
+                _activated, derivative = self._activation(previous[layer], self.act_kinds[layer])
+                back = errors[layer + 1] @ self.weights[layer].T
+                updated[layer] = previous[layer] + gamma * (derivative * back - errors[layer])
+            learn_this_tick = tick_idx == ticks - 1
+            for idx in range(len(self.weights)):
+                activated, _derivative = self._activation(previous[idx], self.act_kinds[idx])
+                if learn_this_tick:
+                    self.weights[idx] += alpha * np.outer(activated, errors[idx + 1]) * self.masks[idx]
+                    self.biases[idx] += alpha * errors[idx + 1]
+                if quantized and learn_this_tick:
+                    self.weights[idx] = self._q4_10(self.weights[idx]) * self.masks[idx]
+                    self.biases[idx] = self._q4_10(self.biases[idx])
+            self.pc_state = [self._q4_10(state) for state in updated] if quantized else updated
+        settled = [state.copy() for state in self.pc_state]
+        settled[0] = x
+        settled[-1] = target
+        final_energy = 0.0
+        for idx, (weight, bias) in enumerate(zip(self.weights, self.biases)):
+            activated, _derivative = self._activation(settled[idx], self.act_kinds[idx])
+            error = settled[idx + 1] - (activated @ weight + bias)
+            final_energy += float(np.mean(error * error))
+        return first_energy, final_energy
 
 
 def spec_from_artifact_meta(meta: dict[str, object], task_artifact: object) -> object:
@@ -300,22 +368,60 @@ def load_artifact_roles(artifact: Path) -> tuple[dict[str, object], object, dict
         for role in meta["roles"]:
             weights = []
             biases = []
+            masks = []
             idx = 0
             while f"{role}_W{idx}" in data.files:
                 weights.append(np.asarray(data[f"{role}_W{idx}"], dtype=np.float64))
                 biases.append(np.asarray(data[f"{role}_b{idx}"], dtype=np.float64))
+                mask_key = f"{role}_mask{idx}"
+                masks.append(np.asarray(data[mask_key], dtype=np.float64) if mask_key in data.files else np.ones_like(weights[-1]))
                 idx += 1
-            roles[role] = ArtifactRole(weights, biases)
+            act_kinds = [int(value) for value in meta["roles"][role].get("act_kinds", [0] + [1] * (len(weights) - 1) + [0])]
+            roles[role] = ArtifactRole(weights, biases, masks, act_kinds)
     return meta, spec, roles
 
 
-def artifact_policy_action(policy: ArtifactRole, state: np.ndarray, spec: object) -> np.ndarray:
+def artifact_policy_action(
+    policy: ArtifactRole,
+    state: np.ndarray,
+    spec: object,
+    meta: dict[str, object] | None = None,
+) -> np.ndarray:
     raw = policy.predict(state)
     if spec.discrete:
         action = np.zeros(spec.action_size, dtype=np.float64)
         action[int(np.argmax(raw))] = 1.0
         return action
-    return np.tanh(raw)
+    normalized = np.tanh(raw)
+    deployment = meta.get("deployment") if isinstance(meta, dict) else None
+    postprocess = deployment.get("action_postprocess") if isinstance(deployment, dict) else None
+    if isinstance(postprocess, dict):
+        center = np.asarray(postprocess.get("center", np.zeros_like(normalized)), dtype=np.float64)
+        radius = np.asarray(postprocess.get("radius", np.ones_like(normalized)), dtype=np.float64)
+        return center + radius * normalized
+    return normalized
+
+
+def artifact_observation_state(
+    observation: np.ndarray,
+    meta: dict[str, object],
+    spec: object,
+    observation_space: gym.Space,
+) -> np.ndarray:
+    import task_artifact
+
+    deployment = meta.get("deployment")
+    preprocess = deployment.get("observation_preprocess") if isinstance(deployment, dict) else None
+    if isinstance(preprocess, dict) and preprocess.get("kind") == "divide":
+        scale = np.asarray(preprocess["scale"], dtype=np.float64)
+        state = np.asarray(observation, dtype=np.float64) / scale
+        clip = preprocess.get("clip")
+        if isinstance(clip, list) and len(clip) == 2:
+            state = np.clip(state, float(clip[0]), float(clip[1]))
+        return state
+    if meta.get("artifact_source") == "adaptive_aif_sim_fixed_g_robustness":
+        return encode_obs(observation, obs_scale_for(observation_space)).astype(np.float64)
+    return task_artifact.real_gym_state_from_obs(np.asarray(observation, dtype=np.float64), spec)
 
 
 def artifact_role_input(role: ArtifactRole, state: np.ndarray, action: np.ndarray) -> np.ndarray:
@@ -328,9 +434,86 @@ def artifact_role_input(role: ArtifactRole, state: np.ndarray, action: np.ndarra
     raise ValueError(f"role expects input width {width}, got state {state.size} or state+action {combined.size}")
 
 
+def role_local_degree(role: ArtifactRole) -> int:
+    maximum = max(max(mask.shape) for mask in role.masks)
+    matches = [degree for degree in range(1, maximum + 1) if all(np.array_equal(mask, artifact_mask(*mask.shape, degree)) for mask in role.masks)]
+    if not matches:
+        raise ValueError("stored role masks do not match the centered local-neighbor rule")
+    return matches[-1]
+
+
+def write_adapted_artifact(
+    source: Path,
+    destination: Path,
+    roles: dict[str, ArtifactRole],
+    summary: dict[str, object],
+    *,
+    observation_scale: np.ndarray,
+    action_low: np.ndarray,
+    action_high: np.ndarray,
+    continuous_evidence: dict[str, object],
+) -> None:
+    with np.load(source, allow_pickle=False) as data:
+        payload = {key: np.asarray(data[key]) for key in data.files}
+    meta = json.loads(str(payload["meta_json"].item()))
+    meta["closed_loop_online_adaptation"] = summary
+    role_degrees = {name: role_local_degree(role) for name, role in roles.items()}
+    meta["locality"] = {"enabled": True, "mask_rule": "bidirectional_centered_window_union", "role_degrees": role_degrees}
+    for name, degree in role_degrees.items():
+        meta["roles"][name]["local_degree"] = degree
+    meta["deployment"] = {
+        "observation_preprocess": {"kind": "divide", "scale": observation_scale.tolist(), "clip": None},
+        "role_io": {
+            "encoder": "encoded_state_to_latent",
+            "decoder": "latent_to_reconstructed_encoded_state",
+            "transition": "latent_action_to_next_latent",
+            "policy": "encoded_state_to_raw_action",
+            "value": "encoded_state_action_to_preference_value",
+        },
+        "action_postprocess": {
+            "kind": "tanh_affine",
+            "center": (((action_low + action_high) * 0.5).astype(np.float64)).tolist(),
+            "radius": (((action_high - action_low) * 0.5).astype(np.float64)).tolist(),
+        },
+        "online_update": {
+            "batch_size": 1,
+            "memory_size": 1,
+            "fixed_roles": ["policy", "value"],
+            "plastic_roles": ["encoder", "decoder", "transition"],
+            "rule": "delta_w=alpha*phi(x_lower)*epsilon_upper",
+            "alpha": summary["alpha"],
+            "gamma": summary["gamma"],
+            "settle_ticks": summary["update_ticks"],
+            "update_interval": summary["update_interval"],
+            "numeric": "q4.10",
+        },
+        "continuous_experiment": continuous_evidence,
+    }
+    verification = meta.get("verification", {})
+    meta["transfer"] = {
+        "numeric": "q4.10",
+        "source_checkpoint": verification.get("fixed_g"),
+        "qat_policy_state": verification.get("initial_policy"),
+        "source_artifact": str(source),
+    }
+    for role_name in ("encoder", "decoder", "transition"):
+        role = roles[role_name]
+        for idx, (weight, bias) in enumerate(zip(role.weights, role.biases)):
+            payload[f"{role_name}_W{idx}"] = weight
+            payload[f"{role_name}_b{idx}"] = bias
+    payload["meta_json"] = np.asarray(json.dumps(meta, indent=2))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(destination, **payload)
+
+
 def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
     import imageio.v2 as imageio
     import task_artifact
+
+    if args.closed_loop_update_ticks < 1 or args.closed_loop_update_interval < 1:
+        raise SystemExit("--closed-loop-update-ticks and --closed-loop-update-interval must be positive")
+    if args.closed_loop_alpha < 0.0 or args.closed_loop_gamma < 0.0 or args.closed_loop_action_scale < 0.0:
+        raise SystemExit("closed-loop alpha, gamma, and action scale must be nonnegative")
 
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
     if not args.closed_loop_human_render:
@@ -340,6 +523,9 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
     artifact = args.render_artifact or default_real_gym_artifact(args.render_task)
     artifact = artifact if artifact.is_absolute() else ROOT / artifact
     meta, spec, roles = load_artifact_roles(artifact)
+    if args.closed_loop_quantized:
+        for role in roles.values():
+            role.quantize_parameters()
 
     render_mode = "human" if args.closed_loop_human_render else (None if args.render_format == "none" else "rgb_array")
     env = gym.make(spec.env_id, render_mode=render_mode)
@@ -347,6 +533,17 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
     rows: list[dict[str, object]] = []
     frames = []
     total = 0.0
+    online_roles = all(name in roles for name in ("encoder", "decoder", "transition"))
+    if args.closed_loop_online_update and not online_roles:
+        raise SystemExit("--closed-loop-online-update requires encoder, decoder, and transition roles")
+    transition_mode = str(meta.get("verification", {}).get("robustness_transition_model", "latent_absolute"))
+    if args.closed_loop_online_update and transition_mode != "latent_absolute":
+        raise SystemExit(f"closed-loop local PC update does not yet support transition mode {transition_mode!r}")
+    initial_weights = {
+        name: [weight.copy() for weight in roles[name].weights]
+        for name in ("encoder", "decoder", "transition")
+        if name in roles
+    }
     for step_idx in range(args.steps):
         if render_mode == "rgb_array":
             frame = env.render()
@@ -356,17 +553,38 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
             env.render()
 
         obs_arr = np.asarray(obs, dtype=np.float64)
-        state = task_artifact.real_gym_state_from_obs(obs_arr, spec)
-        action = artifact_policy_action(roles["policy"], state, spec)
+        state = artifact_observation_state(obs_arr, meta, spec, env.observation_space)
+        action = artifact_policy_action(roles["policy"], state, spec, meta)
+        latent = roles["encoder"].predict(state) if "encoder" in roles else state
+        reconstruction = roles["decoder"].predict(latent) if "decoder" in roles else state
         value = float(np.sum(roles["value"].predict(artifact_role_input(roles["value"], state, action)))) if "value" in roles else 0.0
         pred_next = None
         if "transition" in roles:
-            trans_in = np.concatenate([state, action])
+            trans_in = np.concatenate([latent, action])
             pred_next = roles["transition"].predict(trans_in)
 
-        next_obs, reward, terminated, truncated, _info = env.step(task_artifact.real_gym_action_for_env(action, spec))
-        next_state = task_artifact.real_gym_state_from_obs(np.asarray(next_obs, dtype=np.float64), spec)
-        transition_mse = float(np.mean((pred_next - next_state) ** 2)) if pred_next is not None and pred_next.shape == next_state.shape else None
+        perturbed = args.closed_loop_perturb_step >= 0 and step_idx >= args.closed_loop_perturb_step
+        env_action = action * (args.closed_loop_action_scale if perturbed else 1.0)
+        next_obs, reward, terminated, truncated, _info = env.step(task_artifact.real_gym_action_for_env(env_action, spec))
+        next_state = artifact_observation_state(np.asarray(next_obs, dtype=np.float64), meta, spec, env.observation_space)
+        next_latent = roles["encoder"].predict(next_state) if "encoder" in roles else next_state
+        transition_mse_before = float(np.mean((pred_next - next_latent) ** 2)) if pred_next is not None and pred_next.shape == next_latent.shape else None
+        world_state_mse_before = float(np.mean((roles["decoder"].predict(pred_next) - next_state) ** 2)) if pred_next is not None and "decoder" in roles else None
+        reconstruction_mse_before = float(np.mean((reconstruction - state) ** 2))
+        transition_mse_after = transition_mse_before
+        world_state_mse_after = world_state_mse_before
+        reconstruction_mse_after = reconstruction_mse_before
+        update_now = args.closed_loop_online_update and step_idx % args.closed_loop_update_interval == 0
+        if update_now:
+            decoder_energy_before, decoder_energy_after = roles["decoder"].local_pc_train_one(latent, state, ticks=args.closed_loop_update_ticks, alpha=args.closed_loop_alpha, gamma=args.closed_loop_gamma, quantized=args.closed_loop_quantized)
+            transition_energy_before, transition_energy_after = roles["transition"].local_pc_train_one(trans_in, next_latent, ticks=args.closed_loop_update_ticks, alpha=args.closed_loop_alpha, gamma=args.closed_loop_gamma, quantized=args.closed_loop_quantized)
+            encoder_energy_before, encoder_energy_after = roles["encoder"].local_pc_train_one(state, state, ticks=args.closed_loop_update_ticks, alpha=args.closed_loop_alpha, gamma=args.closed_loop_gamma, quantized=args.closed_loop_quantized)
+            reconstruction_mse_after = float(np.mean((roles["decoder"].predict(roles["encoder"].predict(state)) - state) ** 2))
+            updated_next = roles["encoder"].predict(next_state)
+            updated_input = np.concatenate([roles["encoder"].predict(state), action])
+            updated_prediction = roles["transition"].predict(updated_input)
+            transition_mse_after = float(np.mean((updated_prediction - updated_next) ** 2))
+            world_state_mse_after = float(np.mean((roles["decoder"].predict(updated_prediction) - next_state) ** 2))
         total += float(reward)
         rows.append(
             {
@@ -375,7 +593,16 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
                 "return": total,
                 "value_q": value,
                 "action_norm": float(np.linalg.norm(action)),
-                "transition_mse": transition_mse,
+                "perturbed": perturbed,
+                "updated": update_now,
+                "transition_mse_before": transition_mse_before,
+                "transition_mse_after": transition_mse_after,
+                "world_state_mse_before": world_state_mse_before,
+                "world_state_mse_after": world_state_mse_after,
+                "reconstruction_mse_before": reconstruction_mse_before,
+                "reconstruction_mse_after": reconstruction_mse_after,
+                "pc_energy_before": encoder_energy_before + decoder_energy_before + transition_energy_before if update_now else None,
+                "pc_energy_after": encoder_energy_after + decoder_energy_after + transition_energy_after if update_now else None,
                 "terminated": bool(terminated),
                 "truncated": bool(truncated),
             }
@@ -393,6 +620,12 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ["step"])
         writer.writeheader()
         writer.writerows(rows)
+    role_weight_delta = {
+        name: float(np.sqrt(sum(np.sum((weight - before) ** 2) for weight, before in zip(roles[name].weights, initial_weights[name]))))
+        for name in initial_weights
+    }
+    pre_rows = [row for row in rows if not row["perturbed"]]
+    post_rows = [row for row in rows if row["perturbed"]]
     summary = {
         "mode": "closed_loop_engine_sim",
         "artifact": str(artifact),
@@ -400,6 +633,33 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
         "env_id": spec.env_id,
         "steps": len(rows),
         "return": total,
+        "continuous_no_reset": True,
+        "online_update": bool(args.closed_loop_online_update),
+        "batch_size": 1 if args.closed_loop_online_update else 0,
+        "memory_size": 1 if args.closed_loop_online_update else 0,
+        "fixed_roles": ["policy", "value"],
+        "plastic_roles": ["encoder", "decoder", "transition"] if args.closed_loop_online_update else [],
+        "perturb_step": args.closed_loop_perturb_step,
+        "action_scale_after": args.closed_loop_action_scale,
+        "local_rule": "delta_w=alpha*phi(x_lower)*epsilon_upper" if args.closed_loop_online_update else None,
+        "alpha": args.closed_loop_alpha if args.closed_loop_online_update else None,
+        "gamma": args.closed_loop_gamma if args.closed_loop_online_update else None,
+        "update_ticks": args.closed_loop_update_ticks if args.closed_loop_online_update else None,
+        "update_interval": args.closed_loop_update_interval if args.closed_loop_online_update else None,
+        "quantized_updates": bool(args.closed_loop_quantized),
+        "role_weight_l2_delta": role_weight_delta,
+        "pre_perturb_mean_reward": float(np.mean([row["reward"] for row in pre_rows])) if pre_rows else None,
+        "post_perturb_mean_reward": float(np.mean([row["reward"] for row in post_rows])) if post_rows else None,
+        "transition_mse_first_window": float(np.mean([row["transition_mse_before"] for row in rows[: min(25, len(rows))]])) if rows else None,
+        "transition_mse_final_window": float(np.mean([row["transition_mse_before"] for row in rows[-min(25, len(rows)) :]])) if rows else None,
+        "transition_improved_update_fraction": float(np.mean([row["transition_mse_after"] <= row["transition_mse_before"] for row in rows if row["updated"]])) if any(row["updated"] for row in rows) else None,
+        "world_state_mse_first_window": float(np.mean([row["world_state_mse_before"] for row in rows[: min(25, len(rows))]])) if rows else None,
+        "world_state_mse_final_window": float(np.mean([row["world_state_mse_before"] for row in rows[-min(25, len(rows)) :]])) if rows else None,
+        "world_state_improved_update_fraction": float(np.mean([row["world_state_mse_after"] <= row["world_state_mse_before"] for row in rows if row["updated"]])) if any(row["updated"] for row in rows) else None,
+        "reconstruction_mse_first_window": float(np.mean([row["reconstruction_mse_before"] for row in rows[: min(25, len(rows))]])) if rows else None,
+        "reconstruction_mse_final_window": float(np.mean([row["reconstruction_mse_before"] for row in rows[-min(25, len(rows)) :]])) if rows else None,
+        "reconstruction_improved_update_fraction": float(np.mean([row["reconstruction_mse_after"] <= row["reconstruction_mse_before"] for row in rows if row["updated"]])) if any(row["updated"] for row in rows) else None,
+        "pc_energy_improved_update_fraction": float(np.mean([row["pc_energy_after"] <= row["pc_energy_before"] for row in rows if row["updated"]])) if any(row["updated"] for row in rows) else None,
         "trace_csv": str(out_csv),
         "render": None,
     }
@@ -410,6 +670,29 @@ def run_closed_loop_engine_sim(args: argparse.Namespace) -> int:
         imageio.mimsave(out, frames, fps=args.fps, **({} if args.render_format == "gif" else {"macro_block_size": 1}))
         summary["render"] = str(out)
     out_json.parent.mkdir(parents=True, exist_ok=True)
+    if args.closed_loop_export_artifact is not None:
+        adapted_artifact = args.closed_loop_export_artifact if args.closed_loop_export_artifact.is_absolute() else ROOT / args.closed_loop_export_artifact
+        summary["adapted_artifact"] = str(adapted_artifact)
+        evidence = json.loads(args.closed_loop_evidence.read_text()) if args.closed_loop_evidence is not None else {
+            "clean_gate": {"seed": args.seed, "pre_perturb_mean_reward": summary["pre_perturb_mean_reward"]},
+            "perturbation": {"kind": "actuator_scale", "step": args.closed_loop_perturb_step, "scale": args.closed_loop_action_scale, "reset": False},
+            "degradation_gate": {"measured": True, "metric": "decoded_next_state_mse"},
+            "recovery_gate": {"single_seed_world_state_improved_fraction": summary["world_state_improved_update_fraction"]},
+            "seeds": [args.seed],
+        }
+        action_space = env.action_space
+        if not isinstance(action_space, gym.spaces.Box):
+            raise SystemExit("adapted continuous artifact export requires a Box action space")
+        write_adapted_artifact(
+            artifact,
+            adapted_artifact,
+            roles,
+            summary,
+            observation_scale=obs_scale_for(env.observation_space),
+            action_low=np.asarray(action_space.low, dtype=np.float64).reshape(-1),
+            action_high=np.asarray(action_space.high, dtype=np.float64).reshape(-1),
+            continuous_evidence=evidence,
+        )
     out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
     print(json.dumps(summary, indent=2))
     return 0
@@ -619,476 +902,6 @@ def train_sb3_source_policy(args: argparse.Namespace, device: torch.device) -> i
     print(json.dumps(summary, indent=2))
     return 0 if summary["status"] == "pass" else 1
 
-def run_ppo_aif(args: argparse.Namespace, device: torch.device) -> int:
-    env_probe = gym.make(args.env_id)
-    if not isinstance(env_probe.action_space, gym.spaces.Box):
-        raise SystemExit("--ppo-aif requires a Box action space")
-    obs_scale = obs_scale_for(env_probe.observation_space)
-    action_low = np.asarray(env_probe.action_space.low, dtype=np.float32).reshape(-1)
-    action_high = np.asarray(env_probe.action_space.high, dtype=np.float32).reshape(-1)
-    env_probe.close()
-
-    obs_dim = int(obs_scale.shape[0])
-    action_dim = int(action_low.shape[0])
-    obs_norm = RunningNorm(obs_dim) if args.normalize_obs else None
-    actor = StochasticContinuousActor(obs_dim, args.hidden, action_low, action_high).to(device)
-    value = MLP(obs_dim, args.hidden, 1).to(device)
-    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr_policy)
-    value_opt = torch.optim.Adam(value.parameters(), lr=args.lr_value)
-
-    args.out_csv.parent.mkdir(parents=True, exist_ok=True)
-    eval_history = []
-    best_eval_mean = -float("inf")
-    best_checkpoint_path = args.save_best_ppo
-    with args.out_csv.open("w", newline="", encoding="ascii") as f:
-        fieldnames = ["update", "steps", "rollout_return_mean", "policy_loss", "value_loss", "entropy", "eval_mean_return"]
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        total_steps = 0
-        update = 0
-        while total_steps < args.total_timesteps:
-            states: list[np.ndarray] = []
-            actions: list[np.ndarray] = []
-            log_probs: list[float] = []
-            rewards: list[float] = []
-            dones: list[bool] = []
-            values: list[float] = []
-            rollout_returns: list[float] = []
-            env = gym.make(args.env_id)
-            obs, _info = env.reset(seed=args.seed + update)
-            episode_return = 0.0
-            for _step in range(args.rollout_steps):
-                encoded = encode_obs(obs, obs_scale)
-                if obs_norm is not None:
-                    obs_norm.update(encoded)
-                    state = obs_norm.normalize(encoded)
-                else:
-                    state = encoded
-                s = torch.as_tensor(state[None, :], device=device)
-                with torch.no_grad():
-                    action_t, log_prob_t = actor.sample(s)
-                    value_t = value(s).squeeze(1)
-                action = action_t.detach().cpu().numpy()[0].astype(np.float32)
-                next_obs, reward, terminated, truncated, _info = env.step(action)
-                done = bool(terminated or truncated)
-                train_reward = float(reward)
-                states.append(state)
-                actions.append(action)
-                log_probs.append(float(log_prob_t.detach().cpu().item()))
-                rewards.append(float(train_reward) * args.reward_scale)
-                dones.append(done)
-                values.append(float(value_t.detach().cpu().item()))
-                episode_return += float(reward)
-                total_steps += 1
-                obs = next_obs
-                if done:
-                    rollout_returns.append(episode_return)
-                    episode_return = 0.0
-                    obs, _info = env.reset()
-                if total_steps >= args.total_timesteps:
-                    break
-            env.close()
-
-            with torch.no_grad():
-                encoded = encode_obs(obs, obs_scale)
-                if obs_norm is not None:
-                    encoded = obs_norm.normalize(encoded)
-                last_value = float(value(torch.as_tensor(encoded[None, :], device=device)).squeeze(1).detach().cpu().item())
-            advantages = np.zeros(len(rewards), dtype=np.float32)
-            returns = np.zeros(len(rewards), dtype=np.float32)
-            last_advantage = 0.0
-            for idx in range(len(rewards) - 1, -1, -1):
-                next_value = last_value if idx == len(rewards) - 1 else values[idx + 1]
-                nonterminal = 0.0 if dones[idx] else 1.0
-                delta = rewards[idx] + args.gamma * next_value * nonterminal - values[idx]
-                last_advantage = delta + args.gamma * args.gae_lambda * nonterminal * last_advantage
-                advantages[idx] = last_advantage
-                returns[idx] = advantages[idx] + values[idx]
-            if advantages.size > 1:
-                advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-
-            s_all = torch.as_tensor(np.stack(states).astype(np.float32), device=device)
-            a_all = torch.as_tensor(np.stack(actions).astype(np.float32), device=device)
-            old_logp_all = torch.as_tensor(np.asarray(log_probs, dtype=np.float32), device=device)
-            adv_all = torch.as_tensor(advantages, device=device)
-            ret_all = torch.as_tensor(returns, device=device)
-            last_policy_loss = 0.0
-            last_value_loss = 0.0
-            last_entropy = 0.0
-            count = s_all.shape[0]
-            for _epoch in range(args.rollout_epochs):
-                order = torch.randperm(count, device=device)
-                for start in range(0, count, args.batch_size):
-                    idx = order[start : start + args.batch_size]
-                    s = s_all[idx]
-                    a = a_all[idx]
-                    old_logp = old_logp_all[idx]
-                    adv = adv_all[idx]
-                    ret = ret_all[idx]
-                    mean_raw = actor.mean(s)
-                    std = torch.exp(actor.log_std.clamp(-5.0, 1.0))
-                    dist = torch.distributions.Normal(mean_raw, std)
-                    squashed = ((a - actor.center) / actor.radius.clamp_min(1e-6)).clamp(-0.999, 0.999)
-                    raw = torch.atanh(squashed)
-                    correction = torch.log((1.0 - squashed.pow(2)).clamp_min(1e-6))
-                    logp = (dist.log_prob(raw) - correction).sum(dim=1)
-                    ratio = torch.exp(logp - old_logp)
-                    clipped = torch.clamp(ratio, 1.0 - args.clip_coef, 1.0 + args.clip_coef) * adv
-                    policy_loss = -torch.min(ratio * adv, clipped).mean()
-                    entropy = dist.entropy().sum(dim=1).mean()
-                    value_loss = F.mse_loss(value(s).squeeze(1), ret)
-                    loss = policy_loss + args.value_coef * value_loss - args.entropy_coef * entropy
-                    actor_opt.zero_grad()
-                    value_opt.zero_grad()
-                    loss.backward()
-                    if args.grad_clip > 0.0:
-                        torch.nn.utils.clip_grad_norm_(list(actor.parameters()) + list(value.parameters()), args.grad_clip)
-                    actor_opt.step()
-                    value_opt.step()
-                    last_policy_loss = float(policy_loss.detach().cpu())
-                    last_value_loss = float(value_loss.detach().cpu())
-                    last_entropy = float(entropy.detach().cpu())
-            eval_mean: float | str = ""
-            if update == 0 or total_steps % args.eval_every_steps < args.rollout_steps or total_steps >= args.total_timesteps:
-                evaluation = evaluate_continuous(
-                    args.env_id,
-                    actor,
-                    obs_scale,
-                    obs_norm=obs_norm,
-                    episodes=args.eval_episodes,
-                    steps=args.steps,
-                    seed=args.seed + 10000 + update,
-                    device=device,
-                )
-                evaluation["update"] = update
-                evaluation["steps"] = total_steps
-                eval_history.append(evaluation)
-                eval_mean = evaluation["mean_return"]
-                if best_checkpoint_path is not None and float(eval_mean) > best_eval_mean:
-                    best_eval_mean = float(eval_mean)
-                    save_ppo_checkpoint(
-                        best_checkpoint_path,
-                        env_id=args.env_id,
-                        actor=actor,
-                        value=value,
-                        obs_norm=obs_norm,
-                        obs_dim=obs_dim,
-                        action_dim=action_dim,
-                        hidden=args.hidden,
-                        normalize_obs=args.normalize_obs,
-                        eval_result=evaluation,
-                    )
-            row = {
-                "update": update,
-                "steps": total_steps,
-                "rollout_return_mean": float(np.mean(rollout_returns)) if rollout_returns else 0.0,
-                "policy_loss": last_policy_loss,
-                "value_loss": last_value_loss,
-                "entropy": last_entropy,
-                "eval_mean_return": eval_mean,
-            }
-            writer.writerow(row)
-            f.flush()
-            if args.log_every > 0 and (update == 0 or update % args.log_every == 0 or total_steps >= args.total_timesteps):
-                eval_text = "" if eval_mean == "" else f" eval={float(eval_mean):.2f}"
-                print(
-                    f"update={update} steps={total_steps}/{args.total_timesteps}{eval_text} "
-                    f"policy_loss={last_policy_loss:.5f} value_loss={last_value_loss:.5f}",
-                    flush=True,
-                )
-            update += 1
-
-    final_eval = eval_history[-1] if eval_history else {}
-    summary = {
-        "status": "pass" if float(final_eval.get("mean_return", -1e9)) >= args.solved_return else "fail",
-        "env_id": args.env_id,
-        "method": "ppo_shaped_deep_active_inference_preference_policy_optimization",
-        "obs_dim": obs_dim,
-        "action_dim": action_dim,
-        "normalize_obs": args.normalize_obs,
-        "total_timesteps": args.total_timesteps,
-        "rollout_steps": args.rollout_steps,
-        "batch_size": args.batch_size,
-        "rollout_epochs": args.rollout_epochs,
-        "reward_scale": args.reward_scale,
-        "save_ppo": str(args.save_ppo) if args.save_ppo is not None else None,
-        "save_best_ppo": str(args.save_best_ppo) if args.save_best_ppo is not None else None,
-        "solved_return": args.solved_return,
-        "final_eval": final_eval,
-        "final_g_diagnostics": {
-            key: value
-            for key, value in row.items()
-            if key.startswith("diag_g_") and value != ""
-        },
-        "eval_history": eval_history,
-        "csv": str(args.out_csv),
-    }
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
-    if args.save_ppo is not None:
-        save_ppo_checkpoint(
-            args.save_ppo,
-            env_id=args.env_id,
-            actor=actor,
-            value=value,
-            obs_norm=obs_norm,
-            obs_dim=obs_dim,
-            action_dim=action_dim,
-            hidden=args.hidden,
-            normalize_obs=args.normalize_obs,
-            eval_result=final_eval,
-        )
-    print(json.dumps(summary, indent=2))
-    return 0 if summary["status"] == "pass" else 1
-
-
-def fit_g_from_ppo(args: argparse.Namespace, device: torch.device) -> int:
-    if args.load_ppo is None or args.save_g is None:
-        raise SystemExit("--fit-g-from-ppo requires --load-ppo and --save-g")
-    checkpoint = torch.load(args.load_ppo, map_location=device, weights_only=False)
-    env_id = str(checkpoint["env_id"])
-    env_probe = gym.make(env_id)
-    if not isinstance(env_probe.action_space, gym.spaces.Box):
-        raise SystemExit("--fit-g-from-ppo requires a Box action space")
-    obs_scale = obs_scale_for(env_probe.observation_space)
-    action_low = np.asarray(env_probe.action_space.low, dtype=np.float32).reshape(-1)
-    action_high = np.asarray(env_probe.action_space.high, dtype=np.float32).reshape(-1)
-    env_probe.close()
-
-    obs_dim = int(checkpoint["obs_dim"])
-    action_dim = int(checkpoint["action_dim"])
-    hidden = int(checkpoint["hidden"])
-    actor = StochasticContinuousActor(obs_dim, hidden, action_low, action_high).to(device)
-    actor.load_state_dict(checkpoint["actor_state_dict"])
-    actor.eval()
-    obs_norm = load_running_norm(checkpoint.get("obs_norm"), obs_dim)
-    g_value = ContinuousG(obs_dim, action_dim, args.hidden).to(device)
-    g_opt = torch.optim.Adam(g_value.parameters(), lr=args.lr_value)
-
-    states: list[np.ndarray] = []
-    actions: list[np.ndarray] = []
-    returns: list[float] = []
-    rollout_returns: list[float] = []
-    for episode in range(args.g_fit_episodes):
-        env = gym.make(env_id)
-        obs, _info = env.reset(seed=args.seed + episode)
-        episode_states: list[np.ndarray] = []
-        episode_actions: list[np.ndarray] = []
-        episode_rewards: list[float] = []
-        total = 0.0
-        for _step in range(args.steps):
-            encoded = encode_obs(obs, obs_scale)
-            if obs_norm is not None:
-                encoded = obs_norm.normalize(encoded)
-            state_t = torch.as_tensor(encoded[None, :], device=device)
-            with torch.no_grad():
-                action = actor(state_t).detach().cpu().numpy()[0].astype(np.float32)
-            next_obs, reward, terminated, truncated, _info = env.step(action)
-            done = bool(terminated or truncated)
-            train_reward = float(reward)
-            episode_states.append(encoded.astype(np.float32))
-            episode_actions.append(action)
-            episode_rewards.append(float(train_reward))
-            total += float(reward)
-            obs = next_obs
-            if done:
-                break
-        env.close()
-        episode_returns = discounted_returns(episode_rewards, args.gamma, args.reward_scale)
-        states.extend(episode_states)
-        actions.extend(episode_actions)
-        returns.extend([float(v) for v in episode_returns])
-        rollout_returns.append(total)
-
-    s_all = torch.as_tensor(np.stack(states).astype(np.float32), device=device)
-    a_all = torch.as_tensor(np.stack(actions).astype(np.float32), device=device)
-    ret_all = torch.as_tensor(np.asarray(returns, dtype=np.float32), device=device)
-    count = s_all.shape[0]
-    batch = min(args.batch_size, count)
-    losses: list[float] = []
-    for _epoch in range(args.g_fit_epochs):
-        order = torch.randperm(count, device=device)
-        for start in range(0, count, batch):
-            idx = order[start : start + batch]
-            pred = g_value(s_all[idx], a_all[idx])
-            loss = F.smooth_l1_loss(pred, ret_all[idx])
-            g_opt.zero_grad()
-            loss.backward()
-            if args.grad_clip > 0.0:
-                torch.nn.utils.clip_grad_norm_(g_value.parameters(), args.grad_clip)
-            g_opt.step()
-            losses.append(float(loss.detach().cpu()))
-
-    args.save_g.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "env_id": env_id,
-            "obs_dim": obs_dim,
-            "action_dim": action_dim,
-            "hidden": args.hidden,
-            "normalize_obs": bool(checkpoint["normalize_obs"]),
-            "obs_norm": checkpoint.get("obs_norm"),
-            "g_state_dict": g_value.state_dict(),
-            "source_ppo": str(args.load_ppo),
-        },
-        args.save_g,
-    )
-    summary = {
-        "status": "pass",
-        "env_id": env_id,
-        "method": "fit_state_action_g_from_ppo_policy_returns",
-        "source_ppo": str(args.load_ppo),
-        "save_g": str(args.save_g),
-        "samples": count,
-        "g_fit_episodes": args.g_fit_episodes,
-        "g_fit_epochs": args.g_fit_epochs,
-        "mean_rollout_return": float(np.mean(rollout_returns)),
-        "best_rollout_return": float(np.max(rollout_returns)),
-        "worst_rollout_return": float(np.min(rollout_returns)),
-        "final_g_loss": losses[-1] if losses else None,
-        "mean_g_loss": float(np.mean(losses)) if losses else None,
-    }
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
-    print(json.dumps(summary, indent=2))
-    return 0
-
-
-def load_g_checkpoint(args: argparse.Namespace, device: torch.device) -> tuple[
-    str,
-    np.ndarray,
-    np.ndarray,
-    int,
-    int,
-    int,
-    RunningNorm | None,
-    ContinuousG,
-]:
-    if args.load_g is None:
-        raise SystemExit("G checkpoint load requires --load-g")
-    checkpoint = torch.load(args.load_g, map_location=device, weights_only=False)
-    env_id = str(checkpoint["env_id"])
-    env_probe = gym.make(env_id)
-    if not isinstance(env_probe.action_space, gym.spaces.Box):
-        raise SystemExit("G checkpoint requires a Box action space")
-    action_low = np.asarray(env_probe.action_space.low, dtype=np.float32).reshape(-1)
-    action_high = np.asarray(env_probe.action_space.high, dtype=np.float32).reshape(-1)
-    env_probe.close()
-    obs_dim = int(checkpoint["obs_dim"])
-    action_dim = int(checkpoint["action_dim"])
-    hidden = int(checkpoint["hidden"])
-    obs_norm = load_running_norm(checkpoint.get("obs_norm"), obs_dim) if checkpoint.get("normalize_obs") else None
-    g_value = ContinuousG(obs_dim, action_dim, hidden).to(device)
-    g_value.load_state_dict(checkpoint["g_state_dict"])
-    g_value.eval()
-    return env_id, action_low, action_high, obs_dim, action_dim, hidden, obs_norm, g_value
-
-
-def extract_policy_from_g(args: argparse.Namespace, device: torch.device) -> int:
-    if args.save_ppo is None:
-        raise SystemExit("--extract-policy-from-g requires --save-ppo")
-    env_id, action_low, action_high, obs_dim, action_dim, hidden, obs_norm, g_value = load_g_checkpoint(args, device)
-    env_probe = gym.make(env_id)
-    obs_scale = obs_scale_for(env_probe.observation_space)
-    env_probe.close()
-    actor = ContinuousActor(obs_dim, hidden, action_low, action_high).to(device)
-    actor_opt = torch.optim.Adam(actor.parameters(), lr=args.lr_policy)
-    low = torch.as_tensor(action_low, dtype=torch.float32, device=device)
-    high = torch.as_tensor(action_high, dtype=torch.float32, device=device)
-
-    states: list[np.ndarray] = []
-    env = gym.make(env_id)
-    obs, _info = env.reset(seed=args.seed)
-    for step in range(args.policy_extract_states):
-        encoded = encode_obs(obs, obs_scale)
-        if obs_norm is not None:
-            encoded = obs_norm.normalize(encoded)
-        states.append(encoded.astype(np.float32))
-        if random.random() < 0.5:
-            action = np.random.uniform(action_low, action_high).astype(np.float32)
-        else:
-            with torch.no_grad():
-                action = actor(torch.as_tensor(encoded[None, :], device=device)).detach().cpu().numpy()[0].astype(np.float32)
-        obs, _reward, terminated, truncated, _info = env.step(action)
-        if terminated or truncated:
-            obs, _info = env.reset(seed=args.seed + step + 1)
-    env.close()
-
-    s_all = torch.as_tensor(np.stack(states).astype(np.float32), device=device)
-    with torch.no_grad():
-        candidate_count = args.policy_extract_candidates
-        state_count = s_all.shape[0]
-        best_scores = torch.full((state_count,), -float("inf"), dtype=torch.float32, device=device)
-        target_actions = torch.zeros((state_count, action_dim), dtype=torch.float32, device=device)
-        chunk = max(1, args.policy_extract_score_chunk)
-        for start in range(0, candidate_count, chunk):
-            current_count = min(chunk, candidate_count - start)
-            candidate_actions = low + (high - low) * torch.rand((state_count, current_count, action_dim), device=device)
-            tiled_states = s_all[:, None, :].expand(-1, current_count, -1).reshape(-1, obs_dim)
-            scores = g_value(tiled_states, candidate_actions.reshape(-1, action_dim)).reshape(state_count, current_count)
-            chunk_scores, chunk_idx = torch.max(scores, dim=1)
-            improved = chunk_scores > best_scores
-            target_actions[improved] = candidate_actions[torch.arange(state_count, device=device), chunk_idx][improved]
-            best_scores = torch.where(improved, chunk_scores, best_scores)
-
-    batch = min(args.batch_size, s_all.shape[0])
-    losses: list[float] = []
-    for _epoch in range(args.policy_extract_epochs):
-        order = torch.randperm(s_all.shape[0], device=device)
-        for start in range(0, s_all.shape[0], batch):
-            idx = order[start : start + batch]
-            pred = actor(s_all[idx])
-            loss = F.mse_loss(pred, target_actions[idx])
-            actor_opt.zero_grad()
-            loss.backward()
-            if args.grad_clip > 0.0:
-                torch.nn.utils.clip_grad_norm_(actor.parameters(), args.grad_clip)
-            actor_opt.step()
-            losses.append(float(loss.detach().cpu()))
-
-    evaluation = evaluate_continuous(
-        env_id,
-        actor,
-        obs_scale,
-        obs_norm=obs_norm,
-        episodes=args.eval_episodes,
-        steps=args.steps,
-        seed=args.seed + 10000,
-        device=device,
-    )
-    args.save_ppo.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "env_id": env_id,
-            "obs_dim": obs_dim,
-            "action_dim": action_dim,
-            "hidden": hidden,
-            "normalize_obs": obs_norm is not None,
-            "obs_norm": obs_norm.state_dict() if obs_norm is not None else None,
-            "actor_state_dict": actor.state_dict(),
-            "source_g": str(args.load_g),
-            "eval_result": evaluation,
-        },
-        args.save_ppo,
-    )
-    summary = {
-        "status": "pass" if evaluation["mean_return"] >= args.solved_return else "fail",
-        "env_id": env_id,
-        "method": "extract_actor_policy_from_fixed_g",
-        "source_g": str(args.load_g),
-        "save_policy": str(args.save_ppo),
-        "states": args.policy_extract_states,
-        "candidates": args.policy_extract_candidates,
-        "epochs": args.policy_extract_epochs,
-        "final_loss": losses[-1] if losses else None,
-        "mean_loss": float(np.mean(losses)) if losses else None,
-        "solved_return": args.solved_return,
-        "final_eval": evaluation,
-    }
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="ascii")
-    print(json.dumps(summary, indent=2))
-    return 0 if summary["status"] == "pass" else 1
 
 
 def load_actor_checkpoint(
@@ -1200,249 +1013,6 @@ def experiment_env(env_id: str, action_scale: str, sensor_noise: float, sensor_f
     return env
 
 
-def load_recovery_policy(policy_path: Path, device: torch.device):
-    policy = policy_path if policy_path.is_absolute() else ROOT / policy_path
-    checkpoint = torch.load(policy, map_location=device, weights_only=False)
-    env_id = str(checkpoint["env_id"])
-    obs_dim = int(checkpoint["obs_dim"])
-    hidden = int(checkpoint["hidden"])
-    probe = gym.make(env_id)
-    action_low = np.asarray(probe.action_space.low, dtype=np.float32)
-    action_high = np.asarray(probe.action_space.high, dtype=np.float32)
-    obs_scale = obs_scale_for(probe.observation_space)
-    probe.close()
-    actor = ContinuousActor(obs_dim, hidden, action_low, action_high).to(device)
-    state = checkpoint["actor_state_dict"]
-    if any(key.startswith("mean.") for key in state):
-        converted = {"center": state["center"], "radius": state["radius"]}
-        for key, value in state.items():
-            if key.startswith("mean."):
-                converted["net." + key[len("mean.") :]] = value
-        state = converted
-    actor.load_state_dict(state)
-    actor.eval()
-    obs_norm = load_running_norm(checkpoint.get("obs_norm"), obs_dim)
-    return policy, env_id, actor, obs_norm, obs_scale, action_low, action_high
-
-
-def rollout_recovery_actor(
-    actor: ContinuousActor,
-    *,
-    env_id: str,
-    obs_scale: np.ndarray,
-    obs_norm: RunningNorm | None,
-    action_low: np.ndarray,
-    action_high: np.ndarray,
-    action_scale: np.ndarray,
-    action_remap: np.ndarray,
-    seed: int,
-    steps: int,
-    device: torch.device,
-    sensor_noise: float = 0.0,
-    sensor_filter_alpha: float = 0.0,
-) -> tuple[float, int]:
-    env = gym.make(env_id)
-    obs, _info = env.reset(seed=seed)
-    rng = np.random.default_rng(seed)
-    filtered = None
-    total = 0.0
-    length = 0
-    for _step in range(steps):
-        encoded = encode_obs(np.asarray(obs, dtype=np.float32), obs_scale)
-        if obs_norm is not None:
-            encoded = obs_norm.normalize(encoded)
-        if sensor_noise > 0.0:
-            encoded = encoded + rng.normal(0.0, sensor_noise, size=encoded.shape).astype(np.float32)
-        if sensor_filter_alpha > 0.0:
-            filtered = encoded if filtered is None else sensor_filter_alpha * filtered + (1.0 - sensor_filter_alpha) * encoded
-            encoded = np.asarray(filtered, dtype=np.float32)
-        with torch.no_grad():
-            action = actor(torch.as_tensor(encoded[None, :], dtype=torch.float32, device=device))
-        raw = action.detach().cpu().numpy()[0].astype(np.float32)
-        remapped = np.clip(raw * action_remap, action_low, action_high)
-        obs, reward, terminated, truncated, _info = env.step((remapped * action_scale).astype(np.float32))
-        total += float(reward)
-        length += 1
-        if terminated or truncated:
-            break
-    env.close()
-    return total, length
-
-
-def write_payload_json(payload: dict[str, object], path: Path | None) -> None:
-    if path is None:
-        return
-    out = path if path.is_absolute() else ROOT / path
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="ascii")
-
-
-def write_rows_csv(rows: list[dict[str, object]], path: Path | None) -> None:
-    if path is None:
-        return
-    out = path if path.is_absolute() else ROOT / path
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = sorted({key for row in rows for key in row.keys()})
-    with out.open("w", newline="", encoding="ascii") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
-
-
-def run_recovery_actor_eval(args: argparse.Namespace, device: torch.device) -> int:
-    if args.load_policy is None:
-        raise SystemExit("--recovery-actor-eval requires --load-policy")
-    policy, env_id, actor, obs_norm, obs_scale, action_low, action_high = load_recovery_policy(args.load_policy, device)
-    action_dim = int(action_low.shape[0])
-    action_scale = vector_arg(args.action_scale_after, action_dim, "--action-scale-after")
-    action_remap = vector_arg(args.action_remap_after, action_dim, "--action-remap-after")
-    returns = []
-    lengths = []
-    for episode in range(args.eval_episodes):
-        ret, length = rollout_recovery_actor(
-            actor,
-            env_id=env_id,
-            obs_scale=obs_scale,
-            obs_norm=obs_norm,
-            action_low=action_low,
-            action_high=action_high,
-            action_scale=action_scale,
-            action_remap=action_remap,
-            seed=args.seed + episode,
-            steps=args.steps,
-            device=device,
-            sensor_noise=args.sensor_noise_after,
-            sensor_filter_alpha=args.sensor_filter_alpha,
-        )
-        returns.append(ret)
-        lengths.append(length)
-    summary = {
-        "mode": "recovery_actor_eval",
-        "policy": str(policy),
-        "env_id": env_id,
-        "action_scale": args.action_scale_after,
-        "action_remap": args.action_remap_after,
-        "episodes": args.eval_episodes,
-        "steps": args.steps,
-        "seed": args.seed,
-        "mean_return": float(np.mean(returns)),
-        "best_return": float(np.max(returns)),
-        "worst_return": float(np.min(returns)),
-        "mean_length": float(np.mean(lengths)),
-        "returns": returns,
-    }
-    write_payload_json(summary, args.out_json)
-    print(json.dumps(summary, indent=2))
-    return 0
-
-
-def run_remap_recovery_experiment(args: argparse.Namespace, device: torch.device) -> int:
-    if args.load_policy is None:
-        raise SystemExit("--remap-recovery requires --load-policy")
-    if not (0.0 < args.elite_frac <= 1.0):
-        raise SystemExit("--elite-frac must be in (0, 1]")
-    policy, env_id, actor, obs_norm, obs_scale, action_low, action_high = load_recovery_policy(args.load_policy, device)
-    action_dim = int(action_low.shape[0])
-    damage_scale = vector_arg(args.action_scale_after, action_dim, "--action-scale-after")
-    adapt_mask = vector_arg(args.adapt_mask, action_dim, "--adapt-mask") > 0.0
-    identity = np.ones(action_dim, dtype=np.float32)
-    rows: list[dict[str, object]] = []
-    clean_returns = []
-    for episode in range(args.clean_episodes):
-        ret, length = rollout_recovery_actor(
-            actor,
-            env_id=env_id,
-            obs_scale=obs_scale,
-            obs_norm=obs_norm,
-            action_low=action_low,
-            action_high=action_high,
-            action_scale=identity,
-            action_remap=identity,
-            seed=args.seed + episode,
-            steps=args.steps,
-            device=device,
-        )
-        clean_returns.append(ret)
-        rows.append({"phase": "clean", "episode": episode, "return": ret, "length": length, "gain_mean": 1.0, "sigma": 0.0, "gain_vector": ""})
-    rng = np.random.default_rng(args.seed + 12345)
-    gain_mean = np.full(action_dim, args.init_gain, dtype=np.float32)
-    gain_mean[~adapt_mask] = 1.0
-    sigma = float(args.policy_perturb_sigma)
-    best_return = -np.inf
-    best_gain = gain_mean.copy()
-    samples_to_threshold = None
-    post_returns = []
-    for episode in range(args.adapt_episodes):
-        candidates = [gain_mean.copy(), best_gain.copy()]
-        while len(candidates) < args.policy_perturb_candidates:
-            candidate = gain_mean.copy()
-            noise = rng.normal(0.0, sigma, size=action_dim).astype(np.float32)
-            candidate[adapt_mask] = candidate[adapt_mask] + noise[adapt_mask]
-            candidate = np.clip(candidate, args.gain_min, args.gain_max)
-            candidate[~adapt_mask] = 1.0
-            candidates.append(candidate)
-        scored = []
-        for idx, candidate in enumerate(candidates):
-            ret, length = rollout_recovery_actor(
-                actor,
-                env_id=env_id,
-                obs_scale=obs_scale,
-                obs_norm=obs_norm,
-                action_low=action_low,
-                action_high=action_high,
-                action_scale=damage_scale,
-                action_remap=candidate,
-                seed=args.seed + 10000 + episode * args.policy_perturb_candidates + idx,
-                steps=args.steps,
-                device=device,
-            )
-            scored.append((ret, length, candidate))
-            if ret > best_return:
-                best_return = ret
-                best_gain = candidate.copy()
-        scored.sort(key=lambda item: item[0], reverse=True)
-        elite_count = max(1, int(round(args.policy_perturb_candidates * args.elite_frac)))
-        elites = np.stack([item[2] for item in scored[:elite_count]], axis=0)
-        gain_mean[adapt_mask] = np.mean(elites[:, adapt_mask], axis=0)
-        gain_mean[~adapt_mask] = 1.0
-        sigma *= args.sigma_decay
-        chosen_return, chosen_length, chosen_gain = scored[0]
-        post_returns.append(chosen_return)
-        if samples_to_threshold is None and chosen_return >= args.solved_return:
-            samples_to_threshold = episode + 1
-        rows.append(
-            {
-                "phase": "adapt",
-                "episode": episode,
-                "return": chosen_return,
-                "length": chosen_length,
-                "gain_mean": float(np.mean(chosen_gain[adapt_mask])) if np.any(adapt_mask) else 1.0,
-                "sigma": sigma,
-                "gain_vector": ",".join(f"{x:.4f}" for x in chosen_gain),
-            }
-        )
-    final_window = post_returns[-min(5, len(post_returns)) :] if post_returns else []
-    summary = {
-        "mode": "remap_recovery",
-        "env_id": env_id,
-        "policy": str(policy),
-        "damage_scale": args.action_scale_after,
-        "adapt_mask": args.adapt_mask,
-        "threshold": args.solved_return,
-        "clean_mean_return": float(np.mean(clean_returns)) if clean_returns else None,
-        "post_initial_return": float(post_returns[0]) if post_returns else None,
-        "post_final_mean_return": float(np.mean(final_window)) if final_window else None,
-        "best_return": float(best_return),
-        "best_gain": best_gain.astype(float).tolist(),
-        "samples_to_threshold_episodes": samples_to_threshold,
-        "status": "pass" if final_window and float(np.mean(final_window)) >= args.solved_return else "fail",
-        "rows": rows,
-    }
-    write_rows_csv(rows, args.out_csv)
-    write_payload_json(summary, args.out_json)
-    print(json.dumps(summary, indent=2))
-    return 0 if summary["status"] == "pass" else 1
 
 
 def evaluate_sb3_recovery(model, env_id: str, action_scale: str, sensor_noise: float, sensor_filter_alpha: float, *, episodes: int, steps: int, seed: int):
@@ -1539,319 +1109,6 @@ def run_vn_recovery_baseline(args: argparse.Namespace, device: torch.device) -> 
     return 0
 
 
-def recovered_linear_layers(actor: ContinuousActor) -> list[nn.Linear]:
-    return [layer for layer in actor.net.net if isinstance(layer, nn.Linear)]
-
-
-def apply_recovered_masks(actor: ContinuousActor, masks: list[torch.Tensor]) -> None:
-    with torch.no_grad():
-        for layer, mask in zip(recovered_linear_layers(actor), masks):
-            layer.weight.mul_(mask)
-
-
-def deterministic_actor_state_dict(actor_state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    if not any(key.startswith("mean.") for key in actor_state):
-        return actor_state
-    return {
-        key.replace("mean.", "net.", 1): value
-        for key, value in actor_state.items()
-        if key.startswith("mean.")
-    }
-
-
-def collect_recovery_teacher_data(
-    env_id: str,
-    teacher: ContinuousActor | StochasticContinuousActor,
-    obs_scale: np.ndarray,
-    *,
-    obs_norm: RunningNorm | None,
-    samples: int,
-    steps: int,
-    seed: int,
-    device: torch.device,
-) -> tuple[np.ndarray, np.ndarray]:
-    states: list[np.ndarray] = []
-    actions: list[np.ndarray] = []
-    env = gym.make(env_id)
-    obs, _info = env.reset(seed=seed)
-    teacher.eval()
-    for idx in range(samples):
-        encoded = encode_obs(np.asarray(obs, dtype=np.float64), obs_scale)
-        if obs_norm is not None:
-            encoded = obs_norm.normalize(encoded)
-        with torch.no_grad():
-            action = teacher(torch.as_tensor(encoded[None, :], dtype=torch.float32, device=device)).detach().cpu().numpy()[0]
-        states.append(encoded.astype(np.float32))
-        actions.append(action.astype(np.float32))
-        obs, _reward, terminated, truncated, _info = env.step(action.astype(np.float32))
-        if terminated or truncated or ((idx + 1) % max(steps, 1) == 0):
-            obs, _info = env.reset(seed=seed + idx + 1)
-    env.close()
-    return np.stack(states), np.stack(actions)
-
-
-def export_recovered_artifact(template: Path, out: Path, actor: ContinuousActor, degree: int, summary: dict[str, object]) -> None:
-    with np.load(template, allow_pickle=True) as data:
-        payload = {key: np.asarray(data[key]) for key in data.files if key != "meta_json"}
-        meta = json.loads(str(data["meta_json"].item()))
-    layers = recovered_linear_layers(actor)
-    widths = [int(layers[0].in_features)] + [int(layer.out_features) for layer in layers]
-    meta["roles"]["policy"]["widths"] = widths
-    meta["roles"]["policy"]["source"] = "recovered_sparse_source_policy_distill"
-    meta["roles"]["policy"]["local_projection"] = True
-    meta["locality"] = {"enabled": True, "degree": degree}
-    meta["recovery"] = summary
-    for idx, layer in enumerate(layers):
-        weight = layer.weight.detach().cpu().numpy().T.astype(np.float64)
-        bias = layer.bias.detach().cpu().numpy().astype(np.float64)
-        mask = artifact_mask(widths[idx], widths[idx + 1], degree)
-        payload[f"policy_W{idx}"] = (weight * mask).astype(np.float64)
-        payload[f"policy_b{idx}"] = bias
-        payload[f"policy_mask{idx}"] = mask
-    payload["meta_json"] = np.asarray(json.dumps(meta, indent=2))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(out, **payload)
-
-
-def run_recover_local_policy(args: argparse.Namespace, device: torch.device) -> int:
-    if args.load_policy is None or args.template_artifact is None or args.save_policy is None or args.export_artifact is None:
-        raise SystemExit("--recover-local-policy requires --load-policy, --template-artifact, --save-policy, and --export-artifact")
-    teacher_path = args.load_policy if args.load_policy.is_absolute() else ROOT / args.load_policy
-    template = args.template_artifact if args.template_artifact.is_absolute() else ROOT / args.template_artifact
-    out_policy = args.save_policy if args.save_policy.is_absolute() else ROOT / args.save_policy
-    out_artifact = args.export_artifact if args.export_artifact.is_absolute() else ROOT / args.export_artifact
-    checkpoint = torch.load(teacher_path, map_location=device, weights_only=False)
-    env_id = str(checkpoint["env_id"])
-    obs_dim = int(checkpoint["obs_dim"])
-    action_dim = int(checkpoint["action_dim"])
-    hidden = int(checkpoint["hidden"])
-    env_probe = gym.make(env_id)
-    action_low = np.asarray(env_probe.action_space.low, dtype=np.float32)
-    action_high = np.asarray(env_probe.action_space.high, dtype=np.float32)
-    obs_scale = obs_scale_for(env_probe.observation_space)
-    env_probe.close()
-    actor_state = checkpoint["actor_state_dict"]
-    is_stochastic = any(key.startswith("mean.") for key in actor_state)
-    teacher_cls = StochasticContinuousActor if is_stochastic else ContinuousActor
-    teacher = teacher_cls(obs_dim, hidden, action_low, action_high).to(device)
-    teacher.load_state_dict(actor_state)
-    teacher.eval()
-    student = ContinuousActor(obs_dim, hidden, action_low, action_high).to(device)
-    obs_norm = load_running_norm(checkpoint.get("obs_norm"), obs_dim)
-    student.load_state_dict(deterministic_actor_state_dict(actor_state), strict=not is_stochastic)
-    masks = [
-        torch.as_tensor(artifact_mask(layer.in_features, layer.out_features, args.artifact_degree), dtype=torch.float32, device=device).T
-        for layer in recovered_linear_layers(student)
-    ]
-    apply_recovered_masks(student, masks)
-    states_np, actions_np = collect_recovery_teacher_data(
-        env_id,
-        teacher,
-        obs_scale,
-        obs_norm=obs_norm,
-        samples=args.distill_samples,
-        steps=args.steps,
-        seed=args.seed + 1000,
-        device=device,
-    )
-    states = torch.as_tensor(states_np, dtype=torch.float32, device=device)
-    actions = torch.as_tensor(actions_np, dtype=torch.float32, device=device)
-    opt = torch.optim.Adam(student.parameters(), lr=args.distill_lr)
-    losses: list[float] = []
-    batch = min(args.batch_size, states.shape[0])
-    for _epoch in range(args.distill_epochs):
-        order = torch.randperm(states.shape[0], device=device)
-        for start in range(0, states.shape[0], batch):
-            idx = order[start : start + batch]
-            pred = student(states[idx])
-            loss = F.mse_loss(pred, actions[idx])
-            opt.zero_grad()
-            loss.backward()
-            for layer, mask in zip(recovered_linear_layers(student), masks):
-                layer.weight.grad.mul_(mask)
-            opt.step()
-            apply_recovered_masks(student, masks)
-            losses.append(float(loss.detach().cpu()))
-    evaluation = evaluate_continuous(
-        env_id,
-        student,
-        obs_scale,
-        obs_norm=obs_norm,
-        episodes=args.eval_episodes,
-        steps=args.steps,
-        seed=args.seed + 2000,
-        device=device,
-    )
-    summary = {
-        "status": "pass" if evaluation["mean_return"] >= args.solved_return else "fail",
-        "env_id": env_id,
-        "teacher_policy": str(teacher_path),
-        "template_artifact": str(template),
-        "out_policy": str(out_policy),
-        "out_artifact": str(out_artifact),
-        "degree": args.artifact_degree,
-        "samples": args.distill_samples,
-        "epochs": args.distill_epochs,
-        "threshold": args.solved_return,
-        "teacher_actor_type": "stochastic" if is_stochastic else "continuous",
-        "final_distill_loss": losses[-1] if losses else None,
-        "mean_distill_loss": float(np.mean(losses)) if losses else None,
-        "eval": evaluation,
-    }
-    out_policy.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "env_id": env_id,
-            "obs_dim": obs_dim,
-            "action_dim": action_dim,
-            "hidden": hidden,
-            "normalize_obs": False,
-            "obs_norm": checkpoint.get("obs_norm"),
-            "actor_state_dict": student.state_dict(),
-            "teacher_policy": str(teacher_path),
-            "local_recovery": summary,
-        },
-        out_policy,
-    )
-    export_recovered_artifact(template, out_artifact, student, args.artifact_degree, summary)
-    write_payload_json(summary, args.out_json)
-    print(json.dumps(summary, indent=2))
-    return 0 if summary["status"] == "pass" else 1
-
-
-def parse_phase_steps(spec: str) -> list[int]:
-    values = [int(part.strip()) for part in str(spec).split(",") if part.strip()]
-    if len(values) != 3:
-        raise SystemExit("--phase-steps must have three comma-separated integers")
-    if any(value < 0 for value in values):
-        raise SystemExit("--phase-steps must be nonnegative")
-    return values
-
-
-def annotate_rgb_frame(frame: np.ndarray, text: str) -> np.ndarray:
-    try:
-        from PIL import Image, ImageDraw
-    except Exception:
-        return frame
-    img = Image.fromarray(frame)
-    draw = ImageDraw.Draw(img)
-    lines = text.split("\n")
-    box_h = 18 * len(lines) + 10
-    draw.rectangle([0, 0, img.width, box_h], fill=(255, 255, 255))
-    for idx, line in enumerate(lines):
-        draw.text((8, 8 + idx * 18), line, fill=(0, 0, 0))
-    return np.asarray(img)
-
-
-def render_policy_phase_rgb(args: argparse.Namespace) -> int:
-    if args.load_policy is None or args.render_out is None:
-        raise SystemExit("--render-policy-phase requires --load-policy and --render-out")
-    import imageio.v2 as imageio
-
-    policy_path = args.load_policy if args.load_policy.is_absolute() else ROOT / args.load_policy
-    out = args.render_out if args.render_out.is_absolute() else ROOT / args.render_out
-    phase_steps = parse_phase_steps(args.phase_steps)
-    checkpoint = torch.load(policy_path, map_location="cpu", weights_only=False)
-    env_id = str(checkpoint["env_id"])
-    obs_dim = int(checkpoint["obs_dim"])
-    action_dim = int(checkpoint["action_dim"])
-    hidden = int(checkpoint["hidden"])
-    env = gym.make(env_id, render_mode="rgb_array", width=args.width, height=args.height)
-    action_low = np.asarray(env.action_space.low, dtype=np.float32)
-    action_high = np.asarray(env.action_space.high, dtype=np.float32)
-    obs_scale = obs_scale_for(env.observation_space)
-    damage_scale_vec = vector_arg(args.action_scale_after, int(action_low.shape[0]), "--action-scale-after")
-    recovery_remap_vec = vector_arg(args.action_remap_after, int(action_low.shape[0]), "--action-remap-after")
-    obs_norm = load_running_norm(checkpoint.get("obs_norm"), obs_dim) if checkpoint.get("normalize_obs") else None
-    actor = ContinuousActor(obs_dim, hidden, action_low, action_high)
-    actor.load_state_dict(checkpoint["actor_state_dict"])
-    actor.eval()
-    phases = [
-        ("CLEAN", np.ones(action_dim, dtype=np.float32), np.ones(action_dim, dtype=np.float32)),
-        ("DAMAGE ON", damage_scale_vec, np.ones(action_dim, dtype=np.float32)),
-        ("RECOVERY ON", damage_scale_vec, recovery_remap_vec),
-    ]
-    obs, _info = env.reset(seed=args.seed)
-    frames: list[np.ndarray] = []
-    phase_returns = [0.0, 0.0, 0.0]
-    global_step = 0
-    terminated_early = False
-    for phase_idx, (label, scale_vec, remap_vec) in enumerate(phases):
-        for _phase_step in range(phase_steps[phase_idx]):
-            if global_step % max(args.every, 1) == 0:
-                t_s = global_step * 0.008
-                frame = env.render()
-                frames.append(annotate_rgb_frame(frame, f"{label}\ncontrol step {global_step}  sim time {t_s:.3f}s"))
-            encoded = encode_obs(np.asarray(obs, dtype=np.float64), obs_scale)
-            if obs_norm is not None:
-                encoded = obs_norm.normalize(encoded)
-            with torch.no_grad():
-                action = actor(torch.as_tensor(encoded[None, :], dtype=torch.float32)).detach().cpu().numpy()[0]
-            remapped = np.clip(action * remap_vec, action_low, action_high)
-            obs, reward, terminated, truncated, _info = env.step(np.asarray(remapped * scale_vec, dtype=np.float32))
-            phase_returns[phase_idx] += float(reward)
-            global_step += 1
-            if terminated or truncated:
-                t_s = global_step * 0.008
-                frame = env.render()
-                frames.append(annotate_rgb_frame(frame, f"{label} TERMINATED\ncontrol step {global_step}  sim time {t_s:.3f}s"))
-                terminated_early = True
-                break
-        if terminated_early:
-            break
-    env.close()
-    if not frames:
-        raise SystemExit("no RGB frames rendered")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        imageio.mimsave(out, frames, fps=args.fps, macro_block_size=1)
-    except Exception:
-        with tempfile.TemporaryDirectory(prefix="mujoco_rgb_frames_") as tmpdir:
-            tmp = Path(tmpdir)
-            try:
-                from PIL import Image
-            except Exception as exc:
-                raise SystemExit(f"imageio failed and PIL is unavailable: {exc}") from exc
-            for idx, frame in enumerate(frames):
-                Image.fromarray(frame).save(tmp / f"frame_{idx:06d}.png")
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-framerate",
-                    str(args.fps),
-                    "-i",
-                    str(tmp / "frame_%06d.png"),
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-movflags",
-                    "+faststart",
-                    str(out),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-    summary = {
-        "mode": "render_policy_phase",
-        "out": str(out),
-        "source": str(policy_path),
-        "env_id": env_id,
-        "frames": len(frames),
-        "fps": args.fps,
-        "duration_s": len(frames) / max(args.fps, 1),
-        "control_dt_s": 0.008,
-        "damage_step": phase_steps[0],
-        "damage_sim_time_s": phase_steps[0] * 0.008,
-        "recovery_step": phase_steps[0] + phase_steps[1],
-        "recovery_sim_time_s": (phase_steps[0] + phase_steps[1]) * 0.008,
-        "phase_returns": phase_returns,
-        "total_return": float(sum(phase_returns)),
-        "terminated_early": terminated_early,
-    }
-    write_payload_json(summary, args.out_json)
-    print(json.dumps(summary, indent=2))
-    return 0
 
 
 def centered_window(length: int, center_num: int, center_den: int, count: int) -> range:
@@ -1910,6 +1167,9 @@ def write_fixed_g_artifact(
     transition_model: MLP,
     actor: ContinuousActor,
     g_value: ContinuousG,
+    observation_scale: np.ndarray,
+    action_low: np.ndarray,
+    action_high: np.ndarray,
     summary: dict[str, object],
 ) -> None:
     payload: dict[str, object] = {}
@@ -1929,6 +1189,29 @@ def write_fixed_g_artifact(
         "transition_input_size": obs_dim + action_dim,
         "hidden": hidden,
         "locality": {"enabled": True, "degree": degree},
+        "deployment": {
+            "observation_preprocess": {
+                "kind": "divide",
+                "scale": np.asarray(observation_scale, dtype=np.float64).tolist(),
+                "clip": None,
+            },
+            "role_io": {
+                "policy": "encoded_state_to_raw_action",
+                "transition": "encoded_state_action_to_next_encoded_state",
+                "value": "encoded_state_action_to_preference_value",
+            },
+            "action_postprocess": {
+                "kind": "tanh_affine",
+                "center": (((action_low + action_high) * 0.5).astype(np.float64)).tolist(),
+                "radius": (((action_high - action_low) * 0.5).astype(np.float64)).tolist(),
+            },
+            "online_update": {
+                "batch_size": 1,
+                "memory_size": 1,
+                "fixed_roles": ["policy", "value"] if summary.get("freeze_policy") else ["value"],
+                "plastic_roles": ["encoder", "decoder", "transition"] if summary.get("freeze_policy") else ["encoder", "decoder", "transition", "policy"],
+            },
+        },
         "online_learning": {
             "algorithm": "fixed_g_online_world_policy_adaptation",
             "batch_size": 1,
@@ -1964,7 +1247,6 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         device=device,
     )
     action_scale_after = parse_action_scale(args.action_scale_after, action_dim)
-    action_remap_after = parse_action_scale(args.action_remap_after, action_dim)
     anchor_actor = load_actor_checkpoint(
         args.load_policy,
         obs_dim=obs_dim,
@@ -2030,10 +1312,7 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
             with torch.no_grad():
                 action_tensor = actor(state)
             action = action_tensor.detach().cpu().numpy()[0].astype(np.float32)
-            remapped_action = action
-            if perturbed:
-                remapped_action = np.clip(action * action_remap_after, action_low, action_high)
-            env_action = remapped_action * (action_scale_after if perturbed else 1.0)
+            env_action = action * (action_scale_after if perturbed else 1.0)
             next_obs, reward, terminated, truncated, _info = env.step(env_action.astype(np.float32))
             next_encoded = encode_obs(next_obs, obs_scale)
             if obs_norm is not None:
@@ -2226,8 +1505,6 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
         "perturb_after_episodes": args.perturb_after_episodes,
         "action_scale_after": args.action_scale_after,
         "action_scale_after_vector": action_scale_after.astype(float).tolist(),
-        "action_remap_after": args.action_remap_after,
-        "action_remap_after_vector": action_remap_after.astype(float).tolist(),
         "sensor_noise_after": args.sensor_noise_after,
         "sensor_filter_alpha": args.sensor_filter_alpha,
         "adapt_after_perturb_only": args.adapt_after_perturb_only,
@@ -2266,6 +1543,9 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
             transition_model=transition_model,
             actor=actor,
             g_value=g_value,
+            observation_scale=obs_scale,
+            action_low=action_low,
+            action_high=action_high,
             summary=summary,
         )
         summary["artifact"] = str(artifact_path)
@@ -2278,30 +1558,15 @@ def run_fixed_g_robustness(args: argparse.Namespace, device: torch.device) -> in
 def main() -> int:
     parser = argparse.ArgumentParser()
     legacy_help = argparse.SUPPRESS
-    parser.add_argument(
-        "--preset",
-        choices=["pendulum_mem1_lr2x"],
-        default=None,
-        help="Known-good restored configurations.",
-    )
     parser.add_argument("--env-id", default="Pendulum-v1")
-    parser.add_argument("--ppo-aif", action="store_true")
-    parser.add_argument("--fit-g-from-ppo", action="store_true")
-    parser.add_argument("--extract-policy-from-g", action="store_true")
     parser.add_argument("--fixed-g-robustness", action="store_true")
-    parser.add_argument("--recovery-actor-eval", action="store_true")
-    parser.add_argument("--remap-recovery", action="store_true")
     parser.add_argument("--vn-recovery-baseline", action="store_true")
-    parser.add_argument("--recover-local-policy", action="store_true")
     parser.add_argument("--plot-learning", action="store_true")
     parser.add_argument("--render-rollout", action="store_true")
-    parser.add_argument("--render-policy-phase", action="store_true")
     parser.add_argument("--closed-loop-engine-sim", action="store_true")
     parser.add_argument("--train-sb3-source-policy", action="store_true")
     parser.add_argument("--export-artifact", type=Path, default=None, help="During --fixed-g-robustness, export the final five-role fixed-G artifact.")
-    parser.add_argument("--template-artifact", type=Path, default=None, help="Template artifact used by --recover-local-policy.")
     parser.add_argument("--artifact-degree", type=int, default=4, help="Local-neighbor degree used when projecting fixed-G sim weights into the artifact.")
-    parser.add_argument("--normalize-obs", action="store_true")
     parser.add_argument("--total-timesteps", type=int, default=200000)
     parser.add_argument("--episodes", type=int, default=1000)
     parser.add_argument("--steps", type=int, default=200)
@@ -2327,16 +1592,9 @@ def main() -> int:
     parser.add_argument("--save-sb3", type=Path, default=None)
     parser.add_argument("--save-best-sb3", type=Path, default=None)
     parser.add_argument("--save-policy", type=Path, default=None)
-    parser.add_argument("--load-ppo", type=Path, default=None, help="Load a PPO-shaped checkpoint.")
     parser.add_argument("--algo", choices=["sac", "td3", "ppo"], default="sac")
-    parser.add_argument("--g-fit-episodes", type=int, default=20)
-    parser.add_argument("--g-fit-epochs", type=int, default=20)
     parser.add_argument("--distill-samples", type=int, default=20000)
     parser.add_argument("--distill-epochs", type=int, default=30)
-    parser.add_argument("--policy-extract-states", type=int, default=5000)
-    parser.add_argument("--policy-extract-candidates", type=int, default=256)
-    parser.add_argument("--policy-extract-score-chunk", type=int, default=64)
-    parser.add_argument("--policy-extract-epochs", type=int, default=30)
     parser.add_argument("--learning-starts", type=int, default=None)
     parser.add_argument("--buffer-size", type=int, default=1_000_000)
     parser.add_argument("--use-sde", action="store_true")
@@ -2345,7 +1603,6 @@ def main() -> int:
     parser.add_argument("--source-eval-episodes", type=int, default=5)
     parser.add_argument("--perturb-after-episodes", type=int, default=20)
     parser.add_argument("--action-scale-after", default="0.8")
-    parser.add_argument("--action-remap-after", default="1.0")
     parser.add_argument("--sensor-noise-after", type=float, default=0.0)
     parser.add_argument("--sensor-filter-alpha", type=float, default=0.0)
     parser.add_argument("--robustness-window", type=int, default=5)
@@ -2364,14 +1621,6 @@ def main() -> int:
     parser.add_argument("--policy-adapt-max-episodes", type=int, default=None)
     parser.add_argument("--policy-perturb-candidates", type=int, default=32)
     parser.add_argument("--policy-perturb-sigma", type=float, default=0.1)
-    parser.add_argument("--clean-episodes", type=int, default=5)
-    parser.add_argument("--adapt-episodes", type=int, default=40)
-    parser.add_argument("--adapt-mask", default="0,0,0,1,1,1")
-    parser.add_argument("--elite-frac", type=float, default=0.25)
-    parser.add_argument("--init-gain", type=float, default=1.0)
-    parser.add_argument("--gain-min", type=float, default=0.5)
-    parser.add_argument("--gain-max", type=float, default=3.0)
-    parser.add_argument("--sigma-decay", type=float, default=0.92)
     parser.add_argument(
         "--policy-score-env-action",
         action="store_true",
@@ -2387,10 +1636,19 @@ def main() -> int:
     parser.add_argument("--render-artifact", type=Path, default=None)
     parser.add_argument("--render-out", type=Path, default=None)
     parser.add_argument("--render-format", choices=["gif", "mp4", "none"], default="gif")
-    parser.add_argument("--phase-steps", default="160,10,70")
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--height", type=int, default=540)
     parser.add_argument("--closed-loop-human-render", action="store_true", help="Show the closed-loop engine sim in a live Gym window instead of writing video frames.")
+    parser.add_argument("--closed-loop-online-update", action="store_true", help="Update encoder, decoder, and transition online with local PC rules during the uninterrupted rollout.")
+    parser.add_argument("--closed-loop-perturb-step", type=int, default=-1, help="First step using the perturbed actuator scale; negative disables perturbation.")
+    parser.add_argument("--closed-loop-action-scale", type=float, default=0.8, help="Actuator multiplier after --closed-loop-perturb-step.")
+    parser.add_argument("--closed-loop-update-ticks", type=int, default=4, help="Local PC inference/update ticks per observed transition.")
+    parser.add_argument("--closed-loop-update-interval", type=int, default=1, help="Pulse local learning once per N current transitions; no transitions are stored.")
+    parser.add_argument("--closed-loop-alpha", type=float, default=1e-4, help="Local PC parameter learning rate.")
+    parser.add_argument("--closed-loop-gamma", type=float, default=0.05, help="Local PC hidden-state inference rate.")
+    parser.add_argument("--closed-loop-quantized", action="store_true", help="Quantize updated role state and parameters to Q4.10 after every local tick.")
+    parser.add_argument("--closed-loop-export-artifact", type=Path, default=None, help="Write the continuously adapted five-role artifact for RTL/GDS verification.")
+    parser.add_argument("--closed-loop-evidence", type=Path, default=None, help="Verified multi-seed continuous-experiment JSON embedded in an exported artifact.")
     parser.add_argument("--fps", type=int, default=20)
     parser.add_argument("--every", type=int, default=2)
     parser.add_argument("--downsample", type=int, default=2)
@@ -2406,25 +1664,14 @@ def main() -> int:
         return plot_real_gym_learning(args)
     if args.render_rollout:
         return render_real_gym_rollout(args)
-    if args.render_policy_phase:
-        return render_policy_phase_rgb(args)
     if args.closed_loop_engine_sim:
         return run_closed_loop_engine_sim(args)
     if args.episodes <= 0 or args.steps <= 0 or args.batch_size <= 0:
         raise SystemExit("--episodes/--steps/--batch-size must be positive")
     if args.artifact_degree <= 0:
         raise SystemExit("--artifact-degree must be positive")
-    if args.export_artifact is not None and not (args.fixed_g_robustness or args.recover_local_policy):
-        raise SystemExit("--export-artifact is currently supported only with --fixed-g-robustness or --recover-local-policy")
-    if args.g_fit_episodes <= 0 or args.g_fit_epochs <= 0:
-        raise SystemExit("--g-fit-episodes and --g-fit-epochs must be positive")
-    if (
-        args.policy_extract_states <= 0
-        or args.policy_extract_candidates <= 0
-        or args.policy_extract_score_chunk <= 0
-        or args.policy_extract_epochs <= 0
-    ):
-        raise SystemExit("--policy-extract-* values must be positive")
+    if args.export_artifact is not None and not args.fixed_g_robustness:
+        raise SystemExit("--export-artifact is supported only with --fixed-g-robustness")
     if args.perturb_after_episodes < 0 or args.robustness_window <= 0:
         raise SystemExit("--perturb-after-episodes must be nonnegative and --robustness-window must be positive")
     try:
@@ -2433,12 +1680,6 @@ def main() -> int:
         raise SystemExit(f"invalid --action-scale-after: {exc}") from exc
     if not scale_values or any(value < 0.0 for value in scale_values):
         raise SystemExit("--action-scale-after must be nonnegative")
-    try:
-        remap_values = [float(part.strip()) for part in str(args.action_remap_after).split(",") if part.strip()]
-    except Exception as exc:
-        raise SystemExit(f"invalid --action-remap-after: {exc}") from exc
-    if not remap_values or any(value < 0.0 for value in remap_values):
-        raise SystemExit("--action-remap-after must be nonnegative")
     if args.sensor_noise_after < 0.0:
         raise SystemExit("--sensor-noise-after must be nonnegative")
     if args.policy_warmup_episodes < 0 or args.policy_trust_coef < 0.0 or args.policy_perturb_sigma < 0.0:
@@ -2458,31 +1699,17 @@ def main() -> int:
     else:
         device = torch.device(args.device)
 
-    if args.ppo_aif:
-        return run_ppo_aif(args, device)
     if args.train_sb3_source_policy:
         return train_sb3_source_policy(args, device)
-    if args.recovery_actor_eval:
-        return run_recovery_actor_eval(args, device)
-    if args.remap_recovery:
-        return run_remap_recovery_experiment(args, device)
     if args.vn_recovery_baseline:
         return run_vn_recovery_baseline(args, device)
-    if args.recover_local_policy:
-        return run_recover_local_policy(args, device)
-    if args.fit_g_from_ppo:
-        return fit_g_from_ppo(args, device)
-    if args.extract_policy_from_g:
-        return extract_policy_from_g(args, device)
     if args.fixed_g_robustness:
         return run_fixed_g_robustness(args, device)
 
     raise SystemExit(
-        "choose one current mode: --ppo-aif, --train-sb3-source-policy, "
-        "--fit-g-from-ppo, --extract-policy-from-g, --fixed-g-robustness, "
-        "--recovery-actor-eval, --remap-recovery, --vn-recovery-baseline, "
-        "--recover-local-policy, --plot-learning, --render-rollout, or "
-        "--render-policy-phase"
+        "choose one current mode: --train-sb3-source-policy, "
+        "--fixed-g-robustness, --vn-recovery-baseline, --plot-learning, "
+        "--render-rollout, or --closed-loop-engine-sim"
     )
 
 

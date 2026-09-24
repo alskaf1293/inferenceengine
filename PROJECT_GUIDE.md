@@ -1,5 +1,9 @@
 # Project Guide
 
+Start with `REPOSITORY_MAP.md`. It separates the golden deployment artifact
+from the newer RL/AIF adaptive-PC development path and prevents their evidence
+from being conflated.
+
 The formal RL-to-AIF-to-local-engine equivalence argument and its evidence
 boundary are maintained in `PROOFS.md`.
 
@@ -222,7 +226,7 @@ python3 01_python_rtl/task_artifact.py --task cartpole
 Run RTL equivalence:
 
 ```bash
-python3 02_scripts/main_flow.py --engine artifact \
+python3 02_scripts/main_flow.py \
   --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
 ```
 
@@ -235,10 +239,27 @@ python3 01_python_rtl/adaptive_aif_sim.py --closed-loop-engine-sim \
   --steps 200 --render-format gif
 ```
 
+Run the hardware-shaped continuous plastic experiment:
+
+```bash
+python3 01_python_rtl/adaptive_aif_sim.py --closed-loop-engine-sim \
+  --render-artifact runs/walker2d_fixed_g_h64_online_ops/walker2d_recovered_local_d8_online_ops.npz \
+  --steps 500 --seed 2007 --render-format none \
+  --closed-loop-online-update --closed-loop-perturb-step 100 \
+  --closed-loop-action-scale 0.8 --closed-loop-update-ticks 4 \
+  --closed-loop-update-interval 8 --closed-loop-alpha 0.0009765625 \
+  --closed-loop-gamma 0.05078125 --closed-loop-quantized \
+  --closed-loop-export-artifact runs/golden_walker_integration/walker2d_continuous_adapted_q4_10.npz
+```
+
+This keeps policy and value/G fixed and updates encoder, decoder, and
+transition using current-transition-only local PC updates.  The actuator
+perturbation does not reset the environment or role state.
+
 Run physical flow:
 
 ```bash
-python3 02_scripts/main_flow.py --engine artifact \
+python3 02_scripts/main_flow.py \
   --artifact runs/<task>_online_ops/<task>_online_ops.npz \
   --prepare-openlane --run-openlane --prepare-role-parent --run-role-parent
 ```
@@ -251,9 +272,14 @@ These were deleted to keep the repo centered on the current flow:
 single-role main_flow.py mode: old debug path for one role at a time
 flat OpenLane mode: old whole-engine-at-once physical path
 PCNet3Layer: unused 3-layer Python reference
+isolated Q7.16 control/MAC/policy/learning modes: superseded by complete local-core tests
+isolated Q11.20 mixed-synapse/role flow: superseded by adaptive-PC captured-update tests
 plot_real_gym_learning.py: merged into adaptive_aif_sim.py --plot-learning
 render_real_gym_rollout.py: merged into adaptive_aif_sim.py --render-rollout
 train_sb3_source_policy.py: merged into adaptive_aif_sim.py --train-sb3-source-policy
+PPO-to-G fitting/extraction modes: superseded by the audited RL/AIF equivalence path
+teacher recovery and phase-remap modes: prohibited/superseded recovery paths
+HalfCheetah hand-tuned PC/AIF CLI: superseded gait-search path retained in Git history
 ```
 
 The preserved path is:

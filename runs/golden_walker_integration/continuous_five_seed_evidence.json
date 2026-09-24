@@ -1,0 +1,38 @@
+{
+  "clean_gate": {
+    "passed": true,
+    "metric": "uninterrupted_steps_before_actuator_perturbation",
+    "required_steps": 100,
+    "passed_seeds": 5,
+    "total_seeds": 5
+  },
+  "perturbation": {
+    "kind": "actuator_scale",
+    "step": 100,
+    "scale": 0.8,
+    "environment_reset": false,
+    "role_state_reset": false
+  },
+  "degradation_gate": {
+    "measured": true,
+    "comparison": "quantized frozen world model versus quantized adaptive world model on identical fixed-policy trajectories",
+    "metric": "decoded predicted next-state MSE, final 25-step window"
+  },
+  "recovery_gate": {
+    "passed": true,
+    "all_seeds_improved": true,
+    "frozen_mean_mse": 1.4864477013081008,
+    "adaptive_mean_mse": 1.4759764547759524,
+    "mean_mse_delta": -0.01047124653214837,
+    "mean_improving_update_fraction": 0.9939393939393939,
+    "mean_pc_energy_improving_fraction": 1.0
+  },
+  "seeds": [2007, 2008, 2009, 2010, 2011],
+  "seed_results": [
+    {"seed": 2007, "steps": 262, "return": 676.2778497350083, "frozen_mse": 1.9305029652240426, "adaptive_mse": 1.9160390512085013},
+    {"seed": 2008, "steps": 262, "return": 667.9701555729075, "frozen_mse": 1.382957569729812, "adaptive_mse": 1.3732463802639054},
+    {"seed": 2009, "steps": 262, "return": 670.9787679931958, "frozen_mse": 1.4180552885219158, "adaptive_mse": 1.4079541454969051},
+    {"seed": 2010, "steps": 259, "return": 673.7660560859786, "frozen_mse": 1.082562792470246, "adaptive_mse": 1.0747482362640204},
+    {"seed": 2011, "steps": 259, "return": 653.9495141041557, "frozen_mse": 1.6181598905944872, "adaptive_mse": 1.6078944606464294}
+  ]
+}

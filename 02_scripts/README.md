@@ -22,6 +22,11 @@ run_test.sh        Verilator compile/run wrapper
 dpi_casts.cc       tiny DPI helper for Verilator
 ```
 
+`main_flow.py` intentionally exposes only two hardware branches: the complete
+artifact/local-core physical flow and the adaptive-PC captured-update audits.
+Older isolated Q7.16 and mixed Q11.20 milestone generators remain available in
+Git history rather than as parallel executable flows.
+
 ## Current Hardware Path
 
 ```text
@@ -49,7 +54,7 @@ sparse local-neighbor edges
 Fast RTL check:
 
 ```bash
-python3 02_scripts/main_flow.py --engine artifact \
+python3 02_scripts/main_flow.py \
   --artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
   --emit-local-core-role-rtl
 ```
@@ -57,7 +62,7 @@ python3 02_scripts/main_flow.py --engine artifact \
 Prepare physical role flow:
 
 ```bash
-python3 02_scripts/main_flow.py --engine artifact \
+python3 02_scripts/main_flow.py \
   --artifact runs/<task>_online_ops/<task>_online_ops.npz \
   --prepare-openlane
 ```

@@ -2590,8 +2590,281 @@ gradient scale alone. It remained stable but failed (`457.16` mean return,
 `269--307`-step evaluations), so that experimental branch was removed rather
 than retained as another acquisition mechanism.
 
+Focused optimizer-factor diagnostics then separated temporal integration from
+per-synapse scaling while leaving the PC gradients and training stream fixed.
+At 30,000 steps, local RMS precision alone reached `422.88`. Local momentum
+reached `834.10` and completed two of three 1,000-step evaluations, identifying
+temporal integration as useful. It did not retain that advantage at 100,000
+steps (`542.51` mean; `273--302` steps). Thus neither raw WUP, RMS precision
+alone, nor momentum alone reproduces the accepted Adam-backed gait. The
+remaining observed difference is the combined first-moment and second-moment
+conditioning used by Adam; PC gradient transport itself remains passing.
+
+### Synapse-local adaptive PC update
+
+The combined update was then implemented directly as synapse-owned state,
+without invoking a PyTorch optimizer for learning:
+
+```text
+g_ij <- local PC gradient
+m_ij <- beta1*m_ij + (1-beta1)*g_ij
+v_ij <- beta2*v_ij + (1-beta2)*g_ij*g_ij
+w_ij <- w_ij - alpha*(m_ij/(1-beta1^t))/(sqrt(v_ij/(1-beta2^t))+epsilon)
+```
+
+Using PyTorch's exact floating-point operation order, a 64-update audit reports
+zero error for weights, first moments, and second moments against PyTorch Adam.
+The learning state is therefore fully local (`w,m,v,t`) even though the update
+is mathematically Adam-equivalent; predictive coding still supplies every
+gradient.
+
+The first exact CPU Walker run did not pass the behavioral gate (`804.11` mean
+return, `327--358` steps). This does not contradict update equivalence: the
+accepted `2176.12` trajectory was acquired on CUDA, and exploratory RL diverges
+under device-level floating-point differences. A same-device CUDA rerun is
+still required before promoting this adaptive update into the complete RTL/GDS
+behavior claim.
+
+```text
+runs/rl_aif_equivalence/local_neutral_walker_synapse_local_adaptive_pc_exact_seed7_100k.json
+```
+
+The corresponding fixed-point adaptive-PC synapse primitive is now generated
+by the existing hardware flow:
+
+```text
+python 02_scripts/main_flow.py --adaptive-pc-synapse-only
+```
+
+The Q20 primitive stores local `w`, first moment `m`, second moment `v`, and
+both bias-correction powers. It implements fixed-point moment updates, bias
+correction, integer square root, normalization, and weight integration. A
+Verilator test matches an independent Python integer reference exactly for six
+consecutive positive and negative gradients: **PASS**.
+
+The same primitive is now integrated into a neuron-owned four-synapse bank.
+Its Verilator test applies three update rounds to all four local synapses and
+matches the independent integer reference for every stored `w`, `m`, `v`, and
+bias-correction power: **PASS**.
+
+Five independent neuron banks are then instantiated behind fixed role routing
+for encoder, decoder, transition/world model, policy, and `G`. Each role
+receives its own gradient and retains its own adaptive state. The five-role
+Verilator test matches the independent reference for every role and confirms
+that role updates remain isolated: **PASS**.
+
+The update fabric was next expanded to the real Walker acquisition topology.
+It contains 294,787 parameter states: 306 encoder, 306 decoder, 76,305
+transition, 73,484 policy (including mean and log-standard-deviation heads),
+and 144,386 across twin `G` networks. An exhaustive Verilator sweep updates
+and checks every fixed-point `w`, `m`, `v`, and bias-correction state against
+the independent integer reference: **PASS**.
+
+A real first learning update was then captured from the from-neutral local
+engine. The capture contains fixed-prediction predictive-coding gradients for
+all 294,175 learned transition, policy, and twin-`G` parameters; encoder and
+decoder are the deployed fixed identity roles. After Q20 quantization, RTL
+matches the independent fixed-point update for every parameter state:
+**PASS**.
+
+The forward and learning paths were then joined through shared role-owned
+weight memories. Four real-dimension role tests execute the following without
+reloading weights between phases:
+
+```text
+fixed-point forward inference
+-> captured predictive-coding gradient update over every role parameter
+-> fixed-point forward inference using the modified weights
+```
+
+Transition (`76,305` parameters), policy mean path (`71,942` parameters),
+`G_0` (`72,193` parameters), and `G_1` (`72,193` parameters) all match an
+independent integer prediction/update/prediction reference: **PASS**. The
+policy's additional `1,542` log-standard-deviation parameters are included in
+the exhaustive adaptive-state audit above; they are not part of deterministic
+action inference. Encoder and decoder remain exact fixed identity roles.
+
+```text
+python 02_scripts/main_flow.py \
+  --adaptive-pc-full-engine-only \
+  --adaptive-pc-update-capture \
+  runs/adaptive_pc_full_engine_flow/real_pc_update_1.npz
+
+python 02_scripts/main_flow.py \
+  --adaptive-pc-all-role-ticks-only \
+  --adaptive-pc-update-capture \
+  runs/adaptive_pc_full_engine_flow/real_pc_update_1.npz
+```
+
+This establishes fixed-point software/RTL parity from one adaptive synapse
+through neuron-owned banks, the real-dimension five-role state fabric, one real
+full-width PC learning update, and shared-state consecutive inference ticks for
+every learned behavioral role. It does not yet establish the final single-top
+role scheduler, on-RTL PC-gradient generation for a long trajectory, synthesis
+quality, or complete-engine GDS.
+
 ```text
 runs/rl_aif_equivalence/local_neutral_walker_pc_wup_seed7_100k.json
 runs/rl_aif_equivalence/local_neutral_walker_native_pc_role_alpha_seed7_100k.json
 runs/rl_aif_equivalence/local_neutral_walker_native_pc_role_alpha_seed7_200k.json
+```
+
+## Golden Walker hardware-behavior audit
+
+The same-device CUDA rerun of the synapse-local Adam-equivalent acquisition was
+completed at 100,000 environment steps:
+
+```text
+runs/rl_aif_equivalence/local_neutral_walker_synapse_local_adaptive_pc_exact_cuda_seed7_100k.json
+mean return: 1327.87
+acceptance threshold: 1500.00
+full 1000-step evaluations: 0 / 5
+result: FAIL
+```
+
+This result rules out CPU execution as the sole explanation for the earlier
+failed local-update run. The isolated local Adam update remains exactly matched
+to PyTorch Adam; stability of the coupled transition/G/policy acquisition is
+not yet sufficient for the golden deployment artifact.
+
+`02_scripts/verify_deployment_artifact.py` now enforces the artifact-side gates.
+It rejects the strong transferred Walker artifact because three transition
+values saturate Q4.10, its masks are dense/undeclared, and its deployment and
+continuous-recovery contracts are incomplete. It accepts the sparse h64
+artifact's five-role arrays, Q4.10 range, and degree-4 masks, but rejects it as
+golden because source provenance and the continuous behavioral contract are
+missing. See `GOLDEN_WALKER_VERIFICATION.md`.
+
+The sparse Walker deployment path was subsequently connected and checked using
+`walker2d_recovered_local_d8_online_ops.npz`. Correcting observation preprocessing
+raised one held-out rollout from `72.63` to `832.43`; direct checkpoint/artifact
+action comparison is within `1.7e-7`. Five deployment seeds returned `1069.24`,
+`895.67`, `862.73`, `519.05`, and `447.41`, all above the historical `300` gate.
+
+The generic Q4.10 equivalence test also exposed a negative-product rounding
+mismatch in `tb_gen.py`. After matching the RTL's symmetric signed rounding,
+all five reference roles, all five local-core roles, every role-to-role compare,
+and the full five-role engine compare passed for the same sparse artifact.
+## 2026-09-23: Continuous Artifact-Driven Online Adaptation
+
+The Walker2d artifact runner now performs one uninterrupted Gym rollout with
+fixed policy/value roles and plastic encoder/decoder/transition roles.  Each
+learning pulse uses only the current transition, persistent role state, and the
+edge-local predictive-coding rule emitted by the RTL.  There is no replay,
+minibatch, autograd, optimizer, reset at perturbation, or external controller.
+
+Hardware-facing run:
+
+```text
+source artifact: walker2d_recovered_local_d8_online_ops.npz
+seed: 2007
+actuator scale: 1.0 -> 0.8 at step 100, no reset
+numeric path: Q4.10
+PC settle ticks: 4
+learning pulse: every 8 environment transitions
+alpha: 1/1024
+gamma: 52/1024
+steps survived: 262
+return: 676.28
+batch size / memory size: 1 / 1
+PC-energy-improving learning pulses: 100%
+reconstruction-improving learning pulses: 100%
+```
+
+All three plastic roles changed.  Policy and value/G remained fixed.  The
+adapted artifact is:
+
+```text
+runs/golden_walker_integration/walker2d_continuous_adapted_q4_10.npz
+```
+
+That exact artifact passed reference-role, local-core-role, learning, direct
+role comparison, and full five-role engine Verilator checks under:
+
+```text
+runs/golden_walker_integration/adapted_rtl_flow/
+```
+
+The apparent transition regression was a metric error: latent-coordinate MSE
+is not invariant while the encoder itself is plastic.  The deployed world-model
+metric is decoded predicted-next-state MSE.  A frozen/adaptive paired run over
+seeds 2007-2011 produced:
+
+```text
+frozen decoded next-state MSE:  1.4864477013
+adaptive decoded next-state MSE: 1.4759764548
+mean delta:                     -0.0104712465
+seeds improved:                 5/5
+PC-energy-improving pulses:     100%
+decoded-state-improving pulses: 99.4%
+```
+
+The old artifact's single global degree was also inaccurate.  Its actual masks
+are valid centered local-neighbor masks with per-role degrees: encoder 4,
+decoder 4, transition 4, policy 8, and value 4.  The adapted artifact now stores
+that exact contract plus preprocessing, action mapping, online update controls,
+five-seed continuous evidence, and source provenance.  Independent audit:
+
+```text
+five roles PASS
+array schema PASS
+Q4.10 range PASS
+locality contract PASS
+deployment contract PASS
+continuous recovery contract PASS
+source provenance PASS
+golden_artifact_ready true
+```
+
+The remaining boundary is behavioral: policy/value are fixed, so this result
+proves online sensor/world-model adaptation and perturbation survival, not
+policy relearning after skill failure.
+
+## 2026-09-23: Walker Local-Core Physical Boundary
+
+The exact adapted artifact's policy role was used to test the explicit local
+synapse and neuron RTL. Verilator passed fixed-policy role equivalence and
+plastic-encoder learning equivalence. Each active edge owns its weight,
+forward/backward contributions, and local update; each neuron owns its state
+and prediction-error update.
+
+Three bounded OpenLane attempts established the physical boundary:
+
+```text
+inline edge arithmetic:        synthesis expansion / timeout
+register-backed local weights: synthesis remained too large
+kept synapse/neuron hierarchy: first synthesis completed hierarchically,
+                               final OpenLane flatten was killed
+policy scale:                  151 neurons, 1476 local edges
+pre-flatten primitive cells:   about 11.3 million
+```
+
+This is not a behavioral or RTL-equivalence failure. Ordinary RTL hierarchy
+does not preserve physical locality because OpenLane flattens it before
+placement. The next implementation is reusable hardened local synapse/neuron
+macros, stamped into role wrappers, followed by five-role parent composition.
+Do not repeat flat or hierarchy-only role synthesis for this artifact.
+
+The follow-up concrete-macro experiment successfully routed all four policy
+compute variants:
+
+```text
+synapse act0: GDS PASS, 8371 synthesized cells, 0 route violations
+synapse act1: GDS PASS, 8180 synthesized cells, 0 route violations
+neuron act0:  GDS PASS, 3160 synthesized cells, 0 route violations
+neuron act1:  GDS PASS, 3094 synthesized cells, 0 route violations
+```
+
+This proves that the hard-macro mechanism works, but it rules out one generic
+multiplier-rich macro per edge: the Walker policy has 1476 edges, so that
+composition would be physically enormous. The next local architecture is one
+fanin compute core per neuron. Each neuron retains only its local weights and
+scans only its degree-4/8 neighborhood; there is no global state bank or shared
+network scanner. This preserves local learning while amortizing arithmetic
+within each physical neuron.
+
+Compact GDS and metrics evidence is retained in:
+
+```text
+runs/golden_walker_integration/local_compute_macro_proof.tar.gz
 ```

@@ -39,13 +39,6 @@ def rewrite_sv2v_for_yosys(text: str) -> tuple[str, int]:
     return SV2V_ASSIGN_PATTERN.sub(repl, text), count
 
 
-def rel(path: Path) -> str:
-    try:
-        return str(path.relative_to(ROOT))
-    except ValueError:
-        return str(path)
-
-
 def clog2_width(value: int) -> int:
     width = 1
     span = 2
@@ -1222,6 +1215,8 @@ def prepare_block_openlane(
         + "\n",
         encoding="ascii",
     )
+
+
 
 def run_openlane_docker(
     *,

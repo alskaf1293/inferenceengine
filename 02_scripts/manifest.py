@@ -22,10 +22,6 @@ Q_MIN = -(1 << (Q_BITS - 1))
 Q_MAX = (1 << (Q_BITS - 1)) - 1
 
 
-def q4_10_int(value: float) -> int:
-    return int(np.clip(np.rint(float(value) * (1 << FRAC_BITS)), Q_MIN, Q_MAX))
-
-
 def artifact_q_format(meta: dict[str, object]) -> tuple[int, int, str]:
     transfer = meta.get("transfer")
     numeric = transfer.get("numeric", "q4.10") if isinstance(transfer, dict) else "q4.10"

@@ -28,8 +28,9 @@ def q_sub(a: int, b: int) -> int:
 
 def q_mul(a: int, b: int) -> int:
     product = int(a) * int(b)
-    rounded = product + (1 << (FRAC_BITS - 1)) if product >= 0 else product - (1 << (FRAC_BITS - 1))
-    return q_sat(rounded >> FRAC_BITS)
+    half = 1 << (FRAC_BITS - 1)
+    magnitude = (abs(product) + half) >> FRAC_BITS
+    return q_sat(magnitude if product >= 0 else -magnitude)
 
 
 def q_phi(value: int, act_kind: int) -> int:
