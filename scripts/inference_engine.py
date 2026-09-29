@@ -1364,6 +1364,187 @@ def audit_local_dynamics_identification(args: argparse.Namespace) -> int:
     print(json.dumps(result, indent=2))
     return 0 if passed else 1
 
+def fixed_round_shift(value: np.ndarray, shift: int) -> np.ndarray:
+    """Signed ties-to-even integer shift used by the Q7.16 RTL."""
+    value = np.asarray(value, dtype=np.int64)
+    magnitude = np.abs(value)
+    quotient = magnitude >> shift
+    remainder = magnitude & ((1 << shift) - 1)
+    half = 1 << (shift - 1)
+    quotient += (
+        (remainder > half) | ((remainder == half) & ((quotient & 1) != 0))
+    ).astype(np.int64)
+    return np.where(value < 0, -quotient, quotient)
+
+
+@dataclass
+class FixedLocalMLP:
+    """Bit-true Q7.16 network with Q32 per-synapse update residue."""
+
+    weight_accumulators: list[np.ndarray]
+    bias_accumulators: list[np.ndarray]
+    frac_bits: int = 16
+    total_bits: int = 24
+    gradient_bits: int = 32
+
+    @classmethod
+    def from_local(
+        cls,
+        source: LocalMLP,
+        *,
+        frac_bits: int = 16,
+        total_bits: int = 24,
+        gradient_bits: int = 32,
+    ) -> "FixedLocalMLP":
+        scale = 1 << frac_bits
+        q_min, q_max = -(1 << (total_bits - 1)), (1 << (total_bits - 1)) - 1
+        weights = [
+            np.clip(np.rint(value * scale), q_min, q_max).astype(np.int64)
+            << 16
+            for value in source.weights
+        ]
+        biases = [
+            np.clip(np.rint(value * scale), q_min, q_max).astype(np.int64)
+            << 16
+            for value in source.biases
+        ]
+        return cls(weights, biases, frac_bits, total_bits, gradient_bits)
+
+    def visible_weights(self) -> list[np.ndarray]:
+        return [self.saturate(fixed_round_shift(value, 16)) for value in self.weight_accumulators]
+
+    def visible_biases(self) -> list[np.ndarray]:
+        return [self.saturate(fixed_round_shift(value, 16)) for value in self.bias_accumulators]
+
+    def saturate(self, value: np.ndarray) -> np.ndarray:
+        return np.clip(value, -(1 << (self.total_bits - 1)), (1 << (self.total_bits - 1)) - 1).astype(np.int64)
+
+    def quantize(self, value: np.ndarray | float) -> np.ndarray:
+        return self.saturate(np.rint(np.asarray(value) * (1 << self.frac_bits)).astype(np.int64))
+
+    def saturate_gradient(self, value: np.ndarray) -> np.ndarray:
+        return np.clip(
+            value,
+            -(1 << (self.gradient_bits - 1)),
+            (1 << (self.gradient_bits - 1)) - 1,
+        ).astype(np.int64)
+
+    def quantize_gradient(self, value: np.ndarray | float) -> np.ndarray:
+        return self.saturate_gradient(
+            np.rint(np.asarray(value) * (1 << self.frac_bits)).astype(np.int64)
+        )
+
+    def multiply(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        return self.saturate(fixed_round_shift(np.asarray(left, dtype=np.int64) * np.asarray(right, dtype=np.int64), self.frac_bits))
+
+    def forward_cache(self, value: np.ndarray, *, final_tanh: bool = False) -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
+        state = self.quantize(value) if not np.issubdtype(np.asarray(value).dtype, np.integer) else self.saturate(value)
+        activations = [state]
+        preactivations: list[np.ndarray] = []
+        weights, biases = self.visible_weights(), self.visible_biases()
+        for index, (weight, bias) in enumerate(zip(weights, biases)):
+            wide = weight @ state + (bias << self.frac_bits)
+            preactivation = self.saturate(fixed_round_shift(wide, self.frac_bits))
+            preactivations.append(preactivation)
+            state = preactivation
+            if index + 1 < len(weights):
+                state = np.maximum(state, 0)
+            elif final_tanh:
+                lut_index = np.minimum(np.abs(state) >> (self.frac_bits - 8), 1024)
+                lut = np.rint(np.tanh(np.arange(1025) / 256.0) * (1 << self.frac_bits)).astype(np.int64)
+                state = lut[lut_index] * np.where(state < 0, -1, 1)
+            activations.append(state)
+        return state, activations, preactivations
+
+    def forward_batch(self, values: np.ndarray, *, final_tanh: bool = False) -> np.ndarray:
+        """Evaluate independent hardware lanes with identical bit-true math."""
+        state = self.quantize(values) if not np.issubdtype(np.asarray(values).dtype, np.integer) else self.saturate(values)
+        weights, biases = self.visible_weights(), self.visible_biases()
+        for index, (weight, bias) in enumerate(zip(weights, biases)):
+            wide = state @ weight.T + (bias[None, :] << self.frac_bits)
+            state = self.saturate(fixed_round_shift(wide, self.frac_bits))
+            if index + 1 < len(weights):
+                state = np.maximum(state, 0)
+            elif final_tanh:
+                lut_index = np.minimum(np.abs(state) >> (self.frac_bits - 8), 1024)
+                lut = np.rint(np.tanh(np.arange(1025) / 256.0) * (1 << self.frac_bits)).astype(np.int64)
+                state = lut[lut_index] * np.where(state < 0, -1, 1)
+        return state
+
+    def local_gradients(self, output_error: np.ndarray, activations: list[np.ndarray], preactivations: list[np.ndarray], *, final_tanh: bool = False) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray]:
+        error = self.quantize_gradient(output_error) if not np.issubdtype(np.asarray(output_error).dtype, np.integer) else self.saturate_gradient(output_error)
+        weights = self.visible_weights()
+        weight_gradients = [np.empty(0, dtype=np.int64)] * len(weights)
+        bias_gradients = [np.empty(0, dtype=np.int64)] * len(weights)
+        one = 1 << self.frac_bits
+        for index in range(len(weights) - 1, -1, -1):
+            if index + 1 == len(weights) and final_tanh:
+                derivative = one - self.multiply(activations[index + 1], activations[index + 1])
+                error = self.saturate_gradient(fixed_round_shift(error * derivative, self.frac_bits))
+            elif index + 1 < len(weights):
+                error = np.where(preactivations[index] > 0, error, 0)
+            products = error[:, None] * activations[index][None, :]
+            weight_gradients[index] = self.saturate_gradient(fixed_round_shift(products, self.frac_bits))
+            bias_gradients[index] = error.copy()
+            error = self.saturate_gradient(fixed_round_shift(weights[index].T @ error, self.frac_bits))
+        return weight_gradients, bias_gradients, error
+
+    def apply_gradients(self, weight_gradients: list[np.ndarray], bias_gradients: list[np.ndarray], learning_rate: float, *, modulation: float = 1.0, clip: float = 10.0) -> None:
+        rate_q30 = int(np.rint(learning_rate * (1 << 30)))
+        modulation_q = int(self.quantize(modulation))
+        clip_q = int(self.quantize(clip))
+
+        def modulate_and_clip(gradient: np.ndarray) -> np.ndarray:
+            if modulation_q == 0:
+                return np.zeros_like(gradient, dtype=np.int64)
+            threshold = (clip_q << self.frac_bits) // abs(modulation_q)
+            large = np.abs(gradient) > threshold
+            result = np.empty_like(gradient, dtype=np.int64)
+            safe = ~large
+            result[safe] = fixed_round_shift(
+                gradient[safe] * modulation_q, self.frac_bits
+            )
+            result[large] = np.where(
+                (gradient[large] < 0) ^ (modulation_q < 0),
+                -clip_q,
+                clip_q,
+            )
+            return np.clip(result, -clip_q, clip_q)
+
+        for index in range(len(self.weight_accumulators)):
+            weight_modulated = modulate_and_clip(weight_gradients[index])
+            bias_modulated = modulate_and_clip(bias_gradients[index])
+            weight_delta = fixed_round_shift(weight_modulated * rate_q30, 14)
+            bias_delta = fixed_round_shift(bias_modulated * rate_q30, 14)
+            self.weight_accumulators[index] -= weight_delta
+            self.bias_accumulators[index] -= bias_delta
+
+    def supervised_step(self, value: np.ndarray, target: np.ndarray, learning_rate: float, *, final_tanh: bool = False) -> tuple[np.ndarray, float]:
+        output, activations, preactivations = self.forward_cache(value, final_tanh=final_tanh)
+        target_q = (
+            self.quantize(target)
+            if not np.issubdtype(np.asarray(target).dtype, np.integer)
+            else self.saturate(target)
+        )
+        error = self.saturate(output - target_q)
+        gradients = self.local_gradients(error, activations, preactivations, final_tanh=final_tanh)
+        self.apply_gradients(gradients[0], gradients[1], learning_rate)
+        return output, float(np.mean((error / (1 << self.frac_bits)) ** 2))
+
+    def polyak_from(self, source: "FixedLocalMLP", rate: float) -> None:
+        rate_q30 = int(np.rint(rate * (1 << 30)))
+        for index in range(len(self.weight_accumulators)):
+            self.weight_accumulators[index] += fixed_round_shift((source.weight_accumulators[index] - self.weight_accumulators[index]) * rate_q30, 30)
+            self.bias_accumulators[index] += fixed_round_shift((source.bias_accumulators[index] - self.bias_accumulators[index]) * rate_q30, 30)
+
+    def clone(self) -> "FixedLocalMLP":
+        return FixedLocalMLP(
+            [value.copy() for value in self.weight_accumulators],
+            [value.copy() for value in self.bias_accumulators],
+            self.frac_bits,
+            self.total_bits,
+            self.gradient_bits,
+        )
 
 def local_mlp_from_state(
     state: dict[str, torch.Tensor], layer_names: list[str]
@@ -3579,7 +3760,6 @@ def render_walker(args: argparse.Namespace) -> int:
 def render_walker_acquisition(args: argparse.Namespace) -> int:
     """Render fixed-seed evaluations of chronological acquisition snapshots."""
     import gymnasium as gym
-    import imageio.v2 as imageio
     from PIL import Image, ImageDraw
     from stable_baselines3 import SAC
     from stable_baselines3.common.save_util import load_from_zip_file
@@ -3592,8 +3772,56 @@ def render_walker_acquisition(args: argparse.Namespace) -> int:
     if not checkpoints:
         raise SystemExit(f"no acquisition snapshots found for {prefix}")
 
-    env = gym.make("Walker2d-v5", render_mode="rgb_array")
-    frames: list[np.ndarray] = []
+    if args.acquisition_intervals > 0:
+        if len(checkpoints) < args.acquisition_intervals:
+            raise SystemExit(
+                f"requested {args.acquisition_intervals} acquisition intervals, "
+                f"but only {len(checkpoints)} snapshots exist"
+            )
+        indices = np.linspace(
+            0, len(checkpoints) - 1, args.acquisition_intervals
+        ).round().astype(int)
+        checkpoints = [checkpoints[index] for index in indices]
+
+    probe_env = gym.make("Walker2d-v5")
+    control_dt = float(probe_env.unwrapped.dt)
+    probe_env.close()
+    if args.acquisition_stage_seconds > 0.0:
+        stage_frame_limit = int(round(args.acquisition_stage_seconds / control_dt))
+        output_fps = int(round(1.0 / control_dt))
+    else:
+        stage_frame_limit = args.acquisition_stage_frames
+        output_fps = args.fps
+    env = gym.make(
+        "Walker2d-v5",
+        render_mode="rgb_array",
+        max_episode_steps=stage_frame_limit,
+        terminate_when_unhealthy=False,
+    )
+    output = Path(args.render_output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    encoder: subprocess.Popen[bytes] | None = None
+    total_frames = 0
+
+    def write_frame(frame: np.ndarray) -> None:
+        nonlocal encoder, total_frames
+        frame = np.ascontiguousarray(frame, dtype=np.uint8)
+        if encoder is None:
+            height, width = frame.shape[:2]
+            encoder = subprocess.Popen(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "-s", f"{width}x{height}", "-r", str(output_fps),
+                    "-i", "-", "-an", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", str(output),
+                ],
+                stdin=subprocess.PIPE,
+            )
+        assert encoder.stdin is not None
+        encoder.stdin.write(frame.tobytes())
+        total_frames += 1
+
     stages: list[dict[str, object]] = []
     for checkpoint in checkpoints:
         step = int(checkpoint.stem.rsplit("step", 1)[1])
@@ -3606,7 +3834,7 @@ def render_walker_acquisition(args: argparse.Namespace) -> int:
         stage_return = 0.0
         stage_frames = 0
         terminated_early = False
-        for _ in range(args.acquisition_stage_frames):
+        for _ in range(stage_frame_limit):
             frame = env.render()
             if frame is not None:
                 labeled = Image.fromarray(np.asarray(frame, dtype=np.uint8))
@@ -3614,20 +3842,24 @@ def render_walker_acquisition(args: argparse.Namespace) -> int:
                 draw.rectangle((0, 0, labeled.width, 30), fill=(0, 0, 0))
                 draw.text(
                     (10, 8),
-                    f"Local engine acquisition: {step:,} environment steps",
+                    (
+                        f"Interval {len(stages) + 1}/{len(checkpoints)} | "
+                        f"training step {step:,} | "
+                        f"experience {step * control_dt:.1f} s"
+                    ),
                     fill=(255, 255, 255),
                 )
-                frames.append(np.asarray(labeled))
+                write_frame(np.asarray(labeled))
                 stage_frames += 1
             with torch.inference_mode():
                 action, _ = model.predict(observation, deterministic=True)
             observation, reward, terminated, truncated, _ = env.step(action)
             stage_return += float(reward)
             if terminated or truncated:
-                terminated_early = True
+                terminated_early = stage_frames < stage_frame_limit
                 break
         active_frames = stage_frames
-        if terminated_early and stage_frames < args.acquisition_stage_frames:
+        if terminated_early and stage_frames < stage_frame_limit:
             final_frame = env.render()
             if final_frame is not None:
                 fallen = Image.fromarray(np.asarray(final_frame, dtype=np.uint8))
@@ -3635,16 +3867,20 @@ def render_walker_acquisition(args: argparse.Namespace) -> int:
                 draw.rectangle((0, 0, fallen.width, 30), fill=(0, 0, 0))
                 draw.text(
                     (10, 8),
-                    f"Local engine acquisition: {step:,} steps - fallen",
+                    (
+                        f"Interval {len(stages) + 1}/{len(checkpoints)} | "
+                        f"training step {step:,} | fallen"
+                    ),
                     fill=(255, 255, 255),
                 )
                 held_frame = np.asarray(fallen)
-                while stage_frames < args.acquisition_stage_frames:
-                    frames.append(held_frame)
+                while stage_frames < stage_frame_limit:
+                    write_frame(held_frame)
                     stage_frames += 1
         stages.append(
             {
                 "step": step,
+                "training_experience_seconds": step * control_dt,
                 "frames": stage_frames,
                 "active_frames": active_frames,
                 "partial_return": stage_return,
@@ -3652,34 +3888,24 @@ def render_walker_acquisition(args: argparse.Namespace) -> int:
             }
         )
     env.close()
-
-    output = Path(args.render_output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        imageio.mimsave(output, frames, fps=args.fps, macro_block_size=1)
-    except ValueError:
-        height, width = frames[0].shape[:2]
-        process = subprocess.Popen(
-            [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-f", "rawvideo", "-pix_fmt", "rgb24",
-                "-s", f"{width}x{height}", "-r", str(args.fps),
-                "-i", "-", "-an", "-c:v", "libx264",
-                "-pix_fmt", "yuv420p", str(output),
-            ],
-            stdin=subprocess.PIPE,
-        )
-        assert process.stdin is not None
-        for frame in frames:
-            process.stdin.write(np.asarray(frame, dtype=np.uint8).tobytes())
-        process.stdin.close()
-        if process.wait() != 0:
-            raise SystemExit("ffmpeg failed to encode the acquisition video")
+    if encoder is None or encoder.stdin is None:
+        raise SystemExit("MuJoCo renderer returned no acquisition frames")
+    encoder.stdin.close()
+    if encoder.wait() != 0:
+        raise SystemExit("ffmpeg failed to encode the acquisition video")
     result = {
         "video": str(output),
         "seed": args.render_seed,
-        "fps": args.fps,
-        "stage_frame_limit": args.acquisition_stage_frames,
+        "fps": output_fps,
+        "control_dt_seconds": control_dt,
+        "interval_count": len(checkpoints),
+        "interval_seconds": stage_frame_limit * control_dt,
+        "stage_frame_limit": stage_frame_limit,
+        "total_frames": total_frames,
+        "checkpoint_montage": True,
+        "continuous_within_each_interval": True,
+        "continuous_across_intervals": False,
+        "unhealthy_state_termination": False,
         "stages": stages,
         "training_instrumentation_only": True,
     }
@@ -4219,6 +4445,764 @@ def run_local_walker(args: argparse.Namespace) -> int:
     print(json.dumps(result, indent=2))
     return 0 if result["passed"] else 1
 
+def run_fixed_local_damage(args: argparse.Namespace) -> int:
+    """Run the uninterrupted recovery protocol in the bit-true local engine."""
+    import gymnasium as gym
+    from stable_baselines3.common.save_util import load_from_zip_file
+
+    _data, parameters, _variables = load_from_zip_file(args.checkpoint, device="cpu")
+    policy_state = dict(parameters["policy"])
+    if args.qat_policy_state:
+        qat_policy = torch.load(args.qat_policy_state, map_location="cpu", weights_only=True)
+        policy_state.update({f"actor.{name}": value for name, value in qat_policy.items()})
+    elif args.qat_policy_artifact:
+        with np.load(args.qat_policy_artifact, allow_pickle=False) as artifact:
+            layer_names = ("latent_pi.0", "latent_pi.2", "mu")
+            for index, name in enumerate(layer_names):
+                policy_state[f"actor.{name}.weight"] = torch.from_numpy(
+                    np.asarray(artifact[f"policy_W{index}"], dtype=np.float32).T.copy()
+                )
+                policy_state[f"actor.{name}.bias"] = torch.from_numpy(
+                    np.asarray(artifact[f"policy_b{index}"], dtype=np.float32).copy()
+                )
+
+    def fixed_from_state(
+        state: dict[str, torch.Tensor],
+        names: list[str],
+        *,
+        actor_format: bool = False,
+    ) -> FixedLocalMLP:
+        return FixedLocalMLP.from_local(
+            local_mlp_from_state(state, names),
+            frac_bits=(args.fixed_actor_frac_bits if actor_format else args.fixed_frac_bits),
+            total_bits=(args.fixed_actor_total_bits if actor_format else args.fixed_total_bits),
+            gradient_bits=(args.fixed_actor_gradient_bits if actor_format else args.fixed_gradient_bits),
+        )
+
+    actor = fixed_from_state(
+        policy_state,
+        ["actor.latent_pi.0", "actor.latent_pi.2", "actor.mu"],
+        actor_format=True,
+    )
+    gs = [
+        fixed_from_state(
+            policy_state,
+            [f"critic.qf{i}.0", f"critic.qf{i}.2", f"critic.qf{i}.4"],
+        )
+        for i in range(2)
+    ]
+    targets = [network.clone() for network in gs]
+    transition = fixed_from_state(parameters["transition_role"], ["0", "2", "4"])
+    g_weight_traces = [
+        [np.zeros_like(value, dtype=np.int64) for value in network.visible_weights()]
+        for network in gs
+    ]
+    g_bias_traces = [
+        [np.zeros_like(value, dtype=np.int64) for value in network.visible_biases()]
+        for network in gs
+    ]
+    actor_weight_traces = [
+        np.zeros_like(value, dtype=np.int64) for value in actor.visible_weights()
+    ]
+    actor_bias_traces = [
+        np.zeros_like(value, dtype=np.int64) for value in actor.visible_biases()
+    ]
+    actor_scale = 1 << actor.frac_bits
+    role_scale = 1 << gs[0].frac_bits
+    decay_q = int(gs[0].quantize(args.g_eligibility_decay))
+    actor_decay_q = int(actor.quantize(args.eligibility_decay))
+    discount_q = int(gs[0].quantize(args.discount))
+    env = gym.make(
+        "Walker2d-v5",
+        terminate_when_unhealthy=False,
+        max_episode_steps=args.continuous_steps,
+    )
+    observation, _ = env.reset(seed=args.seed + 100_000)
+    actuator_indices = [int(value) for value in args.damage_actuators.split(",")]
+    previous_state_action_q: np.ndarray | None = None
+    previous_reward = 0.0
+    prediction_error_ema = 0.1
+    success_ema = 5.0
+    plasticity_scale = 1.0
+    rewards, heights, angles = [], [], []
+    captured: dict[str, np.ndarray] = {}
+    trajectory: dict[str, list[np.ndarray | int | float]] = {
+        "encoded_actor_q": [],
+        "encoded_role_q": [],
+        "action_q": [],
+        "selected_candidate": [],
+        "candidate_radius_q": [],
+        "transition_prediction_q": [],
+        "continuation_q": [],
+        "target_q": [],
+        "g_value_q": [],
+        "g_td_error_q": [],
+        "reward": [],
+        "prediction_error_ema_pre": [],
+        "success_ema_pre": [],
+        "plasticity_scale": [],
+        "transition_rate_q30": [],
+        "g_rate_q30": [],
+        "policy_rate_q30": [],
+        "imitation_rate_q30": [],
+        "target_rate_q30": [],
+    }
+    trajectory_initial_state: dict[str, np.ndarray] = {}
+
+    def capture_fixed_network(prefix: str, network: FixedLocalMLP) -> None:
+        for layer, (weight_acc, bias_acc, weight, bias) in enumerate(
+            zip(
+                network.weight_accumulators,
+                network.bias_accumulators,
+                network.visible_weights(),
+                network.visible_biases(),
+            )
+        ):
+            captured[f"{prefix}_Wacc{layer}"] = weight_acc.copy()
+            captured[f"{prefix}_bacc{layer}"] = bias_acc.copy()
+            captured[f"{prefix}_W{layer}"] = weight.copy()
+            captured[f"{prefix}_b{layer}"] = bias.copy()
+
+    if args.trajectory_trace:
+        original_capture = captured
+        captured = trajectory_initial_state
+        capture_fixed_network("transition_initial", transition)
+        capture_fixed_network("actor_initial", actor)
+        for net_index in range(2):
+            capture_fixed_network(f"g{net_index}_initial", gs[net_index])
+            capture_fixed_network(f"target_g{net_index}_initial", targets[net_index])
+            for layer in range(len(gs[net_index].weight_accumulators)):
+                captured[f"g{net_index}_trace_W{layer}_initial"] = g_weight_traces[net_index][layer].copy()
+                captured[f"g{net_index}_trace_b{layer}_initial"] = g_bias_traces[net_index][layer].copy()
+        for layer in range(len(actor.weight_accumulators)):
+            captured[f"actor_trace_W{layer}_initial"] = actor_weight_traces[layer].copy()
+            captured[f"actor_trace_b{layer}_initial"] = actor_bias_traces[layer].copy()
+        captured = original_capture
+
+    for step in range(args.continuous_steps):
+        prediction_error_ema_tick = prediction_error_ema
+        success_ema_tick = success_ema
+        plasticity_scale_tick = plasticity_scale
+        transition_prediction_q = np.zeros(17, dtype=np.int64)
+        continuation_tick_q = 0
+        target_tick_q = 0
+        g_value_tick_q = np.zeros(2, dtype=np.int64)
+        g_td_error_tick_q = np.zeros(2, dtype=np.int64)
+        capture_this = bool(args.capture_local_update) and step == args.capture_update_step
+        updates_enabled = args.freeze_updates_after_step < 0 or step < args.freeze_updates_after_step
+        transition_local_lr = args.transition_local_lr if updates_enabled else 0.0
+        g_local_lr = args.g_local_lr if updates_enabled else 0.0
+        policy_local_lr = args.policy_local_lr if updates_enabled else 0.0
+        policy_imitation_lr = args.policy_imitation_lr if updates_enabled else 0.0
+        target_local_rate = args.target_local_rate if updates_enabled else 0.0
+        if step == args.damage_step:
+            env.unwrapped.model.actuator_gear[actuator_indices] *= args.damage_scale
+        env.unwrapped.data.qfrc_applied[:] = 0.0
+        if args.push_step <= step < args.push_step + args.push_duration:
+            env.unwrapped.data.qfrc_applied[0] = args.push_force
+        encoded = np.asarray(observation, dtype=np.float64)
+        encoded_q = actor.quantize(encoded)
+        if previous_state_action_q is not None:
+            if capture_this:
+                captured["step"] = np.asarray(step, dtype=np.int64)
+                captured["encoded_actor_q"] = encoded_q.copy()
+                captured["encoded_role_q"] = transition.quantize(encoded)
+                captured["previous_state_action_q"] = previous_state_action_q.copy()
+                captured["previous_reward"] = np.asarray(previous_reward)
+                captured["plasticity_scale"] = np.asarray(plasticity_scale)
+                captured["prediction_error_ema_pre"] = np.asarray(prediction_error_ema)
+                capture_fixed_network("transition_pre", transition)
+                capture_fixed_network("actor_pre", actor)
+                for net_index in range(2):
+                    capture_fixed_network(f"g{net_index}_pre", gs[net_index])
+                    capture_fixed_network(f"target_g{net_index}_pre", targets[net_index])
+                    for layer in range(len(gs[net_index].weight_accumulators)):
+                        captured[f"g{net_index}_trace_W{layer}_pre"] = g_weight_traces[net_index][layer].copy()
+                        captured[f"g{net_index}_trace_b{layer}_pre"] = g_bias_traces[net_index][layer].copy()
+                for layer in range(len(actor.weight_accumulators)):
+                    captured[f"actor_trace_W{layer}_pre"] = actor_weight_traces[layer].copy()
+                    captured[f"actor_trace_b{layer}_pre"] = actor_bias_traces[layer].copy()
+            if capture_this:
+                transition_output, transition_activations, transition_preactivations = transition.forward_cache(
+                    previous_state_action_q
+                )
+                transition_error = transition.saturate(
+                    transition_output - transition.quantize(encoded)
+                )
+                transition_gradients = transition.local_gradients(
+                    transition_error, transition_activations, transition_preactivations
+                )
+                for layer in range(len(transition.weight_accumulators)):
+                    captured[f"transition_gradient_W{layer}"] = transition_gradients[0][layer].copy()
+                    captured[f"transition_gradient_b{layer}"] = transition_gradients[1][layer].copy()
+            prediction_q, prediction_mse = transition.supervised_step(
+                previous_state_action_q,
+                transition.quantize(encoded),
+                transition_local_lr,
+            )
+            prediction_error_ema = 0.99 * prediction_error_ema + 0.01 * prediction_mse
+            next_action_q = actor.forward_cache(encoded_q, final_tanh=True)[0]
+            next_state_action_q = gs[0].quantize(
+                np.concatenate((encoded, next_action_q / actor_scale))
+            )
+            continuation_q = min(
+                int(target.forward_cache(next_state_action_q)[0][0])
+                for target in targets
+            )
+            reward_q = int(gs[0].quantize(previous_reward))
+            target_q = int(
+                gs[0].saturate(
+                    reward_q + gs[0].multiply(continuation_q, discount_q)
+                )
+            )
+            transition_prediction_q = prediction_q.copy()
+            continuation_tick_q = continuation_q
+            target_tick_q = target_q
+            if capture_this:
+                captured["transition_prediction_q"] = prediction_q.copy()
+                captured["target_q"] = np.asarray(target_q, dtype=np.int64)
+                captured["continuation_q"] = np.asarray(continuation_q, dtype=np.int64)
+            for net_index, current in enumerate(gs):
+                value_q, activations, preactivations = current.forward_cache(
+                    previous_state_action_q
+                )
+                gradients = current.local_gradients(
+                    np.full_like(value_q, role_scale), activations, preactivations
+                )
+                td_error_q = int(current.saturate(target_q - int(value_q[0])))
+                g_value_tick_q[net_index] = int(value_q[0])
+                g_td_error_tick_q[net_index] = td_error_q
+                if capture_this:
+                    captured[f"g{net_index}_value_q"] = value_q.copy()
+                    captured[f"g{net_index}_td_error_q"] = np.asarray(td_error_q, dtype=np.int64)
+                    for layer in range(len(current.weight_accumulators)):
+                        captured[f"g{net_index}_gradient_W{layer}"] = gradients[0][layer].copy()
+                        captured[f"g{net_index}_gradient_b{layer}"] = gradients[1][layer].copy()
+                for layer in range(len(current.weight_accumulators)):
+                    g_weight_traces[net_index][layer] = current.saturate_gradient(
+                        fixed_round_shift(
+                            g_weight_traces[net_index][layer] * decay_q,
+                            actor.frac_bits,
+                        )
+                        + gradients[0][layer]
+                    )
+                    g_bias_traces[net_index][layer] = current.saturate_gradient(
+                        fixed_round_shift(
+                            g_bias_traces[net_index][layer] * decay_q,
+                            actor.frac_bits,
+                        )
+                        + gradients[1][layer]
+                    )
+                current.apply_gradients(
+                    g_weight_traces[net_index],
+                    g_bias_traces[net_index],
+                    g_local_lr * plasticity_scale,
+                    modulation=-td_error_q / role_scale,
+                    clip=args.eligibility_clip,
+                )
+                targets[net_index].polyak_from(current, target_local_rate)
+            if capture_this:
+                capture_fixed_network("transition_post", transition)
+                for net_index in range(2):
+                    capture_fixed_network(f"g{net_index}_post", gs[net_index])
+                    capture_fixed_network(f"target_g{net_index}_post", targets[net_index])
+                    for layer in range(len(gs[net_index].weight_accumulators)):
+                        captured[f"g{net_index}_trace_W{layer}_post"] = g_weight_traces[net_index][layer].copy()
+                        captured[f"g{net_index}_trace_b{layer}_post"] = g_bias_traces[net_index][layer].copy()
+
+            action_q, actor_activations, actor_preactivations = actor.forward_cache(
+                encoded_q, final_tanh=True
+            )
+            policy_input_q = gs[0].quantize(
+                np.concatenate((encoded, action_q / actor_scale))
+            )
+            g_caches = [current.forward_cache(policy_input_q) for current in gs]
+            selected = int(np.argmin([int(cache[0][0]) for cache in g_caches]))
+            g_output, g_activations, g_preactivations = g_caches[selected]
+            _gw, _gb, g_input_error = gs[selected].local_gradients(
+                np.full_like(g_output, -role_scale), g_activations, g_preactivations
+            )
+            actor_gradients = actor.local_gradients(
+                actor.quantize(g_input_error[-action_q.size:] / role_scale),
+                actor_activations,
+                actor_preactivations,
+                final_tanh=True,
+            )
+            if capture_this:
+                captured["g_actor_input_error_q20"] = g_input_error.copy()
+                captured["actor_input_error_q"] = actor.quantize(
+                    g_input_error[-action_q.size:] / role_scale
+                )
+                for layer in range(len(actor.weight_accumulators)):
+                    captured[f"actor_gradient_W{layer}"] = actor_gradients[0][layer].copy()
+                    captured[f"actor_gradient_b{layer}"] = actor_gradients[1][layer].copy()
+            for layer in range(len(actor.weight_accumulators)):
+                actor_weight_traces[layer] = actor.saturate_gradient(
+                    fixed_round_shift(
+                        actor_weight_traces[layer] * actor_decay_q,
+                        actor.frac_bits,
+                    )
+                    + actor_gradients[0][layer]
+                )
+                actor_bias_traces[layer] = actor.saturate_gradient(
+                    fixed_round_shift(
+                        actor_bias_traces[layer] * actor_decay_q,
+                        actor.frac_bits,
+                    )
+                    + actor_gradients[1][layer]
+                )
+            actor.apply_gradients(
+                actor_weight_traces,
+                actor_bias_traces,
+                policy_local_lr,
+                clip=args.eligibility_clip,
+            )
+            if capture_this:
+                capture_fixed_network("actor_policy_post", actor)
+                for layer in range(len(actor.weight_accumulators)):
+                    captured[f"actor_trace_W{layer}_post"] = actor_weight_traces[layer].copy()
+                    captured[f"actor_trace_b{layer}_post"] = actor_bias_traces[layer].copy()
+
+        policy_action_q = actor.forward_cache(encoded_q, final_tanh=True)[0]
+        radius = args.candidate_radius * float(
+            np.clip(np.sqrt(prediction_error_ema / 0.1), 0.25, 4.0)
+        )
+        radius_q = int(actor.quantize(radius))
+        candidates_q = [policy_action_q]
+        for pattern in range(2 ** policy_action_q.size):
+            signs = np.asarray(
+                [1 if pattern & (1 << axis) else -1 for axis in range(policy_action_q.size)],
+                dtype=np.int64,
+            )
+            candidates_q.append(
+                np.clip(
+                    policy_action_q + radius_q * signs,
+                    -actor_scale,
+                    actor_scale,
+                )
+            )
+        candidates_q = candidates_q[: args.candidate_lanes]
+        candidates_q_array = np.stack(candidates_q)
+        candidate_inputs_q = gs[0].quantize(
+            np.concatenate(
+                (
+                    np.repeat(encoded[None, :], len(candidates_q), axis=0),
+                    candidates_q_array / actor_scale,
+                ),
+                axis=1,
+            )
+        )
+        scores_q = np.minimum(
+            gs[0].forward_batch(candidate_inputs_q)[:, 0],
+            gs[1].forward_batch(candidate_inputs_q)[:, 0],
+        )
+        selected_candidate = int(np.argmax(scores_q))
+        action_q = candidates_q_array[selected_candidate]
+        if capture_this:
+            captured["candidate_radius_q"] = np.asarray(radius_q, dtype=np.int64)
+            captured["selected_candidate"] = np.asarray(int(np.argmax(scores_q)), dtype=np.int64)
+            captured["inferred_action_q"] = action_q.copy()
+        if policy_imitation_lr > 0.0:
+            if capture_this:
+                imitation_output, imitation_activations, imitation_preactivations = actor.forward_cache(
+                    encoded_q, final_tanh=True
+                )
+                imitation_error = actor.saturate(imitation_output - action_q)
+                captured["actor_imitation_error_q"] = imitation_error.copy()
+                imitation_gradients = actor.local_gradients(
+                    imitation_error,
+                    imitation_activations,
+                    imitation_preactivations,
+                    final_tanh=True,
+                )
+                for layer in range(len(actor.weight_accumulators)):
+                    captured[f"actor_imitation_gradient_W{layer}"] = imitation_gradients[0][layer].copy()
+                    captured[f"actor_imitation_gradient_b{layer}"] = imitation_gradients[1][layer].copy()
+            actor.supervised_step(
+                encoded_q,
+                action_q,
+                policy_imitation_lr * plasticity_scale,
+                final_tanh=True,
+            )
+        if capture_this:
+            capture_fixed_network("actor_final_post", actor)
+        previous_state_action_q = transition.quantize(
+            np.concatenate((encoded, action_q / actor_scale))
+        )
+        observation, reward, terminated, truncated, _ = env.step(
+            action_q.astype(np.float32) / actor_scale
+        )
+        trajectory["encoded_actor_q"].append(encoded_q.copy())
+        trajectory["encoded_role_q"].append(transition.quantize(encoded))
+        trajectory["action_q"].append(action_q.copy())
+        trajectory["selected_candidate"].append(selected_candidate)
+        trajectory["candidate_radius_q"].append(radius_q)
+        trajectory["transition_prediction_q"].append(transition_prediction_q)
+        trajectory["continuation_q"].append(continuation_tick_q)
+        trajectory["target_q"].append(target_tick_q)
+        trajectory["g_value_q"].append(g_value_tick_q)
+        trajectory["g_td_error_q"].append(g_td_error_tick_q)
+        trajectory["reward"].append(float(reward))
+        trajectory["prediction_error_ema_pre"].append(prediction_error_ema_tick)
+        trajectory["success_ema_pre"].append(success_ema_tick)
+        trajectory["plasticity_scale"].append(plasticity_scale_tick)
+        trajectory["transition_rate_q30"].append(round(transition_local_lr * (1 << 30)))
+        trajectory["g_rate_q30"].append(round(g_local_lr * plasticity_scale_tick * (1 << 30)))
+        trajectory["policy_rate_q30"].append(round(policy_local_lr * (1 << 30)))
+        trajectory["imitation_rate_q30"].append(round(policy_imitation_lr * plasticity_scale_tick * (1 << 30)))
+        trajectory["target_rate_q30"].append(round(target_local_rate * (1 << 30)))
+        previous_reward = float(reward)
+        success_ema = (
+            args.success_decay * success_ema
+            + (1.0 - args.success_decay) * previous_reward
+        )
+        plasticity_scale = float(
+            args.minimum_plasticity
+            + (1.0 - args.minimum_plasticity)
+            / (
+                1.0
+                + np.exp(
+                    np.clip(
+                        args.success_plasticity_gain
+                        * (success_ema - args.recovery_reward_per_step),
+                        -30.0,
+                        30.0,
+                    )
+                )
+            )
+        )
+        rewards.append(previous_reward)
+        heights.append(float(observation[0]))
+        angles.append(float(observation[1]))
+        if terminated or truncated:
+            break
+    env.close()
+    if args.trajectory_trace:
+        trace_path = Path(args.trajectory_trace)
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        trace_arrays = {
+            name: np.asarray(values) for name, values in trajectory.items()
+        }
+        trace_arrays.update(trajectory_initial_state)
+        final_state: dict[str, np.ndarray] = {}
+        original_capture = captured
+        captured = final_state
+        capture_fixed_network("transition_final", transition)
+        capture_fixed_network("actor_final", actor)
+        for net_index in range(2):
+            capture_fixed_network(f"g{net_index}_final", gs[net_index])
+            capture_fixed_network(f"target_g{net_index}_final", targets[net_index])
+            for layer in range(len(gs[net_index].weight_accumulators)):
+                final_state[f"g{net_index}_trace_W{layer}_final"] = g_weight_traces[net_index][layer].copy()
+                final_state[f"g{net_index}_trace_b{layer}_final"] = g_bias_traces[net_index][layer].copy()
+        for layer in range(len(actor.weight_accumulators)):
+            final_state[f"actor_trace_W{layer}_final"] = actor_weight_traces[layer].copy()
+            final_state[f"actor_trace_b{layer}_final"] = actor_bias_traces[layer].copy()
+        captured = original_capture
+        trace_arrays.update(final_state)
+        trace_arrays["meta_json"] = np.asarray(json.dumps({
+            "format": "walker2d_bittrue_trajectory_v1",
+            "steps": len(rewards),
+            "checkpoint": args.checkpoint,
+            "qat_policy_artifact": args.qat_policy_artifact,
+            "actor_numeric": f"q{actor.total_bits - actor.frac_bits - 1}.{actor.frac_bits}",
+            "role_numeric": f"q{gs[0].total_bits - gs[0].frac_bits - 1}.{gs[0].frac_bits}",
+            "protocol": {
+                "damage_step": args.damage_step,
+                "damage_actuators": actuator_indices,
+                "damage_scale": args.damage_scale,
+                "push_step": args.push_step,
+                "push_duration": args.push_duration,
+                "push_force": args.push_force,
+            },
+        }))
+        np.savez_compressed(trace_path, **trace_arrays)
+    if args.capture_local_update:
+        if not captured:
+            raise SystemExit(f"fixed capture step {args.capture_update_step} was not reached")
+        capture_path = Path(args.capture_local_update)
+        capture_path.parent.mkdir(parents=True, exist_ok=True)
+        captured["meta_json"] = np.asarray(
+            json.dumps(
+                {
+                    "format": "walker2d_mixed_fixed_update_v1",
+                    "actor_total_bits": actor.total_bits,
+                    "actor_frac_bits": actor.frac_bits,
+                    "role_total_bits": gs[0].total_bits,
+                    "role_frac_bits": gs[0].frac_bits,
+                    "gradient_bits": gs[0].gradient_bits,
+                    "transition_local_lr": args.transition_local_lr,
+                    "g_local_lr": args.g_local_lr,
+                    "policy_imitation_lr": args.policy_imitation_lr,
+                    "target_local_rate": args.target_local_rate,
+                }
+            )
+        )
+        np.savez_compressed(capture_path, **captured)
+
+    window = min(args.recovery_window, args.damage_step, len(rewards) - args.damage_step)
+    rolling = np.convolve(
+        np.asarray(rewards, dtype=np.float64),
+        np.ones(window) / window,
+        mode="valid",
+    )
+    post = rolling[max(0, args.damage_step - window + 1):]
+    failures = np.flatnonzero(post < args.recovery_reward_per_step)
+    failure_step = int(args.damage_step + failures[0]) if failures.size else None
+    stable_recovery_step = None
+    if failures.size:
+        for index in range(int(failures[0]) + 1, len(post)):
+            if np.all(post[index:] >= args.recovery_reward_per_step):
+                stable_recovery_step = int(args.damage_step + index)
+                break
+    result = {
+        "checkpoint": args.checkpoint,
+        "qat_policy_state": args.qat_policy_state,
+        "seed": args.seed,
+        "engine": "five_role_neuron_local_bittrue_mixed_fixed",
+        "numeric": (
+            f"actor_q{args.fixed_actor_total_bits - args.fixed_actor_frac_bits - 1}."
+            f"{args.fixed_actor_frac_bits}_roles_q"
+            f"{args.fixed_total_bits - args.fixed_frac_bits - 1}."
+            f"{args.fixed_frac_bits}_weight_activation_"
+            f"{args.fixed_gradient_bits - args.fixed_frac_bits - 1}."
+            f"{args.fixed_frac_bits}_trace_q{args.fixed_total_bits + 16}_accumulator_q30_rates"
+        ),
+        "steps_completed": len(rewards),
+        "protocol": {
+            "damage_step": args.damage_step,
+            "damage_actuators": actuator_indices,
+            "damage_scale": args.damage_scale,
+            "push_step": args.push_step,
+            "push_duration": args.push_duration,
+            "push_force": args.push_force,
+            "candidate_lanes": args.candidate_lanes,
+            "candidate_radius": args.candidate_radius,
+        },
+        "online_rates": {
+            "transition_local_lr": args.transition_local_lr,
+            "g_local_lr": args.g_local_lr,
+            "policy_local_lr": args.policy_local_lr,
+            "policy_imitation_lr": args.policy_imitation_lr,
+            "target_local_rate": args.target_local_rate,
+        },
+        "clean_reward_per_step": float(np.mean(rewards[args.damage_step-window:args.damage_step])),
+        "immediate_damaged_reward_per_step": float(np.mean(rewards[args.damage_step:args.damage_step+window])),
+        "tail_reward_per_step": float(np.mean(rewards[-window:])),
+        "minimum_post_damage_rolling_reward": float(np.min(post)),
+        "failure_step": failure_step,
+        "stable_recovery_step": stable_recovery_step,
+        "strict_recovery_passed": failure_step is not None and stable_recovery_step is not None,
+        "minimum_height": float(np.min(heights)),
+        "maximum_absolute_torso_angle": float(np.max(np.abs(angles))),
+        "continuous_single_reset": True,
+        "post_damage_reset": False,
+        "deployment_replay": False,
+        "deployment_autograd": False,
+    }
+    output = Path(args.output).with_suffix(".json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["strict_recovery_passed"] else 1
+
+def train_reference_humanoid(args: argparse.Namespace) -> int:
+    """Train the unmodified PPO reference used before any engine transformation."""
+    from stable_baselines3 import PPO
+    from stable_baselines3.common.callbacks import BaseCallback
+    from stable_baselines3.common.env_util import make_vec_env
+    from stable_baselines3.common.evaluation import evaluate_policy
+    from stable_baselines3.common.vec_env import SubprocVecEnv, VecNormalize
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    training_env = make_vec_env(
+        "Humanoid-v5",
+        n_envs=args.reference_envs,
+        seed=args.seed,
+        vec_env_cls=SubprocVecEnv,
+        vec_env_kwargs={"start_method": "fork"},
+    )
+    training_env = VecNormalize(
+        training_env, norm_obs=True, norm_reward=True, clip_obs=10.0
+    )
+    evaluation_env = make_vec_env("Humanoid-v5", n_envs=1, seed=args.seed + 100_000)
+    evaluation_env = VecNormalize(
+        evaluation_env, training=False, norm_obs=True, norm_reward=False,
+        clip_obs=10.0,
+    )
+
+    class ProgressCallback(BaseCallback):
+        def __init__(self) -> None:
+            super().__init__()
+            self.next_checkpoint = args.reference_checkpoint_every
+            self.records: list[dict[str, object]] = []
+
+        def _on_step(self) -> bool:
+            if self.num_timesteps < self.next_checkpoint:
+                return True
+            step = self.next_checkpoint
+            checkpoint = Path(f"{output}_step{step:08d}")
+            self.model.save(checkpoint)
+            training_env.save(f"{checkpoint}.vecnormalize.pkl")
+            evaluation_env.obs_rms = copy.deepcopy(training_env.obs_rms)
+            mean_reward, reward_std = evaluate_policy(
+                self.model,
+                evaluation_env,
+                n_eval_episodes=args.eval_episodes,
+                deterministic=True,
+            )
+            record = {
+                "step": step,
+                "mean_reward": float(mean_reward),
+                "reward_std": float(reward_std),
+                "checkpoint": f"{checkpoint}.zip",
+            }
+            self.records.append(record)
+            print(json.dumps(record), flush=True)
+            self.next_checkpoint += args.reference_checkpoint_every
+            return True
+
+    policy_kwargs = {
+        "activation_fn": nn.ReLU,
+        "log_std_init": -2.0,
+        "ortho_init": False,
+        "net_arch": {"pi": [256, 256], "vf": [256, 256]},
+    }
+    model = PPO(
+        "MlpPolicy",
+        training_env,
+        seed=args.seed,
+        device=args.device,
+        n_steps=args.reference_rollout_steps,
+        batch_size=args.reference_batch_size,
+        n_epochs=5,
+        gamma=0.95,
+        gae_lambda=0.9,
+        learning_rate=3.56987e-5,
+        clip_range=0.3,
+        ent_coef=0.00238306,
+        max_grad_norm=2.0,
+        vf_coef=0.431892,
+        policy_kwargs=policy_kwargs,
+        verbose=1,
+    )
+    callback = ProgressCallback()
+    started = time.perf_counter()
+    model.learn(total_timesteps=args.timesteps, callback=callback)
+    elapsed = time.perf_counter() - started
+    model.save(output)
+    training_env.save(f"{output}.vecnormalize.pkl")
+    evaluation_env.obs_rms = copy.deepcopy(training_env.obs_rms)
+    mean_reward, reward_std = evaluate_policy(
+        model,
+        evaluation_env,
+        n_eval_episodes=args.eval_episodes,
+        deterministic=True,
+    )
+    result = {
+        "method": "reference_ppo",
+        "env_id": "Humanoid-v5",
+        "seed": args.seed,
+        "timesteps": args.timesteps,
+        "parallel_environments": args.reference_envs,
+        "mean_reward": float(mean_reward),
+        "reward_std": float(reward_std),
+        "elapsed_seconds": elapsed,
+        "checkpoint": f"{output}.zip",
+        "vecnormalize": f"{output}.vecnormalize.pkl",
+        "progress": callback.records,
+        "aif": False,
+        "predictive_coding": False,
+        "neural_reactivation": False,
+        "hardware_export": False,
+    }
+    Path(f"{output}.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    evaluation_env.close()
+    training_env.close()
+    return 0
+
+
+def render_reference_humanoid(args: argparse.Namespace) -> int:
+    """Render and measure one plain-PPO Humanoid checkpoint."""
+    from stable_baselines3 import PPO
+    from stable_baselines3.common.env_util import make_vec_env
+    from stable_baselines3.common.vec_env import VecNormalize
+
+    checkpoint = Path(args.checkpoint)
+    normalization = Path(args.reference_vecnormalize)
+    if not checkpoint.exists() or not normalization.exists():
+        raise SystemExit("Humanoid checkpoint or VecNormalize state is missing")
+    base_env = make_vec_env(
+        "Humanoid-v5",
+        n_envs=1,
+        seed=args.render_seed,
+        env_kwargs={"render_mode": "rgb_array"},
+    )
+    env = VecNormalize.load(normalization, base_env)
+    env.training = False
+    env.norm_reward = False
+    model = PPO.load(checkpoint, env=env, device=args.device)
+    observation = env.reset()
+    for _ in range(args.reference_render_episode):
+        while True:
+            action, _ = model.predict(observation, deterministic=True)
+            observation, _reward, done, _info = env.step(action)
+            if bool(done[0]):
+                break
+    raw_env = base_env.envs[0].unwrapped
+    start_x = float(raw_env.data.qpos[0])
+    output = Path(args.render_output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    encoder: subprocess.Popen[bytes] | None = None
+    total_reward = 0.0
+    steps = 0
+    end_x = start_x
+    for step in range(args.reference_render_steps):
+        action, _ = model.predict(observation, deterministic=True)
+        observation, reward, done, info = env.step(action)
+        end_x = float(info[0].get("x_position", raw_env.data.qpos[0]))
+        frame = env.get_images()[0]
+        if frame is not None:
+            frame = np.ascontiguousarray(frame, dtype=np.uint8)
+            if encoder is None:
+                height, width = frame.shape[:2]
+                encoder = subprocess.Popen(
+                    [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        "-f", "rawvideo", "-pix_fmt", "rgb24",
+                        "-s", f"{width}x{height}", "-r", str(args.fps),
+                        "-i", "-", "-an", "-c:v", "libx264",
+                        "-pix_fmt", "yuv420p", str(output),
+                    ],
+                    stdin=subprocess.PIPE,
+                )
+            assert encoder.stdin is not None
+            encoder.stdin.write(frame.tobytes())
+        total_reward += float(reward[0])
+        steps = step + 1
+        if bool(done[0]):
+            break
+    if encoder is None or encoder.stdin is None:
+        raise RuntimeError("MuJoCo produced no render frames")
+    encoder.stdin.close()
+    if encoder.wait() != 0:
+        raise RuntimeError("ffmpeg failed to encode Humanoid rollout")
+    result = {
+        "checkpoint": str(checkpoint),
+        "video": str(output),
+        "steps": steps,
+        "return": total_reward,
+        "forward_displacement": end_x - start_x,
+        "mean_forward_velocity_per_step": (end_x - start_x) / max(steps, 1),
+        "completed_1000_steps": steps == args.reference_render_steps,
+    }
+    Path(f"{output}.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    env.close()
+    return 0
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
@@ -4230,6 +5214,19 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Acquire or continue Walker gait in the local PC/reactivation engine; omit --load-checkpoint for neutral initialization.",
     )
+    parser.add_argument(
+        "--train-reference-humanoid",
+        action="store_true",
+        help="Train plain PPO on Humanoid-v5 before any inference-engine transformation.",
+    )
+    parser.add_argument("--render-reference-humanoid", action="store_true")
+    parser.add_argument("--reference-envs", type=int, default=8)
+    parser.add_argument("--reference-rollout-steps", type=int, default=512)
+    parser.add_argument("--reference-batch-size", type=int, default=256)
+    parser.add_argument("--reference-checkpoint-every", type=int, default=200_000)
+    parser.add_argument("--reference-vecnormalize")
+    parser.add_argument("--reference-render-steps", type=int, default=1000)
+    parser.add_argument("--reference-render-episode", type=int, default=0)
     parser.add_argument("--evaluate-fall-recovery", action="store_true")
     parser.add_argument("--fall-eval-steps", type=int, default=2000)
     parser.add_argument("--fall-recovery-window", type=int, default=200)
@@ -4253,12 +5250,45 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reactivation-audit-samples", type=int, default=32)
     parser.add_argument("--identification-tolerance", type=float, default=1e-4)
     parser.add_argument("--run-local-walker", action="store_true")
+    parser.add_argument(
+        "--run-fixed-local-damage",
+        action="store_true",
+        help="Run the canonical uninterrupted Walker protocol in the bit-true local engine.",
+    )
     parser.add_argument("--export-hardware-artifact", action="store_true")
     parser.add_argument("--qat-policy", action="store_true")
     parser.add_argument("--audit-q4-mac-policy", action="store_true")
     parser.add_argument("--qat-policy-state")
-    # Historical transferred-recovery experiments remain recorded in
-    # EXPERIMENT_RESULTS.md but are not exposed as an active implementation path.
+    parser.add_argument("--qat-policy-artifact")
+    parser.add_argument("--freeze-updates-after-step", type=int, default=-1)
+    parser.add_argument("--fixed-total-bits", type=int, default=32)
+    parser.add_argument("--fixed-frac-bits", type=int, default=20)
+    parser.add_argument("--fixed-gradient-bits", type=int, default=40)
+    parser.add_argument("--fixed-actor-total-bits", type=int, default=24)
+    parser.add_argument("--fixed-actor-frac-bits", type=int, default=16)
+    parser.add_argument("--fixed-actor-gradient-bits", type=int, default=32)
+    parser.add_argument("--continuous-steps", type=int, default=1500)
+    parser.add_argument("--damage-step", type=int, default=500)
+    parser.add_argument("--damage-scale", type=float, default=0.5)
+    parser.add_argument("--damage-actuators", default="0,1,2")
+    parser.add_argument("--push-step", type=int, default=-1)
+    parser.add_argument("--push-duration", type=int, default=0)
+    parser.add_argument("--push-force", type=float, default=0.0)
+    parser.add_argument("--recovery-window", type=int, default=100)
+    parser.add_argument("--recovery-reward-per-step", type=float, default=1.5)
+    parser.add_argument("--transition-local-lr", type=float, default=1e-5)
+    parser.add_argument("--g-local-lr", type=float, default=1e-5)
+    parser.add_argument("--policy-local-lr", type=float, default=1e-7)
+    parser.add_argument("--policy-imitation-lr", type=float, default=0.0)
+    parser.add_argument("--target-local-rate", type=float, default=0.005)
+    parser.add_argument("--eligibility-decay", type=float, default=0.95)
+    parser.add_argument("--g-eligibility-decay", type=float, default=0.95)
+    parser.add_argument("--eligibility-clip", type=float, default=10.0)
+    parser.add_argument("--candidate-lanes", type=int, default=65)
+    parser.add_argument("--candidate-radius", type=float, default=0.02)
+    parser.add_argument("--success-decay", type=float, default=0.99)
+    parser.add_argument("--success-plasticity-gain", type=float, default=1.0)
+    parser.add_argument("--minimum-plasticity", type=float, default=0.01)
     parser.add_argument("--timesteps", type=int, default=500_000)
     parser.add_argument("--learning-starts", type=int, default=5_000)
     parser.add_argument("--batch-size", type=int, default=256)
@@ -4317,6 +5347,8 @@ def main(argv: list[str] | None = None) -> int:
         default="runs/rl_aif_equivalence/local_neutral_walker_acquisition",
     )
     parser.add_argument("--acquisition-stage-frames", type=int, default=150)
+    parser.add_argument("--acquisition-intervals", type=int, default=0)
+    parser.add_argument("--acquisition-stage-seconds", type=float, default=0.0)
     parser.add_argument("--qat-collection-episodes", type=int, default=50)
     parser.add_argument("--qat-epochs", type=int, default=20)
     parser.add_argument("--qat-learning-rate", type=float, default=1e-4)
@@ -4326,11 +5358,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qat-initial-state")
     parser.add_argument("--capture-local-update")
     parser.add_argument("--capture-update-step", type=int, default=2600)
+    parser.add_argument(
+        "--trajectory-trace",
+        help="Write the complete bit-true Walker control/update trajectory as a compact NPZ.",
+    )
     args = parser.parse_args(argv)
     if args.device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("CUDA requested but unavailable")
+    if args.render_reference_humanoid:
+        return render_reference_humanoid(args)
+    if args.train_reference_humanoid:
+        return train_reference_humanoid(args)
     if args.train_local_walker:
         return train_local_walker(args)
+    if args.run_fixed_local_damage:
+        return run_fixed_local_damage(args)
     if args.evaluate_fall_recovery:
         return evaluate_walker_fall_recovery(args)
     if args.render_walker:

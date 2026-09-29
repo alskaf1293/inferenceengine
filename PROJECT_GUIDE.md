@@ -218,7 +218,7 @@ regenerated from them.
 
 ```text
 CartPole:
-  runs/cartpole_online_ops/cartpole_online_ops.npz
+  runs/smoke_test_cartpole/cartpole_five_role_smoke.npz
 
 Pendulum:
   runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
@@ -270,7 +270,7 @@ Run RTL equivalence:
 
 ```bash
 python3 scripts/main_flow.py \
-  --artifact runs/cartpole_online_ops/cartpole_online_ops.npz
+  --artifact runs/smoke_test_cartpole/cartpole_five_role_smoke.npz
 ```
 
 The retained historical all-role recovery artifact is:

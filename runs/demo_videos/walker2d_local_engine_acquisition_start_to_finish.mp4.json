@@ -1,84 +1,95 @@
 {
   "video": "runs/demo_videos/walker2d_local_engine_acquisition_start_to_finish.mp4",
   "seed": 100007,
-  "fps": 50,
-  "stage_frame_limit": 500,
+  "fps": 125,
+  "control_dt_seconds": 0.008,
+  "interval_count": 10,
+  "interval_seconds": 30.0,
+  "stage_frame_limit": 3750,
+  "total_frames": 37500,
+  "checkpoint_montage": true,
+  "continuous_within_each_interval": true,
+  "continuous_across_intervals": false,
+  "unhealthy_state_termination": false,
   "stages": [
     {
       "step": 0,
-      "frames": 500,
-      "active_frames": 67,
-      "partial_return": 8.085072052675581,
-      "terminated_early": true
+      "training_experience_seconds": 0.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": 534.630668198114,
+      "terminated_early": false
     },
     {
       "step": 10000,
-      "frames": 500,
-      "active_frames": 177,
-      "partial_return": 305.21332748100514,
-      "terminated_early": true
+      "training_experience_seconds": 80.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": 287.74462124783713,
+      "terminated_early": false
     },
     {
       "step": 20000,
-      "frames": 500,
-      "active_frames": 206,
-      "partial_return": 120.32863406309976,
-      "terminated_early": true
+      "training_experience_seconds": 160.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": 66.75755095932126,
+      "terminated_early": false
     },
     {
       "step": 30000,
-      "frames": 500,
-      "active_frames": 222,
-      "partial_return": 401.78910318607075,
-      "terminated_early": true
+      "training_experience_seconds": 240.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": -237.11362388209838,
+      "terminated_early": false
     },
     {
       "step": 40000,
-      "frames": 500,
-      "active_frames": 246,
-      "partial_return": 454.36320764454535,
-      "terminated_early": true
-    },
-    {
-      "step": 50000,
-      "frames": 500,
-      "active_frames": 260,
-      "partial_return": 436.45455302622844,
-      "terminated_early": true
+      "training_experience_seconds": 320.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": 637.59096460696,
+      "terminated_early": false
     },
     {
       "step": 60000,
-      "frames": 500,
-      "active_frames": 289,
-      "partial_return": 516.3705290013413,
-      "terminated_early": true
+      "training_experience_seconds": 480.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": 666.4854759477844,
+      "terminated_early": false
     },
     {
       "step": 70000,
-      "frames": 500,
-      "active_frames": 340,
-      "partial_return": 697.736704228467,
-      "terminated_early": true
+      "training_experience_seconds": 560.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": 799.4727791540873,
+      "terminated_early": false
     },
     {
       "step": 80000,
-      "frames": 500,
-      "active_frames": 459,
-      "partial_return": 936.2404318767503,
-      "terminated_early": true
+      "training_experience_seconds": 640.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": 1072.642053891978,
+      "terminated_early": false
     },
     {
       "step": 90000,
-      "frames": 500,
-      "active_frames": 377,
-      "partial_return": 856.380683270106,
-      "terminated_early": true
+      "training_experience_seconds": 720.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": 376.3662868658346,
+      "terminated_early": false
     },
     {
       "step": 100000,
-      "frames": 500,
-      "active_frames": 500,
-      "partial_return": 1035.367499964557,
+      "training_experience_seconds": 800.0,
+      "frames": 3750,
+      "active_frames": 3750,
+      "partial_return": 8383.553156283022,
       "terminated_early": false
     }
   ],

@@ -18,6 +18,7 @@ import numpy as np
 from openlane_flow import (
     export_role_lefs,
     prepare_block_openlane,
+    prepare_plain_openlane,
     prepare_role_macro_parent_openlane,
     run_openlane_docker,
     run_orfs_direct_droute_parent,
@@ -26,7 +27,15 @@ from openlane_flow import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ARTIFACT = ROOT / "runs" / "cartpole_online_ops" / "cartpole_online_ops.npz"
+SKY130_SRAM_ROOT = Path(
+    "/home/gregoryv/.ciel/ciel/sky130/versions/"
+    "0fe599b2afb6708d281543108caf8310912f54af/sky130B/"
+    "libs.ref/sky130_sram_macros"
+)
+WALKER_NEURON_SRAM = "sky130_sram_2kbyte_1rw1r_32x512_8"
+DEFAULT_ARTIFACT = (
+    ROOT / "runs" / "smoke_test_cartpole" / "cartpole_five_role_smoke.npz"
+)
 ENGINE_KERNELS = ["encoder", "transition", "decoder", "policy", "value"]
 
 ROLES = ("encoder", "decoder", "transition", "policy", "value")
@@ -44,6 +53,102 @@ REQUIRED_EXPERIMENT_FIELDS = (
     "recovery_gate",
     "seeds",
 )
+
+
+def audit_walker_trajectory(path: Path) -> dict[str, object]:
+    """Validate the complete bit-true Walker recovery handoff to RTL."""
+    errors: list[str] = []
+    required = {
+        "encoded_actor_q": (17,),
+        "encoded_role_q": (17,),
+        "action_q": (6,),
+        "selected_candidate": (),
+        "candidate_radius_q": (),
+        "transition_prediction_q": (17,),
+        "continuation_q": (),
+        "target_q": (),
+        "g_value_q": (2,),
+        "g_td_error_q": (2,),
+        "reward": (),
+        "prediction_error_ema_pre": (),
+        "success_ema_pre": (),
+        "plasticity_scale": (),
+        "transition_rate_q30": (),
+        "g_rate_q30": (),
+        "policy_rate_q30": (),
+        "imitation_rate_q30": (),
+        "target_rate_q30": (),
+    }
+    if not path.exists():
+        return {"trajectory": str(path), "passed": False, "errors": ["trajectory not found"]}
+    with np.load(path, allow_pickle=False) as source:
+        if "meta_json" not in source.files:
+            return {"trajectory": str(path), "passed": False, "errors": ["meta_json missing"]}
+        meta = json.loads(str(source["meta_json"].item()))
+        steps = int(meta.get("steps", -1))
+        if meta.get("format") != "walker2d_bittrue_trajectory_v1":
+            errors.append("unsupported trajectory format")
+        if meta.get("actor_numeric") != "q7.16" or meta.get("role_numeric") != "q11.20":
+            errors.append("trajectory numeric contract is not Q7.16/Q11.20")
+        for name, tail in required.items():
+            if name not in source.files:
+                errors.append(f"{name} missing")
+                continue
+            value = np.asarray(source[name])
+            if value.shape != (steps, *tail):
+                errors.append(f"{name} shape {value.shape} != {(steps, *tail)}")
+        endpoint_roles = ("transition", "actor", "g0", "target_g0", "g1", "target_g1")
+        for endpoint in ("initial", "final"):
+            for role in endpoint_roles:
+                for layer in range(3):
+                    for kind in ("Wacc", "bacc"):
+                        name = f"{role}_{endpoint}_{kind}{layer}"
+                        if name not in source.files:
+                            errors.append(f"{name} missing")
+            for role in ("actor", "g0", "g1"):
+                for layer in range(3):
+                    for kind in ("W", "b"):
+                        name = f"{role}_trace_{kind}{layer}_{endpoint}"
+                        if name not in source.files:
+                            errors.append(f"{name} missing")
+        if "action_q" in source.files and np.max(np.abs(source["action_q"])) > (1 << 16):
+            errors.append("Q7.16 action exceeds [-1, 1]")
+        if "selected_candidate" in source.files:
+            selected = np.asarray(source["selected_candidate"])
+            if np.any((selected < 0) | (selected >= 65)):
+                errors.append("selected candidate lies outside 65 hardware lanes")
+    source_hashes: dict[str, str] = {}
+    for field in ("checkpoint", "qat_policy_artifact"):
+        source_path = Path(str(meta.get(field, "")))
+        source_path = source_path if source_path.is_absolute() else ROOT / source_path
+        if not source_path.is_file():
+            errors.append(f"{field} source missing: {source_path}")
+        else:
+            source_hashes[field] = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    behavior_path = path.with_suffix(".json")
+    behavior: dict[str, object] = {}
+    if not behavior_path.is_file():
+        errors.append(f"behavior report missing: {behavior_path}")
+    else:
+        behavior = json.loads(behavior_path.read_text(encoding="ascii"))
+        failure = behavior.get("failure_step")
+        recovery = behavior.get("stable_recovery_step")
+        if behavior.get("strict_recovery_passed") is not True:
+            errors.append("behavior report does not pass strict recovery")
+        if not isinstance(failure, int) or not isinstance(recovery, int) or recovery <= failure:
+            errors.append("behavior report lacks ordered failure -> recovery")
+        if int(behavior.get("steps_completed", -1)) != steps:
+            errors.append("behavior and trajectory step counts differ")
+    return {
+        "trajectory": str(path),
+        "trajectory_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "steps": steps,
+        "source_hashes": source_hashes,
+        "failure_step": behavior.get("failure_step"),
+        "stable_recovery_step": behavior.get("stable_recovery_step"),
+        "passed": not errors,
+        "errors": errors,
+    }
 
 
 def load_artifact(path: Path) -> tuple[dict[str, np.ndarray], dict[str, object]]:
@@ -1071,6 +1176,111 @@ def run_verilator(
             env=effective_env,
         )
     run([str(binary), *simulation_extra], env=effective_env)
+
+
+def run_verilator_savable(
+    testbench: str,top_module: str,harness: str,*sources: str,
+    env: dict[str,str]|None=None,simulation_args: tuple[str,...]=(),
+) -> None:
+    """Build and run a timed model with native complete-state save/restore."""
+    effective_env=os.environ.copy() if env is None else env
+    build_dir=Path(effective_env.get("VERILATOR_MDIR","obj_dir"))
+    if not build_dir.is_absolute():build_dir=ROOT/build_dir
+    build_dir.mkdir(parents=True,exist_ok=True)
+    flags=[
+        "-sv","--cc","--exe","--build","--savable","-Wno-fatal",
+        "-Wno-TIMESCALEMOD","-Wno-WIDTHTRUNC","-Wno-WIDTHEXPAND",
+        "-Wno-DECLFILENAME","-Wno-GENUNNAMED","-Wno-VARHIDDEN",
+        "-Wno-PROCASSINIT","-Wno-UNUSEDSIGNAL","-Wno-UNOPTFLAT",
+        "-Wno-UNSIGNED","-Wno-UNDRIVEN","-Wno-LATCH","-Wno-WIDTHCONCAT",
+        "--Mdir",str(build_dir),"--top-module",top_module,
+    ]
+    for variable,flag in {
+        "VERILATOR_BUILD_JOBS":"--build-jobs","VERILATOR_VERILATE_JOBS":"--verilate-jobs",
+        "VERILATOR_THREADS":"--threads","VERILATOR_OUTPUT_SPLIT":"--output-split",
+        "VERILATOR_OUTPUT_SPLIT_CFUNCS":"--output-split-cfuncs",
+    }.items():
+        if effective_env.get(variable):flags.extend((flag,effective_env[variable]))
+    binary=build_dir/f"V{top_module}"
+    if effective_env.get("VERILATOR_REUSE_BINARY","0")!="1" or not binary.is_file():
+        run(["verilator",*flags,*sources,testbench,harness],env=effective_env)
+    run([str(binary),*simulation_args],env=effective_env)
+
+
+def write_walker_physical_checkpoint_harness(path: Path,top_module: str,memory_dir: Path) -> None:
+    memory_dir=memory_dir.resolve()
+    path.write_text(f'''#include "V{top_module}.h"
+#include "verilated.h"
+#include "verilated_save.h"
+#include <cstdint>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static std::string plusarg(int argc,char** argv,const std::string& prefix){{
+  for(int i=1;i<argc;++i){{std::string value{{argv[i]}};if(value.rfind(prefix,0)==0)return value.substr(prefix.size());}}
+  return {{}};
+}}
+
+static std::vector<std::uint64_t> read_hex(const std::string& path){{
+  std::ifstream stream{{path}};if(!stream)throw std::runtime_error("cannot open "+path);
+  std::vector<std::uint64_t> values;std::string line;while(stream>>line)values.push_back(std::stoull(line,nullptr,16));return values;
+}}
+
+template<std::size_t N> static void clear_wide(VlWide<N>& value){{for(std::size_t i=0;i<N;++i)value[i]=0;}}
+template<std::size_t N> static void put_bits(VlWide<N>& bus,unsigned offset,unsigned width,std::uint64_t value){{
+  for(unsigned bit=0;bit<width;++bit){{const unsigned absolute=offset+bit;const std::uint32_t mask=1u<<(absolute&31u);
+    if((value>>bit)&1u)bus[absolute>>5]|=mask;else bus[absolute>>5]&=~mask;}}
+}}
+template<std::size_t N> static std::uint64_t get_bits(const VlWide<N>& bus,unsigned offset,unsigned width){{
+  std::uint64_t value=0;for(unsigned bit=0;bit<width;++bit)if((bus[(offset+bit)>>5]>>((offset+bit)&31u))&1u)value|=std::uint64_t{{1}}<<bit;return value;
+}}
+static std::int32_t signed24(std::uint64_t value){{const std::uint32_t raw=value&0xffffffu;return static_cast<std::int32_t>(raw&0x800000u?raw|0xff000000u:raw);}}
+static void low(V{top_module}& top){{top.clk=0;top.eval();}}
+static void cycle(V{top_module}& top){{low(top);top.clk=1;top.eval();}}
+
+int main(int argc,char** argv){{
+  Verilated::debug(0);auto context=std::make_unique<VerilatedContext>();context->commandArgs(argc,argv);
+  auto top=std::make_unique<V{top_module}>(context.get(),"");
+  const std::string restore_path=plusarg(argc,argv,"+RESTORE_CHECKPOINT=");
+  const std::string save_path=plusarg(argc,argv,"+SAVE_CHECKPOINT=");
+  const auto transition=read_hex("{memory_dir/'engine_transition.mem'}");const auto actor=read_hex("{memory_dir/'engine_actor.mem'}");
+  const auto actor_trace=read_hex("{memory_dir/'engine_actor_trace.mem'}");const auto g0=read_hex("{memory_dir/'engine_g0.mem'}");
+  const auto g1=read_hex("{memory_dir/'engine_g1.mem'}");const auto tg0=read_hex("{memory_dir/'engine_target_g0.mem'}");
+  const auto tg1=read_hex("{memory_dir/'engine_target_g1.mem'}");const auto g0_trace=read_hex("{memory_dir/'engine_g0_trace.mem'}");
+  const auto g1_trace=read_hex("{memory_dir/'engine_g1_trace.mem'}");const auto obs_actor=read_hex("{memory_dir/'engine_obs_actor.mem'}");
+  const auto obs_role=read_hex("{memory_dir/'engine_obs_role.mem'}");const auto rewards=read_hex("{memory_dir/'engine_previous_reward.mem'}");
+  const auto actions=read_hex("{memory_dir/'engine_action.mem'}");const auto selected=read_hex("{memory_dir/'engine_selected.mem'}");
+  int ticks=1;const std::string ticks_arg=plusarg(argc,argv,"+TICKS=");if(!ticks_arg.empty())ticks=std::stoi(ticks_arg);
+  unsigned max_tick_cycles=2000000;const std::string max_cycles_arg=plusarg(argc,argv,"+MAX_TICK_CYCLES=");if(!max_cycles_arg.empty())max_tick_cycles=std::stoul(max_cycles_arg);
+  if(ticks<1||static_cast<std::size_t>(ticks)*17>obs_actor.size())throw std::runtime_error("invalid tick count");
+  if(!restore_path.empty()){{VerilatedRestore stream;stream.open(restore_path);stream>>*top;stream.close();low(*top);}}
+  else{{
+    top->rst_n=0;top->init_i=0;top->tick_i=0;cycle(*top);cycle(*top);top->rst_n=1;low(*top);
+    auto load_role=[&](unsigned role,const std::vector<std::uint64_t>& weight,const std::vector<std::uint64_t>* target,const std::vector<std::uint64_t>* trace){{
+      VL_PRINTF("LOAD role=%u states=%zu begin\\n",role,weight.size());
+      top->init_role_i=role;for(std::size_t index=0;index<weight.size();++index){{top->init_address_i=index;top->init_acc_i=weight[index];
+        top->init_target_acc_i=target?(*target)[index]:0;top->init_trace_i=trace?(*trace)[index]:0;top->init_i=1;cycle(*top);top->init_i=0;low(*top);}}
+      VL_PRINTF("LOAD role=%u states=%zu done\\n",role,weight.size());
+    }};
+    load_role(0,transition,nullptr,nullptr);load_role(1,actor,nullptr,&actor_trace);
+    load_role(2,g0,&tg0,&g0_trace);load_role(3,g1,&tg1,&g1_trace);
+    if(!save_path.empty()){{VerilatedSave stream;stream.open(save_path);stream<<*top;stream.close();VL_PRINTF("CHECKPOINT saved %s\\n",save_path.c_str());}}
+  }}
+  for(int tick=0;tick<ticks;++tick){{clear_wide(top->observation_actor_q16_i);clear_wide(top->observation_role_q20_i);
+    for(unsigned axis=0;axis<17;++axis){{put_bits(top->observation_actor_q16_i,axis*24,24,obs_actor[tick*17+axis]);put_bits(top->observation_role_q20_i,axis*32,32,obs_role[tick*17+axis]);}}
+    top->previous_reward_q20_i=rewards[tick];top->tick_i=1;cycle(*top);top->tick_i=0;low(*top);
+    unsigned wait_cycles=0;while(!top->action_valid_o&&wait_cycles++<max_tick_cycles)cycle(*top);
+    if(!top->action_valid_o)throw std::runtime_error("timeout waiting for action_valid after "+std::to_string(wait_cycles)+" cycles");
+    for(unsigned axis=0;axis<6;++axis){{const auto got=signed24(get_bits(top->action_q16_o,axis*24,24));const auto expected=signed24(actions[tick*6+axis]);
+      if(got!=expected)throw std::runtime_error("action mismatch tick "+std::to_string(tick)+" axis "+std::to_string(axis)+" got "+std::to_string(got)+" expected "+std::to_string(expected));}}
+    if(top->selected_candidate_o!=selected[tick])throw std::runtime_error("candidate mismatch tick "+std::to_string(tick));low(*top);
+  }}
+  VL_PRINTF("PASS {top_module} (%d complete sensor-to-action ticks)\\n",ticks);top->final();return 0;
+}}
+''',encoding="ascii")
 
 
 def rel(path: Path) -> str:
@@ -3024,6 +3234,2376 @@ endmodule
 ''',encoding="ascii")
 
 
+def write_walker_eligibility_synapse_rtl(path: Path, module: str) -> None:
+    """Emit the eligibility/TD/residue/Polyak update used by Walker recovery."""
+    path.write_text(f'''`default_nettype none
+module {module}(
+  input logic signed[63:0] weight_acc_i,target_acc_i,
+  input logic signed[39:0] eligibility_i,gradient_i,
+  input logic signed[31:0] decay_q20_i,modulation_q20_i,clip_q20_i,
+  input logic signed[31:0] learning_rate_q30_i,target_rate_q30_i,
+  output logic signed[63:0] weight_acc_o,target_acc_o,
+  output logic signed[39:0] eligibility_o
+);
+  function automatic signed[127:0] rshift_even(input signed[127:0] value,input integer shift);
+    reg signed[127:0] magnitude,quotient,remainder,half;
+    begin magnitude=value<0?-value:value;quotient=magnitude>>>shift;
+      remainder=magnitude-(quotient<<<shift);half=128'sd1<<<(shift-1);
+      if((remainder>half)||((remainder==half)&&quotient[0]))quotient=quotient+1;
+      rshift_even=value<0?-quotient:quotient;end
+  endfunction
+  function automatic signed[39:0] sat40(input signed[127:0] value);
+    begin if(value>$signed(128'sd549755813887))sat40=40'sh7fffffffff;
+      else if(value<-$signed(128'sd549755813888))sat40=40'sh8000000000;
+      else sat40=value[39:0];end
+  endfunction
+  reg signed[127:0] threshold,modulated;
+  reg signed[39:0] trace_next;reg signed[63:0] weight_next;
+  always_comb begin
+    threshold=0;
+    trace_next=sat40(rshift_even(
+      $signed({{{{88{{eligibility_i[39]}}}},eligibility_i}})*
+      $signed({{{{96{{decay_q20_i[31]}}}},decay_q20_i}}),16)+$signed(gradient_i));
+    if(modulation_q20_i==0)modulated=0;
+    else begin threshold=($signed(clip_q20_i)<<<20)/(modulation_q20_i<0?-$signed(modulation_q20_i):$signed(modulation_q20_i));
+      if((trace_next<0?-$signed(trace_next):$signed(trace_next))>threshold)
+        modulated=(trace_next[39]^modulation_q20_i[31])?-$signed(clip_q20_i):$signed(clip_q20_i);
+      else begin modulated=rshift_even(
+        $signed({{{{88{{trace_next[39]}}}},trace_next}})*
+        $signed({{{{96{{modulation_q20_i[31]}}}},modulation_q20_i}}),20);
+        if(modulated>$signed(clip_q20_i))modulated=$signed(clip_q20_i);
+        else if(modulated<-$signed(clip_q20_i))modulated=-$signed(clip_q20_i);end end
+    weight_next=$signed(weight_acc_i)-rshift_even(modulated*
+      $signed({{{{96{{learning_rate_q30_i[31]}}}},learning_rate_q30_i}}),14);
+    weight_acc_o=weight_next;eligibility_o=trace_next;
+    target_acc_o=$signed(target_acc_i)+rshift_even(
+      ($signed({{{{64{{weight_next[63]}}}},weight_next}})-
+       $signed({{{{64{{target_acc_i[63]}}}},target_acc_i}}))*
+      $signed({{{{96{{target_rate_q30_i[31]}}}},target_rate_q30_i}}),30);
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_local_update_arithmetic_rtl(path: Path, module: str) -> None:
+    """Emit divider-free synapse arithmetic using a role-broadcast clip threshold."""
+    path.write_text(f'''`default_nettype none
+module {module}(
+  input logic signed[63:0]weight_acc_i,target_acc_i,input logic signed[39:0]eligibility_i,gradient_i,
+  input logic signed[31:0]decay_q20_i,modulation_q20_i,clip_q20_i,
+  input logic signed[63:0]clip_threshold_i,
+  input logic signed[31:0]learning_rate_q30_i,target_rate_q30_i,
+  output logic signed[63:0]weight_acc_o,target_acc_o,output logic signed[39:0]eligibility_o
+);
+  function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);
+    reg signed[127:0]magnitude,quotient,remainder,half;begin magnitude=value<0?-value:value;quotient=magnitude>>>shift;
+    remainder=magnitude-(quotient<<<shift);half=128'sd1<<<(shift-1);if((remainder>half)||((remainder==half)&&quotient[0]))quotient=quotient+1;
+    rshift_even=value<0?-quotient:quotient;end endfunction
+  function automatic signed[39:0]sat40(input signed[127:0]value);begin
+    if(value>$signed(128'sd549755813887))sat40=40'sh7fffffffff;else if(value<-$signed(128'sd549755813888))sat40=40'sh8000000000;else sat40=value[39:0];end endfunction
+  logic signed[127:0]modulated;logic signed[39:0]trace_next;logic signed[63:0]weight_next;
+  always_comb begin
+    trace_next=sat40(rshift_even($signed({{{{88{{eligibility_i[39]}}}},eligibility_i}})*$signed({{{{96{{decay_q20_i[31]}}}},decay_q20_i}}),16)+$signed({{{{88{{gradient_i[39]}}}},gradient_i}}));
+    if(modulation_q20_i==0)modulated=0;
+    else if((trace_next<0?-$signed(trace_next):$signed(trace_next))>$signed(clip_threshold_i))
+      modulated=(trace_next[39]^modulation_q20_i[31])?-$signed(clip_q20_i):$signed(clip_q20_i);
+    else begin modulated=rshift_even($signed({{{{88{{trace_next[39]}}}},trace_next}})*$signed({{{{96{{modulation_q20_i[31]}}}},modulation_q20_i}}),20);
+      if(modulated>$signed(clip_q20_i))modulated=$signed(clip_q20_i);else if(modulated<-$signed(clip_q20_i))modulated=-$signed(clip_q20_i);end
+    weight_next=$signed(weight_acc_i)-rshift_even(modulated*$signed({{{{96{{learning_rate_q30_i[31]}}}},learning_rate_q30_i}}),14);
+    weight_acc_o=weight_next;eligibility_o=trace_next;
+    target_acc_o=$signed(target_acc_i)+rshift_even(($signed({{{{64{{weight_next[63]}}}},weight_next}})-$signed({{{{64{{target_acc_i[63]}}}},target_acc_i}}))*$signed({{{{96{{target_rate_q30_i[31]}}}},target_rate_q30_i}}),30);
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_local_state_rtl(path: Path) -> tuple[str, str, str]:
+    """Emit transition, actor, and G synapse-owned state cells."""
+    transition="walker_transition_synapse_state"
+    actor="walker_actor_synapse_state"
+    g="walker_g_synapse_state"
+    path.write_text(f'''`default_nettype none
+module {transition}(input logic clk,rst_n,load_i,write_i,input logic signed[63:0]load_weight_i,write_weight_i,output logic signed[63:0]weight_o);
+ always_ff@(posedge clk)if(!rst_n)weight_o<=0;else if(load_i)weight_o<=load_weight_i;else if(write_i)weight_o<=write_weight_i;
+endmodule
+module {actor}(input logic clk,rst_n,load_i,write_i,input logic signed[63:0]load_weight_i,write_weight_i,
+ input logic signed[39:0]load_eligibility_i,write_eligibility_i,output logic signed[63:0]weight_o,output logic signed[39:0]eligibility_o);
+ always_ff@(posedge clk)if(!rst_n)begin weight_o<=0;eligibility_o<=0;end else if(load_i)begin weight_o<=load_weight_i;eligibility_o<=load_eligibility_i;end
+ else if(write_i)begin weight_o<=write_weight_i;eligibility_o<=write_eligibility_i;end
+endmodule
+module {g}(input logic clk,rst_n,load_i,write_i,input logic signed[63:0]load_weight_i,load_target_i,write_weight_i,write_target_i,
+ input logic signed[39:0]load_eligibility_i,write_eligibility_i,input logic write_eligibility_enable_i,
+ output logic signed[63:0]weight_o,target_o,output logic signed[39:0]eligibility_o);
+ always_ff@(posedge clk)if(!rst_n)begin weight_o<=0;target_o<=0;eligibility_o<=0;end
+ else if(load_i)begin weight_o<=load_weight_i;target_o<=load_target_i;eligibility_o<=load_eligibility_i;end
+ else if(write_i)begin weight_o<=write_weight_i;target_o<=write_target_i;if(write_eligibility_enable_i)eligibility_o<=write_eligibility_i;end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+    return transition,actor,g
+
+
+def write_walker_neuron_update_lane_rtl(
+    path: Path, module: str, arithmetic_module: str
+) -> None:
+    """Emit a multi-cycle neuron-local lane that reuses one signed multiplier."""
+    path.write_text(f'''`default_nettype none
+module {module}(
+ input logic clk,rst_n,start_i,input logic signed[63:0]weight_acc_i,target_acc_i,
+ input logic signed[39:0]eligibility_i,gradient_i,input logic signed[31:0]decay_q20_i,modulation_q20_i,clip_q20_i,
+ input logic signed[63:0]clip_threshold_i,input logic signed[31:0]learning_rate_q30_i,target_rate_q30_i,
+ output logic done_o,output logic signed[63:0]weight_acc_o,target_acc_o,output logic signed[39:0]eligibility_o);
+ typedef enum logic[2:0]{{IDLE,MODULATE,WEIGHT,TARGET,DONE}}state_t;state_t state_q;
+ logic signed[63:0]weight_q,target_q,clip_threshold_q;logic signed[39:0]trace_q;
+ logic signed[31:0]modulation_q,clip_q,learning_rate_q,target_rate_q,modulated_q;
+ logic signed[71:0]mul_left;logic signed[31:0]mul_right;logic signed[103:0]product;
+ logic signed[127:0]rounded;
+ function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);
+  reg signed[127:0]magnitude,quotient,remainder,half;begin magnitude=value<0?-value:value;quotient=magnitude>>>shift;
+  remainder=magnitude-(quotient<<<shift);half=128'sd1<<<(shift-1);if((remainder>half)||((remainder==half)&&quotient[0]))quotient=quotient+1;
+  rshift_even=value<0?-quotient:quotient;end endfunction
+ function automatic signed[39:0]sat40(input signed[127:0]value);begin
+  if(value>$signed(128'sd549755813887))sat40=40'sh7fffffffff;else if(value<-$signed(128'sd549755813888))sat40=40'sh8000000000;else sat40=value[39:0];end endfunction
+ always_comb begin
+  mul_left=0;mul_right=0;
+  case(state_q)
+   IDLE:begin mul_left={{{{32{{eligibility_i[39]}}}},eligibility_i}};mul_right=decay_q20_i;end
+   MODULATE:begin mul_left={{{{32{{trace_q[39]}}}},trace_q}};mul_right=modulation_q;end
+   WEIGHT:begin mul_left={{{{40{{modulated_q[31]}}}},modulated_q}};mul_right=learning_rate_q;end
+   TARGET:begin mul_left=$signed({{{{8{{weight_q[63]}}}},weight_q}})-$signed({{{{8{{target_q[63]}}}},target_q}});mul_right=target_rate_q;end
+   default:begin mul_left=0;mul_right=0;end
+  endcase
+  product=mul_left*mul_right;rounded=rshift_even(product,20);
+  weight_acc_o=weight_q;target_acc_o=target_q;eligibility_o=trace_q;
+ end
+ always_ff@(posedge clk)begin
+  done_o<=0;
+  if(!rst_n)begin state_q<=IDLE;weight_q<=0;target_q<=0;trace_q<=0;modulated_q<=0;
+   modulation_q<=0;clip_q<=0;clip_threshold_q<=0;learning_rate_q<=0;target_rate_q<=0;end
+  else case(state_q)
+   IDLE:if(start_i)begin
+    weight_q<=weight_acc_i;target_q<=target_acc_i;
+    trace_q<=sat40(rshift_even(product,16)+$signed({{{{88{{gradient_i[39]}}}},gradient_i}}));
+    modulation_q<=modulation_q20_i;clip_q<=clip_q20_i;clip_threshold_q<=clip_threshold_i;
+    learning_rate_q<=learning_rate_q30_i;target_rate_q<=target_rate_q30_i;state_q<=MODULATE;
+   end
+   MODULATE:begin
+    if(modulation_q==0)modulated_q<=0;
+    else if((trace_q<0?-$signed(trace_q):$signed(trace_q))>$signed(clip_threshold_q))
+     modulated_q<=(trace_q[39]^modulation_q[31])?-$signed(clip_q):$signed(clip_q);
+    else begin
+     if(rounded>$signed(clip_q))modulated_q<=$signed(clip_q);else if(rounded<-$signed(clip_q))modulated_q<=-$signed(clip_q);else modulated_q<=rounded[31:0];
+    end
+    state_q<=WEIGHT;
+   end
+   WEIGHT:begin weight_q<=weight_q-rshift_even(product,14);state_q<=TARGET;end
+   TARGET:begin target_q<=target_q+rshift_even(product,30);state_q<=DONE;end
+   DONE:begin done_o<=1;state_q<=IDLE;end
+   default:state_q<=IDLE;
+  endcase
+ end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_local_g_neuron_rtl(
+    path: Path,
+    module: str,
+    state_module: str,
+    lane_module: str,
+) -> None:
+    """Emit one G neuron with synapse-owned state and one adjacent update lane."""
+    tanh_lut=np.rint(np.tanh(np.arange(1025)/256.0)*(1<<16)).astype(np.int64)
+    tanh_cases="\n".join(f"      11'd{i}:magnitude=24'sd{int(value)};" for i,value in enumerate(tanh_lut))
+    path.write_text(f'''`default_nettype none
+module {module} #(
+  parameter integer FANIN=256,FRAC_BITS=20,SYNAPSES=FANIN+1,
+  parameter integer ADDRESS_WIDTH=$clog2(SYNAPSES),parameter bit RELU=0,TANH=0,
+  parameter bit STORE_TARGET=1,STORE_ELIGIBILITY=1
+)(
+  input logic clk,rst_n,
+  input logic load_state_i,input logic[ADDRESS_WIDTH-1:0]load_address_i,
+  input logic signed[63:0]load_weight_i,load_target_i,
+  input logic signed[39:0]load_eligibility_i,
+  input logic load_input_i,input logic[$clog2(FANIN)-1:0]load_input_address_i,
+  input logic signed[31:0]load_input_value_i,
+  input logic start_i,update_i,target_forward_i,eligibility_zero_i,eligibility_write_i,
+  input logic signed[39:0]output_error_i,
+  input logic signed[31:0]decay_q20_i,modulation_q20_i,clip_q20_i,
+  input logic signed[63:0]clip_threshold_i,
+  input logic signed[31:0]learning_rate_q30_i,target_rate_q30_i,
+  input logic[ADDRESS_WIDTH-1:0]read_address_i,
+  input logic[$clog2(FANIN)-1:0]read_input_error_address_i,
+  output logic signed[63:0]read_weight_o,read_target_o,
+  output logic signed[39:0]read_eligibility_o,
+  output logic signed[39:0]read_input_error_o,
+  output logic signed[71:0]read_input_error_product_o,
+  output logic signed[31:0]value_o,output logic done_o
+);
+  typedef enum logic[2:0]{{IDLE,FORWARD,UPDATE_START,UPDATE_WAIT,DONE}}state_t;
+  state_t state_q;
+  logic[ADDRESS_WIDTH-1:0]address_q;
+  logic signed[31:0]input_value[0:FANIN-1];
+  logic update_q;
+  logic signed[63:0]weight[0:SYNAPSES-1],target[0:SYNAPSES-1];
+  logic signed[39:0]eligibility[0:SYNAPSES-1];
+  logic signed[63:0]acc_q;
+  logic signed[127:0]product,next_acc,rounded,gradient_wide,input_error_wide;
+  logic signed[23:0]tanh_visible;
+  logic signed[39:0]gradient;
+  logic signed[31:0]selected_weight,input_error_weight;
+  logic lane_start,lane_done;
+  logic signed[63:0]lane_weight,lane_target;
+  logic signed[39:0]lane_eligibility;
+  wire signed[31:0]selected_input=address_q==FANIN?(32'sd1<<<FRAC_BITS):input_value[address_q];
+
+  function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);
+    reg signed[127:0]magnitude,quotient,remainder,half;begin
+    magnitude=value<0?-value:value;quotient=magnitude>>>shift;
+    remainder=magnitude-(quotient<<<shift);half=128'sd1<<<(shift-1);
+    if((remainder>half)||((remainder==half)&&quotient[0]))quotient=quotient+1;
+    rshift_even=value<0?-quotient:quotient;end
+  endfunction
+  function automatic signed[31:0]visible(input signed[63:0]value);
+    reg signed[127:0]v;begin v=rshift_even($signed({{{{64{{value[63]}}}},value}}),16);
+    if(v>$signed(128'sd2147483647))visible=32'sh7fffffff;
+    else if(v<-$signed(128'sd2147483648))visible=32'sh80000000;
+    else visible=v[31:0];end
+  endfunction
+  function automatic signed[39:0]sat40(input signed[127:0]value);begin
+    if(value>$signed(128'sd549755813887))sat40=40'sh7fffffffff;
+    else if(value<-$signed(128'sd549755813888))sat40=40'sh8000000000;
+    else sat40=value[39:0];end
+  endfunction
+  function automatic signed[31:0]sat32(input signed[127:0]value);begin
+    if(value>$signed(128'sd2147483647))sat32=32'sh7fffffff;
+    else if(value<-$signed(128'sd2147483648))sat32=32'sh80000000;
+    else sat32=value[31:0];end
+  endfunction
+  function automatic signed[23:0]sat24(input signed[127:0]value);begin
+    if(value>$signed(128'sd8388607))sat24=24'sh7fffff;
+    else if(value<-$signed(128'sd8388608))sat24=24'sh800000;
+    else sat24=value[23:0];end
+  endfunction
+  function automatic signed[23:0]tanh_q16(input signed[23:0]v);
+    reg[23:0]absolute;reg[10:0]index;reg signed[23:0]magnitude;begin
+    absolute=v<0?-v:v;index=(absolute>>>8)>1024?1024:(absolute>>>8);case(index)
+{tanh_cases}
+      default:magnitude=24'sd65536;endcase tanh_q16=v<0?-magnitude:magnitude;end
+  endfunction
+
+  always_comb begin
+    selected_weight=visible((STORE_TARGET&&target_forward_i)?target[address_q]:weight[address_q]);
+    input_error_weight=visible(weight[read_input_error_address_i]);
+    product=$signed({{{{96{{selected_weight[31]}}}},selected_weight}})*
+            $signed({{{{96{{selected_input[31]}}}},selected_input}});
+    next_acc=$signed({{{{64{{acc_q[63]}}}},acc_q}})+product;
+    rounded=rshift_even(next_acc,FRAC_BITS);
+    gradient_wide=rshift_even(
+      $signed({{{{88{{output_error_i[39]}}}},output_error_i}})*
+      $signed({{{{96{{selected_input[31]}}}},selected_input}}),FRAC_BITS);
+    gradient=sat40(gradient_wide);
+    tanh_visible=tanh_q16(sat24(rounded));
+    input_error_wide=rshift_even(
+      $signed({{{{96{{input_error_weight[31]}}}},input_error_weight}})*
+      $signed({{{{88{{output_error_i[39]}}}},output_error_i}}),FRAC_BITS);
+    read_input_error_o=sat40(input_error_wide);
+    read_input_error_product_o=$signed(input_error_weight)*$signed(output_error_i);
+    read_weight_o=weight[read_address_i];read_target_o=STORE_TARGET?target[read_address_i]:64'sd0;
+    read_eligibility_o=STORE_ELIGIBILITY?eligibility[read_address_i]:40'sd0;
+  end
+
+  assign lane_start=state_q==UPDATE_START;
+  {lane_module} update_lane(
+    .clk,.rst_n,.start_i(lane_start),.weight_acc_i(weight[address_q]),
+    .target_acc_i(STORE_TARGET?target[address_q]:64'sd0),
+    .eligibility_i((!STORE_ELIGIBILITY||eligibility_zero_i)?40'sd0:eligibility[address_q]),
+    .gradient_i(gradient),.decay_q20_i,.modulation_q20_i,.clip_q20_i,
+    .clip_threshold_i,.learning_rate_q30_i,.target_rate_q30_i,
+    .done_o(lane_done),.weight_acc_o(lane_weight),.target_acc_o(lane_target),
+    .eligibility_o(lane_eligibility));
+
+  always_ff@(posedge clk)begin
+    done_o<=0;
+    if(!rst_n)begin state_q<=IDLE;address_q<=0;acc_q<=0;value_o<=0;update_q<=0;end
+    else begin
+      if(load_input_i&&state_q==IDLE)input_value[load_input_address_i]<=load_input_value_i;
+      if(load_state_i&&state_q==IDLE)begin
+        weight[load_address_i]<=load_weight_i;
+        if(STORE_TARGET)target[load_address_i]<=load_target_i;
+        if(STORE_ELIGIBILITY)eligibility[load_address_i]<=load_eligibility_i;
+      end
+      if(lane_done&&state_q==UPDATE_WAIT)begin
+        weight[address_q]<=lane_weight;
+        if(STORE_TARGET)target[address_q]<=lane_target;
+        if(STORE_ELIGIBILITY&&eligibility_write_i)eligibility[address_q]<=lane_eligibility;
+      end
+      case(state_q)
+        IDLE:if(start_i)begin address_q<=0;acc_q<=0;update_q<=update_i;state_q<=FORWARD;end
+        FORWARD:begin
+          if(address_q==SYNAPSES-1)begin
+            value_o<=TANH?{{{{8{{tanh_visible[23]}}}},tanh_visible}}:
+              (RELU&&rounded<0?32'sd0:sat32(rounded));address_q<=0;
+            state_q<=update_q?UPDATE_START:DONE;
+          end else begin acc_q<=next_acc;address_q<=address_q+1;end
+        end
+        UPDATE_START:state_q<=UPDATE_WAIT;
+        UPDATE_WAIT:if(lane_done)begin
+          if(address_q==SYNAPSES-1)state_q<=DONE;
+          else begin address_q<=address_q+1;state_q<=UPDATE_START;end
+        end
+        DONE:begin done_o<=1;state_q<=IDLE;end
+        default:state_q<=IDLE;
+      endcase
+    end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_local_g_layer_rtl(
+    path: Path,
+    module: str,
+    neuron_module: str,
+    error_accumulator_module: str,
+) -> None:
+    """Emit a layer of concurrently operating, state-owning physical G neurons."""
+    path.write_text(f'''`default_nettype none
+module {module} #(
+  parameter integer FANIN=23,NEURONS=256,FRAC_BITS=20,SYNAPSES=FANIN+1,
+  parameter integer TOTAL_SYNAPSES=NEURONS*SYNAPSES,
+  parameter integer STATE_ADDRESS_WIDTH=$clog2(TOTAL_SYNAPSES),
+  parameter integer LOCAL_ADDRESS_WIDTH=$clog2(SYNAPSES),
+  parameter integer INPUT_ADDRESS_WIDTH=$clog2(FANIN),
+  parameter integer NEURON_ADDRESS_WIDTH=NEURONS>1?$clog2(NEURONS):1,
+  parameter bit RELU=1,TANH=0,STORE_TARGET=1,STORE_ELIGIBILITY=1
+)(
+  input logic clk,rst_n,
+  input logic load_state_i,input logic[STATE_ADDRESS_WIDTH-1:0]load_state_address_i,
+  input logic signed[63:0]load_weight_i,load_target_i,
+  input logic signed[39:0]load_eligibility_i,
+  input logic load_input_i,input logic[INPUT_ADDRESS_WIDTH-1:0]load_input_address_i,
+  input logic signed[31:0]load_input_value_i,
+  input logic start_i,update_i,target_forward_i,eligibility_zero_i,eligibility_write_i,
+  input logic signed[NEURONS*40-1:0]output_error_i,
+  input logic signed[31:0]decay_q20_i,modulation_q20_i,clip_q20_i,
+  input logic signed[63:0]clip_threshold_i,
+  input logic signed[31:0]learning_rate_q30_i,target_rate_q30_i,
+  input logic error_start_i,output logic error_done_o,
+  output logic signed[FANIN*40-1:0]input_error_o,
+  input logic[STATE_ADDRESS_WIDTH-1:0]read_state_address_i,
+  output logic signed[63:0]read_weight_o,read_target_o,
+  output logic signed[39:0]read_eligibility_o,
+  output logic signed[NEURONS*32-1:0]value_o,output logic done_o
+);
+  wire[NEURONS-1:0]neuron_done;
+  wire signed[31:0]neuron_value[0:NEURONS-1];
+  wire signed[63:0]neuron_weight[0:NEURONS-1],neuron_target[0:NEURONS-1];
+  wire signed[39:0]neuron_eligibility[0:NEURONS-1];
+  wire signed[71:0]neuron_error_product[0:NEURONS-1];
+  wire signed[39:0]source_error[0:FANIN-1];
+  wire[FANIN-1:0]source_error_done;
+  typedef enum logic[2:0]{{ERROR_IDLE,ERROR_CLEAR,ERROR_ACCUM,ERROR_FINISH,ERROR_ADVANCE}}error_state_t;
+  error_state_t error_state_q;
+  logic[INPUT_ADDRESS_WIDTH-1:0]error_source_q;
+  logic[NEURON_ADDRESS_WIDTH-1:0]error_destination_q;
+  wire[LOCAL_ADDRESS_WIDTH-1:0]load_local_address=load_state_address_i%SYNAPSES;
+  wire[LOCAL_ADDRESS_WIDTH-1:0]read_local_address=read_state_address_i%SYNAPSES;
+  wire[NEURON_ADDRESS_WIDTH-1:0]read_neuron=read_state_address_i/SYNAPSES;
+  assign done_o=&neuron_done;
+  always_comb begin
+    read_weight_o=neuron_weight[read_neuron];
+    read_target_o=neuron_target[read_neuron];
+    read_eligibility_o=neuron_eligibility[read_neuron];
+    for(integer n=0;n<NEURONS;n=n+1)value_o[n*32+:32]=neuron_value[n];
+    for(integer i=0;i<FANIN;i=i+1)input_error_o[i*40+:40]=source_error[i];
+  end
+  genvar neuron_index;
+  generate for(neuron_index=0;neuron_index<NEURONS;neuron_index=neuron_index+1)begin:GEN_NEURON
+    {neuron_module} #(.FANIN(FANIN),.FRAC_BITS(FRAC_BITS),.RELU(RELU),.TANH(TANH),
+      .STORE_TARGET(STORE_TARGET),.STORE_ELIGIBILITY(STORE_ELIGIBILITY)) neuron(
+      .clk,.rst_n,
+      .load_state_i(load_state_i&&((load_state_address_i/SYNAPSES)==neuron_index)),
+      .load_address_i(load_local_address),.load_weight_i,.load_target_i,
+      .load_eligibility_i,.load_input_i,.load_input_address_i,.load_input_value_i,
+      .start_i,.update_i,.target_forward_i,.eligibility_zero_i,.eligibility_write_i,
+      .output_error_i(output_error_i[neuron_index*40+:40]),
+      .decay_q20_i,.modulation_q20_i,.clip_q20_i,.clip_threshold_i,
+      .learning_rate_q30_i,.target_rate_q30_i,
+      .read_address_i(read_local_address),.read_input_error_address_i(error_source_q),
+      .read_weight_o(neuron_weight[neuron_index]),
+      .read_target_o(neuron_target[neuron_index]),
+      .read_eligibility_o(neuron_eligibility[neuron_index]),
+      .read_input_error_o(),.read_input_error_product_o(neuron_error_product[neuron_index]),
+      .value_o(neuron_value[neuron_index]),.done_o(neuron_done[neuron_index]));
+  end endgenerate
+  generate for(neuron_index=0;neuron_index<FANIN;neuron_index=neuron_index+1)begin:GEN_ERROR_ACCUMULATOR
+    {error_accumulator_module} #(.FRAC_BITS(FRAC_BITS)) error_accumulator(
+      .clk,.rst_n,
+      .clear_i((error_state_q==ERROR_CLEAR)&&(error_source_q==neuron_index)),
+      .product_valid_i((error_state_q==ERROR_ACCUM)&&(error_source_q==neuron_index)),
+      .finish_i((error_state_q==ERROR_FINISH)&&(error_source_q==neuron_index)),
+      .product_i(neuron_error_product[error_destination_q]),
+      .done_o(source_error_done[neuron_index]),.error_o(source_error[neuron_index]));
+  end endgenerate
+  always_ff@(posedge clk)begin
+    error_done_o<=0;
+    if(!rst_n)begin error_state_q<=ERROR_IDLE;error_source_q<=0;error_destination_q<=0;end
+    else case(error_state_q)
+      ERROR_IDLE:if(error_start_i)begin error_source_q<=0;error_destination_q<=0;error_state_q<=ERROR_CLEAR;end
+      ERROR_CLEAR:error_state_q<=ERROR_ACCUM;
+      ERROR_ACCUM:if(error_destination_q==NEURONS-1)error_state_q<=ERROR_FINISH;
+        else error_destination_q<=error_destination_q+1;
+      ERROR_FINISH:error_state_q<=ERROR_ADVANCE;
+      ERROR_ADVANCE:if(source_error_done[error_source_q])begin
+        if(error_source_q==FANIN-1)begin error_done_o<=1;error_state_q<=ERROR_IDLE;end
+        else begin error_source_q<=error_source_q+1;error_destination_q<=0;error_state_q<=ERROR_CLEAR;end
+      end
+      default:error_state_q<=ERROR_IDLE;
+    endcase
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_physical_g_role_rtl(
+    path: Path,
+    module: str,
+    layer_module: str,
+) -> None:
+    """Emit the complete 23-256-256-1 G role as fixed physical-neuron layers."""
+    path.write_text(f'''`default_nettype none
+module {module}(
+ input logic clk,rst_n,
+ input logic load_state_i,input logic[16:0]load_address_i,
+ input logic signed[63:0]load_acc_i,load_target_acc_i,input logic signed[39:0]load_trace_i,
+ input logic load_input_i,input logic[4:0]load_input_address_i,input logic signed[31:0]load_input_value_i,
+ input logic tick_i,evaluate_only_i,forward_only_i,target_tick_i,
+ input logic signed[39:0]output_error_i,input logic signed[31:0]modulation_q20_i,
+ input logic signed[31:0]learning_rate_q30_i,target_rate_q30_i,
+ output logic done_o,target_done_o,output logic signed[31:0]value_o,target_value_o,
+ input logic[4:0]read_input_error_address_i,output logic signed[39:0]read_input_error_o,
+ input logic[16:0]read_address_i,output logic signed[63:0]read_acc_o,read_target_acc_o,
+ output logic signed[39:0]read_trace_o
+);
+ localparam integer L0_W=256*23,L0_N=256,L0_CANON=L0_W+L0_N,L0_LOCAL=256*24;
+ localparam integer L1_W=256*256,L1_N=256,L1_CANON=L1_W+L1_N,L1_LOCAL=256*257;
+ localparam integer L2_W=1*256,L2_N=1,L2_CANON=L2_W+L2_N,L2_LOCAL=257;
+ typedef enum logic[4:0]{{IDLE,L0_START,L0_WAIT,L1_LOAD,L1_START,L1_WAIT,L2_LOAD,L2_START,L2_WAIT,
+  E2_START,E2_WAIT,E1_START,E1_WAIT,E0_START,E0_WAIT,UPDATE_START,UPDATE_WAIT,DONE}}state_t;
+ state_t state_q;logic[8:0]index_q;logic evaluate_q,forward_q,target_q;logic[2:0]update_done_q;
+ logic[2:0]layer_start,layer_update,layer_target,layer_error_start,layer_done,layer_error_done;
+ logic l0_load_input,l1_load_input,l2_load_input;
+ logic[7:0]l1_input_address,l2_input_address;
+ logic signed[31:0]l1_input_value,l2_input_value;
+ wire signed[256*32-1:0]l0_value,l1_value;wire signed[31:0]l2_value;
+  wire signed[23*40-1:0]l0_input_error;wire signed[256*40-1:0]l1_input_error,l2_input_error;
+ logic signed[256*40-1:0]l0_output_error,l1_output_error;
+ logic[2:0]layer_load_state;logic[16:0]layer_load_address[0:2],layer_read_address[0:2];
+ wire signed[63:0]layer_read_weight[0:2],layer_read_target[0:2];wire signed[39:0]layer_read_trace[0:2];
+ logic[1:0]read_layer;
+ logic[16:0]load_offset,read_offset;
+ function automatic[16:0]canonical_to_local(input[16:0]offset,input integer fanin,input integer weights);
+  integer row,column;begin
+   if(offset<weights)begin row=offset/fanin;column=offset%fanin;canonical_to_local=row*(fanin+1)+column;end
+   else begin row=offset-weights;canonical_to_local=row*(fanin+1)+fanin;end
+  end endfunction
+ always_comb begin
+  layer_load_state=0;load_offset=0;
+  if(load_state_i)begin
+   if(load_address_i<L0_CANON)begin layer_load_state[0]=1;load_offset=load_address_i;end
+   else if(load_address_i<L0_CANON+L1_CANON)begin layer_load_state[1]=1;load_offset=load_address_i-L0_CANON;end
+   else begin layer_load_state[2]=1;load_offset=load_address_i-L0_CANON-L1_CANON;end
+  end
+  layer_load_address[0]=canonical_to_local(load_offset,23,L0_W);
+  layer_load_address[1]=canonical_to_local(load_offset,256,L1_W);
+  layer_load_address[2]=canonical_to_local(load_offset,256,L2_W);
+  if(read_address_i<L0_CANON)begin read_layer=0;read_offset=read_address_i;end
+  else if(read_address_i<L0_CANON+L1_CANON)begin read_layer=1;read_offset=read_address_i-L0_CANON;end
+  else begin read_layer=2;read_offset=read_address_i-L0_CANON-L1_CANON;end
+  layer_read_address[0]=canonical_to_local(read_offset,23,L0_W);
+  layer_read_address[1]=canonical_to_local(read_offset,256,L1_W);
+  layer_read_address[2]=canonical_to_local(read_offset,256,L2_W);
+  read_acc_o=layer_read_weight[read_layer];read_target_acc_o=layer_read_target[read_layer];read_trace_o=layer_read_trace[read_layer];
+  layer_start=0;layer_update=0;layer_target={{3{{target_q}}}};layer_error_start=0;
+  l0_load_input=load_input_i&&state_q==IDLE;l1_load_input=0;l2_load_input=0;
+  l1_input_address=index_q;l2_input_address=index_q;l1_input_value=l0_value[index_q*32+:32];l2_input_value=l1_value[index_q*32+:32];
+  for(integer e=0;e<256;e=e+1)begin
+   l1_output_error[e*40+:40]=$signed(l1_value[e*32+:32])>0?$signed(l2_input_error[e*40+:40]):40'sd0;
+   l0_output_error[e*40+:40]=$signed(l0_value[e*32+:32])>0?$signed(l1_input_error[e*40+:40]):40'sd0;
+  end
+  case(state_q)
+   L0_START:layer_start[0]=1;
+   L1_LOAD:l1_load_input=1;L1_START:layer_start[1]=1;
+   L2_LOAD:l2_load_input=1;L2_START:layer_start[2]=1;
+   E2_START:layer_error_start[2]=1;E1_START:layer_error_start[1]=1;E0_START:layer_error_start[0]=1;
+   UPDATE_START:begin layer_start=3'b111;layer_update=3'b111;layer_target=0;end
+   default:begin end
+  endcase
+  value_o=l2_value;target_value_o=l2_value;read_input_error_o=l0_input_error[read_input_error_address_i*40+:40];
+ end
+ {layer_module} #(.FANIN(23),.NEURONS(256),.RELU(1)) layer0(
+  .clk,.rst_n,.load_state_i(layer_load_state[0]),.load_state_address_i(layer_load_address[0]),.load_weight_i(load_acc_i),.load_target_i(load_target_acc_i),.load_eligibility_i(load_trace_i),
+  .load_input_i(l0_load_input),.load_input_address_i(load_input_address_i),.load_input_value_i,.start_i(layer_start[0]),.update_i(layer_update[0]),.target_forward_i(layer_target[0]),.eligibility_zero_i(1'b0),.eligibility_write_i(1'b1),
+  .output_error_i(l0_output_error),.decay_q20_i(32'sd{round(.95*(1<<20))}),.modulation_q20_i,.clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{((10<<20)<<20)}),
+  .learning_rate_q30_i,.target_rate_q30_i,.error_start_i(layer_error_start[0]),.error_done_o(layer_error_done[0]),.input_error_o(l0_input_error),
+  .read_state_address_i(layer_read_address[0]),.read_weight_o(layer_read_weight[0]),.read_target_o(layer_read_target[0]),.read_eligibility_o(layer_read_trace[0]),.value_o(l0_value),.done_o(layer_done[0]));
+ {layer_module} #(.FANIN(256),.NEURONS(256),.RELU(1)) layer1(
+  .clk,.rst_n,.load_state_i(layer_load_state[1]),.load_state_address_i(layer_load_address[1]),.load_weight_i(load_acc_i),.load_target_i(load_target_acc_i),.load_eligibility_i(load_trace_i),
+  .load_input_i(l1_load_input),.load_input_address_i(l1_input_address),.load_input_value_i(l1_input_value),.start_i(layer_start[1]),.update_i(layer_update[1]),.target_forward_i(layer_target[1]),.eligibility_zero_i(1'b0),.eligibility_write_i(1'b1),
+  .output_error_i(l1_output_error),.decay_q20_i(32'sd{round(.95*(1<<20))}),.modulation_q20_i,.clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{((10<<20)<<20)}),
+  .learning_rate_q30_i,.target_rate_q30_i,.error_start_i(layer_error_start[1]),.error_done_o(layer_error_done[1]),.input_error_o(l1_input_error),
+  .read_state_address_i(layer_read_address[1]),.read_weight_o(layer_read_weight[1]),.read_target_o(layer_read_target[1]),.read_eligibility_o(layer_read_trace[1]),.value_o(l1_value),.done_o(layer_done[1]));
+ {layer_module} #(.FANIN(256),.NEURONS(1),.RELU(0)) layer2(
+  .clk,.rst_n,.load_state_i(layer_load_state[2]),.load_state_address_i(layer_load_address[2]),.load_weight_i(load_acc_i),.load_target_i(load_target_acc_i),.load_eligibility_i(load_trace_i),
+  .load_input_i(l2_load_input),.load_input_address_i(l2_input_address),.load_input_value_i(l2_input_value),.start_i(layer_start[2]),.update_i(layer_update[2]),.target_forward_i(layer_target[2]),.eligibility_zero_i(1'b0),.eligibility_write_i(1'b1),
+  .output_error_i(output_error_i),.decay_q20_i(32'sd{round(.95*(1<<20))}),.modulation_q20_i,.clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{((10<<20)<<20)}),
+  .learning_rate_q30_i,.target_rate_q30_i,.error_start_i(layer_error_start[2]),.error_done_o(layer_error_done[2]),.input_error_o(l2_input_error),
+  .read_state_address_i(layer_read_address[2]),.read_weight_o(layer_read_weight[2]),.read_target_o(layer_read_target[2]),.read_eligibility_o(layer_read_trace[2]),.value_o(l2_value),.done_o(layer_done[2]));
+ always_ff@(posedge clk)begin done_o<=0;target_done_o<=0;
+  if(!rst_n)begin state_q<=IDLE;index_q<=0;evaluate_q<=0;forward_q<=0;target_q<=0;update_done_q<=0;end
+  else case(state_q)
+   IDLE:if(tick_i||target_tick_i)begin evaluate_q<=evaluate_only_i||target_tick_i;forward_q<=forward_only_i||target_tick_i;target_q<=target_tick_i;state_q<=L0_START;end
+   L0_START:state_q<=L0_WAIT;L0_WAIT:if(layer_done[0])begin index_q<=0;state_q<=L1_LOAD;end
+   L1_LOAD:if(index_q==255)begin index_q<=0;state_q<=L1_START;end else index_q<=index_q+1;
+   L1_START:state_q<=L1_WAIT;L1_WAIT:if(layer_done[1])begin index_q<=0;state_q<=L2_LOAD;end
+   L2_LOAD:if(index_q==255)begin index_q<=0;state_q<=L2_START;end else index_q<=index_q+1;
+   L2_START:state_q<=L2_WAIT;L2_WAIT:if(layer_done[2])state_q<=forward_q?DONE:E2_START;
+   E2_START:state_q<=E2_WAIT;E2_WAIT:if(layer_error_done[2])state_q<=E1_START;
+   E1_START:state_q<=E1_WAIT;E1_WAIT:if(layer_error_done[1])state_q<=E0_START;
+   E0_START:state_q<=E0_WAIT;E0_WAIT:if(layer_error_done[0])state_q<=evaluate_q?DONE:UPDATE_START;
+   UPDATE_START:begin update_done_q<=0;state_q<=UPDATE_WAIT;end
+   UPDATE_WAIT:begin update_done_q<=update_done_q|layer_done;if(&(update_done_q|layer_done))state_q<=DONE;end
+   DONE:begin if(target_q)target_done_o<=1;else done_o<=1;state_q<=IDLE;end
+   default:state_q<=IDLE;
+  endcase
+ end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_physical_transition_role_rtl(
+    path: Path, module: str, layer_module: str
+) -> None:
+    """Emit the canonical 23-256-256-17 transition role as physical neurons."""
+    path.write_text(f'''`default_nettype none
+module {module}(
+ input logic clk,rst_n,input logic load_state_i,input logic[16:0]load_address_i,input logic signed[63:0]load_acc_i,
+ input logic load_input_i,input logic[4:0]load_input_address_i,input logic signed[31:0]load_input_value_i,
+ input logic load_error_i,input logic[4:0]load_error_address_i,input logic signed[39:0]load_error_value_i,
+ input logic tick_i,evaluate_only_i,input logic signed[31:0]learning_rate_q30_i,output logic done_o,
+ input logic[4:0]read_output_address_i,output logic signed[31:0]read_output_o,
+ input logic[16:0]read_address_i,output logic signed[63:0]read_acc_o
+);
+ localparam integer L0_W=256*23,L0_CANON=L0_W+256;
+ localparam integer L1_W=256*256,L1_CANON=L1_W+256;
+ localparam integer L2_W=17*256,L2_CANON=L2_W+17;
+ typedef enum logic[4:0]{{IDLE,L0_START,L0_WAIT,L1_LOAD,L1_START,L1_WAIT,L2_LOAD,L2_START,L2_WAIT,
+  E2_START,E2_WAIT,E1_START,E1_WAIT,E0_START,E0_WAIT,UPDATE_START,UPDATE_WAIT,DONE}}state_t;
+ state_t state_q;logic[8:0]index_q;logic evaluate_q;logic[2:0]update_done_q;
+ logic[2:0]layer_start,layer_update,layer_error_start,layer_done,layer_error_done,layer_load_state;
+ logic l0_load_input,l1_load_input,l2_load_input;logic[7:0]l1_input_address,l2_input_address;
+ logic signed[31:0]l1_input_value,l2_input_value;
+ wire signed[256*32-1:0]l0_value,l1_value;wire signed[17*32-1:0]l2_value;
+ wire signed[23*40-1:0]l0_input_error;wire signed[256*40-1:0]l1_input_error,l2_input_error;
+ logic signed[256*40-1:0]l0_output_error,l1_output_error;logic signed[17*40-1:0]output_error_q;
+ logic[16:0]layer_load_address[0:2],layer_read_address[0:2],load_offset,read_offset;logic[1:0]read_layer;
+ wire signed[63:0]layer_read_weight[0:2],unused_target[0:2];wire signed[39:0]unused_trace[0:2];
+ function automatic[16:0]canonical_to_local(input[16:0]offset,input integer fanin,input integer weights);
+  integer row,column;begin if(offset<weights)begin row=offset/fanin;column=offset%fanin;canonical_to_local=row*(fanin+1)+column;end
+  else begin row=offset-weights;canonical_to_local=row*(fanin+1)+fanin;end end endfunction
+ always_comb begin
+  layer_load_state=0;load_offset=0;
+  if(load_state_i)begin if(load_address_i<L0_CANON)begin layer_load_state[0]=1;load_offset=load_address_i;end
+   else if(load_address_i<L0_CANON+L1_CANON)begin layer_load_state[1]=1;load_offset=load_address_i-L0_CANON;end
+   else begin layer_load_state[2]=1;load_offset=load_address_i-L0_CANON-L1_CANON;end end
+  layer_load_address[0]=canonical_to_local(load_offset,23,L0_W);layer_load_address[1]=canonical_to_local(load_offset,256,L1_W);layer_load_address[2]=canonical_to_local(load_offset,256,L2_W);
+  if(read_address_i<L0_CANON)begin read_layer=0;read_offset=read_address_i;end
+  else if(read_address_i<L0_CANON+L1_CANON)begin read_layer=1;read_offset=read_address_i-L0_CANON;end
+  else begin read_layer=2;read_offset=read_address_i-L0_CANON-L1_CANON;end
+  layer_read_address[0]=canonical_to_local(read_offset,23,L0_W);layer_read_address[1]=canonical_to_local(read_offset,256,L1_W);layer_read_address[2]=canonical_to_local(read_offset,256,L2_W);
+  read_acc_o=layer_read_weight[read_layer];read_output_o=l2_value[read_output_address_i*32+:32];
+  layer_start=0;layer_update=0;layer_error_start=0;l0_load_input=load_input_i&&state_q==IDLE;l1_load_input=0;l2_load_input=0;
+  l1_input_address=index_q;l2_input_address=index_q;l1_input_value=l0_value[index_q*32+:32];l2_input_value=l1_value[index_q*32+:32];
+  for(integer e=0;e<256;e=e+1)begin
+   l1_output_error[e*40+:40]=$signed(l1_value[e*32+:32])>0?$signed(l2_input_error[e*40+:40]):40'sd0;
+   l0_output_error[e*40+:40]=$signed(l0_value[e*32+:32])>0?$signed(l1_input_error[e*40+:40]):40'sd0;
+  end
+  case(state_q)L0_START:layer_start[0]=1;L1_LOAD:l1_load_input=1;L1_START:layer_start[1]=1;L2_LOAD:l2_load_input=1;L2_START:layer_start[2]=1;
+   E2_START:layer_error_start[2]=1;E1_START:layer_error_start[1]=1;E0_START:layer_error_start[0]=1;
+   UPDATE_START:begin layer_start=3'b111;layer_update=3'b111;end default:begin end endcase
+ end
+ {layer_module} #(.FANIN(23),.NEURONS(256),.RELU(1),.STORE_TARGET(0),.STORE_ELIGIBILITY(0)) layer0(.clk,.rst_n,.load_state_i(layer_load_state[0]),.load_state_address_i(layer_load_address[0]),
+  .load_weight_i(load_acc_i),.load_target_i(64'sd0),.load_eligibility_i(40'sd0),.load_input_i(l0_load_input),.load_input_address_i,.load_input_value_i,
+  .start_i(layer_start[0]),.update_i(layer_update[0]),.target_forward_i(1'b0),.eligibility_zero_i(1'b0),.eligibility_write_i(1'b1),.output_error_i(l0_output_error),.decay_q20_i(0),.modulation_q20_i(32'sd{1<<20}),
+  .clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{10<<20}),.learning_rate_q30_i,.target_rate_q30_i(0),.error_start_i(layer_error_start[0]),
+  .error_done_o(layer_error_done[0]),.input_error_o(l0_input_error),.read_state_address_i(layer_read_address[0]),.read_weight_o(layer_read_weight[0]),
+  .read_target_o(unused_target[0]),.read_eligibility_o(unused_trace[0]),.value_o(l0_value),.done_o(layer_done[0]));
+ {layer_module} #(.FANIN(256),.NEURONS(256),.RELU(1),.STORE_TARGET(0),.STORE_ELIGIBILITY(0)) layer1(.clk,.rst_n,.load_state_i(layer_load_state[1]),.load_state_address_i(layer_load_address[1]),
+  .load_weight_i(load_acc_i),.load_target_i(64'sd0),.load_eligibility_i(40'sd0),.load_input_i(l1_load_input),.load_input_address_i(l1_input_address),.load_input_value_i(l1_input_value),
+  .start_i(layer_start[1]),.update_i(layer_update[1]),.target_forward_i(1'b0),.eligibility_zero_i(1'b0),.eligibility_write_i(1'b1),.output_error_i(l1_output_error),.decay_q20_i(0),.modulation_q20_i(32'sd{1<<20}),
+  .clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{10<<20}),.learning_rate_q30_i,.target_rate_q30_i(0),.error_start_i(layer_error_start[1]),
+  .error_done_o(layer_error_done[1]),.input_error_o(l1_input_error),.read_state_address_i(layer_read_address[1]),.read_weight_o(layer_read_weight[1]),
+  .read_target_o(unused_target[1]),.read_eligibility_o(unused_trace[1]),.value_o(l1_value),.done_o(layer_done[1]));
+ {layer_module} #(.FANIN(256),.NEURONS(17),.RELU(0),.STORE_TARGET(0),.STORE_ELIGIBILITY(0)) layer2(.clk,.rst_n,.load_state_i(layer_load_state[2]),.load_state_address_i(layer_load_address[2]),
+  .load_weight_i(load_acc_i),.load_target_i(64'sd0),.load_eligibility_i(40'sd0),.load_input_i(l2_load_input),.load_input_address_i(l2_input_address),.load_input_value_i(l2_input_value),
+  .start_i(layer_start[2]),.update_i(layer_update[2]),.target_forward_i(1'b0),.eligibility_zero_i(1'b0),.eligibility_write_i(1'b1),.output_error_i(output_error_q),.decay_q20_i(0),.modulation_q20_i(32'sd{1<<20}),
+  .clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{10<<20}),.learning_rate_q30_i,.target_rate_q30_i(0),.error_start_i(layer_error_start[2]),
+  .error_done_o(layer_error_done[2]),.input_error_o(l2_input_error),.read_state_address_i(layer_read_address[2]),.read_weight_o(layer_read_weight[2]),
+  .read_target_o(unused_target[2]),.read_eligibility_o(unused_trace[2]),.value_o(l2_value),.done_o(layer_done[2]));
+ always_ff@(posedge clk)begin done_o<=0;if(!rst_n)begin state_q<=IDLE;index_q<=0;evaluate_q<=0;update_done_q<=0;output_error_q<=0;end else begin
+  if(load_error_i&&state_q==IDLE)output_error_q[load_error_address_i*40+:40]<=load_error_value_i;
+  case(state_q)IDLE:if(tick_i)begin evaluate_q<=evaluate_only_i;state_q<=L0_START;end
+   L0_START:state_q<=L0_WAIT;L0_WAIT:if(layer_done[0])begin index_q<=0;state_q<=L1_LOAD;end
+   L1_LOAD:if(index_q==255)begin index_q<=0;state_q<=L1_START;end else index_q<=index_q+1;
+   L1_START:state_q<=L1_WAIT;L1_WAIT:if(layer_done[1])begin index_q<=0;state_q<=L2_LOAD;end
+   L2_LOAD:if(index_q==255)begin index_q<=0;state_q<=L2_START;end else index_q<=index_q+1;
+   L2_START:state_q<=L2_WAIT;L2_WAIT:if(layer_done[2])state_q<=evaluate_q?DONE:E2_START;
+   E2_START:state_q<=E2_WAIT;E2_WAIT:if(layer_error_done[2])state_q<=E1_START;
+   E1_START:state_q<=E1_WAIT;E1_WAIT:if(layer_error_done[1])state_q<=E0_START;
+   E0_START:state_q<=E0_WAIT;E0_WAIT:if(layer_error_done[0])state_q<=UPDATE_START;
+   UPDATE_START:begin update_done_q<=0;state_q<=UPDATE_WAIT;end
+   UPDATE_WAIT:begin update_done_q<=update_done_q|layer_done;if(&(update_done_q|layer_done))state_q<=DONE;end
+   DONE:begin done_o<=1;state_q<=IDLE;end default:state_q<=IDLE;endcase end end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_physical_actor_role_rtl(
+    path: Path, module: str, layer_module: str
+) -> None:
+    """Emit the canonical 17-256-256-6 Q16 actor as physical neurons."""
+    path.write_text(f'''`default_nettype none
+module {module}(
+ input logic clk,rst_n,input logic load_state_i,input logic[16:0]load_address_i,input logic signed[63:0]load_acc_i,input logic signed[39:0]load_trace_i,
+ input logic load_input_i,input logic[4:0]load_input_address_i,input logic signed[23:0]load_input_value_i,
+ input logic tick_i,imitation_i,evaluate_only_i,input logic load_error_i,input logic[2:0]load_error_address_i,input logic signed[31:0]load_error_value_i,
+ input logic signed[31:0]learning_rate_q30_i,output logic done_o,input logic[2:0]read_action_address_i,output logic signed[23:0]read_action_o,
+ input logic[16:0]read_address_i,output logic signed[63:0]read_acc_o,output logic signed[39:0]read_trace_o
+);
+ localparam integer L0_W=256*17,L0_CANON=L0_W+256,L1_W=256*256,L1_CANON=L1_W+256,L2_W=6*256,L2_CANON=L2_W+6;
+ typedef enum logic[4:0]{{IDLE,L0_START,L0_WAIT,L1_LOAD,L1_START,L1_WAIT,L2_LOAD,L2_START,L2_WAIT,E2_START,E2_WAIT,E1_START,E1_WAIT,E0_START,E0_WAIT,UPDATE_START,UPDATE_WAIT,DONE}}state_t;
+ state_t state_q;logic[8:0]index_q;logic evaluate_q,imitation_q;logic[2:0]update_done_q;
+ logic[2:0]layer_start,layer_update,layer_error_start,layer_done,layer_error_done,layer_load_state;
+ logic l0_load_input,l1_load_input,l2_load_input;logic[7:0]l1_input_address,l2_input_address;logic signed[31:0]l1_input_value,l2_input_value;
+ wire signed[256*32-1:0]l0_value,l1_value;wire signed[6*32-1:0]l2_value;
+ wire signed[17*40-1:0]l0_input_error;wire signed[256*40-1:0]l1_input_error,l2_input_error;
+ logic signed[256*40-1:0]l0_output_error,l1_output_error;logic signed[6*40-1:0]l2_output_error;logic signed[31:0]output_error_q[0:5];
+ logic[16:0]layer_load_address[0:2],layer_read_address[0:2],load_offset,read_offset;logic[1:0]read_layer;
+ wire signed[63:0]layer_read_weight[0:2],unused_target[0:2];wire signed[39:0]layer_read_trace[0:2];
+ logic signed[31:0]decay_q,modulation_q,active_rate_q;logic eligibility_zero,eligibility_write;
+ function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);reg signed[127:0]m,q,r,h;begin m=value<0?-value:value;q=m>>>shift;r=m-(q<<<shift);h=128'sd1<<<(shift-1);if((r>h)||((r==h)&&q[0]))q=q+1;rshift_even=value<0?-q:q;end endfunction
+ function automatic signed[31:0]sat32(input signed[127:0]v);begin if(v>$signed(128'sd2147483647))sat32=32'sh7fffffff;else if(v<-$signed(128'sd2147483648))sat32=32'sh80000000;else sat32=v[31:0];end endfunction
+ function automatic[16:0]canonical_to_local(input[16:0]offset,input integer fanin,input integer weights);integer row,column;begin if(offset<weights)begin row=offset/fanin;column=offset%fanin;canonical_to_local=row*(fanin+1)+column;end else begin row=offset-weights;canonical_to_local=row*(fanin+1)+fanin;end end endfunction
+ always_comb begin
+  layer_load_state=0;load_offset=0;if(load_state_i)begin if(load_address_i<L0_CANON)begin layer_load_state[0]=1;load_offset=load_address_i;end else if(load_address_i<L0_CANON+L1_CANON)begin layer_load_state[1]=1;load_offset=load_address_i-L0_CANON;end else begin layer_load_state[2]=1;load_offset=load_address_i-L0_CANON-L1_CANON;end end
+  layer_load_address[0]=canonical_to_local(load_offset,17,L0_W);layer_load_address[1]=canonical_to_local(load_offset,256,L1_W);layer_load_address[2]=canonical_to_local(load_offset,256,L2_W);
+  if(read_address_i<L0_CANON)begin read_layer=0;read_offset=read_address_i;end else if(read_address_i<L0_CANON+L1_CANON)begin read_layer=1;read_offset=read_address_i-L0_CANON;end else begin read_layer=2;read_offset=read_address_i-L0_CANON-L1_CANON;end
+  layer_read_address[0]=canonical_to_local(read_offset,17,L0_W);layer_read_address[1]=canonical_to_local(read_offset,256,L1_W);layer_read_address[2]=canonical_to_local(read_offset,256,L2_W);
+  read_acc_o=layer_read_weight[read_layer];read_trace_o=layer_read_trace[read_layer];read_action_o=l2_value[read_action_address_i*32+:24];
+  decay_q=imitation_q?0:32'sd{round(.95*(1<<16))};modulation_q=imitation_q?32'sd{1<<20}:0;active_rate_q=imitation_q?learning_rate_q30_i:0;
+  eligibility_zero=imitation_q;eligibility_write=!imitation_q;
+  layer_start=0;layer_update=0;layer_error_start=0;l0_load_input=load_input_i&&state_q==IDLE;l1_load_input=0;l2_load_input=0;
+  l1_input_address=index_q;l2_input_address=index_q;l1_input_value=l0_value[index_q*32+:32];l2_input_value=l1_value[index_q*32+:32];
+  for(integer e=0;e<256;e=e+1)begin l1_output_error[e*40+:40]=$signed(l1_value[e*32+:32])>0?$signed(l2_input_error[e*40+:40]):40'sd0;l0_output_error[e*40+:40]=$signed(l0_value[e*32+:32])>0?$signed(l1_input_error[e*40+:40]):40'sd0;end
+  for(integer a=0;a<6;a=a+1)begin
+   l2_output_error[a*40+:40]=sat32(rshift_even($signed({{{{96{{output_error_q[a][31]}}}},output_error_q[a]}})*
+    ($signed(128'sd65536)-rshift_even($signed({{{{104{{l2_value[a*32+23]}}}},l2_value[a*32+:24]}})*$signed({{{{104{{l2_value[a*32+23]}}}},l2_value[a*32+:24]}}),16)),16));
+  end
+  case(state_q)L0_START:layer_start[0]=1;L1_LOAD:l1_load_input=1;L1_START:layer_start[1]=1;L2_LOAD:l2_load_input=1;L2_START:layer_start[2]=1;E2_START:layer_error_start[2]=1;E1_START:layer_error_start[1]=1;E0_START:layer_error_start[0]=1;UPDATE_START:begin layer_start=3'b111;layer_update=3'b111;end default:begin end endcase
+ end
+ {layer_module} #(.FANIN(17),.NEURONS(256),.FRAC_BITS(16),.RELU(1),.STORE_TARGET(0),.STORE_ELIGIBILITY(1)) layer0(.clk,.rst_n,.load_state_i(layer_load_state[0]),.load_state_address_i(layer_load_address[0]),.load_weight_i(load_acc_i),.load_target_i(64'sd0),.load_eligibility_i(load_trace_i),.load_input_i(l0_load_input),.load_input_address_i(load_input_address_i),.load_input_value_i({{{{8{{load_input_value_i[23]}}}},load_input_value_i}}),.start_i(layer_start[0]),.update_i(layer_update[0]),.target_forward_i(1'b0),.eligibility_zero_i(eligibility_zero),.eligibility_write_i(eligibility_write),.output_error_i(l0_output_error),.decay_q20_i(decay_q),.modulation_q20_i(modulation_q),.clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{10<<20}),.learning_rate_q30_i(active_rate_q),.target_rate_q30_i(0),.error_start_i(layer_error_start[0]),.error_done_o(layer_error_done[0]),.input_error_o(l0_input_error),.read_state_address_i(layer_read_address[0]),.read_weight_o(layer_read_weight[0]),.read_target_o(unused_target[0]),.read_eligibility_o(layer_read_trace[0]),.value_o(l0_value),.done_o(layer_done[0]));
+ {layer_module} #(.FANIN(256),.NEURONS(256),.FRAC_BITS(16),.RELU(1),.STORE_TARGET(0),.STORE_ELIGIBILITY(1)) layer1(.clk,.rst_n,.load_state_i(layer_load_state[1]),.load_state_address_i(layer_load_address[1]),.load_weight_i(load_acc_i),.load_target_i(64'sd0),.load_eligibility_i(load_trace_i),.load_input_i(l1_load_input),.load_input_address_i(l1_input_address),.load_input_value_i(l1_input_value),.start_i(layer_start[1]),.update_i(layer_update[1]),.target_forward_i(1'b0),.eligibility_zero_i(eligibility_zero),.eligibility_write_i(eligibility_write),.output_error_i(l1_output_error),.decay_q20_i(decay_q),.modulation_q20_i(modulation_q),.clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{10<<20}),.learning_rate_q30_i(active_rate_q),.target_rate_q30_i(0),.error_start_i(layer_error_start[1]),.error_done_o(layer_error_done[1]),.input_error_o(l1_input_error),.read_state_address_i(layer_read_address[1]),.read_weight_o(layer_read_weight[1]),.read_target_o(unused_target[1]),.read_eligibility_o(layer_read_trace[1]),.value_o(l1_value),.done_o(layer_done[1]));
+ {layer_module} #(.FANIN(256),.NEURONS(6),.FRAC_BITS(16),.TANH(1),.STORE_TARGET(0),.STORE_ELIGIBILITY(1)) layer2(.clk,.rst_n,.load_state_i(layer_load_state[2]),.load_state_address_i(layer_load_address[2]),.load_weight_i(load_acc_i),.load_target_i(64'sd0),.load_eligibility_i(load_trace_i),.load_input_i(l2_load_input),.load_input_address_i(l2_input_address),.load_input_value_i(l2_input_value),.start_i(layer_start[2]),.update_i(layer_update[2]),.target_forward_i(1'b0),.eligibility_zero_i(eligibility_zero),.eligibility_write_i(eligibility_write),.output_error_i(l2_output_error),.decay_q20_i(decay_q),.modulation_q20_i(modulation_q),.clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{10<<20}),.learning_rate_q30_i(active_rate_q),.target_rate_q30_i(0),.error_start_i(layer_error_start[2]),.error_done_o(layer_error_done[2]),.input_error_o(l2_input_error),.read_state_address_i(layer_read_address[2]),.read_weight_o(layer_read_weight[2]),.read_target_o(unused_target[2]),.read_eligibility_o(layer_read_trace[2]),.value_o(l2_value),.done_o(layer_done[2]));
+ always_ff@(posedge clk)begin done_o<=0;if(!rst_n)begin state_q<=IDLE;index_q<=0;evaluate_q<=0;imitation_q<=0;update_done_q<=0;for(integer a=0;a<6;a=a+1)output_error_q[a]<=0;end else begin
+  if(load_error_i&&state_q==IDLE)output_error_q[load_error_address_i]<=load_error_value_i;
+  case(state_q)IDLE:if(tick_i)begin evaluate_q<=evaluate_only_i;imitation_q<=imitation_i;state_q<=L0_START;end L0_START:state_q<=L0_WAIT;L0_WAIT:if(layer_done[0])begin index_q<=0;state_q<=L1_LOAD;end
+   L1_LOAD:if(index_q==255)begin index_q<=0;state_q<=L1_START;end else index_q<=index_q+1;L1_START:state_q<=L1_WAIT;L1_WAIT:if(layer_done[1])begin index_q<=0;state_q<=L2_LOAD;end
+   L2_LOAD:if(index_q==255)begin index_q<=0;state_q<=L2_START;end else index_q<=index_q+1;L2_START:state_q<=L2_WAIT;L2_WAIT:if(layer_done[2])state_q<=evaluate_q?DONE:E2_START;
+   E2_START:state_q<=E2_WAIT;E2_WAIT:if(layer_error_done[2])state_q<=E1_START;E1_START:state_q<=E1_WAIT;E1_WAIT:if(layer_error_done[1])state_q<=E0_START;E0_START:state_q<=E0_WAIT;E0_WAIT:if(layer_error_done[0])state_q<=UPDATE_START;
+   UPDATE_START:begin update_done_q<=0;state_q<=UPDATE_WAIT;end UPDATE_WAIT:begin update_done_q<=update_done_q|layer_done;if(&(update_done_q|layer_done))state_q<=DONE;end DONE:begin done_o<=1;state_q<=IDLE;end default:state_q<=IDLE;endcase end end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_physical_identity_role_rtl(
+    path: Path, neuron_module: str, role_module: str
+) -> None:
+    """Emit fixed identity encoder/decoder roles with named physical neurons."""
+    path.write_text(f'''`default_nettype none
+module {neuron_module}(input logic clk,rst_n,load_i,tick_i,input logic signed[31:0]input_i,
+ output logic signed[31:0]state_o,output logic done_o);
+ always_ff@(posedge clk)begin done_o<=0;if(!rst_n)state_o<=0;
+  else begin if(load_i||tick_i)state_o<=input_i;if(tick_i)done_o<=1;end end
+endmodule
+module {role_module}(input logic clk,rst_n,load_input_i,input logic[4:0]load_input_address_i,
+ input logic signed[31:0]load_input_value_i,input logic tick_i,output logic done_o,
+ input logic[4:0]read_output_address_i,output logic signed[31:0]read_output_o);
+ wire signed[31:0]clamped[0:16],activation[0:16];wire[16:0]neuron_done;wire[16:0]unused_input_done;
+ genvar neuron_index;generate for(neuron_index=0;neuron_index<17;neuron_index=neuron_index+1)begin:GEN_IDENTITY_NEURON
+  {neuron_module} input_neuron(.clk,.rst_n,.load_i(load_input_i&&(load_input_address_i==neuron_index)),.tick_i(1'b0),
+   .input_i(load_input_value_i),.state_o(clamped[neuron_index]),.done_o(unused_input_done[neuron_index]));
+  {neuron_module} output_neuron(.clk,.rst_n,.load_i(1'b0),.tick_i,
+   .input_i(clamped[neuron_index]),.state_o(activation[neuron_index]),.done_o(neuron_done[neuron_index]));
+ end endgenerate
+ assign done_o=&neuron_done;assign read_output_o=activation[read_output_address_i];
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_physical_identity_role_test(
+    path: Path, role_module: str, capture_path: Path
+) -> None:
+    with np.load(capture_path,allow_pickle=False) as source:
+        values=np.asarray(source["encoded_role_q"],dtype=np.int64).reshape(-1)
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True)
+    vector=(memory_dir/"identity_role_values.mem").resolve();mask=(1<<32)-1
+    vector.write_text("".join(f"{int(value)&mask:08x}\n" for value in values),encoding="ascii")
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{role_module};logic clk=0,rst_n=0,load_input_i=0,tick_i=0,done_o;always #1 clk=~clk;
+logic[4:0]load_input_address_i,read_output_address_i;logic signed[31:0]load_input_value_i,read_output_o,values[0:16];integer i;
+{role_module} dut(.*);initial begin $readmemh("{vector}",values);repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<17;i=i+1)begin load_input_address_i=i;load_input_value_i=values[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+tick_i=1;@(negedge clk);tick_i=0;wait(done_o);#1;for(i=0;i<17;i=i+1)begin read_output_address_i=i;#1;if(read_output_o!==values[i])$fatal(1,"identity %0d",i);end
+$display("PASS tb_{role_module} (34 named physical neurons, 17 identity edges)");$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_physical_io_roles_rtl(path: Path, module: str) -> None:
+    """Emit one dual-precision physical encoder and one Q20 physical decoder."""
+    path.write_text(f'''`default_nettype none
+module {module}(input logic clk,rst_n,encoder_tick_i,decoder_tick_i,
+ input logic signed[17*24-1:0]sensor_q16_i,input logic signed[17*32-1:0]sensor_q20_i,
+ output logic encoder_done_o,decoder_done_o,
+ output logic signed[17*24-1:0]encoded_q16_o,output logic signed[17*32-1:0]encoded_q20_o,decoded_q20_o);
+ logic[16:0]encoder_done,decoder_done;genvar axis;
+ generate for(axis=0;axis<17;axis=axis+1)begin:GEN_IO_NEURON
+  always_ff@(posedge clk)begin
+   encoder_done[axis]<=0;decoder_done[axis]<=0;
+   if(!rst_n)begin encoded_q16_o[axis*24+:24]<=0;encoded_q20_o[axis*32+:32]<=0;decoded_q20_o[axis*32+:32]<=0;end
+   else begin
+    if(encoder_tick_i)begin encoded_q16_o[axis*24+:24]<=sensor_q16_i[axis*24+:24];encoded_q20_o[axis*32+:32]<=sensor_q20_i[axis*32+:32];encoder_done[axis]<=1;end
+    if(decoder_tick_i)begin decoded_q20_o[axis*32+:32]<=encoded_q20_o[axis*32+:32];decoder_done[axis]<=1;end
+   end
+  end
+ end endgenerate
+ assign encoder_done_o=&encoder_done;assign decoder_done_o=&decoder_done;
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_physical_g_adapter_rtl(
+    path: Path, input_neuron_module: str, adapter_module: str, core_module: str
+) -> None:
+    """Adapt a physical G role to the canonical 65-lane candidate interface."""
+    path.write_text(f'''`default_nettype none
+module {input_neuron_module}(input logic clk,rst_n,write_i,input logic signed[31:0]value_i,output logic signed[31:0]value_o);
+ always_ff@(posedge clk)if(!rst_n)value_o<=0;else if(write_i)value_o<=value_i;
+endmodule
+module {adapter_module}(input logic clk,rst_n,
+ input logic load_state_i,input logic[16:0]load_address_i,input logic signed[63:0]load_acc_i,load_target_acc_i,input logic signed[39:0]load_trace_i,
+ input logic load_input_i,input logic[4:0]load_input_address_i,input logic signed[31:0]load_input_value_i,
+ input logic tick_i,evaluate_only_i,forward_only_i,target_tick_i,input logic signed[39:0]output_error_i,input logic signed[31:0]modulation_q20_i,
+ input logic signed[31:0]learning_rate_q30_i,target_rate_q30_i,output logic done_o,target_done_o,output logic signed[31:0]value_o,target_value_o,
+ input logic candidate_load_i,input logic[6:0]candidate_load_lane_i,input logic[4:0]candidate_load_address_i,input logic signed[31:0]candidate_load_value_i,
+ input logic candidate_tick_i,output logic candidate_done_o,input logic[6:0]candidate_read_lane_i,output logic signed[31:0]candidate_value_o,
+ input logic[4:0]read_input_error_address_i,output logic signed[39:0]read_input_error_o,
+ input logic[16:0]read_address_i,output logic signed[63:0]read_acc_o,read_target_acc_o,output logic signed[39:0]read_trace_o);
+ typedef enum logic[2:0]{{C_IDLE,C_LOAD,C_START,C_WAIT,C_CAPTURE,C_DONE}}candidate_state_t;candidate_state_t candidate_state_q;
+ logic[6:0]lane_q;logic[4:0]input_q;wire signed[31:0]candidate_input[0:64][0:22];logic signed[31:0]score[0:64];
+ logic core_load_input,core_tick,core_done;logic[4:0]core_input_address;logic signed[31:0]core_input_value,core_value;
+ wire candidate_active=candidate_state_q!=C_IDLE;
+ genvar lane,input_index;generate for(lane=0;lane<65;lane=lane+1)begin:GEN_CANDIDATE_LANE
+  for(input_index=0;input_index<23;input_index=input_index+1)begin:GEN_INPUT_NEURON
+   {input_neuron_module} neuron(.clk,.rst_n,.write_i(candidate_load_i&&(candidate_load_lane_i==lane)&&(candidate_load_address_i==input_index)),
+    .value_i(candidate_load_value_i),.value_o(candidate_input[lane][input_index]));
+  end
+ end endgenerate
+ always_comb begin
+  core_load_input=load_input_i&&!candidate_active;core_input_address=load_input_address_i;core_input_value=load_input_value_i;core_tick=tick_i&&!candidate_active;
+  if(candidate_state_q==C_LOAD)begin core_load_input=1;core_input_address=input_q;core_input_value=candidate_input[lane_q][input_q];end
+  if(candidate_state_q==C_START)core_tick=1;
+  done_o=core_done&&!candidate_active;value_o=core_value;candidate_value_o=score[candidate_read_lane_i];
+ end
+ {core_module} core(.clk,.rst_n,.load_state_i,.load_address_i,.load_acc_i,.load_target_acc_i,.load_trace_i,
+  .load_input_i(core_load_input),.load_input_address_i(core_input_address),.load_input_value_i(core_input_value),
+  .tick_i(core_tick),.evaluate_only_i(candidate_active?1'b1:evaluate_only_i),.forward_only_i(candidate_active?1'b1:forward_only_i),
+  .target_tick_i(target_tick_i&&!candidate_active),.output_error_i,.modulation_q20_i,.learning_rate_q30_i,.target_rate_q30_i,
+  .done_o(core_done),.target_done_o,.value_o(core_value),.target_value_o,.read_input_error_address_i,.read_input_error_o,
+  .read_address_i,.read_acc_o,.read_target_acc_o,.read_trace_o);
+ always_ff@(posedge clk)begin candidate_done_o<=0;if(!rst_n)begin candidate_state_q<=C_IDLE;lane_q<=0;input_q<=0;for(integer s=0;s<65;s=s+1)score[s]<=0;end
+  else case(candidate_state_q)
+   C_IDLE:if(candidate_tick_i)begin lane_q<=0;input_q<=0;candidate_state_q<=C_LOAD;end
+   C_LOAD:if(input_q==22)begin input_q<=0;candidate_state_q<=C_START;end else input_q<=input_q+1;
+   C_START:candidate_state_q<=C_WAIT;C_WAIT:if(core_done)candidate_state_q<=C_CAPTURE;
+   C_CAPTURE:begin score[lane_q]<=core_value;if(lane_q==64)candidate_state_q<=C_DONE;else begin lane_q<=lane_q+1;input_q<=0;candidate_state_q<=C_LOAD;end end
+   C_DONE:begin candidate_done_o<=1;candidate_state_q<=C_IDLE;end default:candidate_state_q<=C_IDLE;
+  endcase
+ end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_physical_g_adapter_test(
+    path: Path, module: str, capture_path: Path
+) -> None:
+    from inference_engine import FixedLocalMLP
+    with np.load(capture_path,allow_pickle=False) as source:d={name:np.asarray(source[name]) for name in source.files}
+    state=np.concatenate([d[f"g0_post_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")])
+    actor=FixedLocalMLP([d[f"actor_policy_post_Wacc{i}"] for i in range(3)],[d[f"actor_policy_post_bacc{i}"] for i in range(3)],16,24,32)
+    g=FixedLocalMLP([d[f"g0_post_Wacc{i}"] for i in range(3)],[d[f"g0_post_bacc{i}"] for i in range(3)],20,32,40)
+    base=actor.forward_cache(d["encoded_actor_q"],final_tanh=True)[0];radius=int(d["candidate_radius_q"]);scale=1<<16
+    actions=[base.copy()]
+    for pattern in range(64):
+        signs=np.asarray([1 if pattern&(1<<axis) else -1 for axis in range(6)],dtype=np.int64)
+        actions.append(np.clip(base+radius*signs,-scale,scale))
+    role_inputs=np.concatenate((np.repeat(d["encoded_role_q"][None,:],65,axis=0),np.stack(actions)<<4),axis=1)
+    scores=g.forward_batch(role_inputs)[:,0]
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    for name,width,array in (("adapter_state",64,state),("adapter_inputs",32,role_inputs.reshape(-1)),("adapter_scores",32,scores)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(v)&mask:0{(width+3)//4}x}\n" for v in array),encoding="ascii");paths[name]=target
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam N={state.size};logic clk=0,rst_n=0,load_state_i=0,load_input_i=0,tick_i=0,evaluate_only_i=0,forward_only_i=0,target_tick_i=0,done_o,target_done_o;always #1 clk=~clk;
+logic[16:0]load_address_i,read_address_i=0;logic signed[63:0]load_acc_i,load_target_acc_i=0,read_acc_o,read_target_acc_o;logic signed[39:0]load_trace_i=0,read_trace_o,output_error_i=0,read_input_error_o;
+logic[4:0]load_input_address_i=0,read_input_error_address_i=0;logic signed[31:0]load_input_value_i=0,value_o,target_value_o,modulation_q20_i=0,learning_rate_q30_i=0,target_rate_q30_i=0;
+logic candidate_load_i=0,candidate_tick_i=0,candidate_done_o;logic[6:0]candidate_load_lane_i,candidate_read_lane_i;logic[4:0]candidate_load_address_i;logic signed[31:0]candidate_load_value_i,candidate_value_o;
+logic signed[63:0]state[0:N-1];logic signed[31:0]inputs[0:65*23-1],scores[0:64];integer i,lane;{module} dut(.*);
+initial begin $readmemh("{paths['adapter_state']}",state);$readmemh("{paths['adapter_inputs']}",inputs);$readmemh("{paths['adapter_scores']}",scores);repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<N;i=i+1)begin load_address_i=i;load_acc_i=state[i];load_state_i=1;@(negedge clk);load_state_i=0;end
+for(lane=0;lane<65;lane=lane+1)for(i=0;i<23;i=i+1)begin candidate_load_lane_i=lane;candidate_load_address_i=i;candidate_load_value_i=inputs[lane*23+i];candidate_load_i=1;@(negedge clk);candidate_load_i=0;end
+candidate_tick_i=1;@(negedge clk);candidate_tick_i=0;wait(candidate_done_o);#1;
+for(lane=0;lane<65;lane=lane+1)begin candidate_read_lane_i=lane;#1;if(candidate_value_o!==scores[lane])$fatal(1,"candidate %0d got=%0d expected=%0d",lane,candidate_value_o,scores[lane]);end
+$display("PASS tb_{module} (65 candidates through one physical G role)");$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_local_error_accumulator_rtl(path: Path, module: str) -> None:
+    """Emit the receiving-neuron accumulator for local backward error products."""
+    path.write_text(f'''`default_nettype none
+module {module} #(parameter integer FRAC_BITS=20)(
+ input logic clk,rst_n,clear_i,product_valid_i,finish_i,
+ input logic signed[71:0]product_i,
+ output logic done_o,output logic signed[39:0]error_o);
+ logic signed[95:0]acc_q,next_acc;logic signed[127:0]rounded;
+ function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);
+  reg signed[127:0]magnitude,quotient,remainder,half;begin magnitude=value<0?-value:value;quotient=magnitude>>>shift;
+  remainder=magnitude-(quotient<<<shift);half=128'sd1<<<(shift-1);if((remainder>half)||((remainder==half)&&quotient[0]))quotient=quotient+1;
+  rshift_even=value<0?-quotient:quotient;end endfunction
+ function automatic signed[39:0]sat40(input signed[127:0]value);begin
+  if(value>$signed(128'sd549755813887))sat40=40'sh7fffffffff;else if(value<-$signed(128'sd549755813888))sat40=40'sh8000000000;else sat40=value[39:0];end endfunction
+ always_comb begin
+  next_acc=$signed(acc_q)+(product_valid_i?$signed({{{{24{{product_i[71]}}}},product_i}}):96'sd0);
+  rounded=rshift_even($signed({{{{32{{next_acc[95]}}}},next_acc}}),FRAC_BITS);
+ end
+ always_ff@(posedge clk)begin
+  done_o<=0;
+  if(!rst_n)begin acc_q<=0;error_o<=0;end
+  else if(clear_i)acc_q<=0;
+  else begin
+   if(product_valid_i)acc_q<=next_acc;
+   if(finish_i)begin error_o<=sat40(rounded);done_o<=1;end
+  end
+ end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_local_synapse_rtl(
+    path: Path, module: str, arithmetic_module: str
+) -> None:
+    """Emit one canonical Walker synapse with physically local persistent state."""
+    path.write_text(f'''`default_nettype none
+module {module} #(
+  parameter bit STORE_ELIGIBILITY=1
+)(
+  input logic clk,input logic rst_n,input logic load_i,input logic update_i,
+  input logic signed[63:0] load_weight_acc_i,load_target_acc_i,
+  input logic signed[39:0] load_eligibility_i,input logic signed[39:0] gradient_i,
+  input logic signed[31:0] decay_q20_i,modulation_q20_i,clip_q20_i,
+  input logic signed[63:0] clip_threshold_i,
+  input logic signed[31:0] learning_rate_q30_i,target_rate_q30_i,
+  output logic signed[63:0] weight_acc_o,target_acc_o,
+  output logic signed[39:0] eligibility_o
+);
+  logic signed[63:0] weight_acc_q,target_acc_q,weight_acc_next,target_acc_next;
+  logic signed[39:0] eligibility_q,eligibility_next;
+  {arithmetic_module} arithmetic(
+    .weight_acc_i(weight_acc_q),.target_acc_i(target_acc_q),
+    .eligibility_i(eligibility_q),.gradient_i,
+    .decay_q20_i,.modulation_q20_i,.clip_q20_i,.clip_threshold_i,
+    .learning_rate_q30_i,.target_rate_q30_i,
+    .weight_acc_o(weight_acc_next),.target_acc_o(target_acc_next),
+    .eligibility_o(eligibility_next));
+  assign weight_acc_o=weight_acc_q;
+  assign target_acc_o=target_acc_q;
+  assign eligibility_o=eligibility_q;
+  always_ff@(posedge clk)begin
+    if(!rst_n)begin weight_acc_q<=0;target_acc_q<=0;eligibility_q<=0;end
+    else if(load_i)begin
+      weight_acc_q<=load_weight_acc_i;target_acc_q<=load_target_acc_i;
+      eligibility_q<=load_eligibility_i;
+    end else if(update_i)begin
+      weight_acc_q<=weight_acc_next;target_acc_q<=target_acc_next;
+      eligibility_q<=STORE_ELIGIBILITY?eligibility_next:40'sd0;
+    end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_local_actor_synapse_rtl(
+    path: Path, module: str, arithmetic_module: str
+) -> None:
+    """Emit one actor synapse with local weight and eligibility state."""
+    path.write_text(f'''`default_nettype none
+module {module}(
+  input logic clk,input logic rst_n,input logic load_i,input logic policy_update_i,input logic imitation_update_i,
+  input logic signed[63:0]load_weight_acc_i,input logic signed[39:0]load_eligibility_i,
+  input logic signed[31:0]gradient_i,input logic signed[31:0]imitation_gradient_i,
+  input logic signed[31:0]imitation_learning_rate_q30_i,
+  output logic signed[63:0]weight_acc_o,output logic signed[39:0]eligibility_o
+);
+  logic signed[63:0]weight_acc_q,weight_acc_next,unused_target;
+  logic signed[39:0]eligibility_q,eligibility_next;
+  logic imitation;assign imitation=imitation_update_i;
+  {arithmetic_module} arithmetic(
+    .weight_acc_i(weight_acc_q),.target_acc_i(64'sd0),
+    .eligibility_i(imitation?40'sd0:eligibility_q),
+    .gradient_i(imitation?{{{{8{{imitation_gradient_i[31]}}}},imitation_gradient_i}}:{{{{8{{gradient_i[31]}}}},gradient_i}}),
+    .decay_q20_i(imitation?32'sd0:32'sd{round(.95*(1<<16))}),
+    .modulation_q20_i(imitation?32'sd{1<<20}:32'sd0),
+    .clip_q20_i(32'sd{10<<20}),
+    .clip_threshold_i(64'sd{10<<20}),
+    .learning_rate_q30_i(imitation?imitation_learning_rate_q30_i:32'sd0),
+    .target_rate_q30_i(32'sd0),.weight_acc_o(weight_acc_next),
+    .target_acc_o(unused_target),.eligibility_o(eligibility_next));
+  assign weight_acc_o=weight_acc_q;assign eligibility_o=eligibility_q;
+  always_ff@(posedge clk)begin
+    if(!rst_n)begin weight_acc_q<=0;eligibility_q<=0;end
+    else if(load_i)begin weight_acc_q<=load_weight_acc_i;eligibility_q<=load_eligibility_i;end
+    else if(policy_update_i)begin weight_acc_q<=weight_acc_next;eligibility_q<=eligibility_next;end
+    else if(imitation_update_i)weight_acc_q<=weight_acc_next;
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_local_gradient_rtl(path: Path, module: str) -> None:
+    """Emit the canonical three-layer fixed-point forward/local-gradient core."""
+    path.write_text(f'''`default_nettype none
+module {module} #(
+  parameter integer INPUTS=23,OUTPUTS=17,HIDDEN=256,FRAC_BITS=20,
+  parameter integer PARAMETERS=HIDDEN*INPUTS+HIDDEN+HIDDEN*HIDDEN+HIDDEN+OUTPUTS*HIDDEN+OUTPUTS,
+  parameter integer ADDRESS_WIDTH=$clog2(PARAMETERS),INPUT_ADDRESS_WIDTH=$clog2(INPUTS),
+  parameter integer OUTPUT_ADDRESS_WIDTH=$clog2(OUTPUTS)
+)(input logic clk,rst_n,
+  input logic load_weight_i,input logic[ADDRESS_WIDTH-1:0]load_weight_address_i,input logic signed[31:0]load_weight_value_i,
+  input logic load_input_i,input logic[INPUT_ADDRESS_WIDTH-1:0]load_input_address_i,input logic signed[31:0]load_input_value_i,
+  input logic load_error_i,input logic[OUTPUT_ADDRESS_WIDTH-1:0]load_error_address_i,input logic signed[39:0]load_error_value_i,
+  input logic start_i,input logic forward_only_i,output logic done_o,input logic[INPUT_ADDRESS_WIDTH-1:0]read_input_error_address_i,output logic signed[39:0]read_input_error_o,
+  input logic[ADDRESS_WIDTH-1:0]read_gradient_address_i,output logic signed[39:0]read_gradient_o,
+  input logic[OUTPUT_ADDRESS_WIDTH-1:0]read_output_address_i,output logic signed[31:0]read_output_o);
+  localparam integer W0=0,B0=HIDDEN*INPUTS,W1=B0+HIDDEN,B1=W1+HIDDEN*HIDDEN,W2=B1+HIDDEN,B2=W2+OUTPUTS*HIDDEN;
+  typedef enum logic[3:0]{{IDLE,F0,F1,F2,G2,E1,G1,E0,G0,EIN,DONE}} state_t;state_t state_q;
+  logic signed[31:0]weight[0:PARAMETERS-1],x[0:INPUTS-1],a0[0:HIDDEN-1],a1[0:HIDDEN-1],y[0:OUTPUTS-1];
+  logic signed[31:0]z0[0:HIDDEN-1],z1[0:HIDDEN-1];
+  logic signed[39:0]error2[0:OUTPUTS-1],error1[0:HIDDEN-1],error0[0:HIDDEN-1],input_error[0:INPUTS-1],gradient[0:PARAMETERS-1];
+  integer row_q,col_q;logic signed[63:0]acc_q,next_acc;logic signed[127:0]rounded;
+  function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);
+    reg signed[127:0]magnitude,quotient,remainder,half;begin magnitude=value<0?-value:value;quotient=magnitude>>>shift;
+    remainder=magnitude-(quotient<<<shift);half=128'sd1<<<(shift-1);if((remainder>half)||((remainder==half)&&quotient[0]))quotient=quotient+1;
+    rshift_even=value<0?-quotient:quotient;end endfunction
+  function automatic signed[31:0]sat32(input signed[127:0]value);begin
+    if(value>$signed(128'sd2147483647))sat32=32'sh7fffffff;
+    else if(value<-$signed(128'sd2147483648))sat32=32'sh80000000;else sat32=value[31:0];end endfunction
+  function automatic signed[39:0]sat40(input signed[127:0]value);begin
+    if(value>$signed(128'sd549755813887))sat40=40'sh7fffffffff;
+    else if(value<-$signed(128'sd549755813888))sat40=40'sh8000000000;else sat40=value[39:0];end endfunction
+  always_comb begin
+    next_acc=acc_q;rounded=0;
+    case(state_q)
+      F0:next_acc=acc_q+$signed({{{{32{{weight[W0+row_q*INPUTS+col_q][31]}}}},weight[W0+row_q*INPUTS+col_q]}})*$signed({{{{32{{x[col_q][31]}}}},x[col_q]}});
+      F1:next_acc=acc_q+$signed({{{{32{{weight[W1+row_q*HIDDEN+col_q][31]}}}},weight[W1+row_q*HIDDEN+col_q]}})*$signed({{{{32{{a0[col_q][31]}}}},a0[col_q]}});
+      F2:next_acc=acc_q+$signed({{{{32{{weight[W2+row_q*HIDDEN+col_q][31]}}}},weight[W2+row_q*HIDDEN+col_q]}})*$signed({{{{32{{a1[col_q][31]}}}},a1[col_q]}});
+      E1:next_acc=acc_q+$signed({{{{32{{weight[W2+col_q*HIDDEN+row_q][31]}}}},weight[W2+col_q*HIDDEN+row_q]}})*$signed({{{{24{{error2[col_q][39]}}}},error2[col_q]}});
+      E0:next_acc=acc_q+$signed({{{{32{{weight[W1+col_q*HIDDEN+row_q][31]}}}},weight[W1+col_q*HIDDEN+row_q]}})*$signed({{{{24{{error1[col_q][39]}}}},error1[col_q]}});
+      EIN:next_acc=acc_q+$signed({{{{32{{weight[W0+col_q*INPUTS+row_q][31]}}}},weight[W0+col_q*INPUTS+row_q]}})*$signed({{{{24{{error0[col_q][39]}}}},error0[col_q]}});
+      default:next_acc=acc_q;
+    endcase
+    rounded=rshift_even($signed({{{{64{{next_acc[63]}}}},next_acc}}),FRAC_BITS);
+    read_gradient_o=gradient[read_gradient_address_i];read_output_o=y[read_output_address_i];read_input_error_o=input_error[read_input_error_address_i];
+  end
+  always_ff@(posedge clk)begin
+    done_o<=0;
+    if(!rst_n)begin state_q<=IDLE;row_q<=0;col_q<=0;acc_q<=0;end
+    else begin
+      if(state_q==IDLE)begin
+        if(load_weight_i)weight[load_weight_address_i]<=load_weight_value_i;
+        if(load_input_i)x[load_input_address_i]<=load_input_value_i;
+        if(load_error_i)error2[load_error_address_i]<=load_error_value_i;
+        if(start_i)begin row_q<=0;col_q<=0;acc_q=$signed({{{{32{{weight[B0][31]}}}},weight[B0]}})<<<FRAC_BITS;state_q<=F0;end
+      end else case(state_q)
+        F0:if(col_q==INPUTS-1)begin z0[row_q]<=sat32(rounded);a0[row_q]<=rounded<0?0:sat32(rounded);col_q<=0;
+          if(row_q==HIDDEN-1)begin row_q<=0;acc_q=$signed({{{{32{{weight[B1][31]}}}},weight[B1]}})<<<FRAC_BITS;state_q<=F1;end
+          else begin row_q<=row_q+1;acc_q=$signed({{{{32{{weight[B0+row_q+1][31]}}}},weight[B0+row_q+1]}})<<<FRAC_BITS;end end else begin col_q<=col_q+1;acc_q<=next_acc;end
+        F1:if(col_q==HIDDEN-1)begin z1[row_q]<=sat32(rounded);a1[row_q]<=rounded<0?0:sat32(rounded);col_q<=0;
+          if(row_q==HIDDEN-1)begin row_q<=0;acc_q=$signed({{{{32{{weight[B2][31]}}}},weight[B2]}})<<<FRAC_BITS;state_q<=F2;end
+          else begin row_q<=row_q+1;acc_q=$signed({{{{32{{weight[B1+row_q+1][31]}}}},weight[B1+row_q+1]}})<<<FRAC_BITS;end end else begin col_q<=col_q+1;acc_q<=next_acc;end
+        F2:if(col_q==HIDDEN-1)begin y[row_q]<=sat32(rounded);col_q<=0;
+          if(row_q==OUTPUTS-1)begin row_q<=0;state_q<=forward_only_i?DONE:G2;end
+          else begin row_q<=row_q+1;acc_q=$signed({{{{32{{weight[B2+row_q+1][31]}}}},weight[B2+row_q+1]}})<<<FRAC_BITS;end end else begin col_q<=col_q+1;acc_q<=next_acc;end
+        G2:begin gradient[W2+row_q*HIDDEN+col_q]<=sat40(rshift_even($signed({{{{88{{error2[row_q][39]}}}},error2[row_q]}})*$signed({{{{96{{a1[col_q][31]}}}},a1[col_q]}}),FRAC_BITS));
+          if(col_q==0)gradient[B2+row_q]<=error2[row_q];
+          if(col_q==HIDDEN-1)begin col_q<=0;if(row_q==OUTPUTS-1)begin row_q<=0;acc_q=0;state_q<=E1;end else row_q<=row_q+1;end else col_q<=col_q+1;end
+        E1:if(col_q==OUTPUTS-1)begin error1[row_q]<=z1[row_q]>0?sat40(rounded):0;col_q<=0;acc_q<=0;
+          if(row_q==HIDDEN-1)begin row_q<=0;state_q<=G1;end else row_q<=row_q+1;end else begin col_q<=col_q+1;acc_q<=next_acc;end
+        G1:begin gradient[W1+row_q*HIDDEN+col_q]<=sat40(rshift_even($signed({{{{88{{error1[row_q][39]}}}},error1[row_q]}})*$signed({{{{96{{a0[col_q][31]}}}},a0[col_q]}}),FRAC_BITS));
+          if(col_q==0)gradient[B1+row_q]<=error1[row_q];
+          if(col_q==HIDDEN-1)begin col_q<=0;if(row_q==HIDDEN-1)begin row_q<=0;acc_q<=0;state_q<=E0;end else row_q<=row_q+1;end else col_q<=col_q+1;end
+        E0:if(col_q==HIDDEN-1)begin error0[row_q]<=z0[row_q]>0?sat40(rounded):0;col_q<=0;acc_q<=0;
+          if(row_q==HIDDEN-1)begin row_q<=0;state_q<=G0;end else row_q<=row_q+1;end else begin col_q<=col_q+1;acc_q<=next_acc;end
+        G0:begin gradient[W0+row_q*INPUTS+col_q]<=sat40(rshift_even($signed({{{{88{{error0[row_q][39]}}}},error0[row_q]}})*$signed({{{{96{{x[col_q][31]}}}},x[col_q]}}),FRAC_BITS));
+          if(col_q==0)gradient[B0+row_q]<=error0[row_q];
+          if(col_q==INPUTS-1)begin col_q<=0;if(row_q==HIDDEN-1)begin row_q<=0;acc_q<=0;state_q<=EIN;end else row_q<=row_q+1;end else col_q<=col_q+1;end
+        EIN:if(col_q==HIDDEN-1)begin input_error[row_q]<=sat40(rounded);col_q<=0;acc_q<=0;
+          if(row_q==INPUTS-1)state_q<=DONE;else row_q<=row_q+1;end else begin col_q<=col_q+1;acc_q<=next_acc;end
+        DONE:begin done_o<=1;state_q<=IDLE;end default:state_q<=IDLE;
+      endcase
+    end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_actor_gradient_rtl(path: Path, module: str) -> None:
+    """Emit the canonical Q7.16 actor forward/tanh/local-gradient core."""
+    lut=np.rint(np.tanh(np.arange(1025)/256.0)*(1<<16)).astype(np.int64)
+    lut_cases="\n".join(f"      11'd{i}:magnitude=24'sd{int(value)};" for i,value in enumerate(lut))
+    path.write_text(f'''`default_nettype none
+module {module}(input logic clk,rst_n,
+ input logic load_weight_i,input logic[16:0]load_weight_address_i,input logic signed[23:0]load_weight_value_i,
+ input logic load_input_i,input logic[4:0]load_input_address_i,input logic signed[23:0]load_input_value_i,
+ input logic load_error_i,input logic[2:0]load_error_address_i,input logic signed[31:0]load_error_value_i,
+ input logic start_i,input logic forward_only_i,output logic done_o,input logic[16:0]read_gradient_address_i,output logic signed[31:0]read_gradient_o,
+ input logic[2:0]read_output_address_i,output logic signed[23:0]read_output_o);
+ localparam integer INPUTS=17,OUTPUTS=6,HIDDEN=256,FRAC_BITS=16;
+ localparam integer W0=0,B0=HIDDEN*INPUTS,W1=B0+HIDDEN,B1=W1+HIDDEN*HIDDEN,W2=B1+HIDDEN,B2=W2+OUTPUTS*HIDDEN,PARAMETERS=B2+OUTPUTS;
+ typedef enum logic[3:0]{{IDLE,F0,F1,F2,D2,G2,E1,G1,E0,G0,DONE}}state_t;state_t state_q;
+ logic signed[23:0]weight[0:PARAMETERS-1],x[0:INPUTS-1],a0[0:HIDDEN-1],a1[0:HIDDEN-1],z0[0:HIDDEN-1],z1[0:HIDDEN-1],z2[0:OUTPUTS-1],y[0:OUTPUTS-1];
+ logic signed[31:0]loaded_error[0:OUTPUTS-1],error2[0:OUTPUTS-1],error1[0:HIDDEN-1],error0[0:HIDDEN-1],gradient[0:PARAMETERS-1];
+ integer row_q,col_q;logic signed[63:0]acc_q,next_acc;logic signed[127:0]rounded,derivative_wide;
+ function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);reg signed[127:0]m,q,r,h;begin
+  m=value<0?-value:value;q=m>>>shift;r=m-(q<<<shift);h=128'sd1<<<(shift-1);if((r>h)||((r==h)&&q[0]))q=q+1;rshift_even=value<0?-q:q;end endfunction
+ function automatic signed[23:0]sat24(input signed[127:0]v);begin if(v>$signed(128'sd8388607))sat24=24'sh7fffff;
+  else if(v<-$signed(128'sd8388608))sat24=24'sh800000;else sat24=v[23:0];end endfunction
+ function automatic signed[31:0]sat32(input signed[127:0]v);begin if(v>$signed(128'sd2147483647))sat32=32'sh7fffffff;
+  else if(v<-$signed(128'sd2147483648))sat32=32'sh80000000;else sat32=v[31:0];end endfunction
+ function automatic signed[23:0]tanh_q16(input signed[23:0]v);reg[23:0]absolute;reg[10:0]index;reg signed[23:0]magnitude;begin
+  absolute=v<0?-v:v;index=(absolute>>>8)>1024?1024:(absolute>>>8);case(index)
+{lut_cases}
+      default:magnitude=24'sd65536;endcase tanh_q16=v<0?-magnitude:magnitude;end endfunction
+ always_comb begin next_acc=acc_q;rounded=0;derivative_wide=0;case(state_q)
+  F0:next_acc=acc_q+$signed({{{{40{{weight[W0+row_q*INPUTS+col_q][23]}}}},weight[W0+row_q*INPUTS+col_q]}})*$signed({{{{40{{x[col_q][23]}}}},x[col_q]}});
+  F1:next_acc=acc_q+$signed({{{{40{{weight[W1+row_q*HIDDEN+col_q][23]}}}},weight[W1+row_q*HIDDEN+col_q]}})*$signed({{{{40{{a0[col_q][23]}}}},a0[col_q]}});
+  F2:next_acc=acc_q+$signed({{{{40{{weight[W2+row_q*HIDDEN+col_q][23]}}}},weight[W2+row_q*HIDDEN+col_q]}})*$signed({{{{40{{a1[col_q][23]}}}},a1[col_q]}});
+  E1:next_acc=acc_q+$signed({{{{40{{weight[W2+col_q*HIDDEN+row_q][23]}}}},weight[W2+col_q*HIDDEN+row_q]}})*$signed({{{{32{{error2[col_q][31]}}}},error2[col_q]}});
+  E0:next_acc=acc_q+$signed({{{{40{{weight[W1+col_q*HIDDEN+row_q][23]}}}},weight[W1+col_q*HIDDEN+row_q]}})*$signed({{{{32{{error1[col_q][31]}}}},error1[col_q]}});
+  default:next_acc=acc_q;endcase rounded=rshift_even($signed({{{{64{{next_acc[63]}}}},next_acc}}),FRAC_BITS);
+  derivative_wide=$signed(128'sd65536)-rshift_even($signed({{{{104{{y[row_q][23]}}}},y[row_q]}})*$signed({{{{104{{y[row_q][23]}}}},y[row_q]}}),FRAC_BITS);
+  read_gradient_o=gradient[read_gradient_address_i];read_output_o=y[read_output_address_i];end
+ always_ff@(posedge clk)begin done_o<=0;if(!rst_n)begin state_q<=IDLE;row_q<=0;col_q<=0;acc_q<=0;end else begin
+  if(state_q==IDLE)begin if(load_weight_i)weight[load_weight_address_i]<=load_weight_value_i;if(load_input_i)x[load_input_address_i]<=load_input_value_i;
+   if(load_error_i)loaded_error[load_error_address_i]<=load_error_value_i;if(start_i)begin row_q<=0;col_q<=0;acc_q=$signed({{{{40{{weight[B0][23]}}}},weight[B0]}})<<<FRAC_BITS;state_q<=F0;end end else case(state_q)
+  F0:if(col_q==INPUTS-1)begin z0[row_q]<=sat24(rounded);a0[row_q]<=rounded<0?0:sat24(rounded);col_q<=0;if(row_q==HIDDEN-1)begin row_q<=0;acc_q=$signed({{{{40{{weight[B1][23]}}}},weight[B1]}})<<<FRAC_BITS;state_q<=F1;end else begin row_q<=row_q+1;acc_q=$signed({{{{40{{weight[B0+row_q+1][23]}}}},weight[B0+row_q+1]}})<<<FRAC_BITS;end end else begin col_q<=col_q+1;acc_q<=next_acc;end
+  F1:if(col_q==HIDDEN-1)begin z1[row_q]<=sat24(rounded);a1[row_q]<=rounded<0?0:sat24(rounded);col_q<=0;if(row_q==HIDDEN-1)begin row_q<=0;acc_q=$signed({{{{40{{weight[B2][23]}}}},weight[B2]}})<<<FRAC_BITS;state_q<=F2;end else begin row_q<=row_q+1;acc_q=$signed({{{{40{{weight[B1+row_q+1][23]}}}},weight[B1+row_q+1]}})<<<FRAC_BITS;end end else begin col_q<=col_q+1;acc_q<=next_acc;end
+  F2:if(col_q==HIDDEN-1)begin z2[row_q]<=sat24(rounded);y[row_q]<=tanh_q16(sat24(rounded));col_q<=0;if(row_q==OUTPUTS-1)begin row_q<=0;state_q<=forward_only_i?DONE:D2;end else begin row_q<=row_q+1;acc_q=$signed({{{{40{{weight[B2+row_q+1][23]}}}},weight[B2+row_q+1]}})<<<FRAC_BITS;end end else begin col_q<=col_q+1;acc_q<=next_acc;end
+  D2:begin error2[row_q]<=sat32(rshift_even($signed({{{{96{{loaded_error[row_q][31]}}}},loaded_error[row_q]}})*derivative_wide,FRAC_BITS));if(row_q==OUTPUTS-1)begin row_q<=0;state_q<=G2;end else row_q<=row_q+1;end
+  G2:begin gradient[W2+row_q*HIDDEN+col_q]<=sat32(rshift_even($signed({{{{96{{error2[row_q][31]}}}},error2[row_q]}})*$signed({{{{104{{a1[col_q][23]}}}},a1[col_q]}}),FRAC_BITS));if(col_q==0)gradient[B2+row_q]<=error2[row_q];if(col_q==HIDDEN-1)begin col_q<=0;if(row_q==OUTPUTS-1)begin row_q<=0;acc_q<=0;state_q<=E1;end else row_q<=row_q+1;end else col_q<=col_q+1;end
+  E1:if(col_q==OUTPUTS-1)begin error1[row_q]<=z1[row_q]>0?sat32(rounded):0;col_q<=0;acc_q<=0;if(row_q==HIDDEN-1)begin row_q<=0;state_q<=G1;end else row_q<=row_q+1;end else begin col_q<=col_q+1;acc_q<=next_acc;end
+  G1:begin gradient[W1+row_q*HIDDEN+col_q]<=sat32(rshift_even($signed({{{{96{{error1[row_q][31]}}}},error1[row_q]}})*$signed({{{{104{{a0[col_q][23]}}}},a0[col_q]}}),FRAC_BITS));if(col_q==0)gradient[B1+row_q]<=error1[row_q];if(col_q==HIDDEN-1)begin col_q<=0;if(row_q==HIDDEN-1)begin row_q<=0;acc_q<=0;state_q<=E0;end else row_q<=row_q+1;end else col_q<=col_q+1;end
+  E0:if(col_q==HIDDEN-1)begin error0[row_q]<=z0[row_q]>0?sat32(rounded):0;col_q<=0;acc_q<=0;if(row_q==HIDDEN-1)begin row_q<=0;state_q<=G0;end else row_q<=row_q+1;end else begin col_q<=col_q+1;acc_q<=next_acc;end
+  G0:begin gradient[W0+row_q*INPUTS+col_q]<=sat32(rshift_even($signed({{{{96{{error0[row_q][31]}}}},error0[row_q]}})*$signed({{{{104{{x[col_q][23]}}}},x[col_q]}}),FRAC_BITS));if(col_q==0)gradient[B0+row_q]<=error0[row_q];if(col_q==INPUTS-1)begin col_q<=0;if(row_q==HIDDEN-1)state_q<=DONE;else row_q<=row_q+1;end else col_q<=col_q+1;end
+  DONE:begin done_o<=1;state_q<=IDLE;end default:state_q<=IDLE;endcase end end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_g_role_rtl(path: Path,module: str,gradient_module: str,synapse_module: str,candidate_module: str) -> None:
+    """Emit a persistent twin-G-compatible role around the verified local blocks."""
+    path.write_text(f'''`default_nettype none
+module {module}(input logic clk,rst_n,
+ input logic load_state_i,input logic[16:0]load_address_i,input logic signed[63:0]load_acc_i,load_target_acc_i,input logic signed[39:0]load_trace_i,
+ input logic load_input_i,input logic[4:0]load_input_address_i,input logic signed[31:0]load_input_value_i,
+ input logic tick_i,input logic evaluate_only_i,input logic forward_only_i,input logic target_tick_i,input logic signed[39:0]output_error_i,input logic signed[31:0]modulation_q20_i,
+ input logic signed[31:0]learning_rate_q30_i,target_rate_q30_i,output logic done_o,target_done_o,output logic signed[31:0]value_o,target_value_o,
+ input logic candidate_load_i,input logic[6:0]candidate_load_lane_i,input logic[4:0]candidate_load_address_i,input logic signed[31:0]candidate_load_value_i,
+ input logic candidate_tick_i,output logic candidate_done_o,input logic[6:0]candidate_read_lane_i,output logic signed[31:0]candidate_value_o,
+ input logic[4:0]read_input_error_address_i,output logic signed[39:0]read_input_error_o,
+ input logic[16:0]read_address_i,output logic signed[63:0]read_acc_o,read_target_acc_o,output logic signed[39:0]read_trace_o);
+ localparam integer PARAMETERS=72193;
+ typedef enum logic[2:0]{{IDLE,START,WAIT_CORE,UPDATE,DONE}}state_t;state_t state_q;logic[16:0]address_q;logic evaluate_only_q,forward_only_q;
+ logic signed[63:0]acc[0:PARAMETERS-1],target_acc[0:PARAMETERS-1];logic signed[39:0]trace[0:PARAMETERS-1];
+ logic core_start,core_done,core_load_weight,core_load_error,target_core_load_weight;logic signed[31:0]core_weight_value,target_core_weight_value,core_output,target_core_output;
+ logic signed[39:0]unused_target_gradient,unused_target_input_error;
+ logic signed[39:0]core_gradient;logic signed[63:0]syn_weight,syn_target;logic signed[39:0]syn_trace;
+ function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);reg signed[127:0]m,q,r,h;begin
+  m=value<0?-value:value;q=m>>>shift;r=m-(q<<<shift);h=128'sd1<<<(shift-1);if((r>h)||((r==h)&&q[0]))q=q+1;rshift_even=value<0?-q:q;end endfunction
+ function automatic signed[31:0]visible(input signed[63:0]value);reg signed[127:0]rounded;begin
+  rounded=rshift_even($signed({{{{64{{value[63]}}}},value}}),16);if(rounded>$signed(128'sd2147483647))visible=32'sh7fffffff;
+  else if(rounded<-$signed(128'sd2147483648))visible=32'sh80000000;else visible=rounded[31:0];end endfunction
+ assign core_start=(state_q==START);assign core_load_error=(state_q==START);
+ assign core_load_weight=load_state_i||(state_q==UPDATE);assign core_weight_value=load_state_i?visible(load_acc_i):visible(syn_weight);
+ assign target_core_load_weight=load_state_i||(state_q==UPDATE);assign target_core_weight_value=load_state_i?visible(load_target_acc_i):visible(syn_target);
+ assign read_acc_o=acc[read_address_i];assign read_target_acc_o=target_acc[read_address_i];assign read_trace_o=trace[read_address_i];assign value_o=core_output;assign target_value_o=target_core_output;
+ {gradient_module} #(.OUTPUTS(1),.PARAMETERS(PARAMETERS),.OUTPUT_ADDRESS_WIDTH(1)) core(
+  .clk,.rst_n,.load_weight_i(core_load_weight),.load_weight_address_i(load_state_i?load_address_i:address_q),.load_weight_value_i(core_weight_value),
+  .load_input_i,.load_input_address_i,.load_input_value_i,.load_error_i(core_load_error),.load_error_address_i(1'b0),.load_error_value_i(output_error_i),
+  .start_i(core_start),.forward_only_i(forward_only_q),.done_o(core_done),.read_input_error_address_i,.read_input_error_o,
+  .read_gradient_address_i(address_q),.read_gradient_o(core_gradient),.read_output_address_i(1'b0),.read_output_o(core_output));
+ {gradient_module} #(.OUTPUTS(1),.PARAMETERS(PARAMETERS),.OUTPUT_ADDRESS_WIDTH(1)) target_core(
+  .clk,.rst_n,.load_weight_i(target_core_load_weight),.load_weight_address_i(load_state_i?load_address_i:address_q),.load_weight_value_i(target_core_weight_value),
+  .load_input_i,.load_input_address_i,.load_input_value_i,.load_error_i(1'b0),.load_error_address_i(1'b0),.load_error_value_i(40'sd0),
+  .start_i(target_tick_i),.forward_only_i(1'b1),.done_o(target_done_o),.read_input_error_address_i(5'd0),.read_input_error_o(unused_target_input_error),
+  .read_gradient_address_i(17'd0),.read_gradient_o(unused_target_gradient),.read_output_address_i(1'b0),.read_output_o(target_core_output));
+ {candidate_module} candidates(.clk,.rst_n,.load_weight_i(core_load_weight),.load_weight_address_i(load_state_i?load_address_i:address_q),.load_weight_value_i(core_weight_value),
+  .load_input_i(candidate_load_i),.load_lane_i(candidate_load_lane_i),.load_input_address_i(candidate_load_address_i),.load_input_value_i(candidate_load_value_i),
+  .start_i(candidate_tick_i),.done_o(candidate_done_o),.read_lane_i(candidate_read_lane_i),.read_value_o(candidate_value_o));
+ {synapse_module} synapse(.weight_acc_i(acc[address_q]),.target_acc_i(target_acc[address_q]),.eligibility_i(trace[address_q]),.gradient_i(core_gradient),
+  .decay_q20_i(32'sd{round(.95*(1<<20))}),.modulation_q20_i,.clip_q20_i(32'sd{10<<20}),.learning_rate_q30_i,.target_rate_q30_i,
+  .weight_acc_o(syn_weight),.target_acc_o(syn_target),.eligibility_o(syn_trace));
+ always_ff@(posedge clk)begin done_o<=0;if(!rst_n)begin state_q<=IDLE;address_q<=0;evaluate_only_q<=0;forward_only_q<=0;end else begin
+  if(load_state_i&&state_q==IDLE)begin acc[load_address_i]<=load_acc_i;target_acc[load_address_i]<=load_target_acc_i;trace[load_address_i]<=load_trace_i;end
+  case(state_q)IDLE:if(tick_i)begin evaluate_only_q<=evaluate_only_i;forward_only_q<=forward_only_i;state_q<=START;end START:state_q<=WAIT_CORE;
+   WAIT_CORE:if(core_done)begin address_q<=0;state_q<=evaluate_only_q?DONE:UPDATE;end
+   UPDATE:begin acc[address_q]<=syn_weight;target_acc[address_q]<=syn_target;trace[address_q]<=syn_trace;if(address_q==PARAMETERS-1)state_q<=DONE;else address_q<=address_q+1;end
+   DONE:begin done_o<=1;state_q<=IDLE;end default:state_q<=IDLE;endcase end end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_transition_role_rtl(path: Path,module: str,gradient_module: str,synapse_module: str) -> None:
+    """Emit the persistent canonical transition/world-model role."""
+    path.write_text(f'''`default_nettype none
+module {module}(input logic clk,rst_n,input logic load_state_i,input logic[16:0]load_address_i,input logic signed[63:0]load_acc_i,
+ input logic load_input_i,input logic[4:0]load_input_address_i,input logic signed[31:0]load_input_value_i,
+ input logic load_error_i,input logic[4:0]load_error_address_i,input logic signed[39:0]load_error_value_i,
+ input logic tick_i,input logic evaluate_only_i,input logic signed[31:0]learning_rate_q30_i,output logic done_o,
+ input logic[4:0]read_output_address_i,output logic signed[31:0]read_output_o,
+ input logic[16:0]read_address_i,output logic signed[63:0]read_acc_o);
+ localparam integer PARAMETERS=76305;typedef enum logic[2:0]{{IDLE,START,WAIT_CORE,UPDATE,DONE}}state_t;state_t state_q;logic[16:0]address_q;logic evaluate_only_q;
+ logic signed[63:0]acc[0:PARAMETERS-1];logic core_start,core_done,core_load_weight;logic signed[31:0]core_weight_value;
+ logic signed[39:0]core_gradient;logic signed[63:0]syn_weight,syn_target;logic signed[39:0]syn_trace;
+ function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);reg signed[127:0]m,q,r,h;begin
+  m=value<0?-value:value;q=m>>>shift;r=m-(q<<<shift);h=128'sd1<<<(shift-1);if((r>h)||((r==h)&&q[0]))q=q+1;rshift_even=value<0?-q:q;end endfunction
+ function automatic signed[31:0]visible(input signed[63:0]value);reg signed[127:0]rounded;begin rounded=rshift_even($signed({{{{64{{value[63]}}}},value}}),16);
+  if(rounded>$signed(128'sd2147483647))visible=32'sh7fffffff;else if(rounded<-$signed(128'sd2147483648))visible=32'sh80000000;else visible=rounded[31:0];end endfunction
+ assign core_start=(state_q==START);assign core_load_weight=load_state_i||(state_q==UPDATE);assign core_weight_value=load_state_i?visible(load_acc_i):visible(syn_weight);
+ assign read_acc_o=acc[read_address_i];
+ {gradient_module} core(.clk,.rst_n,.load_weight_i(core_load_weight),.load_weight_address_i(load_state_i?load_address_i:address_q),.load_weight_value_i(core_weight_value),
+  .load_input_i,.load_input_address_i,.load_input_value_i,.load_error_i,.load_error_address_i,.load_error_value_i,.start_i(core_start),.forward_only_i(evaluate_only_q),.done_o(core_done),
+  .read_input_error_address_i(5'd0),.read_input_error_o(),.read_gradient_address_i(address_q),.read_gradient_o(core_gradient),.read_output_address_i,.read_output_o);
+ {synapse_module} synapse(.weight_acc_i(acc[address_q]),.target_acc_i(64'sd0),.eligibility_i(40'sd0),.gradient_i(core_gradient),
+  .decay_q20_i(0),.modulation_q20_i(32'sd{1<<20}),.clip_q20_i(32'sd{10<<20}),.learning_rate_q30_i,.target_rate_q30_i(0),
+  .weight_acc_o(syn_weight),.target_acc_o(syn_target),.eligibility_o(syn_trace));
+ always_ff@(posedge clk)begin done_o<=0;if(!rst_n)begin state_q<=IDLE;address_q<=0;evaluate_only_q<=0;end else begin
+  if(load_state_i&&state_q==IDLE)acc[load_address_i]<=load_acc_i;
+  case(state_q)IDLE:if(tick_i)begin evaluate_only_q<=evaluate_only_i;state_q<=START;end START:state_q<=WAIT_CORE;
+   WAIT_CORE:if(core_done)begin address_q<=0;state_q<=evaluate_only_q?DONE:UPDATE;end
+   UPDATE:begin acc[address_q]<=syn_weight;if(address_q==PARAMETERS-1)state_q<=DONE;else address_q<=address_q+1;end
+   DONE:begin done_o<=1;state_q<=IDLE;end default:state_q<=IDLE;endcase end end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_actor_role_rtl(path: Path,module: str,gradient_module: str,synapse_module: str) -> None:
+    """Emit the persistent canonical actor with policy and imitation phases."""
+    path.write_text(f'''`default_nettype none
+module {module}(input logic clk,rst_n,input logic load_state_i,input logic[16:0]load_address_i,input logic signed[63:0]load_acc_i,input logic signed[39:0]load_trace_i,
+ input logic load_input_i,input logic[4:0]load_input_address_i,input logic signed[23:0]load_input_value_i,
+ input logic tick_i,input logic imitation_i,input logic evaluate_only_i,input logic load_error_i,input logic[2:0]load_error_address_i,input logic signed[31:0]load_error_value_i,
+ input logic signed[31:0]learning_rate_q30_i,output logic done_o,input logic[2:0]read_action_address_i,output logic signed[23:0]read_action_o,
+ input logic[16:0]read_address_i,output logic signed[63:0]read_acc_o,output logic signed[39:0]read_trace_o);
+ localparam integer PARAMETERS=71942;typedef enum logic[2:0]{{IDLE,START,WAIT_CORE,UPDATE,DONE}}state_t;state_t state_q;logic[16:0]address_q;logic imitation_q,evaluate_only_q;
+ logic signed[63:0]acc[0:PARAMETERS-1];logic signed[39:0]trace[0:PARAMETERS-1];logic core_start,core_done,core_load_weight;
+ logic signed[23:0]core_weight_value;logic signed[31:0]core_gradient;logic signed[63:0]syn_weight,syn_target;logic signed[39:0]syn_trace;
+ function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);reg signed[127:0]m,q,r,h;begin
+  m=value<0?-value:value;q=m>>>shift;r=m-(q<<<shift);h=128'sd1<<<(shift-1);if((r>h)||((r==h)&&q[0]))q=q+1;rshift_even=value<0?-q:q;end endfunction
+ function automatic signed[23:0]visible(input signed[63:0]value);reg signed[127:0]rounded;begin rounded=rshift_even($signed({{{{64{{value[63]}}}},value}}),16);
+  if(rounded>$signed(128'sd8388607))visible=24'sh7fffff;else if(rounded<-$signed(128'sd8388608))visible=24'sh800000;else visible=rounded[23:0];end endfunction
+ assign core_start=(state_q==START);assign core_load_weight=load_state_i||(state_q==UPDATE);
+ assign core_weight_value=load_state_i?visible(load_acc_i):visible(syn_weight);assign read_acc_o=acc[read_address_i];assign read_trace_o=trace[read_address_i];
+ {gradient_module} core(.clk,.rst_n,.load_weight_i(core_load_weight),.load_weight_address_i(load_state_i?load_address_i:address_q),.load_weight_value_i(core_weight_value),
+  .load_input_i,.load_input_address_i,.load_input_value_i,.load_error_i,.load_error_address_i,.load_error_value_i,
+  .start_i(core_start),.forward_only_i(evaluate_only_q),.done_o(core_done),.read_gradient_address_i(address_q),.read_gradient_o(core_gradient),.read_output_address_i(read_action_address_i),.read_output_o(read_action_o));
+ {synapse_module} synapse(.weight_acc_i(acc[address_q]),.target_acc_i(64'sd0),.eligibility_i(imitation_q?40'sd0:trace[address_q]),
+  .gradient_i({{{{8{{core_gradient[31]}}}},core_gradient}}),.decay_q20_i(imitation_q?0:32'sd{round(.95*(1<<16))}),
+  .modulation_q20_i(imitation_q?32'sd{1<<20}:0),.clip_q20_i(32'sd{10<<20}),.learning_rate_q30_i,.target_rate_q30_i(0),
+  .weight_acc_o(syn_weight),.target_acc_o(syn_target),.eligibility_o(syn_trace));
+ always_ff@(posedge clk)begin done_o<=0;if(!rst_n)begin state_q<=IDLE;address_q<=0;imitation_q<=0;evaluate_only_q<=0;end else begin
+  if(load_state_i&&state_q==IDLE)begin acc[load_address_i]<=load_acc_i;trace[load_address_i]<=load_trace_i;end
+  case(state_q)IDLE:if(tick_i)begin imitation_q<=imitation_i;evaluate_only_q<=evaluate_only_i;state_q<=START;end START:state_q<=WAIT_CORE;
+   WAIT_CORE:if(core_done)begin address_q<=0;state_q<=evaluate_only_q?DONE:UPDATE;end UPDATE:begin acc[address_q]<=syn_weight;if(!imitation_q)trace[address_q]<=syn_trace;
+    if(address_q==PARAMETERS-1)state_q<=DONE;else address_q<=address_q+1;end DONE:begin done_o<=1;state_q<=IDLE;end default:state_q<=IDLE;endcase end end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_candidate_selector_rtl(path: Path,module: str) -> None:
+    """Emit canonical 65-lane candidate generation and streaming twin-G selection."""
+    path.write_text(f'''`default_nettype none
+module {module}(input logic clk,rst_n,start_i,input logic signed[6*24-1:0]policy_action_i,input logic signed[23:0]radius_i,
+ input logic score_valid_i,input logic signed[31:0]g0_score_i,g1_score_i,output logic[6:0]candidate_index_o,
+ output logic signed[6*24-1:0]candidate_action_o,output logic done_o,output logic[6:0]selected_index_o,output logic signed[6*24-1:0]selected_action_o);
+ logic active_q;logic signed[31:0]best_score_q;integer axis;logic signed[23:0]base,offset,candidate;logic signed[31:0]score;
+ always_comb begin score=g0_score_i<g1_score_i?g0_score_i:g1_score_i;base=0;offset=0;candidate=0;
+  for(axis=0;axis<6;axis=axis+1)begin base=$signed(policy_action_i[axis*24+:24]);
+   if(candidate_index_o==0)candidate=base;else begin offset=((candidate_index_o-1)&(1<<axis))?radius_i:-radius_i;candidate=base+offset;
+    if(candidate>24'sd65536)candidate=24'sd65536;else if(candidate< -24'sd65536)candidate=-24'sd65536;end
+   candidate_action_o[axis*24+:24]=candidate;end end
+ always_ff@(posedge clk)begin done_o<=0;if(!rst_n)begin active_q<=0;candidate_index_o<=0;selected_index_o<=0;selected_action_o<=0;best_score_q<=32'sh80000000;end else begin
+  if(start_i&&!active_q)begin active_q<=1;candidate_index_o<=0;selected_index_o<=0;selected_action_o<=policy_action_i;best_score_q<=32'sh80000000;end
+  else if(active_q&&score_valid_i)begin if(score>best_score_q)begin best_score_q<=score;selected_index_o<=candidate_index_o;selected_action_o<=candidate_action_o;end
+   if(candidate_index_o==64)begin active_q<=0;done_o<=1;end else candidate_index_o<=candidate_index_o+1;end end end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_g_candidate_bank_rtl(path: Path,module: str) -> None:
+    """Emit 65 parallel G forward lanes sharing one live weight bank."""
+    path.write_text(f'''`default_nettype none
+module {module}(input logic clk,rst_n,input logic load_weight_i,input logic[16:0]load_weight_address_i,input logic signed[31:0]load_weight_value_i,
+ input logic load_input_i,input logic[6:0]load_lane_i,input logic[4:0]load_input_address_i,input logic signed[31:0]load_input_value_i,
+ input logic start_i,output logic done_o,input logic[6:0]read_lane_i,output logic signed[31:0]read_value_o);
+ localparam integer LANES=65,INPUTS=23,HIDDEN=256,OUTPUTS=1,FRAC_BITS=20;
+ localparam integer W0=0,B0=HIDDEN*INPUTS,W1=B0+HIDDEN,B1=W1+HIDDEN*HIDDEN,W2=B1+HIDDEN,B2=W2+HIDDEN,PARAMETERS=B2+1;
+ typedef enum logic[2:0]{{IDLE,F0,F1,F2,DONE}}state_t;state_t state_q;integer row_q,col_q,lane_c,lane_s;
+ logic signed[31:0]weight[0:PARAMETERS-1],x[0:LANES-1][0:INPUTS-1],a0[0:LANES-1][0:HIDDEN-1],a1[0:LANES-1][0:HIDDEN-1],value[0:LANES-1];
+ logic signed[63:0]acc[0:LANES-1],next_acc[0:LANES-1];logic signed[127:0]rounded[0:LANES-1];
+ function automatic signed[127:0]rshift_even(input signed[127:0]v,input integer shift);reg signed[127:0]m,q,r,h;begin m=v<0?-v:v;q=m>>>shift;r=m-(q<<<shift);h=128'sd1<<<(shift-1);
+  if((r>h)||((r==h)&&q[0]))q=q+1;rshift_even=v<0?-q:q;end endfunction
+ function automatic signed[31:0]sat32(input signed[127:0]v);begin if(v>$signed(128'sd2147483647))sat32=32'sh7fffffff;
+  else if(v<-$signed(128'sd2147483648))sat32=32'sh80000000;else sat32=v[31:0];end endfunction
+ always_comb begin for(lane_c=0;lane_c<LANES;lane_c=lane_c+1)begin next_acc[lane_c]=acc[lane_c];case(state_q)
+  F0:next_acc[lane_c]=acc[lane_c]+$signed({{{{32{{weight[W0+row_q*INPUTS+col_q][31]}}}},weight[W0+row_q*INPUTS+col_q]}})*$signed({{{{32{{x[lane_c][col_q][31]}}}},x[lane_c][col_q]}});
+  F1:next_acc[lane_c]=acc[lane_c]+$signed({{{{32{{weight[W1+row_q*HIDDEN+col_q][31]}}}},weight[W1+row_q*HIDDEN+col_q]}})*$signed({{{{32{{a0[lane_c][col_q][31]}}}},a0[lane_c][col_q]}});
+  F2:next_acc[lane_c]=acc[lane_c]+$signed({{{{32{{weight[W2+col_q][31]}}}},weight[W2+col_q]}})*$signed({{{{32{{a1[lane_c][col_q][31]}}}},a1[lane_c][col_q]}});
+  default:next_acc[lane_c]=acc[lane_c];endcase rounded[lane_c]=rshift_even($signed({{{{64{{next_acc[lane_c][63]}}}},next_acc[lane_c]}}),FRAC_BITS);end read_value_o=value[read_lane_i];end
+ always_ff@(posedge clk)begin done_o<=0;if(!rst_n)begin state_q<=IDLE;row_q<=0;col_q<=0;for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)acc[lane_s]<=0;end else begin
+  if(state_q==IDLE)begin if(load_weight_i)weight[load_weight_address_i]<=load_weight_value_i;if(load_input_i)x[load_lane_i][load_input_address_i]<=load_input_value_i;
+   if(start_i)begin row_q<=0;col_q<=0;for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)acc[lane_s]<=$signed({{{{32{{weight[B0][31]}}}},weight[B0]}})<<<FRAC_BITS;state_q<=F0;end end else case(state_q)
+  F0:if(col_q==INPUTS-1)begin for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)a0[lane_s][row_q]<=rounded[lane_s]<0?0:sat32(rounded[lane_s]);col_q<=0;
+   if(row_q==HIDDEN-1)begin row_q<=0;for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)acc[lane_s]<=$signed({{{{32{{weight[B1][31]}}}},weight[B1]}})<<<FRAC_BITS;state_q<=F1;end
+   else begin row_q<=row_q+1;for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)acc[lane_s]<=$signed({{{{32{{weight[B0+row_q+1][31]}}}},weight[B0+row_q+1]}})<<<FRAC_BITS;end end
+   else begin col_q<=col_q+1;for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)acc[lane_s]<=next_acc[lane_s];end
+  F1:if(col_q==HIDDEN-1)begin for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)a1[lane_s][row_q]<=rounded[lane_s]<0?0:sat32(rounded[lane_s]);col_q<=0;
+   if(row_q==HIDDEN-1)begin row_q<=0;for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)acc[lane_s]<=$signed({{{{32{{weight[B2][31]}}}},weight[B2]}})<<<FRAC_BITS;state_q<=F2;end
+   else begin row_q<=row_q+1;for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)acc[lane_s]<=$signed({{{{32{{weight[B1+row_q+1][31]}}}},weight[B1+row_q+1]}})<<<FRAC_BITS;end end
+   else begin col_q<=col_q+1;for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)acc[lane_s]<=next_acc[lane_s];end
+  F2:if(col_q==HIDDEN-1)begin for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)value[lane_s]<=sat32(rounded[lane_s]);state_q<=DONE;end
+   else begin col_q<=col_q+1;for(lane_s=0;lane_s<LANES;lane_s=lane_s+1)acc[lane_s]<=next_acc[lane_s];end
+  DONE:begin done_o<=1;state_q<=IDLE;end default:state_q<=IDLE;endcase end end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_g_candidate_bank_test(path: Path,module: str,capture_path: Path,role: str) -> None:
+    """Verify all 65 shared-weight G lanes against the fixed-point reference."""
+    from inference_engine import FixedLocalMLP, fixed_round_shift
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    actor=FixedLocalMLP([d[f"actor_policy_post_Wacc{i}"] for i in range(3)],
+        [d[f"actor_policy_post_bacc{i}"] for i in range(3)],16,24,32)
+    g=FixedLocalMLP([d[f"{role}_post_Wacc{i}"] for i in range(3)],
+        [d[f"{role}_post_bacc{i}"] for i in range(3)],20,32,40)
+    base=actor.forward_cache(d["encoded_actor_q"],final_tanh=True)[0]
+    radius=int(d["candidate_radius_q"]);scale=1<<16
+    candidates=[base.copy()]
+    for pattern in range(64):
+        signs=np.asarray([1 if pattern&(1<<axis) else -1 for axis in range(6)],dtype=np.int64)
+        candidates.append(np.clip(base+radius*signs,-scale,scale))
+    actions=np.stack(candidates);encoded=d["encoded_role_q"]
+    inputs=np.concatenate((np.repeat(encoded[None,:],65,axis=0),actions<<4),axis=1)
+    values=g.forward_batch(inputs)[:,0]
+    weights=np.concatenate([value.reshape(-1) for pair in zip(g.visible_weights(),g.visible_biases()) for value in pair])
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    for name,width,array in ((f"{role}_candidate_bank_weight",32,weights),
+            (f"{role}_candidate_bank_input",32,inputs.reshape(-1)),
+            (f"{role}_candidate_bank_value",32,values)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_{role};localparam PARAMETERS={weights.size};logic clk=0,rst_n=0,load_weight_i=0,load_input_i=0,start_i=0,done_o;always #1 clk=~clk;
+logic[16:0]load_weight_address_i;logic[6:0]load_lane_i,read_lane_i;logic[4:0]load_input_address_i;logic signed[31:0]load_weight_value_i,load_input_value_i,read_value_o;
+logic signed[31:0]weights[0:PARAMETERS-1],inputs[0:{inputs.size-1}],values[0:64];integer i,lane,address;{module} dut(.*);
+initial begin $readmemh("{paths[f'{role}_candidate_bank_weight']}",weights);$readmemh("{paths[f'{role}_candidate_bank_input']}",inputs);$readmemh("{paths[f'{role}_candidate_bank_value']}",values);
+repeat(2)@(negedge clk);rst_n=1;for(i=0;i<PARAMETERS;i=i+1)begin load_weight_address_i=i;load_weight_value_i=weights[i];load_weight_i=1;@(negedge clk);load_weight_i=0;end
+for(lane=0;lane<65;lane=lane+1)for(address=0;address<23;address=address+1)begin load_lane_i=lane;load_input_address_i=address;load_input_value_i=inputs[lane*23+address];load_input_i=1;@(negedge clk);load_input_i=0;end
+start_i=1;@(negedge clk);start_i=0;wait(done_o);@(negedge clk);for(lane=0;lane<65;lane=lane+1)begin read_lane_i=lane;#1;if(read_value_o!==values[lane])$fatal(1,"{role} lane %0d got=%0d expected=%0d",lane,read_value_o,values[lane]);end
+$display("PASS tb_{module}_{role} (65 shared-weight candidate lanes)");$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_adaptive_control_rtl(path: Path,module: str) -> None:
+    """Emit Q28 prediction/success state, radius, and cubic-PWL plasticity rates."""
+    samples=[]
+    for key in range(0,321):
+        x=(key-32)/32.0
+        preference=.01+.99/(1.0+math.exp(float(np.clip(x-1.5,-30.0,30.0))))
+        samples.append(f"      9'd{key}:sigmoid_sample=48'sd{round(preference*(1<<40))};")
+    cases="\n".join(samples)
+    path.write_text(f'''`default_nettype none
+module {module}(input logic clk,rst_n,prediction_update_i,reward_update_i,
+ input logic signed[17*32-1:0]prediction_error_q20_i,input logic signed[63:0]reward_q28_i,
+ output logic signed[63:0]prediction_ema_q28_o,success_ema_q28_o,output logic signed[23:0]candidate_radius_q16_o,
+ output logic signed[31:0]g_rate_q30_o,imitation_rate_q30_o);
+ logic signed[63:0]prediction_q,success_q;logic first_q;logic signed[127:0]error_square_sum,mse_q28,prediction_next,success_next;
+ logic[63:0]sqrt_input,sqrt_floor,sqrt_nearest;logic signed[127:0]radius_wide;
+ logic signed[63:0]segment_index,fraction_q23;logic signed[47:0]y0,y1,y2,y3;
+ logic signed[127:0]a0,a1,a2,a3,poly,preference_q40;
+ function automatic signed[127:0]round_div(input signed[127:0]value,input signed[127:0]divisor);reg signed[127:0]m,q,r,h;begin
+  m=value<0?-value:value;q=m/divisor;r=m-q*divisor;h=divisor>>>1;if((r>h)||((r==h)&&q[0]))q=q+1;round_div=value<0?-q:q;end endfunction
+ function automatic[63:0]isqrt(input[63:0]value);reg[65:0]rem;reg[63:0]root;integer i;begin rem=0;root=0;
+  for(i=31;i>=0;i=i-1)begin rem=(rem<<2)|((value>>(i*2))&3);root=root<<1;if(rem>=((root<<1)|1))begin rem=rem-((root<<1)|1);root=root|1;end end isqrt=root;end endfunction
+ function automatic signed[47:0]sigmoid_sample(input signed[63:0]index);begin case(index+32)
+{cases}
+      default:begin if(index< -32)sigmoid_sample=48'sd{round(.99*(1<<40))};else sigmoid_sample=48'sd{round(.01*(1<<40))};end endcase end endfunction
+ integer k;logic signed[31:0]error_value;
+ always_comb begin error_square_sum=0;for(k=0;k<17;k=k+1)begin error_value=$signed(prediction_error_q20_i[k*32+:32]);error_square_sum=error_square_sum+$signed(error_value)*$signed(error_value);end
+  mse_q28=round_div(round_div(error_square_sum,128'sd4096),128'sd17);prediction_next=round_div(128'sd99*$signed(prediction_q)+mse_q28,128'sd100);
+  success_next=round_div(128'sd99*$signed(success_q)+$signed(reward_q28_i),128'sd100);
+  sqrt_input=$unsigned(prediction_q[63:0])*64'd10*64'd{1<<28};sqrt_floor=isqrt(sqrt_input);
+  sqrt_nearest=sqrt_floor+((((sqrt_floor+1)*(sqrt_floor+1)-sqrt_input)<(sqrt_input-sqrt_floor*sqrt_floor))?1:0);
+  if(sqrt_nearest<64'd{round(.25*(1<<28))})sqrt_nearest=64'd{round(.25*(1<<28))};else if(sqrt_nearest>64'd{4*(1<<28)})sqrt_nearest=64'd{4*(1<<28)};
+  radius_wide=round_div($signed({{{{64{{1'b0}}}},sqrt_nearest}})*128'sd65536,128'sd{50*(1<<28)});candidate_radius_q16_o=radius_wide[23:0];
+  segment_index=success_q>>>23;fraction_q23=success_q-(segment_index<<<23);y0=sigmoid_sample(segment_index-1);y1=sigmoid_sample(segment_index);y2=sigmoid_sample(segment_index+1);y3=sigmoid_sample(segment_index+2);
+  a0=2*$signed(y1);a1=-$signed(y0)+$signed(y2);a2=2*$signed(y0)-5*$signed(y1)+4*$signed(y2)-$signed(y3);a3=-$signed(y0)+3*$signed(y1)-3*$signed(y2)+$signed(y3);
+  poly=round_div(a3*fraction_q23,128'sd{1<<23})+a2;poly=round_div(poly*fraction_q23,128'sd{1<<23})+a1;poly=round_div(poly*fraction_q23,128'sd{1<<23})+a0;preference_q40=round_div(poly,128'sd2);
+  if(first_q)begin g_rate_q30_o=32'sd{round(3e-6*(1<<30))};imitation_rate_q30_o=32'sd{round(1e-5*(1<<30))};end
+  else begin g_rate_q30_o=round_div(preference_q40*128'sd3,128'sd{1_000_000*(1<<10)});imitation_rate_q30_o=round_div(preference_q40*128'sd10,128'sd{1_000_000*(1<<10)});end
+  prediction_ema_q28_o=prediction_q;success_ema_q28_o=success_q;
+ end
+ always_ff@(posedge clk)begin if(!rst_n)begin prediction_q<=64'sd{round(.1*(1<<28))};success_q<=64'sd{5*(1<<28)};first_q<=1;end else begin
+  if(prediction_update_i)prediction_q<=prediction_next;if(reward_update_i)begin success_q<=success_next;first_q<=0;end end end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_engine_top_rtl(path: Path,module: str,transition_module: str,actor_module: str,g_module: str,selector_module: str,control_module: str,io_module: str) -> None:
+    """Emit the canonical sensor-to-action Walker tick sequencer."""
+    path.write_text(f'''`default_nettype none
+module {module}(input logic clk,rst_n,
+ input logic init_i,input logic[2:0]init_role_i,input logic[16:0]init_address_i,input logic signed[63:0]init_acc_i,init_target_acc_i,input logic signed[39:0]init_trace_i,
+ input logic tick_i,input logic signed[17*24-1:0]observation_actor_q16_i,input logic signed[17*32-1:0]observation_role_q20_i,input logic signed[31:0]previous_reward_q20_i,
+ output logic action_valid_o,output logic signed[6*24-1:0]action_q16_o,output logic[6:0]selected_candidate_o,
+ output logic signed[17*32-1:0]decoder_observation_q20_o);
+ typedef enum logic[5:0]{{IDLE,ENCODE,ENCODE_WAIT,DECODE,DECODE_WAIT,SUCCESS_UPDATE,T_LOAD,T_EVAL,T_EVAL_WAIT,T_ERROR_LOAD,PRED_UPDATE,T_UPDATE,T_UPDATE_WAIT,
+  A_LOAD,A_EVAL,A_EVAL_WAIT,A_CAPTURE,TARGET_LOAD,TARGET_START,TARGET_WAIT,G_PREV_LOAD,G_EVAL,G_EVAL_WAIT,G_UPDATE,G_UPDATE_WAIT,
+  POLICY_INPUT_LOAD,G_BRIDGE,G_BRIDGE_WAIT,A_ERROR_LOAD,A_POLICY,A_POLICY_WAIT,POLICY_REEVAL,POLICY_REEVAL_WAIT,POLICY_RECAPTURE,SELECTOR_START,CANDIDATE_LOAD,CANDIDATE_G,CANDIDATE_G_WAIT,
+  CANDIDATE_SCORE,CANDIDATE_ADVANCE,IMITATION_ERROR_LOAD,A_IMITATION,A_IMITATION_WAIT,COMPLETE}}state_t;state_t state_q;
+ integer idx_q;logic[6:0]candidate_lane_q;logic first_q;logic signed[31:0]previous_state_action[0:22],transition_error[0:16],target_q,td0_q,td1_q;
+ logic signed[23:0]policy_action[0:5],selected_action[0:5];logic signed[31:0]continuation_q;
+ logic transition_load_state,transition_load_input,transition_load_error,transition_tick,transition_evaluate,transition_done;
+ logic[16:0]transition_load_address,transition_read_address;logic[4:0]transition_input_address,transition_error_address,transition_output_address;
+ logic signed[63:0]transition_load_acc,transition_read_acc;logic signed[31:0]transition_input_value,transition_output;logic signed[39:0]transition_error_value;
+ logic actor_load_state,actor_load_input,actor_load_error,actor_tick,actor_imitation,actor_evaluate,actor_done;
+ logic[16:0]actor_load_address,actor_read_address;logic[4:0]actor_input_address;logic[2:0]actor_error_address,actor_action_address;
+ logic signed[63:0]actor_load_acc,actor_read_acc;logic signed[39:0]actor_load_trace,actor_read_trace;logic signed[23:0]actor_input_value,actor_action;logic signed[31:0]actor_error_value,actor_rate;
+ logic[1:0]g_load_state,g_load_input,g_tick,g_evaluate,g_forward_only,g_target_tick;logic[1:0]g_done,g_target_done;
+ logic[16:0]g_load_address,g_read_address;logic[4:0]g_input_address,g_input_error_address;logic signed[63:0]g_load_acc,g_load_target_acc;
+ logic signed[39:0]g_load_trace,g_output_error;logic signed[31:0]g_input_value,g_modulation0,g_modulation1,g_value0,g_value1,g_target_value0,g_target_value1;
+ logic signed[39:0]g_input_error0,g_input_error1;logic signed[63:0]g_read_acc0,g_read_acc1,g_read_target0,g_read_target1;logic signed[39:0]g_read_trace0,g_read_trace1;
+ logic[1:0]g_candidate_load,g_candidate_tick,g_candidate_done;logic[6:0]g_candidate_load_lane,g_candidate_read_lane;logic[4:0]g_candidate_load_address;
+ logic signed[31:0]g_candidate_load_value,g_candidate_value0,g_candidate_value1;
+ logic signed[39:0]selected_g_input_error;
+ logic selector_start,selector_score_valid,selector_done;logic[6:0]selector_index,selector_selected;logic signed[143:0]selector_candidate,selector_action;
+ logic control_prediction_update,control_reward_update;logic signed[543:0]control_prediction_errors;logic signed[63:0]control_reward_q28,prediction_ema,success_ema;
+ logic signed[23:0]control_radius;logic signed[31:0]control_g_rate,control_imitation_rate;
+ logic transition_clk,actor_clk,g_clk,transition_active,actor_active,g_active;
+ logic encoder_done,decoder_done;logic signed[17*24-1:0]encoded_actor_q16;logic signed[17*32-1:0]encoded_role_q20;
+ function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);reg signed[127:0]m,q,r,h;begin m=value<0?-value:value;q=m>>>shift;
+  r=m-(q<<<shift);h=128'sd1<<<(shift-1);if((r>h)||((r==h)&&q[0]))q=q+1;rshift_even=value<0?-q:q;end endfunction
+ function automatic signed[31:0]sat32(input signed[127:0]v);begin if(v>$signed(128'sd2147483647))sat32=32'sh7fffffff;
+  else if(v<-$signed(128'sd2147483648))sat32=32'sh80000000;else sat32=v[31:0];end endfunction
+ function automatic signed[23:0]sat24(input signed[127:0]v);begin if(v>$signed(128'sd8388607))sat24=24'sh7fffff;
+  else if(v<-$signed(128'sd8388608))sat24=24'sh800000;else sat24=v[23:0];end endfunction
+ function automatic signed[23:0]candidate_action(input signed[23:0]base,input signed[23:0]radius,input logic[6:0]lane,input integer axis);
+  reg signed[24:0]value;begin if(lane==0)value=base;else if((lane-1)&(1<<axis))value=$signed(base)+$signed(radius);else value=$signed(base)-$signed(radius);
+  if(value>25'sd65536)candidate_action=24'sd65536;else if(value< -25'sd65536)candidate_action=-24'sd65536;else candidate_action=value[23:0];end endfunction
+ {io_module} io_roles(.clk,.rst_n,.encoder_tick_i(state_q==ENCODE),.decoder_tick_i(state_q==DECODE),
+  .sensor_q16_i(observation_actor_q16_i),.sensor_q20_i(observation_role_q20_i),.encoder_done_o(encoder_done),.decoder_done_o(decoder_done),
+  .encoded_q16_o(encoded_actor_q16),.encoded_q20_o(encoded_role_q20),.decoded_q20_o(decoder_observation_q20_o));
+ // Keep each role clock live for its complete transaction, including waits.
+ // This is phase-aware gating; gating only the start pulse freezes role FSMs.
+ assign transition_active=(init_i&&(init_role_i==0))||((state_q>=T_LOAD)&&(state_q<=T_UPDATE_WAIT));
+ assign actor_active=(init_i&&(init_role_i==1))||((state_q>=A_LOAD)&&(state_q<=A_CAPTURE))||
+  ((state_q>=A_ERROR_LOAD)&&(state_q<=POLICY_RECAPTURE))||((state_q>=IMITATION_ERROR_LOAD)&&(state_q<=A_IMITATION_WAIT));
+ assign g_active=(init_i&&((init_role_i==2)||(init_role_i==3)))||((state_q>=TARGET_LOAD)&&(state_q<=G_UPDATE_WAIT))||
+  ((state_q>=POLICY_INPUT_LOAD)&&(state_q<=G_BRIDGE_WAIT))||((state_q>=CANDIDATE_LOAD)&&(state_q<=CANDIDATE_G_WAIT));
+ assign transition_clk=clk&(!rst_n||transition_active);
+ assign actor_clk=clk&(!rst_n||actor_active);
+ assign g_clk=clk&(!rst_n||g_active);
+ {transition_module} transition(.clk(transition_clk),.rst_n,.load_state_i(transition_load_state),
+  .load_address_i(transition_load_state?transition_load_address:17'd0),.load_acc_i(transition_load_state?transition_load_acc:64'sd0),
+  .load_input_i(transition_load_input),.load_input_address_i(transition_input_address),.load_input_value_i(transition_input_value),
+  .load_error_i(transition_load_error),.load_error_address_i(transition_error_address),.load_error_value_i(transition_error_value),
+  .tick_i(transition_tick),.evaluate_only_i(transition_evaluate),.learning_rate_q30_i(32'sd{round(1e-5*(1<<30))}),.done_o(transition_done),
+  .read_output_address_i(transition_output_address),.read_output_o(transition_output),
+  .read_address_i(transition_load_state?transition_read_address:17'd0),.read_acc_o(transition_read_acc));
+ {actor_module} actor(.clk(actor_clk),.rst_n,.load_state_i(actor_load_state),
+  .load_address_i(actor_load_state?actor_load_address:17'd0),.load_acc_i(actor_load_state?actor_load_acc:64'sd0),
+  .load_trace_i(actor_load_state?actor_load_trace:40'sd0),
+  .load_input_i(actor_load_input),.load_input_address_i(actor_input_address),.load_input_value_i(actor_input_value),.tick_i(actor_tick),.imitation_i(actor_imitation),
+  .evaluate_only_i(actor_evaluate),.load_error_i(actor_load_error),.load_error_address_i(actor_error_address),.load_error_value_i(actor_error_value),
+  .learning_rate_q30_i(actor_rate),.done_o(actor_done),.read_action_address_i(actor_action_address),.read_action_o(actor_action),
+  .read_address_i(actor_load_state?actor_read_address:17'd0),.read_acc_o(actor_read_acc),.read_trace_o(actor_read_trace));
+ {g_module} g0(.clk(g_clk),.rst_n,.load_state_i(g_load_state[0]),
+  .load_address_i(g_load_state[0]?g_load_address:17'd0),.load_acc_i(g_load_state[0]?g_load_acc:64'sd0),
+  .load_target_acc_i(g_load_state[0]?g_load_target_acc:64'sd0),.load_trace_i(g_load_state[0]?g_load_trace:40'sd0),
+  .load_input_i(g_load_input[0]),.load_input_address_i(g_input_address),.load_input_value_i(g_input_value),.tick_i(g_tick[0]),.evaluate_only_i(g_evaluate[0]),
+  .forward_only_i(g_forward_only[0]),.target_tick_i(g_target_tick[0]),.output_error_i(g_output_error),.modulation_q20_i(g_modulation0),
+  .learning_rate_q30_i(control_g_rate),.target_rate_q30_i(32'sd{round(.005*(1<<30))}),.done_o(g_done[0]),.target_done_o(g_target_done[0]),
+  .value_o(g_value0),.target_value_o(g_target_value0),.read_input_error_address_i(g_input_error_address),.read_input_error_o(g_input_error0),
+  .candidate_load_i(g_candidate_load[0]),.candidate_load_lane_i(g_candidate_load_lane),.candidate_load_address_i(g_candidate_load_address),.candidate_load_value_i(g_candidate_load_value),
+  .candidate_tick_i(g_candidate_tick[0]),.candidate_done_o(g_candidate_done[0]),.candidate_read_lane_i(g_candidate_read_lane),.candidate_value_o(g_candidate_value0),
+  .read_address_i(g_load_state[0]?g_read_address:17'd0),.read_acc_o(g_read_acc0),.read_target_acc_o(g_read_target0),.read_trace_o(g_read_trace0));
+ {g_module} g1(.clk(g_clk),.rst_n,.load_state_i(g_load_state[1]),
+  .load_address_i(g_load_state[1]?g_load_address:17'd0),.load_acc_i(g_load_state[1]?g_load_acc:64'sd0),
+  .load_target_acc_i(g_load_state[1]?g_load_target_acc:64'sd0),.load_trace_i(g_load_state[1]?g_load_trace:40'sd0),
+  .load_input_i(g_load_input[1]),.load_input_address_i(g_input_address),.load_input_value_i(g_input_value),.tick_i(g_tick[1]),.evaluate_only_i(g_evaluate[1]),
+  .forward_only_i(g_forward_only[1]),.target_tick_i(g_target_tick[1]),.output_error_i(g_output_error),.modulation_q20_i(g_modulation1),
+  .learning_rate_q30_i(control_g_rate),.target_rate_q30_i(32'sd{round(.005*(1<<30))}),.done_o(g_done[1]),.target_done_o(g_target_done[1]),
+  .value_o(g_value1),.target_value_o(g_target_value1),.read_input_error_address_i(g_input_error_address),.read_input_error_o(g_input_error1),
+  .candidate_load_i(g_candidate_load[1]),.candidate_load_lane_i(g_candidate_load_lane),.candidate_load_address_i(g_candidate_load_address),.candidate_load_value_i(g_candidate_load_value),
+  .candidate_tick_i(g_candidate_tick[1]),.candidate_done_o(g_candidate_done[1]),.candidate_read_lane_i(g_candidate_read_lane),.candidate_value_o(g_candidate_value1),
+  .read_address_i(g_load_state[1]?g_read_address:17'd0),.read_acc_o(g_read_acc1),.read_target_acc_o(g_read_target1),.read_trace_o(g_read_trace1));
+ {selector_module} selector(.clk,.rst_n,.start_i(selector_start),.policy_action_i({{policy_action[5],policy_action[4],policy_action[3],policy_action[2],policy_action[1],policy_action[0]}}),
+  .radius_i(control_radius),.score_valid_i(selector_score_valid),.g0_score_i(g_candidate_value0),.g1_score_i(g_candidate_value1),.candidate_index_o(selector_index),
+  .candidate_action_o(selector_candidate),.done_o(selector_done),.selected_index_o(selector_selected),.selected_action_o(selector_action));
+ {control_module} control(.clk,.rst_n,.prediction_update_i(control_prediction_update),.reward_update_i(control_reward_update),
+  .prediction_error_q20_i(control_prediction_errors),.reward_q28_i(control_reward_q28),.prediction_ema_q28_o(prediction_ema),.success_ema_q28_o(success_ema),
+  .candidate_radius_q16_o(control_radius),.g_rate_q30_o(control_g_rate),.imitation_rate_q30_o(control_imitation_rate));
+ always_comb begin
+  transition_load_state=init_i&&(init_role_i==0);transition_load_address=init_address_i;transition_load_acc=init_acc_i;transition_load_input=0;transition_input_address=idx_q;transition_input_value=0;
+  transition_load_error=0;transition_error_address=idx_q;transition_error_value=0;transition_tick=0;transition_evaluate=0;transition_output_address=idx_q;transition_read_address=init_address_i;
+  actor_load_state=init_i&&(init_role_i==1);actor_load_address=init_address_i;actor_load_acc=init_acc_i;actor_load_trace=init_trace_i;actor_load_input=0;actor_input_address=idx_q;
+  actor_input_value=0;actor_load_error=0;actor_error_address=idx_q;actor_error_value=0;actor_tick=0;actor_imitation=0;actor_evaluate=0;actor_rate=0;actor_action_address=idx_q;actor_read_address=init_address_i;
+  g_load_state='0;if(init_i&&init_role_i==2)g_load_state[0]=1;if(init_i&&init_role_i==3)g_load_state[1]=1;g_load_address=init_address_i;g_load_acc=init_acc_i;g_load_target_acc=init_target_acc_i;g_load_trace=init_trace_i;
+  g_load_input='0;g_input_address=idx_q;g_input_value=0;g_tick='0;g_evaluate='0;g_forward_only='0;g_target_tick='0;g_output_error=40'sd1048576;
+  g_modulation0=-td0_q;g_modulation1=-td1_q;g_input_error_address=idx_q+17;g_read_address=init_address_i;
+  g_candidate_load='0;g_candidate_tick='0;g_candidate_load_lane=candidate_lane_q;g_candidate_read_lane=selector_index;g_candidate_load_address=idx_q;g_candidate_load_value=0;
+  selected_g_input_error=g_value0<g_value1?g_input_error0:g_input_error1;
+  selector_start=0;selector_score_valid=0;control_prediction_update=0;control_reward_update=0;control_reward_q28=$signed(previous_reward_q20_i)<<<8;
+  case(state_q)
+   SUCCESS_UPDATE:control_reward_update=1;
+   T_LOAD:begin transition_load_input=1;transition_input_value=previous_state_action[idx_q];end
+   T_EVAL:begin transition_tick=1;transition_evaluate=1;end
+   T_ERROR_LOAD:begin transition_load_error=1;transition_error_value={{{{8{{transition_output[31]}}}},transition_output}}-$signed({{{{8{{encoded_role_q20[idx_q*32+31]}}}},encoded_role_q20[idx_q*32+:32]}});end
+   PRED_UPDATE:control_prediction_update=1;
+   T_UPDATE:begin transition_tick=1;transition_evaluate=0;end
+   A_LOAD:begin actor_load_input=1;actor_input_value=$signed(encoded_actor_q16[idx_q*24+:24]);end
+   A_EVAL:begin actor_tick=1;actor_evaluate=1;end
+   TARGET_LOAD:begin g_load_input='1;g_input_value=idx_q<17?$signed(encoded_role_q20[idx_q*32+:32]):$signed(policy_action[idx_q-17])<<<4;end
+   TARGET_START:g_target_tick='1;
+   G_PREV_LOAD:begin g_load_input='1;g_input_value=previous_state_action[idx_q];end
+   G_EVAL:begin g_tick='1;g_evaluate='1;g_forward_only='1;end
+   G_UPDATE:begin g_tick='1;g_evaluate='0;g_forward_only='0;end
+   POLICY_INPUT_LOAD:begin g_load_input='1;g_input_value=idx_q<17?$signed(encoded_role_q20[idx_q*32+:32]):$signed(policy_action[idx_q-17])<<<4;end
+   G_BRIDGE:begin g_tick='1;g_evaluate='1;g_forward_only='0;g_output_error=-40'sd1048576;end
+   A_ERROR_LOAD:begin actor_load_error=1;actor_error_value=sat24(rshift_even($signed({{{{88{{selected_g_input_error[39]}}}},selected_g_input_error}}),4));end
+   A_POLICY:begin actor_tick=1;actor_imitation=0;actor_evaluate=0;actor_rate=0;end
+   POLICY_REEVAL:begin actor_tick=1;actor_evaluate=1;end
+   SELECTOR_START:selector_start=1;
+   CANDIDATE_LOAD:begin g_candidate_load='1;g_candidate_load_value=idx_q<17?$signed(encoded_role_q20[idx_q*32+:32]):$signed(candidate_action(policy_action[idx_q-17],control_radius,candidate_lane_q,idx_q-17))<<<4;end
+   CANDIDATE_G:g_candidate_tick='1;
+   CANDIDATE_SCORE:selector_score_valid=1;
+   IMITATION_ERROR_LOAD:begin actor_load_error=1;actor_error_value=sat24($signed(policy_action[idx_q])-$signed(selected_action[idx_q]));end
+   A_IMITATION:begin actor_tick=1;actor_imitation=1;actor_evaluate=0;actor_rate=control_imitation_rate;end
+   A_IMITATION_WAIT:actor_rate=control_imitation_rate;
+   default:begin end
+  endcase
+  for(integer k=0;k<17;k=k+1)control_prediction_errors[k*32+:32]=transition_error[k];
+ end
+ always_ff@(posedge clk)begin action_valid_o<=0;if(!rst_n)begin state_q<=IDLE;idx_q<=0;candidate_lane_q<=0;first_q<=1;target_q<=0;td0_q<=0;td1_q<=0;action_q16_o<=0;selected_candidate_o<=0;
+  for(integer k=0;k<23;k=k+1)previous_state_action[k]<=0;end else case(state_q)
+   IDLE:if(tick_i&&!init_i)begin idx_q<=0;state_q<=ENCODE;end
+   ENCODE:state_q<=ENCODE_WAIT;ENCODE_WAIT:if(encoder_done)state_q<=DECODE;
+   DECODE:state_q<=DECODE_WAIT;DECODE_WAIT:if(decoder_done)state_q<=first_q?A_LOAD:SUCCESS_UPDATE;
+   SUCCESS_UPDATE:begin idx_q<=0;state_q<=T_LOAD;end
+   T_LOAD:if(idx_q==22)begin idx_q<=0;state_q<=T_EVAL;end else idx_q<=idx_q+1;
+   T_EVAL:state_q<=T_EVAL_WAIT;T_EVAL_WAIT:if(transition_done)begin idx_q<=0;state_q<=T_ERROR_LOAD;end
+   T_ERROR_LOAD:begin transition_error[idx_q]<=sat32($signed(transition_output)-$signed(encoded_role_q20[idx_q*32+:32]));if(idx_q==16)begin idx_q<=0;state_q<=PRED_UPDATE;end else idx_q<=idx_q+1;end
+   PRED_UPDATE:state_q<=T_UPDATE;T_UPDATE:state_q<=T_UPDATE_WAIT;T_UPDATE_WAIT:if(transition_done)begin idx_q<=0;state_q<=A_LOAD;end
+   A_LOAD:if(idx_q==16)begin idx_q<=0;state_q<=A_EVAL;end else idx_q<=idx_q+1;A_EVAL:state_q<=A_EVAL_WAIT;
+   A_EVAL_WAIT:if(actor_done)begin idx_q<=0;state_q<=A_CAPTURE;end A_CAPTURE:begin policy_action[idx_q]<=actor_action;if(idx_q==5)begin idx_q<=0;state_q<=first_q?SELECTOR_START:TARGET_LOAD;end else idx_q<=idx_q+1;end
+   TARGET_LOAD:if(idx_q==22)begin idx_q<=0;state_q<=TARGET_START;end else idx_q<=idx_q+1;TARGET_START:state_q<=TARGET_WAIT;
+   TARGET_WAIT:if(&g_target_done)begin continuation_q<=g_target_value0<g_target_value1?g_target_value0:g_target_value1;
+    target_q<=sat32($signed(previous_reward_q20_i)+rshift_even($signed(g_target_value0<g_target_value1?g_target_value0:g_target_value1)*128'sd{round(.99*(1<<20))},20));idx_q<=0;state_q<=G_PREV_LOAD;end
+   G_PREV_LOAD:if(idx_q==22)begin idx_q<=0;state_q<=G_EVAL;end else idx_q<=idx_q+1;G_EVAL:state_q<=G_EVAL_WAIT;
+   G_EVAL_WAIT:if(&g_done)begin td0_q<=sat32($signed(target_q)-$signed(g_value0));td1_q<=sat32($signed(target_q)-$signed(g_value1));state_q<=G_UPDATE;end
+   G_UPDATE:state_q<=G_UPDATE_WAIT;G_UPDATE_WAIT:if(&g_done)begin idx_q<=0;state_q<=POLICY_INPUT_LOAD;end
+   POLICY_INPUT_LOAD:if(idx_q==22)begin idx_q<=0;state_q<=G_BRIDGE;end else idx_q<=idx_q+1;G_BRIDGE:state_q<=G_BRIDGE_WAIT;
+   G_BRIDGE_WAIT:if(&g_done)begin idx_q<=0;state_q<=A_ERROR_LOAD;end A_ERROR_LOAD:if(idx_q==5)begin idx_q<=0;state_q<=A_POLICY;end else idx_q<=idx_q+1;
+   A_POLICY:state_q<=A_POLICY_WAIT;A_POLICY_WAIT:if(actor_done)begin idx_q<=0;state_q<=POLICY_REEVAL;end
+   POLICY_REEVAL:state_q<=POLICY_REEVAL_WAIT;POLICY_REEVAL_WAIT:if(actor_done)begin idx_q<=0;state_q<=POLICY_RECAPTURE;end
+   POLICY_RECAPTURE:begin policy_action[idx_q]<=actor_action;if(idx_q==5)begin idx_q<=0;state_q<=SELECTOR_START;end else idx_q<=idx_q+1;end
+   SELECTOR_START:begin candidate_lane_q<=0;idx_q<=0;state_q<=CANDIDATE_LOAD;end
+   CANDIDATE_LOAD:if(idx_q==22)begin idx_q<=0;if(candidate_lane_q==64)state_q<=CANDIDATE_G;else candidate_lane_q<=candidate_lane_q+1;end else idx_q<=idx_q+1;CANDIDATE_G:state_q<=CANDIDATE_G_WAIT;
+   CANDIDATE_G_WAIT:if(&g_candidate_done)state_q<=CANDIDATE_SCORE;CANDIDATE_SCORE:state_q<=CANDIDATE_ADVANCE;
+   CANDIDATE_ADVANCE:if(selector_done)begin for(integer k=0;k<6;k=k+1)selected_action[k]<=selector_action[k*24+:24];selected_candidate_o<=selector_selected;idx_q<=0;state_q<=IMITATION_ERROR_LOAD;end else state_q<=CANDIDATE_SCORE;
+   IMITATION_ERROR_LOAD:if(idx_q==5)begin idx_q<=0;state_q<=A_IMITATION;end else idx_q<=idx_q+1;A_IMITATION:state_q<=A_IMITATION_WAIT;
+   A_IMITATION_WAIT:if(actor_done)state_q<=COMPLETE;COMPLETE:begin for(integer k=0;k<17;k=k+1)previous_state_action[k]<=$signed(encoded_role_q20[k*32+:32]);
+    for(integer k=0;k<6;k=k+1)begin previous_state_action[17+k]<=$signed(selected_action[k])<<<4;action_q16_o[k*24+:24]<=selected_action[k];end action_valid_o<=1;first_q<=0;state_q<=IDLE;end
+   default:state_q<=IDLE;endcase end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_walker_eligibility_synapse_test(path: Path,module: str,capture_path: Path,role: str) -> None:
+    """Compare the canonical RTL primitive with captured integer post-state."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    pre_acc=np.concatenate([d[f"{role}_pre_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("Wacc","bacc")])
+    pre_trace=np.concatenate([d[f"{role}_trace_{kind}{layer}_pre"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    gradient=np.concatenate([d[f"{role}_gradient_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    target_pre=np.concatenate([d[f"target_{role}_pre_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("Wacc","bacc")])
+    post_acc=np.concatenate([d[f"{role}_post_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("Wacc","bacc")])
+    post_trace=np.concatenate([d[f"{role}_trace_{kind}{layer}_post"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    target_post=np.concatenate([d[f"target_{role}_post_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("Wacc","bacc")])
+    values=(pre_acc,pre_trace,gradient,target_pre,post_acc,post_trace,target_post)
+    count=int(pre_acc.size)
+    names=(f"{role}_pre_acc",f"{role}_pre_trace",f"{role}_gradient",f"target_{role}_pre_acc",
+           f"{role}_post_acc",f"{role}_post_trace",f"target_{role}_post_acc")
+    def literal(width: int, value: int) -> str:
+        return f"-{width}'sd{-value}" if value < 0 else f"{width}'sd{value}"
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True)
+    widths=(64,40,40,64,64,40,64);memory_paths=[]
+    for name,width,value in zip(names,widths,values,strict=True):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(item)&mask:0{(width+3)//4}x}\n" for item in value),encoding="ascii")
+        memory_paths.append(target)
+    modulation=-int(d[f"{role}_td_error_q"]);rate=round(3e-6*float(d["plasticity_scale"])*(1<<30))
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_{role};localparam N={count};logic signed[63:0]weight_acc_i,target_acc_i,weight_acc_o,target_acc_o;
+logic signed[39:0]eligibility_i,gradient_i,eligibility_o;logic signed[31:0]decay_q20_i=32'sd{round(.95*(1<<20))};
+logic signed[31:0]modulation_q20_i={literal(32,modulation)},clip_q20_i=32'sd{10*(1<<20)};
+logic signed[31:0]learning_rate_q30_i=32'sd{rate},target_rate_q30_i=32'sd{round(.005*(1<<30))};
+logic signed[63:0]w[0:N-1],t[0:N-1],ew[0:N-1],et[0:N-1];logic signed[39:0]e[0:N-1],g[0:N-1],ee[0:N-1];integer i;{module} dut(.*);
+initial begin $readmemh("{memory_paths[0]}",w);$readmemh("{memory_paths[1]}",e);$readmemh("{memory_paths[2]}",g);
+$readmemh("{memory_paths[3]}",t);$readmemh("{memory_paths[4]}",ew);$readmemh("{memory_paths[5]}",ee);$readmemh("{memory_paths[6]}",et);
+for(i=0;i<N;i=i+1)begin weight_acc_i=w[i];eligibility_i=e[i];gradient_i=g[i];target_acc_i=t[i];#1;
+if(weight_acc_o!==ew[i])$fatal(1,"weight %0d in=%0d got=%0d expected=%0d trace=%0d grad=%0d next_trace=%0d modulated=%0d rate=%0d",i,weight_acc_i,weight_acc_o,ew[i],eligibility_i,gradient_i,dut.trace_next,dut.modulated,learning_rate_q30_i);if(eligibility_o!==ee[i])$fatal(1,"trace %0d got=%0d expected=%0d",i,eligibility_o,ee[i]);
+if(target_acc_o!==et[i])$fatal(1,"target %0d",i);end $display("PASS tb_{module}_{role} (%0d canonical updates)",N);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_local_synapse_test(
+    path: Path, module: str, capture_path: Path, role: str
+) -> None:
+    """Check a state-owning local synapse against every captured role update."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    if role == "transition":
+        pre=np.concatenate([d[f"transition_pre_{kind}{layer}"].reshape(-1)
+            for layer in range(3) for kind in ("Wacc","bacc")])
+        trace=np.zeros(pre.size,dtype=np.int64)
+        gradient=np.concatenate([d[f"transition_gradient_{kind}{layer}"].reshape(-1)
+            for layer in range(3) for kind in ("W","b")])
+        target=np.zeros(pre.size,dtype=np.int64)
+        post=np.concatenate([d[f"transition_post_{kind}{layer}"].reshape(-1)
+            for layer in range(3) for kind in ("Wacc","bacc")])
+        post_trace=np.zeros(pre.size,dtype=np.int64);post_target=np.zeros(pre.size,dtype=np.int64)
+        decay=0;modulation=1<<20;rate=round(1e-5*(1<<30));target_rate=0
+    else:
+        pre=np.concatenate([d[f"{role}_pre_{kind}{layer}"].reshape(-1)
+            for layer in range(3) for kind in ("Wacc","bacc")])
+        trace=np.concatenate([d[f"{role}_trace_{kind}{layer}_pre"].reshape(-1)
+            for layer in range(3) for kind in ("W","b")])
+        gradient=np.concatenate([d[f"{role}_gradient_{kind}{layer}"].reshape(-1)
+            for layer in range(3) for kind in ("W","b")])
+        target=np.concatenate([d[f"target_{role}_pre_{kind}{layer}"].reshape(-1)
+            for layer in range(3) for kind in ("Wacc","bacc")])
+        post=np.concatenate([d[f"{role}_post_{kind}{layer}"].reshape(-1)
+            for layer in range(3) for kind in ("Wacc","bacc")])
+        post_trace=np.concatenate([d[f"{role}_trace_{kind}{layer}_post"].reshape(-1)
+            for layer in range(3) for kind in ("W","b")])
+        post_target=np.concatenate([d[f"target_{role}_post_{kind}{layer}"].reshape(-1)
+            for layer in range(3) for kind in ("Wacc","bacc")])
+        decay=round(.95*(1<<20));modulation=-int(d[f"{role}_td_error_q"])
+        rate=round(3e-6*float(d["plasticity_scale"])*(1<<30));target_rate=round(.005*(1<<30))
+    arrays=(pre,target,trace,gradient,post,post_target,post_trace)
+    widths=(64,64,40,40,64,64,40);memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths=[]
+    for index,(array,width) in enumerate(zip(arrays,widths,strict=True)):
+        target_path=(memory_dir/f"{role}_local_synapse_{index}.mem").resolve();mask=(1<<width)-1
+        target_path.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths.append(target_path)
+    modulation_literal=(f"-32'sd{-modulation}" if modulation < 0 else f"32'sd{modulation}")
+    clip_threshold=0 if modulation == 0 else ((10<<20)<<20)//abs(modulation)
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_{role};localparam N={pre.size};logic clk=0,rst_n=0,load_i=0,update_i=0;always #1 clk=~clk;
+logic signed[63:0]load_weight_acc_i,load_target_acc_i,weight_acc_o,target_acc_o;
+logic signed[39:0]load_eligibility_i,gradient_i,eligibility_o;
+logic signed[31:0]decay_q20_i=32'sd{decay},modulation_q20_i={modulation_literal},clip_q20_i=32'sd{10<<20};
+logic signed[63:0]clip_threshold_i=64'sd{clip_threshold};
+logic signed[31:0]learning_rate_q30_i=32'sd{rate},target_rate_q30_i=32'sd{target_rate};
+logic signed[63:0]pre[0:N-1],target[0:N-1],post[0:N-1],post_target[0:N-1];
+logic signed[39:0]trace[0:N-1],gradient[0:N-1],post_trace[0:N-1];integer i;{module} #(.STORE_ELIGIBILITY({0 if role == "transition" else 1})) dut(.*);
+initial begin $readmemh("{paths[0]}",pre);$readmemh("{paths[1]}",target);$readmemh("{paths[2]}",trace);$readmemh("{paths[3]}",gradient);
+$readmemh("{paths[4]}",post);$readmemh("{paths[5]}",post_target);$readmemh("{paths[6]}",post_trace);repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<N;i=i+1)begin load_weight_acc_i=pre[i];load_target_acc_i=target[i];load_eligibility_i=trace[i];gradient_i=gradient[i];load_i=1;@(negedge clk);load_i=0;
+update_i=1;@(negedge clk);update_i=0;#1;if(weight_acc_o!==post[i])$fatal(1,"weight %0d",i);if(target_acc_o!==post_target[i])$fatal(1,"target %0d",i);if(eligibility_o!==post_trace[i])$fatal(1,"trace %0d",i);end
+$display("PASS tb_{module}_{role} (%0d state-owning local synapse updates)",N);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_local_actor_synapse_test(
+    path: Path, module: str, capture_path: Path
+) -> None:
+    """Check the state-owning actor cell across policy and imitation phases."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    arrays=[]
+    for prefix in ("actor_pre", "actor_trace"):
+        suffix="_pre" if prefix == "actor_trace" else ""
+        arrays.append(np.concatenate([d[f"{prefix}_{kind}{layer}{suffix}"].reshape(-1)
+            for layer in range(3) for kind in (("W","b") if prefix == "actor_trace" else ("Wacc","bacc"))]))
+    arrays.extend((
+        np.concatenate([d[f"actor_gradient_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("W","b")]),
+        np.concatenate([d[f"actor_policy_post_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")]),
+        np.concatenate([d[f"actor_trace_{kind}{layer}_post"].reshape(-1) for layer in range(3) for kind in ("W","b")]),
+        np.concatenate([d[f"actor_imitation_gradient_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("W","b")]),
+        np.concatenate([d[f"actor_final_post_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")]),
+    ))
+    widths=(64,40,32,64,40,32,64);memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths=[]
+    for index,(array,width) in enumerate(zip(arrays,widths,strict=True)):
+        target=(memory_dir/f"actor_local_synapse_{index}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths.append(target)
+    rate=round(1e-5*float(d["plasticity_scale"])*(1<<30));count=arrays[0].size
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam N={count};logic clk=0,rst_n=0,load_i=0,policy_update_i=0,imitation_update_i=0;always #1 clk=~clk;
+logic signed[63:0]load_weight_acc_i,weight_acc_o;logic signed[39:0]load_eligibility_i,eligibility_o;
+logic signed[31:0]gradient_i,imitation_gradient_i;logic signed[31:0]imitation_learning_rate_q30_i=32'sd{rate};
+logic signed[63:0]pre[0:N-1],policy_post[0:N-1],final_post[0:N-1];logic signed[39:0]trace[0:N-1],trace_post[0:N-1];
+logic signed[31:0]gradient[0:N-1],imitation_gradient[0:N-1];integer i;{module} dut(.*);
+initial begin $readmemh("{paths[0]}",pre);$readmemh("{paths[1]}",trace);$readmemh("{paths[2]}",gradient);$readmemh("{paths[3]}",policy_post);
+$readmemh("{paths[4]}",trace_post);$readmemh("{paths[5]}",imitation_gradient);$readmemh("{paths[6]}",final_post);repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<N;i=i+1)begin load_weight_acc_i=pre[i];load_eligibility_i=trace[i];gradient_i=gradient[i];imitation_gradient_i=imitation_gradient[i];load_i=1;@(negedge clk);load_i=0;
+policy_update_i=1;@(negedge clk);policy_update_i=0;#1;if(weight_acc_o!==policy_post[i])$fatal(1,"policy weight %0d",i);if(eligibility_o!==trace_post[i])$fatal(1,"policy trace %0d",i);
+imitation_update_i=1;@(negedge clk);imitation_update_i=0;#1;if(weight_acc_o!==final_post[i])$fatal(1,"imitation weight %0d",i);if(eligibility_o!==trace_post[i])$fatal(1,"imitation trace %0d",i);end
+$display("PASS tb_{module} (%0d state-owning actor updates)",N);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_neuron_update_lane_test(
+    path: Path, module: str, capture_path: Path
+) -> None:
+    """Check the registered neuron-local lane against every captured G0 update."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    arrays=(
+        np.concatenate([d[f"g0_pre_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")]),
+        np.concatenate([d[f"target_g0_pre_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")]),
+        np.concatenate([d[f"g0_trace_{kind}{layer}_pre"].reshape(-1) for layer in range(3) for kind in ("W","b")]),
+        np.concatenate([d[f"g0_gradient_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("W","b")]),
+        np.concatenate([d[f"g0_post_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")]),
+        np.concatenate([d[f"target_g0_post_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")]),
+        np.concatenate([d[f"g0_trace_{kind}{layer}_post"].reshape(-1) for layer in range(3) for kind in ("W","b")]),
+    )
+    widths=(64,64,40,40,64,64,40);memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths=[]
+    for index,(array,width) in enumerate(zip(arrays,widths,strict=True)):
+        target=(memory_dir/f"neuron_lane_{index}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths.append(target)
+    modulation=-int(d["g0_td_error_q"]);threshold=((10<<20)<<20)//abs(modulation)
+    rate=round(3e-6*float(d["plasticity_scale"])*(1<<30));count=arrays[0].size
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam N={count};logic clk=0,rst_n=0,start_i=0,done_o;always #1 clk=~clk;
+logic signed[63:0]weight_acc_i,target_acc_i,weight_acc_o,target_acc_o,clip_threshold_i=64'sd{threshold};
+logic signed[39:0]eligibility_i,gradient_i,eligibility_o;logic signed[31:0]decay_q20_i=32'sd{round(.95*(1<<20))};
+logic signed[31:0]modulation_q20_i=-32'sd{-modulation},clip_q20_i=32'sd{10<<20},learning_rate_q30_i=32'sd{rate},target_rate_q30_i=32'sd{round(.005*(1<<30))};
+logic signed[63:0]w[0:N-1],target[0:N-1],ew[0:N-1],et[0:N-1];logic signed[39:0]e[0:N-1],g[0:N-1],ee[0:N-1];integer i;{module} dut(.*);
+initial begin $readmemh("{paths[0]}",w);$readmemh("{paths[1]}",target);$readmemh("{paths[2]}",e);$readmemh("{paths[3]}",g);$readmemh("{paths[4]}",ew);$readmemh("{paths[5]}",et);$readmemh("{paths[6]}",ee);
+repeat(2)@(negedge clk);rst_n=1;for(i=0;i<N;i=i+1)begin weight_acc_i=w[i];target_acc_i=target[i];eligibility_i=e[i];gradient_i=g[i];start_i=1;@(negedge clk);start_i=0;#1;
+wait(done_o);#1;if(weight_acc_o!==ew[i])$fatal(1,"weight %0d",i);if(target_acc_o!==et[i])$fatal(1,"target %0d",i);if(eligibility_o!==ee[i])$fatal(1,"trace %0d",i);@(negedge clk);end
+$display("PASS tb_{module} (%0d registered neuron-local updates)",N);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_local_g_neuron_test(
+    path: Path, module: str, capture_path: Path, layer: int
+) -> None:
+    """Verify one synapse-owned G neuron against its captured forward/update state."""
+    from inference_engine import FixedLocalMLP, fixed_round_shift
+
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    network=FixedLocalMLP(
+        [d[f"g0_pre_Wacc{layer}"] for layer in range(3)],
+        [d[f"g0_pre_bacc{layer}"] for layer in range(3)],20,32,40,
+    )
+    _,activations,_=network.forward_cache(d["previous_state_action_q"])
+    row=0
+    inputs=np.asarray(activations[layer],dtype=np.int64)
+    expected_output=int(np.asarray(activations[layer+1]).reshape(-1)[row])
+    pre_weight=np.concatenate((d[f"g0_pre_Wacc{layer}"][row].reshape(-1),d[f"g0_pre_bacc{layer}"][row:row+1]))
+    pre_target=np.concatenate((d[f"target_g0_pre_Wacc{layer}"][row].reshape(-1),d[f"target_g0_pre_bacc{layer}"][row:row+1]))
+    pre_trace=np.concatenate((d[f"g0_trace_W{layer}_pre"][row].reshape(-1),d[f"g0_trace_b{layer}_pre"][row:row+1]))
+    post_weight=np.concatenate((d[f"g0_post_Wacc{layer}"][row].reshape(-1),d[f"g0_post_bacc{layer}"][row:row+1]))
+    post_target=np.concatenate((d[f"target_g0_post_Wacc{layer}"][row].reshape(-1),d[f"target_g0_post_bacc{layer}"][row:row+1]))
+    post_trace=np.concatenate((d[f"g0_trace_W{layer}_post"][row].reshape(-1),d[f"g0_trace_b{layer}_post"][row:row+1]))
+    output_error=int(np.asarray(d[f"g0_gradient_b{layer}"]).reshape(-1)[row])
+    expected_input_error=np.clip(
+        fixed_round_shift(
+            np.asarray(d[f"g0_pre_W{layer}"][row],dtype=np.int64)*output_error,20
+        ),-(1<<39),(1<<39)-1,
+    ).astype(np.int64)
+    expected_input_product=(
+        np.asarray(d[f"g0_pre_W{layer}"][row],dtype=np.int64)*output_error
+    ).astype(object)
+    def literal(width: int,value: int)->str:
+        return f"-{width}'sd{-value}" if value<0 else f"{width}'sd{value}"
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True)
+    arrays=(inputs,pre_weight,pre_target,pre_trace,post_weight,post_target,post_trace,expected_input_error,expected_input_product)
+    widths=(32,64,64,40,64,64,40,40,72);paths=[]
+    for index,(array,width) in enumerate(zip(arrays,widths,strict=True)):
+        target=(memory_dir/f"local_g_neuron_l{layer}_{index}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii")
+        paths.append(target)
+    modulation=-int(d["g0_td_error_q"]);threshold=((10<<20)<<20)//abs(modulation)
+    rate=round(3e-6*float(d["plasticity_scale"])*(1<<30));fanin=inputs.size;synapses=fanin+1
+    test_module=f"tb_{module}_l{layer}"
+    path.write_text(f'''`timescale 1ns/1ps
+module {test_module};localparam FANIN={fanin},SYNAPSES=FANIN+1;logic clk=0,rst_n=0;always #1 clk=~clk;
+logic load_state_i=0,load_input_i=0,start_i=0,update_i=1,target_forward_i=0,eligibility_zero_i=0,eligibility_write_i=1,done_o;logic[8:0]load_address_i=0,read_address_i=0;
+logic[7:0]load_input_address_i=0;logic signed[63:0]load_weight_i,load_target_i,read_weight_o,read_target_o;
+logic signed[39:0]load_eligibility_i,read_eligibility_o;logic signed[31:0]load_input_value_i,value_o;
+logic[7:0]read_input_error_address_i=0;logic signed[39:0]read_input_error_o;
+logic signed[71:0]read_input_error_product_o;
+logic signed[39:0]output_error_i={literal(40,output_error)};logic signed[31:0]decay_q20_i=32'sd{round(.95*(1<<20))};
+logic signed[31:0]modulation_q20_i=-32'sd{-modulation},clip_q20_i=32'sd{10<<20};logic signed[63:0]clip_threshold_i=64'sd{threshold};
+logic signed[31:0]learning_rate_q30_i=32'sd{rate},target_rate_q30_i=32'sd{round(.005*(1<<30))};
+logic signed[31:0]inputs[0:FANIN-1];logic signed[63:0]pre_w[0:SYNAPSES-1],pre_t[0:SYNAPSES-1],post_w[0:SYNAPSES-1],post_t[0:SYNAPSES-1];
+logic signed[39:0]pre_e[0:SYNAPSES-1],post_e[0:SYNAPSES-1];integer i;
+logic signed[39:0]expected_input_error[0:FANIN-1];
+logic signed[71:0]expected_input_product[0:FANIN-1];
+{module} #(.FANIN(FANIN),.RELU({1 if layer < 2 else 0})) dut(.*);
+initial begin
+ $readmemh("{paths[0]}",inputs);$readmemh("{paths[1]}",pre_w);$readmemh("{paths[2]}",pre_t);$readmemh("{paths[3]}",pre_e);
+ $readmemh("{paths[4]}",post_w);$readmemh("{paths[5]}",post_t);$readmemh("{paths[6]}",post_e);
+ $readmemh("{paths[7]}",expected_input_error);
+ $readmemh("{paths[8]}",expected_input_product);
+ repeat(2)@(negedge clk);rst_n=1;
+ for(i=0;i<SYNAPSES;i=i+1)begin load_address_i=i;load_weight_i=pre_w[i];load_target_i=pre_t[i];load_eligibility_i=pre_e[i];load_state_i=1;@(negedge clk);end load_state_i=0;
+ for(i=0;i<FANIN;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);end load_input_i=0;
+ for(i=0;i<FANIN;i=i+1)begin read_input_error_address_i=i;#1;if(read_input_error_o!==expected_input_error[i])$fatal(1,"input error %0d",i);
+  if(read_input_error_product_o!==expected_input_product[i])$fatal(1,"input product %0d",i);end
+ start_i=1;@(negedge clk);start_i=0;wait(done_o);#1;
+ if(value_o!=={literal(32,expected_output)})$fatal(1,"forward value got %0d expected %0d",value_o,{literal(32,expected_output)});
+ for(i=0;i<SYNAPSES;i=i+1)begin read_address_i=i;#1;if(read_weight_o!==post_w[i])$fatal(1,"weight %0d",i);
+  if(read_target_o!==post_t[i])$fatal(1,"target %0d",i);if(read_eligibility_o!==post_e[i])$fatal(1,"trace %0d",i);end
+ $display("PASS {test_module} (%0d synapse-owned states, exact forward and update)",SYNAPSES);$finish;
+end endmodule
+''',encoding="ascii")
+
+
+def write_walker_local_g_layer_test(
+    path: Path, module: str, capture_path: Path, layer: int
+) -> None:
+    """Verify every physical neuron and synapse in one captured Walker G layer."""
+    from inference_engine import FixedLocalMLP, fixed_round_shift
+
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    network=FixedLocalMLP(
+        [d[f"g0_pre_Wacc{index}"] for index in range(3)],
+        [d[f"g0_pre_bacc{index}"] for index in range(3)],20,32,40,
+    )
+    _,activations,_=network.forward_cache(d["previous_state_action_q"])
+    inputs=np.asarray(activations[layer],dtype=np.int64).reshape(-1)
+    expected_values=np.asarray(activations[layer+1],dtype=np.int64).reshape(-1)
+    neurons=expected_values.size;fanin=inputs.size;synapses=fanin+1;total=neurons*synapses
+
+    def interleave(weights: np.ndarray,bias: np.ndarray) -> np.ndarray:
+        return np.concatenate([
+            np.concatenate((weights[row].reshape(-1),bias[row:row+1]))
+            for row in range(neurons)
+        ]).astype(np.int64)
+
+    pre_weight=interleave(d[f"g0_pre_Wacc{layer}"],d[f"g0_pre_bacc{layer}"])
+    pre_target=interleave(d[f"target_g0_pre_Wacc{layer}"],d[f"target_g0_pre_bacc{layer}"])
+    pre_trace=interleave(d[f"g0_trace_W{layer}_pre"],d[f"g0_trace_b{layer}_pre"])
+    post_weight=interleave(d[f"g0_post_Wacc{layer}"],d[f"g0_post_bacc{layer}"])
+    post_target=interleave(d[f"target_g0_post_Wacc{layer}"],d[f"target_g0_post_bacc{layer}"])
+    post_trace=interleave(d[f"g0_trace_W{layer}_post"],d[f"g0_trace_b{layer}_post"])
+    output_error=np.asarray(d[f"g0_gradient_b{layer}"],dtype=np.int64).reshape(-1)
+    visible_weight=np.asarray(d[f"g0_pre_W{layer}"],dtype=np.int64)
+    expected_input_error=np.asarray([
+        int(np.clip(fixed_round_shift(sum(
+            int(visible_weight[row,column])*int(output_error[row])
+            for row in range(neurons)
+        ),20),-(1<<39),(1<<39)-1))
+        for column in range(fanin)
+    ],dtype=np.int64)
+    arrays=(inputs,expected_values,pre_weight,pre_target,pre_trace,post_weight,post_target,post_trace,output_error,expected_input_error)
+    widths=(32,32,64,64,40,64,64,40,40,40);memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths=[]
+    for index,(array,width) in enumerate(zip(arrays,widths,strict=True)):
+        target=memory_dir/f"local_g_layer_l{layer}_{index}.mem";mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths.append(target.resolve())
+    modulation=-int(d["g0_td_error_q"]);threshold=0 if modulation==0 else ((10<<20)<<20)//abs(modulation)
+    rate=round(3e-6*float(d["plasticity_scale"])*(1<<30));state_aw=max(1,(total-1).bit_length());local_aw=max(1,(synapses-1).bit_length());input_aw=max(1,(fanin-1).bit_length())
+    def literal(width: int,value: int)->str:
+        return f"-{width}'sd{-value}" if value<0 else f"{width}'sd{value}"
+    test_module=f"tb_{module}_l{layer}"
+    path.write_text(f'''`timescale 1ns/1ps
+module {test_module};localparam FANIN={fanin},NEURONS={neurons},SYNAPSES=FANIN+1,TOTAL=NEURONS*SYNAPSES;
+logic clk=0,rst_n=0;always #1 clk=~clk;logic load_state_i=0,load_input_i=0,start_i=0,update_i=1,target_forward_i=0,eligibility_zero_i=0,eligibility_write_i=1,done_o;
+logic[{state_aw-1}:0]load_state_address_i=0,read_state_address_i=0;logic[{input_aw-1}:0]load_input_address_i=0;
+logic signed[63:0]load_weight_i,load_target_i,read_weight_o,read_target_o;logic signed[39:0]load_eligibility_i,read_eligibility_o;
+logic signed[31:0]load_input_value_i;logic signed[NEURONS*40-1:0]output_error_i;logic signed[NEURONS*32-1:0]value_o;
+logic error_start_i=0,error_done_o;logic signed[FANIN*40-1:0]input_error_o;
+logic signed[31:0]decay_q20_i=32'sd{round(.95*(1<<20))},modulation_q20_i={literal(32,modulation)},clip_q20_i=32'sd{10<<20};
+logic signed[63:0]clip_threshold_i=64'sd{threshold};logic signed[31:0]learning_rate_q30_i=32'sd{rate},target_rate_q30_i=32'sd{round(.005*(1<<30))};
+logic signed[31:0]inputs[0:FANIN-1],expected_values[0:NEURONS-1];logic signed[63:0]pre_w[0:TOTAL-1],pre_t[0:TOTAL-1],post_w[0:TOTAL-1],post_t[0:TOTAL-1];
+logic signed[39:0]pre_e[0:TOTAL-1],post_e[0:TOTAL-1],errors[0:NEURONS-1],expected_input_error[0:FANIN-1];integer i;
+{module} #(.FANIN(FANIN),.NEURONS(NEURONS),.RELU({1 if layer<2 else 0})) dut(.*);
+initial begin
+ $readmemh("{paths[0]}",inputs);$readmemh("{paths[1]}",expected_values);$readmemh("{paths[2]}",pre_w);$readmemh("{paths[3]}",pre_t);$readmemh("{paths[4]}",pre_e);
+ $readmemh("{paths[5]}",post_w);$readmemh("{paths[6]}",post_t);$readmemh("{paths[7]}",post_e);$readmemh("{paths[8]}",errors);$readmemh("{paths[9]}",expected_input_error);
+ repeat(2)@(negedge clk);rst_n=1;
+ for(i=0;i<TOTAL;i=i+1)begin load_state_address_i=i;load_weight_i=pre_w[i];load_target_i=pre_t[i];load_eligibility_i=pre_e[i];load_state_i=1;@(negedge clk);end load_state_i=0;
+ for(i=0;i<FANIN;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);end load_input_i=0;
+ for(i=0;i<NEURONS;i=i+1)output_error_i[i*40+:40]=errors[i];
+ update_i=0;start_i=1;@(negedge clk);start_i=0;wait(done_o);#1;
+ for(i=0;i<NEURONS;i=i+1)if($signed(value_o[i*32+:32])!==expected_values[i])$fatal(1,"value %0d got %0d expected %0d",i,$signed(value_o[i*32+:32]),expected_values[i]);
+ error_start_i=1;@(negedge clk);error_start_i=0;wait(error_done_o);#1;
+ for(i=0;i<FANIN;i=i+1)if($signed(input_error_o[i*40+:40])!==expected_input_error[i])$fatal(1,"input error %0d got %0d expected %0d",i,$signed(input_error_o[i*40+:40]),expected_input_error[i]);
+ update_i=1;start_i=1;@(negedge clk);start_i=0;wait(done_o);#1;
+ for(i=0;i<TOTAL;i=i+1)begin read_state_address_i=i;#1;if(read_weight_o!==post_w[i])$fatal(1,"weight %0d",i);if(read_target_o!==post_t[i])$fatal(1,"target %0d",i);if(read_eligibility_o!==post_e[i])$fatal(1,"trace %0d",i);end
+ $display("PASS {test_module} (%0d physical neurons, %0d locally owned synapses)",NEURONS,TOTAL);$finish;
+end endmodule
+''',encoding="ascii")
+
+
+def write_walker_local_error_accumulator_test(
+    path: Path, module: str, capture_path: Path, layer: int
+) -> None:
+    """Verify exact sum-then-round local error transport for one G layer."""
+    from inference_engine import FixedLocalMLP, fixed_round_shift
+
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    network=FixedLocalMLP(
+        [d[f"g0_pre_Wacc{index}"] for index in range(3)],
+        [d[f"g0_pre_bacc{index}"] for index in range(3)],20,32,40,
+    )
+    _,activations,preactivations=network.forward_cache(d["previous_state_action_q"])
+    weights=network.visible_weights()[layer]
+    downstream_error=np.asarray(d[f"g0_gradient_b{layer}"],dtype=np.int64)
+    products=(weights.T.astype(object)*downstream_error.astype(object)[None,:])
+    summed=np.asarray([sum(row) for row in products],dtype=object)
+    expected=np.asarray(fixed_round_shift(summed,20),dtype=object)
+    expected=np.asarray([max(-(1<<39),min((1<<39)-1,int(value))) for value in expected],dtype=np.int64)
+    if layer==0:
+        _,_,reference=network.local_gradients(
+            np.asarray(d["g0_gradient_b2"],dtype=np.int64),activations,preactivations
+        )
+        reference=np.asarray(reference,dtype=np.int64)
+    else:
+        reference=np.where(
+            np.asarray(preactivations[layer-1])>0,expected,0
+        ).astype(np.int64)
+        captured=np.asarray(d[f"g0_gradient_b{layer-1}"],dtype=np.int64)
+        if not np.array_equal(reference,captured):
+            raise RuntimeError(f"local error transport does not match captured G0 layer {layer-1}")
+    if layer==0 and not np.array_equal(expected,reference):
+        raise RuntimeError("local error transport does not match canonical G0 input error")
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True)
+    product_path=(memory_dir/f"local_error_products_l{layer}.mem").resolve()
+    expected_path=(memory_dir/f"local_error_expected_l{layer}.mem").resolve()
+    product_path.write_text("".join(f"{int(value)&((1<<72)-1):018x}\n" for value in products.reshape(-1)),encoding="ascii")
+    expected_path.write_text("".join(f"{int(value)&((1<<40)-1):010x}\n" for value in expected),encoding="ascii")
+    fanin,fanout=products.shape;test_module=f"tb_{module}_l{layer}"
+    path.write_text(f'''`timescale 1ns/1ps
+module {test_module};localparam FANIN={fanin},FANOUT={fanout};logic clk=0,rst_n=0,clear_i=0,product_valid_i=0,finish_i=0,done_o;always #1 clk=~clk;
+logic signed[71:0]product_i,products[0:FANIN*FANOUT-1];logic signed[39:0]error_o,expected[0:FANIN-1];integer i,j;{module} dut(.*);
+initial begin $readmemh("{product_path}",products);$readmemh("{expected_path}",expected);repeat(2)@(negedge clk);rst_n=1;
+ for(i=0;i<FANIN;i=i+1)begin clear_i=1;@(negedge clk);clear_i=0;
+  for(j=0;j<FANOUT;j=j+1)begin product_i=products[i*FANOUT+j];product_valid_i=1;@(negedge clk);end product_valid_i=0;
+  finish_i=1;@(negedge clk);finish_i=0;#1;if(!done_o)$fatal(1,"done %0d",i);if(error_o!==expected[i])$fatal(1,"error %0d got %0d expected %0d",i,error_o,expected[i]);end
+ $display("PASS {test_module} (%0d receiving neurons, %0d local products each)",FANIN,FANOUT);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_transition_synapse_test(path: Path,module: str,capture_path: Path) -> None:
+    """Verify every direct transition gradient/residue update."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    pre=np.concatenate([d[f"transition_pre_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("Wacc","bacc")])
+    gradient=np.concatenate([d[f"transition_gradient_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    post=np.concatenate([d[f"transition_post_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("Wacc","bacc")])
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True)
+    paths=[]
+    for name,width,values in (("transition_pre",64,pre),("transition_gradient",40,gradient),("transition_post",64,post)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in values),encoding="ascii")
+        paths.append(target)
+    count=int(pre.size);rate=round(1e-5*(1<<30))
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_transition;localparam N={count};logic signed[63:0]weight_acc_i,target_acc_i=0,weight_acc_o,target_acc_o;
+logic signed[39:0]eligibility_i=0,gradient_i,eligibility_o;logic signed[31:0]decay_q20_i=0;
+logic signed[31:0]modulation_q20_i=32'sd{1<<20},clip_q20_i=32'sd{10<<20};
+logic signed[31:0]learning_rate_q30_i=32'sd{rate},target_rate_q30_i=0;
+logic signed[63:0]w[0:N-1],ew[0:N-1];logic signed[39:0]g[0:N-1];integer i;{module} dut(.*);
+initial begin $readmemh("{paths[0]}",w);$readmemh("{paths[1]}",g);$readmemh("{paths[2]}",ew);
+for(i=0;i<N;i=i+1)begin weight_acc_i=w[i];gradient_i=g[i];#1;
+if(weight_acc_o!==ew[i])$fatal(1,"transition %0d got=%0d expected=%0d",i,weight_acc_o,ew[i]);end
+$display("PASS tb_{module}_transition (%0d canonical updates)",N);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_actor_synapse_test(path: Path,module: str,capture_path: Path) -> None:
+    """Verify the canonical actor eligibility and imitation updates."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    policy_pre=np.concatenate([d[f"actor_pre_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("Wacc","bacc")])
+    trace_pre=np.concatenate([d[f"actor_trace_{kind}{layer}_pre"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    policy_gradient=np.concatenate([d[f"actor_gradient_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    policy_post=np.concatenate([d[f"actor_policy_post_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("Wacc","bacc")])
+    trace_post=np.concatenate([d[f"actor_trace_{kind}{layer}_post"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    imitation_gradient=np.concatenate([d[f"actor_imitation_gradient_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    final_post=np.concatenate([d[f"actor_final_post_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("Wacc","bacc")])
+    values=(policy_pre,trace_pre,policy_gradient,policy_post,trace_post,
+            imitation_gradient,final_post)
+    names=("actor_pre_acc","actor_trace_pre","actor_policy_gradient",
+           "actor_policy_post_acc","actor_trace_post","actor_imitation_gradient",
+           "actor_final_post_acc")
+    widths=(64,40,40,64,40,40,64)
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True)
+    memory_paths=[]
+    for name,width,value in zip(names,widths,values,strict=True):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(item)&mask:0{(width+3)//4}x}\n" for item in value),encoding="ascii")
+        memory_paths.append(target)
+    count=int(policy_pre.size)
+    imitation_rate=round(1e-5*float(d["plasticity_scale"])*(1<<30))
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_actor;localparam N={count};logic signed[63:0]weight_acc_i,target_acc_i=0,weight_acc_o,target_acc_o;
+logic signed[39:0]eligibility_i,gradient_i,eligibility_o;logic signed[31:0]decay_q20_i,modulation_q20_i,clip_q20_i;
+logic signed[31:0]learning_rate_q30_i,target_rate_q30_i=0;
+logic signed[63:0]w[0:N-1],wp[0:N-1],wf[0:N-1];logic signed[39:0]e[0:N-1],g[0:N-1],ep[0:N-1],ig[0:N-1];integer i;{module} dut(.*);
+initial begin $readmemh("{memory_paths[0]}",w);$readmemh("{memory_paths[1]}",e);$readmemh("{memory_paths[2]}",g);
+$readmemh("{memory_paths[3]}",wp);$readmemh("{memory_paths[4]}",ep);$readmemh("{memory_paths[5]}",ig);$readmemh("{memory_paths[6]}",wf);
+// The canonical local-policy rate is zero, but its Q16 eligibility state still advances.
+decay_q20_i=32'sd{round(.95*(1<<16))};modulation_q20_i=0;clip_q20_i=32'sd{10<<20};learning_rate_q30_i=0;
+for(i=0;i<N;i=i+1)begin weight_acc_i=w[i];eligibility_i=e[i];gradient_i=g[i];#1;
+if(weight_acc_o!==wp[i])$fatal(1,"actor policy weight %0d",i);
+if(eligibility_o!==ep[i])$fatal(1,"actor trace %0d got=%0d expected=%0d",i,eligibility_o,ep[i]);end
+// The inferred action is then absorbed through the actor's direct Q16 local gradient.
+decay_q20_i=0;modulation_q20_i=32'sd{1<<20};learning_rate_q30_i=32'sd{imitation_rate};
+for(i=0;i<N;i=i+1)begin weight_acc_i=wp[i];eligibility_i=0;gradient_i=ig[i];#1;
+if(weight_acc_o!==wf[i])$fatal(1,"actor imitation weight %0d got=%0d expected=%0d",i,weight_acc_o,wf[i]);end
+$display("PASS tb_{module}_actor (%0d policy traces + %0d imitation updates)",N,N);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_transition_gradient_test(path: Path,module: str,capture_path: Path) -> None:
+    """Verify that RTL generates the canonical transition prediction and gradients."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    weights=np.concatenate([d[f"transition_pre_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    gradients=np.concatenate([d[f"transition_gradient_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    inputs=d["previous_state_action_q"].reshape(-1)
+    errors=d["transition_gradient_b2"].reshape(-1)
+    outputs=d["transition_prediction_q"].reshape(-1)
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True)
+    paths=[]
+    for name,width,values in (("transition_visible_weight",32,weights),("transition_input",32,inputs),
+                              ("transition_output_error",40,errors),("transition_expected_gradient",40,gradients),
+                              ("transition_expected_output",32,outputs)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in values),encoding="ascii");paths.append(target)
+    count=int(weights.size)
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_transition;localparam PARAMETERS={count};logic clk=0,rst_n=0,load_weight_i=0,load_input_i=0,load_error_i=0,start_i=0,forward_only_i=0,done_o;
+logic[16:0]load_weight_address_i,read_gradient_address_i;logic[4:0]load_input_address_i;logic[4:0]load_error_address_i,read_output_address_i;
+logic[4:0]read_input_error_address_i=0;logic signed[39:0]read_input_error_o;
+logic signed[31:0]load_weight_value_i,load_input_value_i,read_output_o;logic signed[39:0]load_error_value_i,read_gradient_o;
+logic signed[31:0]weights[0:PARAMETERS-1],inputs[0:22],outputs[0:16];logic signed[39:0]errors[0:16],gradients[0:PARAMETERS-1];integer i;always #1 clk=~clk;
+{module} dut(.*);
+initial begin $readmemh("{paths[0]}",weights);$readmemh("{paths[1]}",inputs);$readmemh("{paths[2]}",errors);$readmemh("{paths[3]}",gradients);$readmemh("{paths[4]}",outputs);
+repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<PARAMETERS;i=i+1)begin load_weight_address_i=i;load_weight_value_i=weights[i];load_weight_i=1;@(negedge clk);load_weight_i=0;end
+for(i=0;i<23;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+for(i=0;i<17;i=i+1)begin load_error_address_i=i;load_error_value_i=errors[i];load_error_i=1;@(negedge clk);load_error_i=0;end
+start_i=1;@(negedge clk);start_i=0;wait(done_o);@(negedge clk);
+for(i=0;i<17;i=i+1)begin read_output_address_i=i;#1;if(read_output_o!==outputs[i])$fatal(1,"output %0d got=%0d expected=%0d a0=%0d z0=%0d a1=%0d z1=%0d",i,read_output_o,outputs[i],dut.a0[0],dut.z0[0],dut.a1[0],dut.z1[0]);end
+for(i=0;i<PARAMETERS;i=i+1)begin read_gradient_address_i=i;#1;if(read_gradient_o!==gradients[i])$fatal(1,"gradient %0d got=%0d expected=%0d",i,read_gradient_o,gradients[i]);end
+$display("PASS tb_{module}_transition (%0d internally generated gradients)",PARAMETERS);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_g_gradient_test(path: Path,module: str,capture_path: Path,role: str) -> None:
+    """Verify one canonical G network's forward value and local gradients."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    weights=np.concatenate([d[f"{role}_pre_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    gradients=np.concatenate([d[f"{role}_gradient_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    inputs=d["previous_state_action_q"].reshape(-1)
+    errors=d[f"{role}_gradient_b2"].reshape(-1)
+    outputs=d[f"{role}_value_q"].reshape(-1)
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True)
+    paths=[]
+    for name,width,values in ((f"{role}_visible_weight",32,weights),(f"{role}_input",32,inputs),
+                              (f"{role}_output_error",40,errors),(f"{role}_expected_gradient",40,gradients),
+                              (f"{role}_expected_output",32,outputs)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in values),encoding="ascii");paths.append(target)
+    count=int(weights.size)
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_{role};localparam PARAMETERS={count};logic clk=0,rst_n=0,load_weight_i=0,load_input_i=0,load_error_i=0,start_i=0,forward_only_i=0,done_o;
+logic[16:0]load_weight_address_i,read_gradient_address_i;logic[4:0]load_input_address_i;logic[0:0]load_error_address_i,read_output_address_i;
+logic[4:0]read_input_error_address_i=0;logic signed[39:0]read_input_error_o;
+logic signed[31:0]load_weight_value_i,load_input_value_i,read_output_o;logic signed[39:0]load_error_value_i,read_gradient_o;
+logic signed[31:0]weights[0:PARAMETERS-1],inputs[0:22],outputs[0:0];logic signed[39:0]errors[0:0],gradients[0:PARAMETERS-1];integer i;always #1 clk=~clk;
+{module} #(.OUTPUTS(1),.PARAMETERS(PARAMETERS),.OUTPUT_ADDRESS_WIDTH(1)) dut(.*);
+initial begin $readmemh("{paths[0]}",weights);$readmemh("{paths[1]}",inputs);$readmemh("{paths[2]}",errors);$readmemh("{paths[3]}",gradients);$readmemh("{paths[4]}",outputs);
+repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<PARAMETERS;i=i+1)begin load_weight_address_i=i;load_weight_value_i=weights[i];load_weight_i=1;@(negedge clk);load_weight_i=0;end
+for(i=0;i<23;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+load_error_address_i=0;load_error_value_i=errors[0];load_error_i=1;@(negedge clk);load_error_i=0;
+start_i=1;@(negedge clk);start_i=0;wait(done_o);@(negedge clk);read_output_address_i=0;#1;
+if(read_output_o!==outputs[0])$fatal(1,"{role} output got=%0d expected=%0d",read_output_o,outputs[0]);
+for(i=0;i<PARAMETERS;i=i+1)begin read_gradient_address_i=i;#1;if(read_gradient_o!==gradients[i])$fatal(1,"{role} gradient %0d got=%0d expected=%0d",i,read_gradient_o,gradients[i]);end
+$display("PASS tb_{module}_{role} (%0d internally generated gradients)",PARAMETERS);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_actor_gradient_test(path: Path,module: str,capture_path: Path,mode: str) -> None:
+    """Verify canonical actor gradients for G-driven policy or action imitation."""
+    if mode not in {"policy","imitation"}:raise ValueError(mode)
+    with np.load(capture_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    prefix="actor_pre" if mode=="policy" else "actor_policy_post"
+    gradient_prefix="actor_gradient" if mode=="policy" else "actor_imitation_gradient"
+    error_key="actor_input_error_q" if mode=="policy" else "actor_imitation_error_q"
+    weights=np.concatenate([d[f"{prefix}_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    gradients=np.concatenate([d[f"{gradient_prefix}_{kind}{layer}"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    inputs=d["encoded_actor_q"].reshape(-1);errors=d[error_key].reshape(-1)
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths=[]
+    for name,width,values in ((f"actor_{mode}_visible_weight",24,weights),(f"actor_{mode}_input",24,inputs),
+                              (f"actor_{mode}_output_error",32,errors),(f"actor_{mode}_expected_gradient",32,gradients)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in values),encoding="ascii");paths.append(target)
+    count=int(weights.size)
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_{mode};localparam PARAMETERS={count};logic clk=0,rst_n=0,load_weight_i=0,load_input_i=0,load_error_i=0,start_i=0,forward_only_i=0,done_o;
+logic[16:0]load_weight_address_i,read_gradient_address_i;logic[4:0]load_input_address_i;logic[2:0]load_error_address_i,read_output_address_i=0;
+logic signed[23:0]load_weight_value_i,load_input_value_i,read_output_o;logic signed[31:0]load_error_value_i,read_gradient_o;
+logic signed[23:0]weights[0:PARAMETERS-1],inputs[0:16];logic signed[31:0]errors[0:5],gradients[0:PARAMETERS-1];integer i;always #1 clk=~clk;{module} dut(.*);
+initial begin $readmemh("{paths[0]}",weights);$readmemh("{paths[1]}",inputs);$readmemh("{paths[2]}",errors);$readmemh("{paths[3]}",gradients);repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<PARAMETERS;i=i+1)begin load_weight_address_i=i;load_weight_value_i=weights[i];load_weight_i=1;@(negedge clk);load_weight_i=0;end
+for(i=0;i<17;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+for(i=0;i<6;i=i+1)begin load_error_address_i=i;load_error_value_i=errors[i];load_error_i=1;@(negedge clk);load_error_i=0;end
+start_i=1;@(negedge clk);start_i=0;wait(done_o);@(negedge clk);
+for(i=0;i<PARAMETERS;i=i+1)begin read_gradient_address_i=i;#1;if(read_gradient_o!==gradients[i])$fatal(1,"actor {mode} gradient %0d got=%0d expected=%0d",i,read_gradient_o,gradients[i]);end
+$display("PASS tb_{module}_{mode} (%0d internally generated gradients)",PARAMETERS);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_g_role_test(path: Path,module: str,capture_path: Path,role: str) -> None:
+    """Verify one complete persistent G role from pre-state through post-state."""
+    from inference_engine import FixedLocalMLP
+    with np.load(capture_path,allow_pickle=False) as source:d={name:np.asarray(source[name]) for name in source.files}
+    def flat(prefix: str,suffixes: tuple[str,...])->np.ndarray:
+        return np.concatenate([d[f"{prefix}_{suffix}{layer}"].reshape(-1) for layer in range(3) for suffix in suffixes])
+    pre=flat(f"{role}_pre",("Wacc","bacc"));post=flat(f"{role}_post",("Wacc","bacc"))
+    target_pre=flat(f"target_{role}_pre",("Wacc","bacc"));target_post=flat(f"target_{role}_post",("Wacc","bacc"))
+    trace_pre=np.concatenate([d[f"{role}_trace_{kind}{layer}_pre"].reshape(-1)
+        for layer in range(3) for kind in ("W","b")])
+    trace_post=np.concatenate([d[f"{role}_trace_{kind}{layer}_post"].reshape(-1) for layer in range(3) for kind in ("W","b")])
+    inputs=d["previous_state_action_q"].reshape(-1);count=int(pre.size)
+    actor=FixedLocalMLP([d[f"actor_pre_Wacc{i}"] for i in range(3)],[d[f"actor_pre_bacc{i}"] for i in range(3)],16,24,32)
+    next_action=actor.forward_cache(d["encoded_actor_q"],final_tanh=True)[0]
+    target_inputs=np.concatenate((d["encoded_role_q"],next_action<<4))
+    target_network=FixedLocalMLP([d[f"target_{role}_post_Wacc{i}"] for i in range(3)],[d[f"target_{role}_post_bacc{i}"] for i in range(3)],20,32,40)
+    expected_target_value=int(target_network.forward_cache(target_inputs)[0][0])
+    values=(("pre",64,pre),("target_pre",64,target_pre),("trace_pre",40,trace_pre),("post",64,post),
+            ("target_post",64,target_post),("trace_post",40,trace_post),("input",32,inputs),("target_input",32,target_inputs))
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    for name,width,array in values:
+        target=(memory_dir/f"{role}_role_{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
+    modulation=-int(d[f"{role}_td_error_q"]);rate=round(3e-6*float(d["plasticity_scale"])*(1<<30));target_rate=round(.005*(1<<30))
+    output_error=int(d[f"{role}_gradient_b2"].reshape(-1)[0]);expected_value=int(d[f"{role}_value_q"].reshape(-1)[0])
+    def literal(width: int,value: int)->str:return f"-{width}'sd{-value}" if value<0 else f"{width}'sd{value}"
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_{role};localparam N={count};logic clk=0,rst_n=0,load_state_i=0,load_input_i=0,tick_i=0,evaluate_only_i=0,forward_only_i=0,target_tick_i=0,done_o,target_done_o;always #1 clk=~clk;
+logic candidate_load_i=0,candidate_tick_i=0,candidate_done_o;logic[6:0]candidate_load_lane_i=0,candidate_read_lane_i=0;logic[4:0]candidate_load_address_i=0;logic signed[31:0]candidate_load_value_i=0,candidate_value_o;
+logic[16:0]load_address_i,read_address_i;logic signed[63:0]load_acc_i,load_target_acc_i,read_acc_o,read_target_acc_o;logic signed[39:0]load_trace_i,read_trace_o;
+logic[4:0]read_input_error_address_i=0;logic signed[39:0]read_input_error_o;
+logic[4:0]load_input_address_i;logic signed[31:0]load_input_value_i,value_o,target_value_o;logic signed[39:0]output_error_i=40'sd{output_error};
+logic signed[31:0]modulation_q20_i={literal(32,modulation)},learning_rate_q30_i={literal(32,rate)},target_rate_q30_i={literal(32,target_rate)};
+logic signed[63:0]pre[0:N-1],tp[0:N-1],post[0:N-1],tpost[0:N-1];logic signed[39:0]tr[0:N-1],trpost[0:N-1];logic signed[31:0]inputs[0:22],target_inputs[0:22];integer i;{module} dut(.*);
+initial begin $readmemh("{paths['pre']}",pre);$readmemh("{paths['target_pre']}",tp);$readmemh("{paths['trace_pre']}",tr);$readmemh("{paths['post']}",post);
+$readmemh("{paths['target_post']}",tpost);$readmemh("{paths['trace_post']}",trpost);$readmemh("{paths['input']}",inputs);$readmemh("{paths['target_input']}",target_inputs);repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<N;i=i+1)begin load_address_i=i;load_acc_i=pre[i];load_target_acc_i=tp[i];load_trace_i=tr[i];load_state_i=1;@(negedge clk);load_state_i=0;end
+read_address_i=6174;#1;if(read_acc_o!==pre[6174]||read_target_acc_o!==tp[6174]||read_trace_o!==tr[6174])$fatal(1,"{role} pre-state ownership got w=%0d t=%0d e=%0d expected w=%0d t=%0d e=%0d",read_acc_o,read_target_acc_o,read_trace_o,pre[6174],tp[6174],tr[6174]);
+for(i=0;i<23;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+tick_i=1;@(negedge clk);tick_i=0;wait(done_o);@(negedge clk);if(value_o!=={literal(32,expected_value)})$fatal(1,"{role} value got=%0d",value_o);
+for(i=0;i<N;i=i+1)begin read_address_i=i;#1;if(read_acc_o!==post[i])$fatal(1,"{role} acc %0d got=%0d expected=%0d",i,read_acc_o,post[i]);if(read_target_acc_o!==tpost[i])$fatal(1,"{role} target %0d got=%0d expected=%0d",i,read_target_acc_o,tpost[i]);if(read_trace_o!==trpost[i])$fatal(1,"{role} trace %0d got=%0d expected=%0d",i,read_trace_o,trpost[i]);end
+for(i=0;i<23;i=i+1)begin load_input_address_i=i;load_input_value_i=target_inputs[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+target_tick_i=1;@(negedge clk);target_tick_i=0;wait(target_done_o);@(negedge clk);if(target_value_o!=={literal(32,expected_target_value)})$fatal(1,"{role} target value got=%0d",target_value_o);
+$display("PASS tb_{module}_{role} (%0d persistent states)",N);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_transition_role_test(path: Path,module: str,capture_path: Path) -> None:
+    """Verify the complete persistent transition role."""
+    with np.load(capture_path,allow_pickle=False) as source:d={name:np.asarray(source[name]) for name in source.files}
+    pre=np.concatenate([d[f"transition_pre_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")])
+    post=np.concatenate([d[f"transition_post_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")])
+    inputs=d["previous_state_action_q"].reshape(-1);errors=d["transition_gradient_b2"].reshape(-1);outputs=d["transition_prediction_q"].reshape(-1)
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    for name,width,array in (("transition_role_pre",64,pre),("transition_role_post",64,post),("transition_role_input",32,inputs),
+                             ("transition_role_error",40,errors),("transition_role_output",32,outputs)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
+    count=int(pre.size);rate=round(1e-5*(1<<30))
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam N={count};logic clk=0,rst_n=0,load_state_i=0,load_input_i=0,load_error_i=0,tick_i=0,evaluate_only_i=0,done_o;always #1 clk=~clk;
+logic[16:0]load_address_i,read_address_i;logic signed[63:0]load_acc_i,read_acc_o;logic[4:0]load_input_address_i,load_error_address_i,read_output_address_i;
+logic signed[31:0]load_input_value_i,read_output_o,learning_rate_q30_i=32'sd{rate};logic signed[39:0]load_error_value_i;
+logic signed[63:0]pre[0:N-1],post[0:N-1];logic signed[31:0]inputs[0:22],outputs[0:16];logic signed[39:0]errors[0:16];integer i;{module} dut(.*);
+initial begin $readmemh("{paths['transition_role_pre']}",pre);$readmemh("{paths['transition_role_post']}",post);$readmemh("{paths['transition_role_input']}",inputs);
+$readmemh("{paths['transition_role_error']}",errors);$readmemh("{paths['transition_role_output']}",outputs);repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<N;i=i+1)begin load_address_i=i;load_acc_i=pre[i];load_state_i=1;@(negedge clk);load_state_i=0;end
+for(i=0;i<23;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+for(i=0;i<17;i=i+1)begin load_error_address_i=i;load_error_value_i=errors[i];load_error_i=1;@(negedge clk);load_error_i=0;end
+tick_i=1;@(negedge clk);tick_i=0;wait(done_o);@(negedge clk);
+for(i=0;i<17;i=i+1)begin read_output_address_i=i;#1;if(read_output_o!==outputs[i])$fatal(1,"transition output %0d",i);end
+for(i=0;i<N;i=i+1)begin read_address_i=i;#1;if(read_acc_o!==post[i])$fatal(1,"transition acc %0d",i);end
+$display("PASS tb_{module} (%0d persistent states)",N);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_actor_role_test(path: Path,module: str,capture_path: Path) -> None:
+    """Verify the persistent actor's policy and imitation phases together."""
+    with np.load(capture_path,allow_pickle=False) as source:d={name:np.asarray(source[name]) for name in source.files}
+    def state(prefix: str)->np.ndarray:return np.concatenate([d[f"{prefix}_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")])
+    pre=state("actor_pre");policy_post=state("actor_policy_post");final_post=state("actor_final_post")
+    trace_pre=np.concatenate([d[f"actor_trace_{kind}{layer}_pre"].reshape(-1) for layer in range(3) for kind in ("W","b")])
+    trace_post=np.concatenate([d[f"actor_trace_{kind}{layer}_post"].reshape(-1) for layer in range(3) for kind in ("W","b")])
+    inputs=d["encoded_actor_q"].reshape(-1);policy_error=d["actor_input_error_q"].reshape(-1);imitation_error=d["actor_imitation_error_q"].reshape(-1)
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    for name,width,array in (("actor_role_pre",64,pre),("actor_role_policy_post",64,policy_post),("actor_role_final_post",64,final_post),
+                             ("actor_role_trace_pre",40,trace_pre),("actor_role_trace_post",40,trace_post),("actor_role_input",24,inputs),
+                             ("actor_role_policy_error",32,policy_error),("actor_role_imitation_error",32,imitation_error)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
+    count=int(pre.size);rate=round(1e-5*float(d["plasticity_scale"])*(1<<30))
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam N={count};logic clk=0,rst_n=0,load_state_i=0,load_input_i=0,tick_i=0,imitation_i=0,evaluate_only_i=0,load_error_i=0,done_o;always #1 clk=~clk;
+logic[16:0]load_address_i,read_address_i;logic signed[63:0]load_acc_i,read_acc_o;logic signed[39:0]load_trace_i,read_trace_o;logic[4:0]load_input_address_i;
+logic signed[23:0]load_input_value_i,read_action_o;logic[2:0]load_error_address_i,read_action_address_i=0;logic signed[31:0]load_error_value_i,learning_rate_q30_i;
+logic signed[63:0]pre[0:N-1],policy_post[0:N-1],final_post[0:N-1];logic signed[39:0]tr[0:N-1],trpost[0:N-1];logic signed[23:0]inputs[0:16];
+logic signed[31:0]policy_error[0:5],imitation_error[0:5];integer i;{module} dut(.*);
+task load_errors(input integer mode);begin for(i=0;i<6;i=i+1)begin load_error_address_i=i;load_error_value_i=mode?imitation_error[i]:policy_error[i];load_error_i=1;@(negedge clk);load_error_i=0;end end endtask
+initial begin $readmemh("{paths['actor_role_pre']}",pre);$readmemh("{paths['actor_role_policy_post']}",policy_post);$readmemh("{paths['actor_role_final_post']}",final_post);
+$readmemh("{paths['actor_role_trace_pre']}",tr);$readmemh("{paths['actor_role_trace_post']}",trpost);$readmemh("{paths['actor_role_input']}",inputs);
+$readmemh("{paths['actor_role_policy_error']}",policy_error);$readmemh("{paths['actor_role_imitation_error']}",imitation_error);repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<N;i=i+1)begin load_address_i=i;load_acc_i=pre[i];load_trace_i=tr[i];load_state_i=1;@(negedge clk);load_state_i=0;end
+for(i=0;i<17;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+load_errors(0);learning_rate_q30_i=0;imitation_i=0;tick_i=1;@(negedge clk);tick_i=0;wait(done_o);@(negedge clk);
+for(i=0;i<N;i=i+1)begin read_address_i=i;#1;if(read_acc_o!==policy_post[i])$fatal(1,"actor policy acc %0d got=%0d expected=%0d",i,read_acc_o,policy_post[i]);if(read_trace_o!==trpost[i])$fatal(1,"actor trace %0d got=%0d expected=%0d",i,read_trace_o,trpost[i]);end
+load_errors(1);learning_rate_q30_i=32'sd{rate};imitation_i=1;tick_i=1;@(negedge clk);tick_i=0;wait(done_o);@(negedge clk);
+for(i=0;i<N;i=i+1)begin read_address_i=i;#1;if(read_acc_o!==final_post[i])$fatal(1,"actor final acc %0d got=%0d expected=%0d",i,read_acc_o,final_post[i]);if(read_trace_o!==trpost[i])$fatal(1,"actor final trace %0d got=%0d expected=%0d",i,read_trace_o,trpost[i]);end
+$display("PASS tb_{module} (%0d persistent actor states, policy + imitation)",N);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_candidate_selector_test(path: Path,module: str,capture_path: Path) -> None:
+    """Verify every canonical candidate and the twin-G winner."""
+    from inference_engine import FixedLocalMLP
+    with np.load(capture_path,allow_pickle=False) as source:d={name:np.asarray(source[name]) for name in source.files}
+    actor=FixedLocalMLP([d[f"actor_policy_post_Wacc{i}"] for i in range(3)],[d[f"actor_policy_post_bacc{i}"] for i in range(3)],16,24,32)
+    gs=[FixedLocalMLP([d[f"g{n}_post_Wacc{i}"] for i in range(3)],[d[f"g{n}_post_bacc{i}"] for i in range(3)],20,32,40) for n in range(2)]
+    base=actor.forward_cache(d["encoded_actor_q"],final_tanh=True)[0];radius=int(d["candidate_radius_q"]);scale=1<<16
+    candidates=[base.copy()]
+    for pattern in range(64):
+        signs=np.asarray([1 if pattern&(1<<axis) else -1 for axis in range(6)],dtype=np.int64)
+        candidates.append(np.clip(base+radius*signs,-scale,scale))
+    actions=np.stack(candidates);encoded=d["encoded_role_q"]
+    role_inputs=np.concatenate((np.repeat(encoded[None,:],65,axis=0),actions<<4),axis=1)
+    scores=np.stack([g.forward_batch(role_inputs)[:,0] for g in gs],axis=1)
+    selected=int(np.argmax(np.minimum(scores[:,0],scores[:,1])))
+    if selected!=int(d["selected_candidate"]):raise ValueError(f"candidate reconstruction {selected} != capture {int(d['selected_candidate'])}")
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    for name,width,array in (("candidate_actions",24,actions.reshape(-1)),("candidate_scores",32,scores.reshape(-1))):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
+    base_literals=",".join(str(int(value)) for value in base)
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};logic clk=0,rst_n=0,start_i=0,score_valid_i=0,done_o;always #1 clk=~clk;logic signed[143:0]policy_action_i,candidate_action_o,selected_action_o;
+logic signed[23:0]radius_i=24'sd{radius};logic signed[31:0]g0_score_i,g1_score_i;logic[6:0]candidate_index_o,selected_index_o;
+logic signed[23:0]actions[0:389];logic signed[31:0]scores[0:129];integer i,axis;integer base[0:5]='{{{base_literals}}};{module} dut(.*);
+initial begin $readmemh("{paths['candidate_actions']}",actions);$readmemh("{paths['candidate_scores']}",scores);for(axis=0;axis<6;axis=axis+1)policy_action_i[axis*24+:24]=base[axis];
+repeat(2)@(negedge clk);rst_n=1;start_i=1;@(negedge clk);start_i=0;
+for(i=0;i<65;i=i+1)begin #1;if(candidate_index_o!==i)$fatal(1,"candidate index %0d",i);for(axis=0;axis<6;axis=axis+1)if($signed(candidate_action_o[axis*24+:24])!==actions[i*6+axis])$fatal(1,"candidate %0d axis %0d",i,axis);
+g0_score_i=scores[i*2];g1_score_i=scores[i*2+1];score_valid_i=1;@(negedge clk);score_valid_i=0;end
+#1;if(!done_o)$fatal(1,"selector did not finish");if(selected_index_o!==7'd{selected})$fatal(1,"selected %0d expected {selected}",selected_index_o);
+for(axis=0;axis<6;axis=axis+1)if($signed(selected_action_o[axis*24+:24])!==actions[{selected}*6+axis])$fatal(1,"selected action axis %0d",axis);
+$display("PASS tb_{module} (65 canonical candidates, selected {selected})");$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_g_actor_bridge_test(path: Path,module: str,capture_path: Path) -> None:
+    """Verify live G evaluation produces the canonical actor-driving input error."""
+    from inference_engine import FixedLocalMLP
+    with np.load(capture_path,allow_pickle=False) as source:d={name:np.asarray(source[name]) for name in source.files}
+    actor=FixedLocalMLP([d[f"actor_policy_post_Wacc{i}"] for i in range(3)],[d[f"actor_policy_post_bacc{i}"] for i in range(3)],16,24,32)
+    action=actor.forward_cache(d["encoded_actor_q"],final_tanh=True)[0]
+    policy_input=np.concatenate((d["encoded_role_q"],action<<4))
+    gs=[FixedLocalMLP([d[f"g{n}_post_Wacc{i}"] for i in range(3)],[d[f"g{n}_post_bacc{i}"] for i in range(3)],20,32,40) for n in range(2)]
+    values=[int(g.forward_cache(policy_input)[0][0]) for g in gs];selected=int(np.argmin(values));g=gs[selected]
+    weights=np.concatenate([value.reshape(-1) for pair in zip(g.visible_weights(),g.visible_biases()) for value in pair])
+    expected=np.asarray(d["g_actor_input_error_q20"]).reshape(-1);expected_value=values[selected]
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    for name,width,array in (("g_actor_weight",32,weights),("g_actor_input",32,policy_input),("g_actor_input_error",40,expected)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
+    count=int(weights.size)
+    def literal(width: int,value: int)->str:return f"-{width}'sd{-value}" if value<0 else f"{width}'sd{value}"
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_actor_bridge;localparam N={count};logic clk=0,rst_n=0,load_weight_i=0,load_input_i=0,load_error_i=0,start_i=0,forward_only_i=0,done_o;always #1 clk=~clk;
+logic[16:0]load_weight_address_i,read_gradient_address_i=0;logic[4:0]load_input_address_i,read_input_error_address_i;logic[0:0]load_error_address_i=0,read_output_address_i=0;
+logic signed[31:0]load_weight_value_i,load_input_value_i,read_output_o;logic signed[39:0]load_error_value_i={literal(40,-(1<<20))},read_gradient_o,read_input_error_o;
+logic signed[31:0]weights[0:N-1],inputs[0:22];logic signed[39:0]errors[0:22];integer i;{module} #(.OUTPUTS(1),.PARAMETERS(N),.OUTPUT_ADDRESS_WIDTH(1))dut(.*);
+initial begin $readmemh("{paths['g_actor_weight']}",weights);$readmemh("{paths['g_actor_input']}",inputs);$readmemh("{paths['g_actor_input_error']}",errors);repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<N;i=i+1)begin load_weight_address_i=i;load_weight_value_i=weights[i];load_weight_i=1;@(negedge clk);load_weight_i=0;end
+for(i=0;i<23;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+load_error_i=1;@(negedge clk);load_error_i=0;start_i=1;@(negedge clk);start_i=0;wait(done_o);@(negedge clk);#1;
+if(read_output_o!=={literal(32,expected_value)})$fatal(1,"selected G value");for(i=0;i<23;i=i+1)begin read_input_error_address_i=i;#1;if(read_input_error_o!==errors[i])$fatal(1,"G actor input error %0d",i);end
+$display("PASS tb_{module}_actor_bridge (selected G{selected}, 23 local input errors)");$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_adaptive_control_test(path: Path,module: str,trajectory_path: Path) -> None:
+    """Audit hardware-generated radius and plasticity rates over all 3000 ticks."""
+    with np.load(trajectory_path,allow_pickle=False) as source:d={name:np.asarray(source[name]) for name in source.files}
+    errors=np.clip(d["transition_prediction_q"]-d["encoded_role_q"],-(1<<31),(1<<31)-1).astype(np.int64);errors[0]=0
+    rewards=np.rint(d["reward"]*(1<<28)).astype(np.int64);radius=d["candidate_radius_q"].astype(np.int64)
+    g_rate=d["g_rate_q30"].astype(np.int64);imitation_rate=d["imitation_rate_q30"].astype(np.int64);steps=errors.shape[0]
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    for name,width,array in (("control_errors",32,errors.reshape(-1)),("control_rewards",64,rewards),("control_radius",24,radius),
+                             ("control_g_rate",32,g_rate),("control_imitation_rate",32,imitation_rate)):
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam STEPS={steps};logic clk=0,rst_n=0,prediction_update_i=0,reward_update_i=0;always #1 clk=~clk;
+logic signed[543:0]prediction_error_q20_i;logic signed[63:0]reward_q28_i,prediction_ema_q28_o,success_ema_q28_o;logic signed[23:0]candidate_radius_q16_o;
+logic signed[31:0]g_rate_q30_o,imitation_rate_q30_o;logic signed[31:0]errors[0:STEPS*17-1],g_rate[0:STEPS-1],imitation_rate[0:STEPS-1];
+logic signed[63:0]rewards[0:STEPS-1];logic signed[23:0]radius[0:STEPS-1];integer tick,axis;{module} dut(.*);
+initial begin $readmemh("{paths['control_errors']}",errors);$readmemh("{paths['control_rewards']}",rewards);$readmemh("{paths['control_radius']}",radius);
+$readmemh("{paths['control_g_rate']}",g_rate);$readmemh("{paths['control_imitation_rate']}",imitation_rate);repeat(2)@(negedge clk);rst_n=1;
+for(tick=0;tick<STEPS;tick=tick+1)begin for(axis=0;axis<17;axis=axis+1)prediction_error_q20_i[axis*32+:32]=errors[tick*17+axis];
+ if(tick>0)begin prediction_update_i=1;@(negedge clk);prediction_update_i=0;end #1;
+ if(candidate_radius_q16_o!==radius[tick])$fatal(1,"radius tick %0d got=%0d expected=%0d",tick,candidate_radius_q16_o,radius[tick]);
+ if(g_rate_q30_o!==g_rate[tick])$fatal(1,"g rate tick %0d got=%0d expected=%0d",tick,g_rate_q30_o,g_rate[tick]);
+ if(imitation_rate_q30_o!==imitation_rate[tick])$fatal(1,"imitation rate tick %0d got=%0d expected=%0d",tick,imitation_rate_q30_o,imitation_rate[tick]);
+ reward_q28_i=rewards[tick];reward_update_i=1;@(negedge clk);reward_update_i=0;end
+$display("PASS tb_{module} (%0d exact adaptive-control ticks)",STEPS);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_engine_top_test(path: Path,module: str,trajectory_path: Path) -> None:
+    """Load canonical initial state and verify uninterrupted sensor-to-action ticks."""
+    with np.load(trajectory_path,allow_pickle=False) as source:d={name:np.asarray(source[name]) for name in source.files}
+    def state(prefix: str)->np.ndarray:return np.concatenate([d[f"{prefix}_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")])
+    def trace(prefix: str)->np.ndarray:return np.concatenate([d[f"{prefix}_{kind}{layer}_initial"].reshape(-1) for layer in range(3) for kind in ("W","b")])
+    arrays={"transition":state("transition_initial"),"actor":state("actor_initial"),"g0":state("g0_initial"),"g1":state("g1_initial"),
+            "target_g0":state("target_g0_initial"),"target_g1":state("target_g1_initial"),"actor_trace":trace("actor_trace"),
+            "g0_trace":trace("g0_trace"),"g1_trace":trace("g1_trace")}
+    ticks=int(d["encoded_actor_q"].shape[0])
+    observations_actor=d["encoded_actor_q"];observations_role=d["encoded_role_q"];actions=d["action_q"];selected=d["selected_candidate"]
+    previous_rewards=np.zeros(ticks,dtype=np.int64)
+    previous_rewards[1:]=np.rint(d["reward"][:-1]*(1<<20)).astype(np.int64)
+    memory_dir=path.parent/"mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    values=[("transition",64,arrays["transition"]),("actor",64,arrays["actor"]),("actor_trace",40,arrays["actor_trace"]),
+            ("g0",64,arrays["g0"]),("g1",64,arrays["g1"]),("target_g0",64,arrays["target_g0"]),("target_g1",64,arrays["target_g1"]),
+            ("g0_trace",40,arrays["g0_trace"]),("g1_trace",40,arrays["g1_trace"]),("obs_actor",24,observations_actor.reshape(-1)),
+            ("obs_role",32,observations_role.reshape(-1)),("previous_reward",32,previous_rewards),("action",24,actions.reshape(-1)),("selected",8,selected)]
+    for name,width,array in values:
+        target=(memory_dir/f"engine_{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}(output logic boot_done_o=0);localparam TICKS={ticks};logic clk=0,rst_n=0,init_i=0,tick_i=0,action_valid_o;always #1 clk=~clk;
+logic[2:0]init_role_i;logic[16:0]init_address_i;logic signed[63:0]init_acc_i,init_target_acc_i;logic signed[39:0]init_trace_i;
+logic signed[407:0]observation_actor_q16_i;logic signed[543:0]observation_role_q20_i,decoder_observation_q20_o;logic signed[31:0]previous_reward_q20_i;
+logic signed[143:0]action_q16_o;logic[6:0]selected_candidate_o;
+logic signed[63:0]transition[0:76304],actor[0:71941],g0[0:72192],g1[0:72192],tg0[0:72192],tg1[0:72192];
+logic signed[39:0]atr[0:71941],g0tr[0:72192],g1tr[0:72192];logic signed[23:0]obs_actor[0:TICKS*17-1],actions[0:TICKS*6-1];
+logic signed[31:0]obs_role[0:TICKS*17-1],rewards[0:TICKS-1];logic[7:0]selected[0:TICKS-1];integer i,t,axis,tick_limit;{module} dut(.*);
+task load_role(input integer role,input integer count);begin init_role_i=role;for(i=0;i<count;i=i+1)begin init_address_i=i;
+ case(role)0:begin init_acc_i=transition[i];init_target_acc_i=0;init_trace_i=0;end 1:begin init_acc_i=actor[i];init_target_acc_i=0;init_trace_i=atr[i];end
+ 2:begin init_acc_i=g0[i];init_target_acc_i=tg0[i];init_trace_i=g0tr[i];end default:begin init_acc_i=g1[i];init_target_acc_i=tg1[i];init_trace_i=g1tr[i];end endcase
+ init_i=1;@(negedge clk);init_i=0;end end endtask
+initial begin $readmemh("{paths['transition']}",transition);$readmemh("{paths['actor']}",actor);$readmemh("{paths['actor_trace']}",atr);$readmemh("{paths['g0']}",g0);$readmemh("{paths['g1']}",g1);
+$readmemh("{paths['target_g0']}",tg0);$readmemh("{paths['target_g1']}",tg1);$readmemh("{paths['g0_trace']}",g0tr);$readmemh("{paths['g1_trace']}",g1tr);
+$readmemh("{paths['obs_actor']}",obs_actor);$readmemh("{paths['obs_role']}",obs_role);$readmemh("{paths['previous_reward']}",rewards);$readmemh("{paths['action']}",actions);$readmemh("{paths['selected']}",selected);
+if(!$value$plusargs("TICKS=%d",tick_limit))tick_limit=1;if(tick_limit<1||tick_limit>TICKS)$fatal(1,"TICKS must be in [1,%0d]",TICKS);
+repeat(2)@(negedge clk);rst_n=1;load_role(0,76305);load_role(1,71942);load_role(2,72193);load_role(3,72193);boot_done_o=1;
+for(t=0;t<tick_limit;t=t+1)begin for(axis=0;axis<17;axis=axis+1)begin observation_actor_q16_i[axis*24+:24]=obs_actor[t*17+axis];observation_role_q20_i[axis*32+:32]=obs_role[t*17+axis];end
+ previous_reward_q20_i=rewards[t];tick_i=1;@(negedge clk);tick_i=0;wait(action_valid_o);#1;
+ for(axis=0;axis<6;axis=axis+1)if($signed(action_q16_o[axis*24+:24])!==actions[t*6+axis])$fatal(1,"tick %0d action %0d got=%0d expected=%0d selected=%0d expected_selected=%0d policy=%0d radius=%0d imitation_rate=%0d",t,axis,$signed(action_q16_o[axis*24+:24]),actions[t*6+axis],selected_candidate_o,selected[t],dut.policy_action[axis],dut.control_radius,dut.control_imitation_rate);
+ if(selected_candidate_o!==selected[t])$fatal(1,"tick %0d selected got=%0d expected=%0d",t,selected_candidate_o,selected[t]);@(negedge clk);end
+$display("PASS tb_{module} (%0d complete sensor-to-action ticks)",tick_limit);$finish;end endmodule
+''',encoding="ascii")
+
+
 def write_adaptive_pc_synapse_test(path: Path, module: str) -> None:
     frac_bits,beta_frac_bits=20,30
     beta1=round(.9*(1<<beta_frac_bits));beta2=round(.999*(1<<beta_frac_bits))
@@ -3732,7 +6312,414 @@ def main() -> int:
     parser.add_argument("--adaptive-pc-update-capture", type=Path, default=None, help="Captured real PC update used by the full-engine adaptive RTL audit.")
     parser.add_argument("--adaptive-pc-transition-tick-only", action="store_true", help="Verify shared-state transition prediction, adaptive PC update, and next prediction.")
     parser.add_argument("--adaptive-pc-all-role-ticks-only", action="store_true", help="Verify shared-state prediction/update/prediction for transition, policy, and twin G.")
+    parser.add_argument("--walker-canonical-synapse-only", action="store_true", help="Verify the exact eligibility/TD/Polyak synapse update used by Walker recovery.")
+    parser.add_argument("--walker-engine-only", action="store_true", help="Skip component simulations and run only the canonical Walker engine regression.")
+    parser.add_argument("--walker-local-g-layer-only", type=int, choices=(0,1,2), help="Run only one captured physical-neuron G-layer regression.")
+    parser.add_argument("--walker-physical-g-role-only", action="store_true", help="Run only the complete three-layer physical-neuron G-role regression.")
+    parser.add_argument("--walker-physical-transition-role-only", action="store_true", help="Run only the complete physical-neuron transition-role regression.")
+    parser.add_argument("--walker-physical-actor-role-only", action="store_true", help="Run only the complete physical-neuron actor-role regression.")
+    parser.add_argument("--walker-physical-identity-role-only", action="store_true", help="Run only the physical identity encoder/decoder regression.")
+    parser.add_argument("--walker-physical-g-adapter-only", action="store_true", help="Run only sequential candidate evaluation through a physical G role.")
+    parser.add_argument("--walker-physical-engine-only", action="store_true", help="Run only the integrated adaptive physical-neuron Walker engine.")
+    parser.add_argument("--reuse-verilator-binary", action="store_true", help="Reuse the existing canonical-engine executable when generated sources are unchanged.")
+    parser.add_argument("--walker-engine-checkpoint", type=Path, help="Native Verilator state checkpoint after canonical Walker boot loading.")
+    parser.add_argument("--rebuild-walker-engine-checkpoint", action="store_true", help="Discard and regenerate the Walker boot checkpoint.")
+    parser.add_argument("--walker-engine-ticks", type=int, default=2, help="Number of uninterrupted canonical Walker RTL ticks to verify.")
+    parser.add_argument("--prepare-walker-local-cells", action="store_true", help="Prepare OpenLane runs for the exact state-owning Walker synapse cells.")
+    parser.add_argument("--run-walker-local-cells", action="store_true", help="Harden the exact state-owning Walker synapse cells with OpenLane.")
+    parser.add_argument("--walker-trajectory", type=Path, help="Complete bit-true Walker trajectory consumed by the RTL parity flow.")
+    parser.add_argument("--audit-walker-trajectory-only", action="store_true")
     args = parser.parse_args()
+    if args.audit_walker_trajectory_only:
+        if args.walker_trajectory is None:
+            raise SystemExit("--audit-walker-trajectory-only requires --walker-trajectory")
+        trajectory = args.walker_trajectory
+        trajectory = trajectory if trajectory.is_absolute() else ROOT / trajectory
+        result = audit_walker_trajectory(trajectory)
+        print(json.dumps(result, indent=2))
+        return 0 if result["passed"] else 1
+    if args.walker_canonical_synapse_only:
+        if args.adaptive_pc_update_capture is None:
+            raise SystemExit("--walker-canonical-synapse-only requires --adaptive-pc-update-capture")
+        capture = args.adaptive_pc_update_capture
+        capture = capture if capture.is_absolute() else ROOT / capture
+        out_dir = args.out_dir or Path("runs/walker_canonical_synapse_flow")
+        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
+        rtl_dir, tb_dir = out_dir / "generated", out_dir / "tb"
+        rtl_dir.mkdir(parents=True, exist_ok=True)
+        tb_dir.mkdir(parents=True, exist_ok=True)
+        requested_skip_verilator=args.skip_verilator
+        if args.walker_engine_only or args.walker_local_g_layer_only is not None or args.walker_physical_g_role_only or args.walker_physical_transition_role_only or args.walker_physical_actor_role_only or args.walker_physical_identity_role_only or args.walker_physical_g_adapter_only or args.walker_physical_engine_only:args.skip_verilator=True
+        module = "walker_eligibility_synapse_q20"
+        rtl = rtl_dir / f"{module}.sv"
+        write_walker_eligibility_synapse_rtl(rtl, module)
+        for role in ("g0", "g1"):
+            tb = tb_dir / f"tb_{module}_{role}.sv"
+            write_walker_eligibility_synapse_test(tb, module, capture, role)
+            if not args.skip_verilator:
+                env = os.environ.copy()
+                env["VERILATOR_MDIR"] = str(out_dir / f"obj_{role}")
+                run_verilator(rel(tb), f"tb_{module}_{role}", rel(rtl), env=env)
+        transition_tb = tb_dir / f"tb_{module}_transition.sv"
+        write_walker_transition_synapse_test(transition_tb, module, capture)
+        if not args.skip_verilator:
+            env = os.environ.copy()
+            env["VERILATOR_MDIR"] = str(out_dir / "obj_transition")
+            run_verilator(rel(transition_tb), f"tb_{module}_transition", rel(rtl), env=env)
+        actor_tb = tb_dir / f"tb_{module}_actor.sv"
+        write_walker_actor_synapse_test(actor_tb, module, capture)
+        if not args.skip_verilator:
+            env = os.environ.copy()
+            env["VERILATOR_MDIR"] = str(out_dir / "obj_actor")
+            run_verilator(rel(actor_tb), f"tb_{module}_actor", rel(rtl), env=env)
+        local_update_module = "walker_local_update_arithmetic_q20"
+        local_update_rtl = rtl_dir / f"{local_update_module}.sv"
+        write_walker_local_update_arithmetic_rtl(local_update_rtl, local_update_module)
+        local_state_rtl = rtl_dir / "walker_local_synapse_state.sv"
+        transition_state_module, actor_state_module, g_state_module = write_walker_local_state_rtl(local_state_rtl)
+        neuron_lane_module = "walker_neuron_update_lane_q20"
+        neuron_lane_rtl = rtl_dir / f"{neuron_lane_module}.sv"
+        write_walker_neuron_update_lane_rtl(neuron_lane_rtl, neuron_lane_module, local_update_module)
+        neuron_lane_tb = tb_dir / f"tb_{neuron_lane_module}.sv"
+        write_walker_neuron_update_lane_test(neuron_lane_tb, neuron_lane_module, capture)
+        if not args.skip_verilator:
+            env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_neuron_update_lane")
+            run_verilator(rel(neuron_lane_tb),f"tb_{neuron_lane_module}",rel(local_update_rtl),rel(neuron_lane_rtl),env=env)
+        local_g_neuron_module = "walker_local_g_neuron_q20"
+        local_g_neuron_rtl = rtl_dir / f"{local_g_neuron_module}.sv"
+        write_walker_local_g_neuron_rtl(
+            local_g_neuron_rtl, local_g_neuron_module, g_state_module, neuron_lane_module
+        )
+        for layer in range(3):
+            local_g_neuron_tb = tb_dir / f"tb_{local_g_neuron_module}_l{layer}.sv"
+            write_walker_local_g_neuron_test(
+                local_g_neuron_tb, local_g_neuron_module, capture, layer
+            )
+            if not args.skip_verilator:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/f"obj_local_g_neuron_l{layer}")
+                run_verilator(
+                    rel(local_g_neuron_tb),f"tb_{local_g_neuron_module}_l{layer}",
+                    rel(local_update_rtl),rel(local_state_rtl),rel(neuron_lane_rtl),
+                    rel(local_g_neuron_rtl),env=env,
+                )
+        local_error_module = "walker_local_error_accumulator_q20"
+        local_error_rtl = rtl_dir / f"{local_error_module}.sv"
+        write_walker_local_error_accumulator_rtl(local_error_rtl, local_error_module)
+        local_g_layer_module = "walker_local_g_layer_q20"
+        local_g_layer_rtl = rtl_dir / f"{local_g_layer_module}.sv"
+        write_walker_local_g_layer_rtl(
+            local_g_layer_rtl, local_g_layer_module, local_g_neuron_module,
+            local_error_module,
+        )
+        if args.walker_local_g_layer_only is not None:
+            layer=args.walker_local_g_layer_only
+            local_g_layer_tb=tb_dir/f"tb_{local_g_layer_module}_l{layer}.sv"
+            write_walker_local_g_layer_test(
+                local_g_layer_tb,local_g_layer_module,capture,layer
+            )
+            if not requested_skip_verilator:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/f"obj_local_g_layer_l{layer}")
+                run_verilator(
+                    rel(local_g_layer_tb),f"tb_{local_g_layer_module}_l{layer}",
+                    rel(local_state_rtl),rel(neuron_lane_rtl),rel(local_error_rtl),rel(local_g_neuron_rtl),
+                    rel(local_g_layer_rtl),env=env,
+                )
+            return 0
+        if args.walker_physical_g_role_only:
+            physical_g_role_module="walker_physical_g_role_q20"
+            physical_g_role_rtl=rtl_dir/f"{physical_g_role_module}.sv"
+            physical_g_role_tb=tb_dir/f"tb_{physical_g_role_module}_g0.sv"
+            write_walker_physical_g_role_rtl(
+                physical_g_role_rtl,physical_g_role_module,local_g_layer_module
+            )
+            write_walker_g_role_test(
+                physical_g_role_tb,physical_g_role_module,capture,"g0"
+            )
+            if not requested_skip_verilator:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_physical_g_role")
+                run_verilator(
+                    rel(physical_g_role_tb),f"tb_{physical_g_role_module}_g0",
+                    rel(local_state_rtl),rel(neuron_lane_rtl),rel(local_error_rtl),
+                    rel(local_g_neuron_rtl),rel(local_g_layer_rtl),rel(physical_g_role_rtl),env=env,
+                )
+            return 0
+        if args.walker_physical_transition_role_only:
+            physical_transition_module="walker_physical_transition_role_q20"
+            physical_transition_rtl=rtl_dir/f"{physical_transition_module}.sv"
+            physical_transition_tb=tb_dir/f"tb_{physical_transition_module}.sv"
+            write_walker_physical_transition_role_rtl(
+                physical_transition_rtl,physical_transition_module,local_g_layer_module
+            )
+            write_walker_transition_role_test(
+                physical_transition_tb,physical_transition_module,capture
+            )
+            if not requested_skip_verilator:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_physical_transition_role")
+                run_verilator(
+                    rel(physical_transition_tb),f"tb_{physical_transition_module}",
+                    rel(local_state_rtl),rel(neuron_lane_rtl),rel(local_error_rtl),
+                    rel(local_g_neuron_rtl),rel(local_g_layer_rtl),rel(physical_transition_rtl),env=env,
+                )
+            return 0
+        if args.walker_physical_actor_role_only:
+            physical_actor_module="walker_physical_actor_role_q16"
+            physical_actor_rtl=rtl_dir/f"{physical_actor_module}.sv"
+            physical_actor_tb=tb_dir/f"tb_{physical_actor_module}.sv"
+            write_walker_physical_actor_role_rtl(
+                physical_actor_rtl,physical_actor_module,local_g_layer_module
+            )
+            write_walker_actor_role_test(physical_actor_tb,physical_actor_module,capture)
+            if not requested_skip_verilator:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_physical_actor_role")
+                run_verilator(
+                    rel(physical_actor_tb),f"tb_{physical_actor_module}",
+                    rel(local_state_rtl),rel(neuron_lane_rtl),rel(local_error_rtl),
+                    rel(local_g_neuron_rtl),rel(local_g_layer_rtl),rel(physical_actor_rtl),env=env,
+                )
+            return 0
+        if args.walker_physical_identity_role_only:
+            identity_neuron_module="walker_physical_identity_neuron_q20"
+            identity_role_module="walker_physical_identity_role_q20"
+            identity_rtl=rtl_dir/f"{identity_role_module}.sv"
+            identity_tb=tb_dir/f"tb_{identity_role_module}.sv"
+            write_walker_physical_identity_role_rtl(
+                identity_rtl,identity_neuron_module,identity_role_module
+            )
+            write_walker_physical_identity_role_test(identity_tb,identity_role_module,capture)
+            if not requested_skip_verilator:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_physical_identity_role")
+                run_verilator(rel(identity_tb),f"tb_{identity_role_module}",rel(identity_rtl),env=env)
+            return 0
+        if args.walker_physical_g_adapter_only:
+            physical_g_role_module="walker_physical_g_role_q20"
+            physical_g_role_rtl=rtl_dir/f"{physical_g_role_module}.sv"
+            write_walker_physical_g_role_rtl(
+                physical_g_role_rtl,physical_g_role_module,local_g_layer_module
+            )
+            candidate_input_module="walker_candidate_input_neuron_q20"
+            physical_g_adapter_module="walker_physical_g_adapter_q20"
+            physical_g_adapter_rtl=rtl_dir/f"{physical_g_adapter_module}.sv"
+            physical_g_adapter_tb=tb_dir/f"tb_{physical_g_adapter_module}.sv"
+            write_walker_physical_g_adapter_rtl(
+                physical_g_adapter_rtl,candidate_input_module,
+                physical_g_adapter_module,physical_g_role_module
+            )
+            write_walker_physical_g_adapter_test(
+                physical_g_adapter_tb,physical_g_adapter_module,capture
+            )
+            if not requested_skip_verilator:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_physical_g_adapter")
+                run_verilator(
+                    rel(physical_g_adapter_tb),f"tb_{physical_g_adapter_module}",
+                    rel(local_state_rtl),rel(neuron_lane_rtl),rel(local_error_rtl),
+                    rel(local_g_neuron_rtl),rel(local_g_layer_rtl),rel(physical_g_role_rtl),
+                    rel(physical_g_adapter_rtl),env=env,
+                )
+            return 0
+        if args.walker_physical_engine_only:
+            physical_transition_module="walker_physical_transition_role_q20";physical_transition_rtl=rtl_dir/f"{physical_transition_module}.sv"
+            physical_actor_module="walker_physical_actor_role_q16";physical_actor_rtl=rtl_dir/f"{physical_actor_module}.sv"
+            physical_g_role_module="walker_physical_g_role_q20";physical_g_role_rtl=rtl_dir/f"{physical_g_role_module}.sv"
+            candidate_input_module="walker_candidate_input_neuron_q20";physical_g_adapter_module="walker_physical_g_adapter_q20";physical_g_adapter_rtl=rtl_dir/f"{physical_g_adapter_module}.sv"
+            write_walker_physical_transition_role_rtl(physical_transition_rtl,physical_transition_module,local_g_layer_module)
+            write_walker_physical_actor_role_rtl(physical_actor_rtl,physical_actor_module,local_g_layer_module)
+            write_walker_physical_g_role_rtl(physical_g_role_rtl,physical_g_role_module,local_g_layer_module)
+            write_walker_physical_g_adapter_rtl(physical_g_adapter_rtl,candidate_input_module,physical_g_adapter_module,physical_g_role_module)
+            selector_module="walker_candidate_selector_q16";selector_rtl=rtl_dir/f"{selector_module}.sv";write_walker_candidate_selector_rtl(selector_rtl,selector_module)
+            control_module="walker_adaptive_control_q28";control_rtl=rtl_dir/f"{control_module}.sv";write_walker_adaptive_control_rtl(control_rtl,control_module)
+            io_module="walker_physical_io_roles";io_rtl=rtl_dir/f"{io_module}.sv";write_walker_physical_io_roles_rtl(io_rtl,io_module)
+            physical_engine_module="walker_physical_engine";physical_engine_rtl=rtl_dir/f"{physical_engine_module}.sv";physical_engine_tb=tb_dir/f"tb_{physical_engine_module}.sv"
+            trajectory=ROOT/"runs/golden_walker_integration/walker2d_bittrue_recovery_trajectory.npz"
+            write_walker_engine_top_rtl(physical_engine_rtl,physical_engine_module,physical_transition_module,physical_actor_module,physical_g_adapter_module,selector_module,control_module,io_module)
+            write_walker_engine_top_test(physical_engine_tb,physical_engine_module,trajectory)
+            checkpoint_harness=tb_dir/"walker_physical_checkpoint_main.cpp"
+            write_walker_physical_checkpoint_harness(checkpoint_harness,physical_engine_module,physical_engine_tb.parent/"mem")
+            if not requested_skip_verilator:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_physical_engine")
+                env.setdefault("VERILATOR_BUILD_JOBS","8")
+                checkpoint=args.walker_engine_checkpoint or (out_dir/"walker_physical_boot.vlt")
+                checkpoint=checkpoint if checkpoint.is_absolute() else ROOT/checkpoint
+                if args.rebuild_walker_engine_checkpoint and checkpoint.exists():checkpoint.unlink()
+                checkpoint.parent.mkdir(parents=True,exist_ok=True)
+                checkpoint_arg=(f"+RESTORE_CHECKPOINT={checkpoint}" if checkpoint.exists() else f"+SAVE_CHECKPOINT={checkpoint}")
+                run_verilator_savable(
+                    rel(physical_engine_rtl),physical_engine_module,rel(checkpoint_harness),
+                    rel(local_state_rtl),rel(neuron_lane_rtl),rel(local_error_rtl),rel(local_g_neuron_rtl),rel(local_g_layer_rtl),
+                    rel(physical_transition_rtl),rel(physical_actor_rtl),rel(physical_g_role_rtl),rel(physical_g_adapter_rtl),
+                    rel(selector_rtl),rel(control_rtl),rel(io_rtl),env=env,
+                    simulation_args=(f"+TICKS={args.walker_engine_ticks}",checkpoint_arg),
+                )
+            return 0
+        for layer in range(3):
+            local_error_tb = tb_dir / f"tb_{local_error_module}_l{layer}.sv"
+            write_walker_local_error_accumulator_test(
+                local_error_tb, local_error_module, capture, layer
+            )
+            if not args.skip_verilator:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/f"obj_local_error_l{layer}")
+                run_verilator(
+                    rel(local_error_tb),f"tb_{local_error_module}_l{layer}",
+                    rel(local_error_rtl),env=env,
+                )
+        local_synapse_module = "walker_local_synapse_q20"
+        local_synapse_rtl = rtl_dir / f"{local_synapse_module}.sv"
+        write_walker_local_synapse_rtl(local_synapse_rtl, local_synapse_module, local_update_module)
+        for role in ("transition", "g0", "g1"):
+            local_synapse_tb = tb_dir / f"tb_{local_synapse_module}_{role}.sv"
+            write_walker_local_synapse_test(local_synapse_tb, local_synapse_module, capture, role)
+            if not args.skip_verilator:
+                env = os.environ.copy()
+                env["VERILATOR_MDIR"] = str(out_dir / f"obj_local_synapse_{role}")
+                run_verilator(rel(local_synapse_tb), f"tb_{local_synapse_module}_{role}", rel(local_update_rtl), rel(local_synapse_rtl), env=env)
+        local_actor_synapse_module = "walker_local_actor_synapse_q20"
+        local_actor_synapse_rtl = rtl_dir / f"{local_actor_synapse_module}.sv"
+        local_actor_synapse_tb = tb_dir / f"tb_{local_actor_synapse_module}.sv"
+        write_walker_local_actor_synapse_rtl(local_actor_synapse_rtl, local_actor_synapse_module, local_update_module)
+        write_walker_local_actor_synapse_test(local_actor_synapse_tb, local_actor_synapse_module, capture)
+        if not args.skip_verilator:
+            env = os.environ.copy()
+            env["VERILATOR_MDIR"] = str(out_dir / "obj_local_actor_synapse")
+            run_verilator(rel(local_actor_synapse_tb), f"tb_{local_actor_synapse_module}", rel(local_update_rtl), rel(local_actor_synapse_rtl), env=env)
+        gradient_module = "walker_local_gradient_q20"
+        gradient_rtl = rtl_dir / f"{gradient_module}.sv"
+        gradient_tb = tb_dir / f"tb_{gradient_module}_transition.sv"
+        write_walker_local_gradient_rtl(gradient_rtl, gradient_module)
+        write_walker_transition_gradient_test(gradient_tb, gradient_module, capture)
+        if not args.skip_verilator:
+            env = os.environ.copy()
+            env["VERILATOR_MDIR"] = str(out_dir / "obj_transition_gradient")
+            run_verilator(rel(gradient_tb), f"tb_{gradient_module}_transition", rel(gradient_rtl), env=env)
+        for role in ("g0", "g1"):
+            g_tb = tb_dir / f"tb_{gradient_module}_{role}.sv"
+            write_walker_g_gradient_test(g_tb, gradient_module, capture, role)
+            if not args.skip_verilator:
+                env = os.environ.copy()
+                env["VERILATOR_MDIR"] = str(out_dir / f"obj_{role}_gradient")
+                run_verilator(rel(g_tb), f"tb_{gradient_module}_{role}", rel(gradient_rtl), env=env)
+        actor_gradient_module = "walker_actor_gradient_q16"
+        actor_gradient_rtl = rtl_dir / f"{actor_gradient_module}.sv"
+        write_walker_actor_gradient_rtl(actor_gradient_rtl, actor_gradient_module)
+        for mode in ("policy", "imitation"):
+            actor_gradient_tb = tb_dir / f"tb_{actor_gradient_module}_{mode}.sv"
+            write_walker_actor_gradient_test(actor_gradient_tb, actor_gradient_module, capture, mode)
+            if not args.skip_verilator:
+                env = os.environ.copy()
+                env["VERILATOR_MDIR"] = str(out_dir / f"obj_actor_gradient_{mode}")
+                run_verilator(rel(actor_gradient_tb), f"tb_{actor_gradient_module}_{mode}", rel(actor_gradient_rtl), env=env)
+        g_role_module = "walker_g_role_q20"
+        g_role_rtl = rtl_dir / f"{g_role_module}.sv"
+        candidate_bank_module = "walker_g_candidate_bank_q20"
+        candidate_bank_rtl = rtl_dir / f"{candidate_bank_module}.sv"
+        write_walker_g_candidate_bank_rtl(candidate_bank_rtl, candidate_bank_module)
+        for role in ("g0", "g1"):
+            candidate_bank_tb = tb_dir / f"tb_{candidate_bank_module}_{role}.sv"
+            write_walker_g_candidate_bank_test(candidate_bank_tb, candidate_bank_module, capture, role)
+            if not args.skip_verilator:
+                env = os.environ.copy();env["VERILATOR_MDIR"] = str(out_dir / f"obj_{role}_candidate_bank")
+                run_verilator(rel(candidate_bank_tb), f"tb_{candidate_bank_module}_{role}", rel(candidate_bank_rtl), env=env)
+        write_walker_g_role_rtl(g_role_rtl, g_role_module, gradient_module, module, candidate_bank_module)
+        for role in ("g0", "g1"):
+            g_role_tb = tb_dir / f"tb_{g_role_module}_{role}.sv"
+            write_walker_g_role_test(g_role_tb, g_role_module, capture, role)
+            if not args.skip_verilator:
+                env = os.environ.copy();env["VERILATOR_MDIR"] = str(out_dir / f"obj_{role}_persistent")
+                run_verilator(rel(g_role_tb), f"tb_{g_role_module}_{role}", rel(rtl), rel(gradient_rtl), rel(candidate_bank_rtl), rel(g_role_rtl), env=env)
+        transition_role_module = "walker_transition_role_q20"
+        transition_role_rtl = rtl_dir / f"{transition_role_module}.sv"
+        transition_role_tb = tb_dir / f"tb_{transition_role_module}.sv"
+        write_walker_transition_role_rtl(transition_role_rtl, transition_role_module, gradient_module, module)
+        write_walker_transition_role_test(transition_role_tb, transition_role_module, capture)
+        if not args.skip_verilator:
+            env = os.environ.copy();env["VERILATOR_MDIR"] = str(out_dir / "obj_transition_persistent")
+            run_verilator(rel(transition_role_tb), f"tb_{transition_role_module}", rel(rtl), rel(gradient_rtl), rel(transition_role_rtl), env=env)
+        actor_role_module = "walker_actor_role_q16"
+        actor_role_rtl = rtl_dir / f"{actor_role_module}.sv"
+        actor_role_tb = tb_dir / f"tb_{actor_role_module}.sv"
+        write_walker_actor_role_rtl(actor_role_rtl, actor_role_module, actor_gradient_module, module)
+        write_walker_actor_role_test(actor_role_tb, actor_role_module, capture)
+        if not args.skip_verilator:
+            env = os.environ.copy();env["VERILATOR_MDIR"] = str(out_dir / "obj_actor_persistent")
+            run_verilator(rel(actor_role_tb), f"tb_{actor_role_module}", rel(rtl), rel(actor_gradient_rtl), rel(actor_role_rtl), env=env)
+        selector_module = "walker_candidate_selector_q16"
+        selector_rtl = rtl_dir / f"{selector_module}.sv";selector_tb = tb_dir / f"tb_{selector_module}.sv"
+        write_walker_candidate_selector_rtl(selector_rtl, selector_module);write_walker_candidate_selector_test(selector_tb, selector_module, capture)
+        if not args.skip_verilator:
+            env = os.environ.copy();env["VERILATOR_MDIR"] = str(out_dir / "obj_candidate_selector")
+            run_verilator(rel(selector_tb), f"tb_{selector_module}", rel(selector_rtl), env=env)
+        bridge_tb = tb_dir / f"tb_{gradient_module}_actor_bridge.sv"
+        write_walker_g_actor_bridge_test(bridge_tb, gradient_module, capture)
+        if not args.skip_verilator:
+            env = os.environ.copy();env["VERILATOR_MDIR"] = str(out_dir / "obj_g_actor_bridge")
+            run_verilator(rel(bridge_tb), f"tb_{gradient_module}_actor_bridge", rel(gradient_rtl), env=env)
+        control_module = "walker_adaptive_control_q28"
+        control_rtl = rtl_dir / f"{control_module}.sv";control_tb = tb_dir / f"tb_{control_module}.sv"
+        trajectory = ROOT / "runs/golden_walker_integration/walker2d_bittrue_recovery_trajectory.npz"
+        write_walker_adaptive_control_rtl(control_rtl, control_module);write_walker_adaptive_control_test(control_tb, control_module, trajectory)
+        if not args.skip_verilator:
+            env = os.environ.copy();env["VERILATOR_MDIR"] = str(out_dir / "obj_adaptive_control")
+            run_verilator(rel(control_tb), f"tb_{control_module}", rel(control_rtl), env=env)
+        engine_module = "walker_canonical_engine"
+        engine_rtl = rtl_dir / f"{engine_module}.sv";engine_tb = tb_dir / f"tb_{engine_module}.sv"
+        io_module="walker_physical_io_roles";io_rtl=rtl_dir/f"{io_module}.sv";write_walker_physical_io_roles_rtl(io_rtl,io_module)
+        write_walker_engine_top_rtl(engine_rtl,engine_module,transition_role_module,actor_role_module,g_role_module,selector_module,control_module,io_module)
+        if args.walker_engine_ticks < 1 or args.walker_engine_ticks > 3000:
+            raise SystemExit("--walker-engine-ticks must be between 1 and 3000")
+        write_walker_engine_top_test(engine_tb,engine_module,trajectory)
+        args.skip_verilator=requested_skip_verilator
+        if not args.skip_verilator:
+            env = os.environ.copy();env["VERILATOR_MDIR"] = str(out_dir / "obj_canonical_engine")
+            if args.reuse_verilator_binary:env["VERILATOR_REUSE_BINARY"]="1"
+            run_verilator(rel(engine_tb),f"tb_{engine_module}",rel(rtl),rel(gradient_rtl),rel(actor_gradient_rtl),rel(candidate_bank_rtl),rel(g_role_rtl),rel(transition_role_rtl),rel(actor_role_rtl),rel(selector_rtl),rel(control_rtl),rel(io_rtl),rel(engine_rtl),"--",f"+TICKS={args.walker_engine_ticks}",env=env)
+        if args.prepare_walker_local_cells or args.run_walker_local_cells:
+            cell_specs = (
+                (transition_state_module, [local_state_rtl], ["#N", "clk", "rst_n", "load_i", "write_i", "load_weight_i.*", "write_weight_i.*", "", "#E", "weight_o.*"]),
+                (actor_state_module, [local_state_rtl], ["#N", "clk", "rst_n", "load_i", "write_i", "load_weight_i.*", "write_weight_i.*", "load_eligibility_i.*", "write_eligibility_i.*", "", "#E", "weight_o.*", "", "#S", "eligibility_o.*"]),
+                (g_state_module, [local_state_rtl], ["#N", "clk", "rst_n", "load_i", "write_i", "load_weight_i.*", "load_target_i.*", "write_weight_i.*", "write_target_i.*", "load_eligibility_i.*", "write_eligibility_i.*", "", "#E", "weight_o.*", "", "#S", "target_o.*", "", "#W", "eligibility_o.*"]),
+            )
+            for cell_module, cell_sources, pin_lines in cell_specs:
+                cell_dir = out_dir / "openlane_cells" / cell_module
+                prepare_plain_openlane(
+                    work_dir=cell_dir,
+                    module=cell_module,
+                    sources=cell_sources,
+                    pin_order_lines=pin_lines,
+                    heuristic_diodes=True,
+                    diode_on_ports="in",
+                    run_signoff=True,
+                )
+                if args.run_walker_local_cells:
+                    cell_run_tag=f"{cell_module}_route"
+                    cell_gds=cell_dir/"runs"/cell_run_tag/"results"/"signoff"/f"{cell_module}.klayout.gds"
+                    if cell_gds.exists():
+                        print(f"Canonical local-cell GDS exists: {cell_gds}")
+                    else:
+                        run_openlane_docker(
+                            work_dir=cell_dir,
+                            run_tag=cell_run_tag,
+                            cpus=args.openlane_cpus,
+                            memory=args.openlane_memory,
+                            timeout_min=args.openlane_timeout_min,
+                        )
+            lane_dir=out_dir/"openlane_cells"/neuron_lane_module
+            prepare_plain_openlane(
+                work_dir=lane_dir,module=neuron_lane_module,
+                sources=[local_update_rtl,neuron_lane_rtl],
+                pin_order_lines=[
+                    "#N","clk","rst_n","start_i","weight_acc_i.*","target_acc_i.*","eligibility_i.*","gradient_i.*",
+                    "decay_q20_i.*","modulation_q20_i.*","clip_q20_i.*","clip_threshold_i.*","learning_rate_q30_i.*","target_rate_q30_i.*","",
+                    "#E","done_o","weight_acc_o.*","","#S","target_acc_o.*","","#W","eligibility_o.*",
+                ],
+                die_area="0 0 3000 3000",core_area="50 50 2950 2950",density=.35,core_util=30,
+                heuristic_diodes=False,diode_on_ports="in",
+                run_signoff=True,
+            )
+            if args.run_walker_local_cells:
+                lane_run_tag=f"{neuron_lane_module}_route"
+                lane_gds=lane_dir/"runs"/lane_run_tag/"results"/"signoff"/f"{neuron_lane_module}.klayout.gds"
+                if lane_gds.exists():print(f"Canonical neuron-lane GDS exists: {lane_gds}")
+                else:run_openlane_docker(work_dir=lane_dir,run_tag=lane_run_tag,cpus=args.openlane_cpus,memory=args.openlane_memory,timeout_min=args.openlane_timeout_min)
+        print(f"Canonical Walker synapse RTL: {rtl}")
+        return 0
     if args.audit_artifact_only:
         artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
         result = audit(artifact)

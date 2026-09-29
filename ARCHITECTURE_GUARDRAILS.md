@@ -123,6 +123,26 @@ The formal contraction, model-error, action-regret, recoverability, and
 replay-to-reactivation conditions are maintained in `PROOFS.md`. Passing a
 behavioral run does not waive those stated assumptions.
 
+## RTL Verification Acceleration
+
+Host-side RTL verification may cache a compiled simulator and may checkpoint a
+fully loaded hardware state. A checkpoint is valid only as an acceleration of
+the configuration/verification procedure:
+
+```text
+same RTL state bits
+same canonical tick boundary
+same subsequent inputs
+same subsequent state transitions and outputs
+```
+
+It must not splice behavioral trajectories, reset the deployed learner, skip
+an update, inject a software-computed internal value, or serve as evidence of
+online recovery by itself. Every checkpoint used for signoff must be hash-bound
+to its source artifact, generated RTL, simulator build, tick index, and complete
+persistent state. Short-window audits must overlap, and the final release still
+requires one uninterrupted canonical trajectory audit.
+
 Permitted persistent local state includes:
 
 ```text
@@ -663,6 +683,153 @@ Cycle verification must compare identical quantized observations against the
 accepted software engine and require action, role-state, prediction-error, and
 online-update parity. Structural equivalence between two RTL implementations
 is necessary but not sufficient.
+
+## GDS Physical-Neuron Implementation
+
+The final GDS implements the predictive-coding graph physically. A logical
+predictive-coding neuron is not merely data processed by a shared accelerator:
+it must correspond to one identifiable physical neuron instance or one
+dedicated neuron tile in the synthesized netlist and placed layout.
+
+```text
+one logical PC neuron
+-> one physical neuron circuit/tile
+
+one logical PC synaptic edge
+-> physical edge-local weight and learning state owned by its destination neuron
+```
+
+Each physical neuron must contain or directly own:
+
+```text
+its activation/prediction state
+its prediction-error state
+its bias
+its incoming synaptic weights
+its eligibility or other accepted temporal synaptic state
+its slow/target synaptic state where the canonical equations require it
+its local fan-in accumulation and update machinery
+```
+
+The neuron may reuse one local multiplier across its own incoming synapses.
+This is still one physical PC neuron because the neuron retains exclusive local
+ownership of its state and arithmetic schedule. Sharing one datapath across
+many logical neurons or scanning centralized role-wide weight arrays is not an
+acceptable substitute for the final GDS.
+
+Neighboring physical neurons exchange activations and weighted prediction-error
+contributions. Backward error transport must accumulate the full local edge
+products and apply the canonical rounding point at the receiving neuron. Weight
+updates must be produced from locally available presynaptic activity,
+postsynaptic error, synaptic state, and explicitly permitted broadcast scalars.
+Precomputed gradients, updates, or actions may not enter the GDS as runtime
+inputs.
+
+This mapping applies to all five roles:
+
+```text
+encoder
+decoder
+transition/world model
+policy Q(a|s)
+expected-free-energy G
+```
+
+### Disciplined Network Tiling
+
+Physical tiling must be a disciplined realization of the canonical neural
+network, not an arbitrary local-neighborhood fabric. Neuron tiles are organized
+by role and layer, and each tile implements one named logical neuron with exactly
+the fan-in and fan-out declared for that neuron.
+
+```text
+canonical role
+-> canonical layer
+-> named logical neuron
+-> one physical neuron tile
+-> its declared incoming synapses
+-> its declared outgoing connections
+```
+
+Forward activations follow the canonical forward edges. Prediction-error
+contributions follow the corresponding canonical reverse/local edges. Dense
+layers remain dense when the accepted network is dense; sparse masks and absent
+edges remain sparse and absent. Serialization may change when a tile processes
+its edges, but it may not change which neuron or edge the tile represents.
+
+Floorplanning may fold, bank, or partition a layer to make placement and routing
+practical. Such geometric transformations must preserve role identity, layer
+identity, neuron identity, fan-in, fan-out, edge direction, numerical behavior,
+and local state ownership. The generated manifest must make this correspondence
+auditable from the canonical network through the synthesized netlist and final
+layout.
+
+The following are not acceptable replacements:
+
+```text
+an arbitrary nearest-neighbor lattice
+a cellular-automaton-style graph unrelated to the accepted network
+a shared pool of generic neuron slots dynamically assigned across roles
+an ad hoc sparse topology introduced only to make routing easier
+a centralized processor presenting itself externally as many neuron tiles
+```
+
+Clock, reset, fixed phase/slot indices, and canonical global modulation scalars
+may be broadcast. They may coordinate local work but may not perform centralized
+neural computation or own role-wide adaptive state.
+
+GDS acceptance requires machine-checkable evidence of this identity:
+
+```text
+logical-neuron-to-physical-instance manifest
+logical-synapse-to-local-state-instance manifest
+synthesis evidence that the instances were not collapsed into a central scanner
+post-layout action, state, error, and update parity
+DRC, LVS, antenna, setup, hold, and extracted-timing signoff
+hash binding from the canonical trajectory and RTL through the final GDS
+```
+
+A routed GDS containing only a conventional centralized neural-network
+accelerator does not satisfy this project, even if it reproduces the numerical
+outputs.
+
+### Non-Binding Area/Latency Tradeoff
+
+This is design guidance, not a fixed acceptance constraint. Sensorimotor use is
+normally bounded by the rate at which sensors, bodies, and actuators provide
+meaningfully new experience. Internal predictive-coding operations therefore
+do not need minimum possible latency when they already complete inside the
+required control period.
+
+During implementation, consider trading otherwise unused cycle budget for
+lower area and power. Valid options include:
+
+```text
+serial fan-in accumulation inside each physical neuron
+reuse of a neuron's local MAC for forward, error, and learning phases
+multi-cycle eligibility, weight, and slow-target updates
+sequential or partially parallel candidate evaluation
+bounded-width, shift-add, or bit-serial local arithmetic
+clock gating of inactive physical neurons
+local SRAM or compiled register files for synaptic state
+```
+
+The governing engineering inequality is:
+
+```text
+sensing + inference + online learning + local communication latency
+< required environment/control period
+```
+
+Choose parallelism from that budget rather than maximizing it by default. A
+slower, smaller local neuron is preferable when both implementations preserve
+the canonical equations and meet the control deadline. Conversely, add local
+parallel lanes when measured workload misses that deadline.
+
+This flexibility does not relax the physical-neuron mapping above. Arithmetic
+may be reused within a neuron, and implementation choices may evolve during
+physical closure, but adaptive state must remain locally owned and a centralized
+role-wide scanner may not replace the physical PC-neuron graph.
 
 ## Reference RTL Boundary
 

@@ -655,7 +655,7 @@ Q4.10 reference trace.
 
 ```text
 CartPole:
-  runs/cartpole_online_ops/cartpole_online_ops.npz
+  runs/smoke_test_cartpole/cartpole_five_role_smoke.npz
 
 Pendulum h64:
   runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
@@ -1797,7 +1797,7 @@ Old ladder tasks:
 CartPole local-core five-role engine:
 
 ```text
-runs/cartpole_online_ops/cartpole_online_ops.npz
+runs/smoke_test_cartpole/cartpole_five_role_smoke.npz
 -> local-neighbor manifests
 -> reference role RTL
 -> local neuron-core role RTL
@@ -2902,3 +2902,281 @@ gates. The generated real-dimension five-role adaptive RTL store passes
 Verilator across `294,787` adaptive states. This closes the previous metadata
 and handoff discrepancy; full trajectory-equivalent RTL and post-layout replay
 remain later gates.
+
+## Physical-Neuron Walker RTL Composition (2026-09-26)
+
+The canonical G network has now crossed the reference/locality boundary. Its
+`23 -> 256 -> 256 -> 1` topology is emitted as `513` distinct physical-neuron
+instances. Every neuron exclusively owns its fan-in weights, bias, eligibility
+traces, slow target weights, activation/error state, serial local MAC, and
+update lane. Only phase and edge-slot indices are coordinated.
+
+Exact captured-update regressions pass for all three constituent layers:
+
+```text
+layer 0: 256 physical neurons,  6,144 locally owned synapses  PASS
+layer 1: 256 physical neurons, 65,792 locally owned synapses  PASS
+layer 2:   1 physical neuron,     257 locally owned synapses  PASS
+```
+
+The composed G0 role also passes across all `72,193` persistent states. The
+audit covers forward values, full reverse-edge error accumulation with the
+canonical sum-then-round point and ReLU derivative, eligibility evolution,
+fast-weight updates, slow-target updates, canonical-address-to-neuron ownership,
+and target-G evaluation. Verilator elaborated the complete role in `141.35 s`
+and ran the exhaustive state audit in `262.91 s`. These are host simulation
+times, not projected ASIC tick latency.
+
+The transition and policy roles now pass the same physical-neuron boundary:
+
+```text
+transition: 23 -> 256 -> 256 -> 17
+            529 physical neurons / 76,305 synapses   PASS
+policy:     17 -> 256 -> 256 -> 6
+            518 physical neurons / 71,942 synapses   PASS
+```
+
+The transition audit covers all 17 predictions and every post-update weight.
+The policy audit covers Q16 forward/tanh computation, local tanh derivatives,
+the policy eligibility phase, the direct-imitation phase, eligibility
+preservation during imitation, and all `71,942` final states. The exhaustive
+host simulations took `291.79 s` for transition and `430.36 s` for both policy
+phases. These are Verilator audit times, not hardware latency.
+
+Thus all three distinct adaptive role types now have exact physical-neuron RTL
+parity. The second G instance uses the same verified structure.
+
+The remaining fixed and action-selection structures also pass their isolated
+physical regressions:
+
+```text
+identity encoder/decoder: 34 named neurons / 17 identity edges       PASS
+candidate input bank:      65 x 23 named input-neuron registers      PASS
+candidate evaluation:      all 65 candidates through one physical G PASS
+```
+
+The integrated adaptive engine also elaborates successfully with the physical
+transition, policy, twin-G, candidate, selector, and control modules. Native
+Verilator serialization now captures the exact post-configuration state after
+serially loading approximately `288,000` persistent states. Restoring that
+checkpoint and executing one complete sensor-to-action/update tick passes
+exactly: all six actuator commands and the selected candidate match the
+canonical adaptive artifact.
+
+```text
+integrated physical-engine build:                  PASS
+native post-configuration checkpoint:              PASS
+complete physical sensor-to-action/update tick:     PASS
+six actuator outputs and selected candidate:        exact
+checkpoint restore plus one tick, host wall time:   430.80 s
+host CPU utilization / peak RSS:                    713% / 88,788 KiB
+```
+
+The `430.80 s` result is Verilator host-simulation cost, not projected ASIC
+latency. It shows that serialization removes repeated configuration loading but
+does not remove the cost of reevaluating the fully explicit physical design.
+At that rate a naive serial 3,000-tick host regression would take about 15 days.
+Hash-bound overlapping checkpoint windows are therefore required for routine
+differential regression. The isolated exhaustive role audits above remain
+valid, but full five-role 3,000-tick parity and physical signoff remain open and
+must pass before making the complete-GDS claim.
+
+## Final Five-Role Top and Synthesis Feasibility (2026-09-26)
+
+The passing physical identity roles are now integrated into the adaptive top.
+One encoder neuron per sensor owns both artifact-defined Q7.16 and Q11.20
+representations; one decoder neuron per sensor reconstructs the Q11.20 output.
+This avoids deriving one quantization from the other (which is not bit exact)
+and removes the previous direct decoder bypass. The complete 17-module
+five-role hierarchy passes Verilator lint and elaboration.
+
+A hierarchy-preserving Yosys 0.30 feasibility synthesis then completed:
+
+```text
+generic cells:             6,152,128
+multipliers:                  10,460
+equality comparators:       1,211,556
+multiplexers:               2,223,664
+inferred synaptic memories:         0
+peak synthesis memory:       2.75 GiB
+```
+
+This is a structural feasibility result, not mapped area, timing, or power.
+It identifies one dominant physical blocker: expressing every synapse as an
+independent state module forces global-address comparisons and large mux trees
+instead of local memory inference. The next physical representation must pack
+each neuron's exclusively owned fan-in state into neuron-local arrays/SRAM while
+retaining the same serial MAC/update order, widths, rounding, and externally
+visible state transition. This is a storage/decode transformation only; it may
+not change the learned artifact, graph topology, or update equations.
+
+That storage/decode transformation is now implemented. Each physical neuron
+owns local weight, target-weight, and eligibility arrays and retains its single
+serial update lane. A second hierarchy-preserving synthesis completed with:
+
+```text
+generic cells:               661,559   (9.3x fewer)
+multipliers:                  10,460   (unchanged)
+equality comparators:         52,438
+multiplexers:                245,715
+neuron-local memories:         8,305   ($mem_v2)
+peak synthesis memory:      2.58 GiB
+```
+
+This establishes memory inference and removes the dominant global-address
+decode explosion. Exhaustive role regressions pass exactly for the packed
+representation:
+
+```text
+transition: 76,305 persistent states                         PASS
+policy:     71,942 persistent states, policy + imitation    PASS
+G0:         72,193 persistent states                         PASS
+```
+
+These checks cover forward results and all final weight, target-weight, and
+eligibility states, so the storage transformation preserves the canonical
+role computations and updates. It does not yet establish full-engine
+long-trajectory parity, mapped SRAM macros, final area, timing, or power.
+
+The packed roles are also integrated into the complete physical five-role
+engine. Its first end-to-end attempt exposed invalid start-pulse clock gating:
+the role clock stopped while the role FSM was still busy. Replacing this with
+phase-aware gating keeps each role clock active through its complete local
+transaction and wait states. With that correction, the engine passes two
+consecutive complete sensor-to-action ticks exactly. The second tick includes
+online transition, twin-G/target-G, eligibility, policy, and imitation updates.
+
+```text
+packed physical engine boot/configuration: PASS
+complete tick 0 action/candidate parity:    PASS
+complete tick 1 action/candidate parity:    PASS
+phase-aware role clock progression:         PASS
+```
+
+This is bounded end-to-end integration parity, not yet a 3,000-tick physical
+regression. The trajectory artifact contains only initial and final adaptive
+states, so arbitrary late physical windows cannot honestly be initialized
+without first generating hash-bound intermediate state snapshots.
+
+### Local-memory physical boundary
+
+The packed RTL currently contains approximately `6.97 MiB` of neuron-owned
+input, weight, target-weight, and eligibility state. Removing target and
+eligibility arrays from roles that do not use them reduces the theoretical
+state requirement to approximately `5.47 MiB` without changing behavior.
+
+That specialization is now implemented and physically visible to synthesis.
+Transition neurons retain only inputs and weights; policy neurons retain
+inputs, weights, and eligibility; G neurons retain all four state classes.
+The same exhaustive role regressions above still pass. A hierarchy-preserving
+Yosys run changed the packed design as follows:
+
+```text
+                              before       specialized
+generic cells:               661,559          645,779
+neuron-local memories:         8,305            6,729
+multiplexers:                245,715          231,498
+multipliers:                  10,460           10,460
+```
+
+The unchanged multiplier count and exact role parity confirm that this removes
+unused persistent state without changing arithmetic or learning behavior.
+
+The exact shared neuron update lane has also completed synthesis, placement,
+clock-tree synthesis, global routing, and detailed routing in Sky130. Detailed
+routing reports zero DRC violations, and both Magic and KLayout GDS were
+emitted with zero XOR differences. Its synthesized standard-cell area is
+`221,303.50 um^2`. The run was interrupted during the remaining extraction/LVS
+sequence, so this is routed-GDS evidence rather than clean final signoff. It is
+the arithmetic portion of the eventual SRAM-backed neuron tile; it is not yet
+reported as a complete neuron or used to extrapolate full-Walker PPA.
+
+The installed Sky130 1 KiB SRAM macro measures `479.78 x 397.5 um`, or about
+`0.1907 mm^2`. Even with perfect aggregate packing, `5.47 MiB` requires at
+least 5,606 such macros and approximately `1,069 mm^2` of SRAM macro area.
+This is a lower bound before per-neuron fragmentation, arithmetic, routing,
+clocking, or pads. Therefore a monolithic full-Walker Sky130 GDS in the prior
+`3 x 3 mm` floorplan is not physically credible.
+
+The defensible physical path is hierarchical: harden the exact local neuron or
+neuron-tile implementation, verify its mapped memory and update timing, and
+compose repeated locally connected tiles across a larger or multi-die system.
+The full system must retain static neuron ownership and local routing; moving
+the state into a centralized off-chip store would not satisfy the architecture.
+
+### SRAM-backed G-neuron tile
+
+A complete 256-input hidden G neuron now uses seven adjacent Sky130
+`32x512` dual-port SRAM macros: one input bank, two weight banks, two slow
+target-weight banks, and two eligibility banks. The existing exact serial MAC
+and eligibility/weight/target update lane operates directly on those banks.
+The synchronous-SRAM controller was checked against the accepted Walker layer-1
+capture:
+
+```text
+forward output:                         exact
+257 post-update weights:                exact
+257 post-update target weights:         exact
+257 post-update eligibility values:     exact
+combined forward + adaptive update:     3,343 cycles
+```
+
+The frozen macro-aware Sky130 route completed synthesis, explicit SRAM power
+hookup, macro placement, CTS, global and detailed routing, extraction,
+hierarchical LVS, GDS generation, and GDS comparison. No further placement or
+routing optimization was performed after this measurement point:
+
+```text
+TritonRoute violations:                 0
+LVS net/device/pin/property mismatches: 0
+Magic/KLayout GDS XOR differences:      0
+Magic antenna violations:                0
+nominal setup slack at 10 MHz:          +18.99 ns
+nominal hold slack:                      +0.52 ns
+worst audited setup slack at 10 MHz:    -12.22 ns
+worst audited hold slack:                +0.19 ns
+routed die:                               8.12 mm^2
+reported nominal vectorless logic power: 37.9 mW
+Magic met3.3d SRAM-boundary markers:      14
+Magic GDS size:                           260,311,982 bytes
+```
+
+The nominal critical period is approximately `81.01 ns`, or `12.34 MHz`.
+The worst audited corner requires approximately `112.22 ns`, or `8.91 MHz`.
+The measured 3,343-cycle forward-plus-update transaction therefore takes
+`334.3 us` at 10 MHz, approximately `270.8 us` at the nominal extracted limit,
+or approximately `375.2 us` at the worst audited setup corner. Consequently,
+10 MHz is nominally clean but is not closed across every audited corner.
+
+The supplied OpenRAM hard macro is treated hierarchically, as intended. A
+generic Magic check reports 14 instances of one `met3.3d` rule class at an SRAM
+macro boundary. There are no TritonRoute violations in top-level wiring, and
+the final antenna report is empty. The boundary markers and worst-corner setup
+failure mean this artifact must be described as functionally exact, routed,
+antenna-clean, XOR-clean, and LVS-clean, but not unqualified tapeout-clean.
+
+OpenSTA's aggregate `37.9 mW` nominal vectorless report does not separately attribute
+SRAM dynamic power (`Macro` is reported as zero), so it must not be treated as
+a complete measured tile-power number. The SRAM Liberty contributes at least
+`7 x 17.726 uW = 0.124 mW` of characterized leakage; workload-specific SRAM
+dynamic power still requires activity annotation or a corrected macro-power
+classification.
+
+A literal fully parallel Walker replication contains 529 transition neurons,
+518 policy neurons, and 1,026 twin-G neurons: 2,073 physical neuron tiles in
+total. Of these, 1,026 require the full seven-bank G tile. Replicating this
+fixed 256-input proof tile verbatim would therefore be physically enormous;
+the G roles alone would occupy about `8,331 mm^2` of routed die. This is a
+measured warning against naive one-neuron-per-floorplan replication, not the
+projected area of an optimized Walker ASIC. Practical composition requires
+denser multi-neuron tiles and role-specialized local SRAM packing while
+preserving neuron ownership and local update semantics.
+
+The frozen result is identified by the following SHA-256 chain:
+
+```text
+RTL source: 8320b265247e3c3070b7901578152b484bf68b2b1df36770ea1f3d8cb74bdb0a
+routed DEF: 895c72dcbc61af3a42d049e16d12407f64f738d579bb51dd39d8d109535d4afc
+netlist:    92b57660fd4a3f8bc8a8c75b3dfc4bd59d30883bb460561e2a1c6adc5d8754fe
+Magic GDS:  fe7cd8b35a120ec2f86b2f835734a69ed7843e9277d388f34798b770ea92f197
+```

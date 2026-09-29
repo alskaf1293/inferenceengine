@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import csv
 from pathlib import Path
 
 
@@ -939,6 +940,7 @@ def write_openlane_config(
     verilog_blackboxes: list[Path] | None = None,
     macro_placement_cfg: Path | None = None,
     extra_config: dict[str, object] | None = None,
+    run_signoff: bool = False,
 ) -> None:
     if placement_density is not None:
         density = placement_density
@@ -963,28 +965,34 @@ def write_openlane_config(
         "RUN_CVC": False,
         "SYNTH_SHARE_RESOURCES": False,
         "SYNTH_STRATEGY": "AREA 3",
-        "RUN_KLAYOUT_XOR": False,
+        "RUN_KLAYOUT_XOR": run_signoff,
+        "RUN_KLAYOUT_DRC": run_signoff,
         "RUN_IRDROP_REPORT": False,
-        "PL_RESIZER_TIMING_OPTIMIZATIONS": False,
-        "PL_RESIZER_DESIGN_OPTIMIZATIONS": False,
-        "GLB_RESIZER_DESIGN_OPTIMIZATIONS": False,
-        "GLB_RESIZER_TIMING_OPTIMIZATIONS": False,
+        "PL_RESIZER_TIMING_OPTIMIZATIONS": run_signoff,
+        "PL_RESIZER_DESIGN_OPTIMIZATIONS": run_signoff,
+        "PL_RESIZER_MAX_SLEW_MARGIN": 35 if run_signoff else 20,
+        "PL_RESIZER_MAX_CAP_MARGIN": 20,
+        "GLB_RESIZER_DESIGN_OPTIMIZATIONS": run_signoff,
+        "GLB_RESIZER_TIMING_OPTIMIZATIONS": run_signoff,
+        "GLB_RESIZER_MAX_SLEW_MARGIN": 20 if run_signoff else 10,
+        "GLB_RESIZER_MAX_CAP_MARGIN": 10,
         "QUIT_ON_SYNTH_CHECKS": False,
         "QUIT_ON_TIMING_VIOLATIONS": False,
         "QUIT_ON_HOLD_VIOLATIONS": False,
         "QUIT_ON_SETUP_VIOLATIONS": False,
-        "QUIT_ON_MAGIC_DRC": False,
-        "QUIT_ON_LVS_ERROR": False,
-        "QUIT_ON_TR_DRC": False,
+        "QUIT_ON_MAGIC_DRC": run_signoff,
+        "QUIT_ON_LVS_ERROR": run_signoff,
+        "QUIT_ON_TR_DRC": run_signoff,
+        "QUIT_ON_KLAYOUT_DRC": run_signoff,
         "QUIT_ON_UNMAPPED_CELLS": 0,
-        "STA_REPORT_POWER": False,
+        "STA_REPORT_POWER": run_signoff,
         "STA_WRITE_LIB": False,
-        "CTS_REPORT_TIMING": False,
+        "CTS_REPORT_TIMING": run_signoff,
         "RT_MAX_LAYER": "met5",
         "DRT_MAX_LAYER": "met5",
-        "DRT_OPT_ITERS": 8,
+        "DRT_OPT_ITERS": 32 if run_signoff else 8,
         "GRT_ALLOW_CONGESTION": True,
-        "GRT_ADJUSTMENT": 0.30,
+        "GRT_ADJUSTMENT": 0.20 if run_signoff else 0.30,
         "GRT_REPAIR_ANTENNAS": grt_ant_iters > 0,
         "GRT_ANT_ITERS": grt_ant_iters,
         "GRT_ANT_MARGIN": grt_ant_margin,
@@ -993,12 +1001,18 @@ def write_openlane_config(
         "HEURISTIC_ANTENNA_THRESHOLD": 90,
         "HEURISTIC_ANTENNA_INSERTION_MODE": "balanced",
         "DIODE_ON_PORTS": diode_on_ports,
-        "RUN_FILL_INSERTION": False,
+        # Fanout is a design constraint, not a foundry signoff rule.  The
+        # serial local update lane has deliberate control fanouts up to 64;
+        # keep them bounded without forcing unnecessary buffer trees.
+        "MAX_FANOUT_CONSTRAINT": 64 if run_signoff else 10,
+        "RUN_FILL_INSERTION": run_signoff,
         "ROUTING_CORES": 4,
-        "RUN_MAGIC": False,
-        "RUN_MAGIC_DRC": False,
-        "RUN_LVS": False,
-        "RUN_SPEF_EXTRACTION": False,
+        "RUN_MAGIC": run_signoff,
+        "RUN_MAGIC_DRC": run_signoff,
+        "RUN_LVS": run_signoff,
+        "RUN_SPEF_EXTRACTION": run_signoff,
+        "MAGIC_EXT_USE_GDS": run_signoff,
+        "LVS_CONNECT_BY_LABEL": 1 if run_signoff else 0,
     }
     if extra_lefs:
         config["EXTRA_LEFS"] = [abs_text(path) for path in extra_lefs]
@@ -1217,6 +1231,76 @@ def prepare_block_openlane(
     )
 
 
+def prepare_plain_openlane(
+    *,
+    work_dir: Path,
+    module: str,
+    sources: list[Path],
+    pin_order_lines: list[str],
+    clock_period: float = 100.0,
+    die_area: str = "0 0 600 600",
+    core_area: str = "20 20 580 580",
+    density: float = 0.35,
+    core_util: int = 30,
+    heuristic_diodes: bool = False,
+    diode_on_ports: str = "none",
+    run_signoff: bool = False,
+    extra_lefs: list[Path] | None = None,
+    extra_gds_files: list[Path] | None = None,
+    verilog_blackboxes: list[Path] | None = None,
+    macro_placement_cfg: Path | None = None,
+    extra_config: dict[str, object] | None = None,
+) -> None:
+    """Prepare an ordinary synthesizable RTL block for the repository OpenLane flow."""
+    src_dir = work_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    copied_sources: list[Path] = []
+    for source in sources:
+        destination = src_dir / source.name
+        if source.resolve() != destination.resolve():
+            shutil.copy2(source, destination)
+        copied_sources.append(destination)
+    lowered = src_dir / f"{module}.sv2v.yosys.v"
+    command = [str(DEFAULT_SV2V), f"-I{src_dir}", f"--top={module}", *[str(path) for path in copied_sources]]
+    with lowered.open("w", encoding="utf-8") as handle:
+        subprocess.run(command, check=True, stdout=handle)
+    pin_order = work_dir / "pin_order.cfg"
+    pin_order.write_text("\n".join(pin_order_lines) + "\n", encoding="ascii")
+    write_openlane_config(
+        work_dir=work_dir,
+        module=module,
+        verilog_files=[lowered],
+        pin_order=pin_order,
+        die_area=die_area,
+        core_area=core_area,
+        density=density,
+        clock_period=clock_period,
+        core_util=core_util,
+        heuristic_diodes=heuristic_diodes,
+        diode_on_ports=diode_on_ports,
+        grt_ant_iters=32 if run_signoff else 8,
+        # OpenROAD requires a margin strictly below 100 percent.
+        grt_ant_margin=20 if run_signoff else 10,
+        placement_density=None,
+        extra_lefs=extra_lefs,
+        extra_gds_files=extra_gds_files,
+        verilog_blackboxes=verilog_blackboxes,
+        macro_placement_cfg=macro_placement_cfg,
+        extra_config=extra_config,
+        run_signoff=run_signoff,
+    )
+    (work_dir / "manifest.json").write_text(
+        json.dumps({
+            "design_name": module,
+            "kind": "canonical_local_physical_cell",
+            "sources": [str(path) for path in sources],
+            "lowered_verilog": str(lowered),
+            "status": "prepared",
+        }, indent=2) + "\n",
+        encoding="ascii",
+    )
+
+
 
 def run_openlane_docker(
     *,
@@ -1237,6 +1321,16 @@ def run_openlane_docker(
     print("+ " + " ".join(cmd), flush=True)
     try:
         subprocess.run(cmd, cwd=ROOT, check=True, timeout=None if timeout_min is None else timeout_min * 60)
+        config_path = work_dir / "config.json"
+        if config_path.exists():
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            if config.get("RUN_MAGIC_DRC") and config.get("RUN_LVS"):
+                run_dir = work_dir / "runs" / run_tag
+                signoff = audit_openlane_signoff(run_dir)
+                (run_dir / "signoff_audit.json").write_text(
+                    json.dumps(signoff, indent=2) + "\n", encoding="ascii"
+                )
+                print(json.dumps(signoff, indent=2), flush=True)
         return True
     except subprocess.CalledProcessError:
         if allow_failure:
@@ -1245,6 +1339,164 @@ def run_openlane_docker(
     except subprocess.TimeoutExpired as exc:
         subprocess.run(["docker", "rm", "-f", container], cwd=ROOT, check=False)
         raise SystemExit(f"OpenLane timed out after {timeout_min} minutes: {work_dir}") from exc
+
+
+def audit_openlane_signoff(run_dir: Path) -> dict[str, object]:
+    """Return conservative, machine-checkable physical signoff evidence."""
+    metrics_path = run_dir / "reports" / "metrics.csv"
+    if not metrics_path.exists():
+        return {"status": "missing_metrics", "run_dir": str(run_dir)}
+    with metrics_path.open(newline="", encoding="utf-8") as handle:
+        metrics = next(csv.DictReader(handle))
+
+    def metric_int(name: str, missing: int = -1) -> int:
+        value = metrics.get(name)
+        if value in (None, ""):
+            return missing
+        return int(float(value))
+
+    checks = sorted((run_dir / "reports" / "signoff").glob("*-rcx_sta.checks.rpt"))
+    max_slew = max_cap = max_fanout = unconstrained_endpoints = -1
+    if checks:
+        text = checks[-1].read_text(encoding="utf-8", errors="replace")
+        slew_match = re.search(r"max slew violation count\s+(\d+)", text)
+        cap_match = re.search(r"max cap violation count\s+(\d+)", text)
+        fanout_match = re.search(r"max fanout violation count\s+(\d+)", text)
+        unconstrained_match = re.search(r"There are\s+(\d+)\s+unconstrained endpoints", text)
+        max_slew = int(slew_match.group(1)) if slew_match else -1
+        max_cap = int(cap_match.group(1)) if cap_match else -1
+        max_fanout = int(fanout_match.group(1)) if fanout_match else -1
+        unconstrained_endpoints = int(unconstrained_match.group(1)) if unconstrained_match else 0
+
+    magic_drc = audit_hard_macro_drc(run_dir)
+
+    gates = {
+        "route_drc": metric_int("tritonRoute_violations"),
+        "magic_drc_unwaived": int(magic_drc["unwaived_markers"]),
+        "lvs": metric_int("lvs_total_errors"),
+        "pin_antenna": metric_int("pin_antenna_violations"),
+        "net_antenna": metric_int("net_antenna_violations"),
+        "max_slew": max_slew,
+        "max_cap": max_cap,
+        "max_fanout": max_fanout,
+        "unconstrained_endpoints": unconstrained_endpoints,
+    }
+    xor_reports = sorted((run_dir / "reports" / "signoff").glob("*-xor.rpt"))
+    xor_differences = -1
+    if xor_reports:
+        match = re.search(
+            r"Total XOR differences\s*=\s*(\d+)",
+            xor_reports[-1].read_text(encoding="utf-8", errors="replace"),
+        )
+        xor_differences = int(match.group(1)) if match else -1
+    gates["gds_xor"] = xor_differences
+    nonzero = {name: count for name, count in gates.items() if count != 0}
+    timing = {
+        "wns_ns": float(metrics.get("spef_wns", "nan")),
+        "tns_ns": float(metrics.get("spef_tns", "nan")),
+        "critical_path_ns": float(metrics.get("critical_path_ns", "nan")),
+        "clock_period_ns": float(metrics.get("CLOCK_PERIOD", "nan")),
+    }
+    clean_timing = timing["wns_ns"] >= 0.0 and timing["tns_ns"] >= 0.0
+    return {
+        "status": "signed_off" if not nonzero and clean_timing else "violations",
+        "run_dir": str(run_dir),
+        "gates": gates,
+        "klayout_drc_metric": metric_int("klayout_violations"),
+        "hard_macro_drc": magic_drc,
+        "timing": timing,
+        "nonzero_or_missing_gates": nonzero,
+    }
+
+
+def audit_hard_macro_drc(run_dir: Path) -> dict[str, object]:
+    """Bound known SRAM-abstract markers without waiving top-level geometry."""
+    report = run_dir / "reports" / "signoff" / "drc.rpt"
+    work_dir = run_dir.parent.parent
+    placement = work_dir / "macro_placement.cfg"
+    config_path = work_dir / "config.json"
+    if not report.exists() or not placement.exists() or not config_path.exists():
+        return {
+            "status": "missing_inputs",
+            "total_markers": -1,
+            "waived_hard_macro_markers": 0,
+            "unwaived_markers": -1,
+        }
+
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    lef_paths = [Path(path) for path in config.get("EXTRA_LEFS", [])]
+    macro_sizes: dict[str, tuple[float, float]] = {}
+    for lef_path in lef_paths:
+        if not lef_path.exists():
+            continue
+        lef_text = lef_path.read_text(encoding="utf-8", errors="replace")
+        macro_match = re.search(r"^MACRO\s+(\S+)", lef_text, re.M)
+        size_match = re.search(r"^\s*SIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)\s*;", lef_text, re.M)
+        if macro_match and size_match:
+            macro_sizes[macro_match.group(1)] = (float(size_match.group(1)), float(size_match.group(2)))
+
+    # This tile intentionally instantiates one hardened SRAM macro type.
+    if len(macro_sizes) != 1:
+        return {
+            "status": "unsupported_macro_set",
+            "total_markers": -1,
+            "waived_hard_macro_markers": 0,
+            "unwaived_markers": -1,
+        }
+    width, height = next(iter(macro_sizes.values()))
+    rectangles = []
+    for line in placement.read_text(encoding="ascii").splitlines():
+        fields = line.split()
+        if len(fields) >= 3:
+            x, y = float(fields[1]), float(fields[2])
+            rectangles.append((fields[0], x, y, x + width, y + height))
+
+    drc_text = report.read_text(encoding="utf-8", errors="replace")
+    rule_sections = re.split(r"^-{8,}\s*$", drc_text, flags=re.M)
+    current_rule = ""
+    markers: list[tuple[str, float, float, float, float]] = []
+    for section in rule_sections:
+        section = section.strip()
+        if not section or section.startswith("walker_") or section.startswith("[INFO]"):
+            continue
+        coords = re.findall(
+            r"([0-9.]+)um\s+([0-9.]+)um\s+([0-9.]+)um\s+([0-9.]+)um",
+            section,
+        )
+        if coords:
+            markers.extend((current_rule, *(float(value) for value in coord)) for coord in coords)
+        else:
+            current_rule = section
+
+    waived = []
+    unwaived = []
+    tolerance_um = 0.5
+    for rule, x1, y1, x2, y2 in markers:
+        owner = next(
+            (
+                name
+                for name, mx1, my1, mx2, my2 in rectangles
+                if x1 >= mx1 - tolerance_um
+                and y1 >= my1 - tolerance_um
+                and x2 <= mx2 + tolerance_um
+                and y2 <= my2 + tolerance_um
+            ),
+            None,
+        )
+        marker = {"rule": rule, "bbox_um": [x1, y1, x2, y2], "macro": owner}
+        if "met3.3d" in rule and owner is not None:
+            waived.append(marker)
+        else:
+            unwaived.append(marker)
+
+    return {
+        "status": "bounded_hard_macro_markers" if markers and not unwaived else "clean" if not markers else "violations",
+        "total_markers": len(markers),
+        "waived_hard_macro_markers": len(waived),
+        "unwaived_markers": len(unwaived),
+        "waived_by_macro": dict(sorted((name, sum(item["macro"] == name for item in waived)) for name, *_ in rectangles)),
+        "unwaived": unwaived,
+    }
 
 def parse_openlane_config_tcl(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}

@@ -51,7 +51,7 @@ Fast RTL check:
 
 ```bash
 python3 scripts/main_flow.py \
-  --artifact runs/cartpole_online_ops/cartpole_online_ops.npz \
+  --artifact runs/smoke_test_cartpole/cartpole_five_role_smoke.npz \
   --emit-local-core-role-rtl
 ```
 

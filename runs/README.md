@@ -77,8 +77,9 @@ runs/walker2d_behavior_source/{walker2d_fixed_g.pt,walker2d_source_policy.pt}
 runs/golden_walker_integration/
     golden artifact, audit, continuous evidence, and compact RTL source archive
 
-runs/cartpole_online_ops/cartpole_online_ops.npz
-    small smoke-test artifact for the generic five-role RTL flow
+runs/smoke_test_cartpole/cartpole_five_role_smoke.npz
+    small CartPole fixture used only to smoke-test the generic five-role RTL flow;
+    it is not evidence for the Walker/Moravec result
 
 runs/demo_videos/walker2d_local_engine_acquisition_start_to_finish.mp4{,.json}
     one representative acquisition demonstration and its metadata
@@ -135,3 +136,19 @@ remain recoverable from Git history; their conclusions are recorded in
 
 Detailed historical evidence remains in `EXPERIMENT_RESULTS.md`; the required
 claim/evidence chain is maintained in `PROJECT_GUIDE.md`.
+
+## Frozen SRAM G-Neuron Result
+
+The bounded 2026-09-28 closure pass froze the routed seven-SRAM G-neuron tile
+and performed analysis only. Its canonical result is recorded in
+`EXPERIMENT_RESULTS.md`. The local OpenLane cache contains the generated GDS,
+XOR/LVS/DRC reports, and extracted timing under:
+
+```text
+runs/walker_canonical_synapse_flow/openlane_sram_neuron/
+```
+
+Key status: functional parity PASS; route DRC PASS; antenna PASS; XOR PASS;
+LVS PASS; nominal 10 MHz timing PASS; worst-corner 10 MHz timing FAIL; Magic
+reports 14 `met3.3d` markers at the SRAM boundary. No further rerouting is part
+of this frozen result.
