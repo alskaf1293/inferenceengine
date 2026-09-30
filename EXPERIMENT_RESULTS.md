@@ -3180,3 +3180,390 @@ routed DEF: 895c72dcbc61af3a42d049e16d12407f64f738d579bb51dd39d8d109535d4afc
 netlist:    92b57660fd4a3f8bc8a8c75b3dfc4bd59d30883bb460561e2a1c6adc5d8754fe
 Magic GDS:  fe7cd8b35a120ec2f86b2f835734a69ed7843e9277d388f34798b770ea92f197
 ```
+
+### Hierarchical four-neuron composition proof
+
+The hardened G-neuron was then used as a true physical macro in a four-neuron
+sample layer. Each logical neuron maps to a separate fixed macro instance; the
+parent contains no shared neuron MAC or adaptive state. A wrapper-level
+regression verifies neuron-select loading, broadcast start, and four distinct
+output lanes. The final DEF preserves the mapping exactly:
+
+```text
+logical neuron 0 -> physical_neuron[0].u_neuron at (100, 100) um
+logical neuron 1 -> physical_neuron[1].u_neuron at (3000, 100) um
+logical neuron 2 -> physical_neuron[2].u_neuron at (100, 3100) um
+logical neuron 3 -> physical_neuron[3].u_neuron at (3000, 3100) um
+shared runtime arithmetic: false
+```
+
+The parent uses the hardened macro GDS plus a standard simplified LEF routing
+abstract. This changes only the parent router's obstruction view; it does not
+change macro circuitry, pins, neuron ownership, or the embedded GDS. The
+bounded OpenLane run completed in `16 min 21 s`:
+
+```text
+fixed dedicated neuron macros: 4
+parent die area:               35.99 mm^2
+parent synthesis cells:        49
+hierarchical KLayout GDS:      emitted
+typical setup/hold checks:     no reported violation
+detailed-route violations:     222
+antenna pin/net violations:    192 / 64
+```
+
+This is a successful hierarchical-composition and routing proof, not clean
+parent signoff. The first-pass violations are retained as the measured
+boundary; no antenna or routing repair loop was run. Parent timing is also not
+a complete end-to-end number because the proof macro does not yet have a
+characterized Liberty timing model.
+
+The measured parent footprint is approximately `8.998 mm^2` per instantiated
+proof neuron, including parent whitespace and interconnect. Literal replication
+at that density projects to approximately `9,232 mm^2` for the 1,026 twin-G
+neurons, or `18,652 mm^2` if every one of the 2,073 Walker neurons used this
+largest tile. These are deliberately conservative proof-tile projections, not
+an optimized ASIC estimate. They establish that hierarchical reuse makes the
+flow computationally tractable, while the physical tile itself still requires
+substantial compaction for a practical full Walker system.
+
+The hierarchical artifacts are bound by:
+
+```text
+parent RTL: 8389aabecc915fad3843fe8e6490b3a38d8843d4e6ba9944a4646b53e4e8cef2
+manifest:   8bc3328ceac07c141ee273122f2a50176a93fec3fe949da7bf20debbd36b92d4
+routed DEF: 40a450d32212ae8cff281b265063863e6af3752896196aaa50d030e9e6ddf3e1
+parent GDS: 25c96e74ae24bffdb635ff0e2a5a528e0f3329002d95b8689e1e14c2d48432a3
+```
+
+### Full Walker physical-hierarchy gate
+
+The flow now emits a complete named-neuron manifest before attempting a full
+parent layout. It includes 2,073 adaptive neurons (transition, policy, and
+twin-G) plus 34 identity encoder/decoder neurons, for 2,107 dedicated physical
+neurons. Every entry records its role, layer, index, fan-in, activation, local
+state, required tile template, and physical-hardening status. Shared runtime
+compute is explicitly false.
+
+The current hardening audit reports:
+
+```text
+total named physical neurons:  2,107
+compatible hardened neurons:     512
+RTL-only neurons:              1,595
+complete physical engine ready: false
+```
+
+The 512 hardened instances are exactly the two G middle layers that match the
+signed-off 256-input ReLU G-neuron macro. The remaining identity, transition,
+policy, small-input G, and linear-output G templates are not silently replaced
+by that macro. They must be hardened with their actual precision, activation,
+and locally owned learning state before a complete Walker GDS can be claimed.
+This gate converts the remaining work from one unbounded flattened route into
+a finite template-hardening and hierarchical-composition problem.
+
+The companion `walker_research_endpoint.json` report passes. It binds the
+uninterrupted 3,000-tick reference-RTL audit, the exact trajectory, the
+representative hardened-neuron LEF/GDS, and the four-neuron hierarchical GDS
+by SHA-256. This is the bounded research endpoint: demonstrated behavior,
+physical-neuron implementation, hierarchical composition, and measured
+scaling are connected in one auditable chain. The report deliberately records
+`complete_full_walker_gds: false` and `complete_full_walker_signoff: false`.
+
+### Role-specialized SRAM-neuron integration
+
+The SRAM neuron source now supports compile-time fan-in, Q format, activation,
+and role-state specialization. The original 256-input Q20 G configuration
+continues to match its captured output and all 771 adaptive state values.
+After unifying all products onto one neuron-owned sequential MAC, the exact
+transaction takes 4,885 cycles rather than 3,343 cycles. Independent smoke
+vectors also pass for a 23-input Q20
+transition neuron and a 17-input Q16 policy hidden neuron.
+
+The role-specific physical state is now explicit:
+
+```text
+transition neuron: input + weight low/high                  3 SRAMs
+policy neuron:     input + weight low/high + eligibility    5 SRAMs
+G neuron:          input + weight + target + eligibility    7 SRAMs
+```
+
+Seven independently named macro tops are staged under the ignored
+`runs/walker_physical_templates/` directory. A bounded physical trial showed
+that flattening the multiplier-rich update lane is not viable: even after
+removing unused SRAM state, detailed routing retained about 40,000 violations.
+Composing the older hardened neuron-update lane as a dedicated child macro
+eliminated that flattened block and reached placement, but forward and gradient
+multipliers remaining in the neuron wrapper still created roughly 31,000 routed
+nets.
+
+That boundary is now implemented as one neuron-owned sequential MAC used across
+forward, gradient, eligibility decay, modulation, weight update, and slow-target
+update phases. It is not shared between logical neurons. The MAC itself completed
+Sky130 routing with zero detailed-route and post-GDS Magic DRC violations, zero
+setup/hold violations at the 100 ns clock, and zero Magic/KLayout XOR differences.
+Its conservative electrical audit is not clean yet: 61 pin-antenna violations,
+54 net-antenna violations, and three maximum-slew violations remain.
+
+The hardened MAC was then composed with the three local SRAMs of a real
+23-input transition neuron. After correcting macro spacing, the complete neuron
+completed detailed routing with zero violations and generated hierarchical GDS
+and LEF views. Final KLayout XOR and the remaining signoff stages exceeded the
+explicit 20-minute bounded-run cap, so this is a routed representative neuron,
+not yet a signed-off role template. Relative to the earlier flattened attempts,
+the route result improved from roughly 40,000 violations to zero while preserving
+dedicated per-neuron compute and state.
+
+### Physical neural-reactivation integration
+
+The autonomous neural-reactivation boundary is now present in RTL and connected
+to the complete physical Walker engine. Live transitions write previous
+observation, executed action, realized reward, next observation, and terminal
+activity into phase-coded synaptic state. The circuit exposes no replay address,
+index, sampler, or minibatch interface. Reactivation advances through its fixed
+recurrent phase and presents activity to the same transition, twin-G, and policy
+update sequencer used by live experience.
+
+```text
+autonomous phase order over two complete cycles: PASS
+exact recalled neural content:                    PASS
+complete 18-module physical Walker elaboration:  PASS
+environment action emitted during reactivation:  prohibited by RTL
+finite-support live/reactivated update parity:   PASS
+adaptive cells compared exactly:                  290,633
+one local T update per observed transition:       PASS
+```
+
+The parity regression starts two canonical engines from identical neutral
+state, presents the same real Walker transition through the live and recurrent
+paths, and compares every transition weight, policy weight and eligibility,
+twin-G weight, target weight, and eligibility value. All 290,633 cells match
+exactly, and the recurrent path emits no environment action. Separate exhaustive
+role regressions establish canonical-to-dedicated-physical-neuron arithmetic;
+the complete 18-module physical top also elaborates with the same recurrence
+connection. This is a compositional RTL reference proof that reactivated
+activity can drive the exact same update path. It is not the accepted
+hardware-faithful recurrence: the reference circuit allocates one phase slot
+per retained transition, which the architecture guardrails prohibit as
+disguised transition storage. The next gate is a fixed-capacity, locally
+learned recurrent representation that compresses experience and passes the
+same update comparison. Complete physical hierarchy and signoff remain pending.
+
+The ordinary canonical and physical-engine generators instantiate
+`walker_reactivation_disabled`, a stateless zero-output placeholder. The
+finite-support reference can only be selected by the explicitly named
+reactivation-parity audit. A deployment or GDS build therefore cannot silently
+inherit the prohibited transition store while compressed recurrence is open.
+
+The canonical engine performs one transition update per observed physical
+transition, matching the accepted 3,000-step bit-true recovery trajectory.
+An adaptive `1`--`32` update experiment was rejected: with every other setting
+held equal, it reduced clean reward per step from `4.6240` to `-0.4851`, failed
+at step `500`, and never recovered. Repeated transition fitting reduced the
+prediction-error signal that controls candidate radius before the transition
+model was used to rank candidates. Multi-update settling is therefore not part
+of the canonical hardware path.
+
+### Compressed-recurrence diagnostics
+
+Two fixed-capacity alternatives were tested against real Walker activity and
+rejected before RTL implementation.
+
+A sparse Hebbian assembly/sequence memory was also tested on one uninterrupted
+128-transition Walker stream. It used 256 recurrent neurons, eight active
+neurons per pattern, fixed signed sensory fan-in, online local normalized-LMS
+decoder updates, and online local pre/post recurrent Hebbian updates. It had no
+transition slots, replay index, or sampler. Autonomous recurrence nevertheless
+produced `5.79%` code-bit error, `0.7933` normalized activity RMSE, and `63.41`
+relative expected-update error. Even replaying the correct learned codes through
+its decoder gave `11.33` relative update error. The failure is therefore not
+accepted as recurrence evidence: sparse Hebbian association alone does not
+learn an update-sufficient Walker decoder in one online pass.
+
+An online competitive recurrent code with 64 fixed assemblies compressed 128
+transitions into learned prototypes and locally accumulated recurrent
+connections. It achieved normalized activity RMSE `0.1496`, but its prototype
+code alone changed the expected five-role update by `0.3671` relative L2 error.
+Including the autonomously induced stationary distribution increased the error
+to `0.7313` (distribution total variation `0.2010`). Moderate state
+reconstruction is therefore not update-sufficient for Walker learning.
+
+The retained Walker transition network was also run recursively through the
+deployed policy. Mean state MSE was `0.4487` after one model step, `4.2071`
+after four steps, and `491.51` after eight steps; longer unanchored rollouts
+diverged. Unconstrained model-generated replay is therefore not an accepted
+recurrence implementation either.
+
+These are failed diagnostics, not claimed mechanisms. The remaining valid
+direction is fixed-capacity recurrence through locally owned current neural
+activities, with sensory anchoring and an explicitly stable local transition
+operator. It must pass update-sufficiency and behavioral acquisition gates
+before RTL hardening.
+
+#### Sensory-anchored structured-recurrence diagnostic
+
+A fixed-capacity structured recurrence passes a bounded update-sufficiency
+diagnostic on the source-policy stream on which it was learned. The recurrent
+input is the current 17-dimensional body state plus the six raw-policy actions.
+Exact local activity transports the current state; a neutral-initialized
+`23 -> 128 -> 128 -> 19` outcome network learns reward, successor state, and
+terminal activity with one local prediction-error update per live transition.
+It has no transition slots, addressable replay, sampler, minibatch, or hidden
+motor command.
+
+After 65,536 uninterrupted warmup transitions, one sensory-anchored autonomous
+tick reproduced the reference five-role expected update within the predeclared
+5% relative-L2 tolerance on every fixed seed:
+
+```text
+seed   float relative error   Q11.20 relative error
+7      0.00368760             0.00368778
+17     0.00386025             0.00386022
+27     0.00441927             0.00441908
+```
+
+The Q11.20 arithmetic was then implemented in RTL. Verilator checked every
+forward output and every one of its 22,035 persistent updated weight states
+against the captured software tick exactly: `PASS`. The hash-linked report is
+`runs/golden_walker_integration/structured_reactivation_rtl/`\
+`walker_structured_reactivation_rtl_audit.json`.
+
+The required canonical-trajectory gate then failed. On the accepted 3,000-tick
+local-engine trajectory, the source-stream recurrence produced a `366.2252`
+relative expected-update error. Forcing terminal activity to the canonical
+engine contract (`done=0`) still left `75.6241` relative error. The raw source
+policy and the canonical engine's candidate-selected action distribution are
+not interchangeable. This circuit is therefore retained as an exact arithmetic
+and fixed-capacity learning diagnostic, not accepted as the Walker recurrence.
+A 128-step unanchored rollout also diverges and is not claimed.
+
+The next candidate must learn from and regenerate the canonical engine's own
+state/action/outcome activity while preserving the 2,107-neuron ownership
+topology. It must pass this canonical update-distribution gate before top-level
+integration or physical hardening.
+
+That canonical stream was reproduced from the documented checkpoint and rates.
+All 199 numeric fields in a fresh 3,000-tick trajectory matched the golden
+trajectory exactly, including failure at step `2576` and stable recovery at
+`2693`. A neutral Q11.20 `23 -> 128 -> 128 -> 18` outcome learner was then
+trained inside that same uninterrupted loop from the engine's selected action
+and realized outcome exactly once per transition. It preserved the behavior,
+but its recovered-tail prediction MSE was `0.026925` and its relative expected
+five-role update error was `219.481`; this fails the `0.05` gate. Sixteen fixed
+local settling updates reduced MSE to `0.006007`, but update error remained
+`106.045`. Repeating local fitting is therefore not an accepted remedy.
+
+A population-budget test used 2,048 sparse feature neurons and 32 active neurons
+per assembly, leaving the complete feature-plus-output population below 2,107.
+All decoder and recurrent updates were normalized local pre/post prediction-
+error updates. Although the most recent association was exact and one-step-old
+tail MSE was `0.00542`, teacher-forced next-outcome tail MSE was `0.04252` and
+a 128-step autonomous sequence fell to `0.10474` mean code overlap. This larger
+sparse associative circuit is also rejected. Neither result is part of the
+canonical engine or GDS claim.
+
+#### Integrated physical-neuron Walker gate (2026-09-29)
+
+The complete explicit physical-neuron Walker RTL elaborated successfully from
+19 modules into 2,107 dedicated neuron instances. The generated top includes
+physical encoder/decoder I/O, transition, policy, twin G roles, 65-candidate
+evaluation, candidate selection, and adaptive control. No runtime MAC is shared
+between logical neurons.
+
+After serially loading the canonical state once and saving a Verilator
+checkpoint, the checkpointed engine passed one complete sensor-to-action tick
+exactly:
+
+```text
+PASS walker_physical_engine (1 complete sensor-to-action ticks)
+```
+
+All nine remaining physical-neuron template classes pass Yosys hierarchy and
+process checks: eight adaptive SRAM/MAC variants and the shared identity-neuron
+template used by 34 distinct encoder/decoder instances. This is a bounded RTL
+integration gate, not the final endpoint: the checked top still instantiates
+`walker_reactivation_disabled`, long-trajectory physical parity has not passed,
+the newly staged templates are not yet hardened, and the complete 2,107-neuron
+hierarchy has not been routed or signed off as one GDS.
+
+Template staging now emits
+`runs/walker_physical_templates/template_staging_manifest.json`, binding all
+nine generated RTL/configuration pairs to the exact dedicated-MAC Liberty, LEF,
+and GDS views by SHA-256. The owned MAC timing characterization produced a
+Liberty view and passed setup/hold timing with an `8.71 ns` critical path at a
+`100 ns` clock, zero route DRC, and LVS match. It still reports three clock-slew
+violations and antenna markers, so this view is suitable for complete parent
+STA but is not labeled clean electrical signoff.
+
+A bounded physical run of the newly staged 23-input transition neuron reached
+routed GDS/LEF with zero detailed-route DRC violations. After adding the MAC
+Liberty view, parent STA no longer blackboxes the MAC. A direct continuation of
+the generated Netgen setup completed LVS with `Circuits match uniquely` across
+`1,067,323` devices and `14,722` nets. Nominal extracted STA reports `21.38 ns`
+setup slack, `0.07 ns` hold slack, zero WNS/TNS, and `2.87 mW` estimated typical
+power at the deliberately relaxed `100 ns` template clock. Multicorner hold is
+not closed: the reported worst hold slack ranges from `-0.04 ns` to `-0.07 ns`.
+Magic DRC, XOR, antenna, and final electrical cleanup also remain outstanding,
+so this is routed, LVS-clean template evidence rather than clean signoff.
+
+#### Canonical autonomous-reactivation gate (2026-09-29)
+
+The recurrence audit now collects the same 65-lane, twin-G-ranked candidate
+actions that the canonical Walker engine executes. It also requires autonomous
+expected-update equivalence; teacher-forced agreement alone can no longer emit
+a passing result. On a bounded 4,096-transition probe, the 128-neuron outcome
+model reaches `0.01725` relative teacher-forced update error but `63.24`
+autonomous update error. Predicting successor-state deltas rather than absolute
+states does not close the free-running recurrence.
+
+Two fixed-capacity autonomous alternatives were rejected on the same canonical
+candidate-selected stream. A 128-assembly online competitive/Hebbian circuit
+over 1,024 transitions reproduces its stationary visitation distribution to
+`0.00523` total variation, but prototype averaging leaves `0.5027` relative
+expected-update error. A 2,048-neuron sparse distributed circuit with 32 active
+neurons per pattern has only `0.0301` autonomous code-bit error, but decoder
+interference produces `23.94` relative expected-update error. These are failed
+diagnostics, not accepted recurrence or hardware evidence.
+
+The existing transition/world-model role is not itself a replay replacement.
+When driven autonomously, its generated states diverge; more fundamentally,
+training `T` on outcomes generated by that same `T` removes the realized
+prediction residual that live learning must preserve. The remaining recurrence
+gate is therefore a jointly learned predictive-code encoder, decoder, and
+latent recurrent attractor that regenerates the experienced activity/error
+distribution under the declared fixed-capacity, local-update hardware rules.
+
+A subsequently implemented 128-neuron predictive-code latent circuit uses
+online local encoder, decoder, and recurrent updates with no transition slots,
+sampler, or external scheduler. Explicit current-belief neurons reduce its
+teacher-forced expected-update error to `0.01975` after 4,224 transitions.
+Local decode/encode manifold settling reduces 128-step autonomous error from
+`0.7655` to `0.2514`. After 65,664 transitions, teacher-forced error reaches
+`0.00471`, but autonomous error remains `0.4078`; this circuit therefore does
+not pass the autonomous gate.
+
+The audit also found and removed an invalid discontinuity: Gym `TimeLimit`
+truncations had been encoded as terminal transitions despite the declared
+continuous no-reset engine. Only true physical termination now suppresses the
+bootstrapped continuation, and the continuous Walker terminal neuron is
+clamped to zero. Under this stricter contract, recurrent successor-state error
+is strongly amplified by the current-weight transition/G updates. The accepted
+next circuit must preserve that successor-state/error activity autonomously;
+small generic reconstruction MSE is not sufficient evidence.
+
+The successor/error-sufficient variant assigns explicit recurrent neurons to
+current state, executed action, realized reward, and transition residual
+\(s'-T(s,a)\). It reconstructs the corresponding current-weight update with
+`8.94e-6` relative error and therefore passes the representation/sufficiency
+half of Theorem 2. A two-layer 128-neuron recurrent predictor lowers tail
+latent MSE to `1.49e-4` after 65,664 transitions, but free-running and
+interleaved recurrence still fail statewise update equivalence. It is not an
+accepted recurrence and is not connected to RTL.
+
+`PROOFS.md` now states the missing capacity lower bound explicitly: exact
+state-for-state regeneration of \(N\) pairwise update-distinct experiences
+requires at least \(N\) distinguishable recurrent states. The current
+guardrails simultaneously forbid one state/slot per transition and require
+exact state-for-state equivalence. Those requirements are jointly satisfiable
+only if the canonical Walker update stream has enough predictable redundancy.
+The measured transition-residual stream has not demonstrated that redundancy.

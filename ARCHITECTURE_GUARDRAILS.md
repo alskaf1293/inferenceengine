@@ -92,6 +92,60 @@ neural reactivation`; it is an augmented local-engine result, not strict
 Millidge Algorithm 1 unless the published algorithm is separately shown to
 contain the same mechanism.
 
+### Hardware-Faithful Reactivation Software Gate
+
+Before distributed neural reactivation may support an acquisition, adaptation,
+or hardware claim, it must work in a software model that exposes exactly the
+state and operations available to the intended physical neuron/synapse fabric.
+The accepted software path is the executable hardware specification, not an
+unconstrained matrix-level surrogate.
+
+```text
+every recurrent activity has one declared physical-neuron owner
+every recurrent, decoding, and plastic weight has one declared local owner
+all persistent state has a declared fixed-point width and reset value
+all writes use local pre/post/error/modulatory quantities available in hardware
+all reads and communication follow declared physical neural connections
+reactivation advances through a fixed local handshake/phase schedule
+the software model uses the same rounding, saturation, ordering, and latency
+no addressable transition tuple, replay index, sampler, or minibatch exists
+no host code chooses, reconstructs, or schedules reactivated experience
+no runtime matrix operation hides nonlocal communication or shared state
+```
+
+The following may be used only as explicitly labeled mathematical/reference
+audits and do not satisfy this gate:
+
+```text
+offline construction of orthogonal experience codes
+offline construction or direct assignment of decoder matrix D
+offline construction or direct assignment of recurrent matrix R
+preselection of the finite experience support by host software
+NumPy/PyTorch matrix multiplication standing in for undeclared neural wiring
+one phase, neuron, column, or synaptic slot allocated per stored transition
+```
+
+The accepted recurrence must acquire its representation online through the
+same local rules that will exist in RTL. It must demonstrate useful compression:
+hardware state may scale with the learned latent/world-model capacity, but an
+implementation whose state grows as a disguised transition store is not the
+final recurrence architecture.
+
+Required recurrence verification is:
+
+```text
+hardware-faithful fixed-point software recurrence learns online
+-> software recurrence reproduces the required current-weight local updates
+-> generated local recurrent RTL is cycle/state equivalent to that software
+-> recurrence is integrated with the same five-role engine
+-> uninterrupted acquisition and perturbation behavior passes
+-> post-layout recurrence/engine replay and signoff pass
+```
+
+Until every stage above passes, report the precise completed boundary. A
+finite-support Hadamard/phase-code construction proves representability only;
+it is not hardware-faithful recurrence or full gait acquisition evidence.
+
 ## Augmented Moravec Hardware Mode
 
 Results using candidate action lanes, eligibility, recurrent reactivation, or
@@ -851,6 +905,7 @@ replace it with sequential scanner hardware.
 
 ```text
 Python behavior works
+-> hardware-faithful fixed-point recurrence software works, when recurrence is claimed
 -> artifact exported
 -> reference RTL generated
 -> local physical compute RTL generated
@@ -869,6 +924,7 @@ acquisition replay/batch status and exact transfer boundary
 deployed replay-free status
 autograd vs predictive-coding update status by role
 eligibility / recurrent / slow-synapse state used
+recurrence reference proof vs hardware-faithful online recurrence status
 fixed G / learned G status
 fixed policy / plastic policy status
 RTL equivalence
@@ -887,6 +943,7 @@ fixed G vs learned G
 fixed policy vs plastic policy
 in-engine adaptation vs output-side action remapping
 software acquisition vs transferred local deployment
+offline-constructed recurrence vs locally acquired hardware recurrence
 streaming neuron-local state vs replay/minibatches
 ```
 

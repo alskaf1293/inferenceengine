@@ -152,3 +152,76 @@ Key status: functional parity PASS; route DRC PASS; antenna PASS; XOR PASS;
 LVS PASS; nominal 10 MHz timing PASS; worst-corner 10 MHz timing FAIL; Magic
 reports 14 `met3.3d` markers at the SRAM boundary. No further rerouting is part
 of this frozen result.
+
+The ignored local directory `runs/walker_g_layer4_proof/` contains the bounded
+four-neuron hierarchical composition proof. Its macro identity/connectivity
+test passes and its parent route completes in 16 minutes 21 seconds. The first
+parent route is intentionally frozen with 222 detailed-route and 192/64
+pin/net antenna violations; it demonstrates scalable macro composition, not
+clean parent signoff. Exact hashes and scaling results are recorded in
+`EXPERIMENT_RESULTS.md`.
+
+The ignored `runs/walker_full_physical_engine/walker_physical_hierarchy.json`
+is generated with:
+
+```bash
+python3 scripts/main_flow.py --walker-physical-manifest-only
+```
+
+It is the full-engine entry gate: 2,107 uniquely named physical neurons, no
+shared runtime compute, and an explicit hardened-versus-RTL-only status for
+every required tile. The same command emits `walker_research_endpoint.json`, a
+hash-bound bounded-endpoint report joining the 3,000-tick RTL audit, the
+representative neuron LEF/GDS, and the hierarchical composition GDS. A PASS in
+that report does not claim a complete routed 2,107-neuron chip.
+
+`runs/walker_physical_templates/` is the ignored staging area for the seven
+role-specialized SRAM neuron tops emitted by:
+
+```bash
+python3 scripts/main_flow.py --prepare-walker-neuron-templates
+```
+
+Transition, policy, and G neurons own three, five, and seven SRAMs respectively.
+The directory also contains the hardened neuron-owned sequential MAC and stages
+that same dedicated macro inside every role-specific neuron template. It is not
+shared between neurons. The exact 256-input G regression passes in 4,885 cycles.
+
+The representative 23-input transition neuron under
+`walker_transition_q20_f23_relu_weight/runs/owned_mac_composed_v4/` contains
+three local SRAMs plus its dedicated MAC. It reaches zero detailed-route DRC and
+generates GDS/LEF; final XOR/signoff exceeded the bounded 20-minute run cap. The
+MAC child itself reaches routed GDS with clean geometry/timing but retains
+antenna and max-slew electrical warnings, as recorded in
+`EXPERIMENT_RESULTS.md`.
+
+`scripts/walker_neural_reactivation.sv` is instantiated by the physical and
+canonical Walker engine tops. Its standalone RTL regression verifies exact
+content and autonomous phase order without a replay address or sampler. The
+complete physical Walker top passes Verilator elaboration with recalled
+activity wired into its existing transition/G/policy update FSM. The canonical
+integrated finite-support reference regression compares all 290,633 adaptive
+cells after an identical live versus reactivated transition and passes exactly,
+with no motor action emitted by reactivation. It is not the final recurrence
+because it uses one phase slot per retained transition. Reproduce it with:
+
+```bash
+python3 scripts/main_flow.py --walker-reactivation-reference-parity-only
+```
+
+The sensory-anchored structured recurrence is a fixed-capacity diagnostic.
+Reproduce its complete Q11.20 forward/update RTL arithmetic check with:
+
+```bash
+python3 scripts/main_flow.py \
+  --walker-structured-reactivation-only \
+  --out-dir runs/golden_walker_integration/structured_reactivation_rtl
+```
+
+The command checks all 19 outputs and all 22,035 persistent updated weights,
+then writes `walker_structured_reactivation_rtl_audit.json` with hashes of the
+software artifact, generated RTL, and testbench. This is a bounded one-tick
+source-stream result. It fails the canonical local-engine trajectory gate
+(`75.6241` relative expected-update error even with terminal forced to zero),
+so it is not evidence for accepted recurrence, stable unanchored multi-step
+rollout, or complete physical-engine integration.

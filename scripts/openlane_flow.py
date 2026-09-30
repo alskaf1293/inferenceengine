@@ -1327,9 +1327,17 @@ def run_openlane_docker(
             if config.get("RUN_MAGIC_DRC") and config.get("RUN_LVS"):
                 run_dir = work_dir / "runs" / run_tag
                 signoff = audit_openlane_signoff(run_dir)
-                (run_dir / "signoff_audit.json").write_text(
-                    json.dumps(signoff, indent=2) + "\n", encoding="ascii"
-                )
+                audit_path = run_dir / "signoff_audit.json"
+                try:
+                    audit_path.write_text(
+                        json.dumps(signoff, indent=2) + "\n", encoding="ascii"
+                    )
+                except PermissionError:
+                    audit_path = work_dir / f"{run_tag}.signoff_audit.json"
+                    audit_path.write_text(
+                        json.dumps(signoff, indent=2) + "\n", encoding="ascii"
+                    )
+                signoff["audit_path"] = str(audit_path)
                 print(json.dumps(signoff, indent=2), flush=True)
         return True
     except subprocess.CalledProcessError:

@@ -146,6 +146,31 @@ This explains the failed coarse Walker assembly experiment: distinct gait,
 fall, and recovery states collided in one neural code despite requiring
 different policy and (G) updates.
 
+### Proposition 1a: exact finite-code capacity lower bound
+
+Let a finite replay support contain \(N\) transitions whose required updates
+\(u_\theta(x_i)\) are pairwise distinct. If a deterministic recurrent code has
+only \(M\) distinguishable activity states and must reproduce every update
+state-for-state, then \(M\ge N\).
+
+**Proof.** If \(M<N\), the pigeonhole principle gives two transitions
+\(x_i\ne x_j\) with the same code. Their updates are distinct by assumption,
+contradicting Proposition 1. \(\square\)
+
+Consequently, exact state-for-state replay equivalence and useful compression
+cannot both be guaranteed for an arbitrary experience support. Compression is
+possible only when the update map has redundancy: several transitions must
+share the same update-sufficient code, or a learned generator must reproduce
+their distinct codes and sampling probabilities without loss. The finite
+Hadamard construction satisfies exactness by using at least one independent
+code state per support element; it does not prove compressed recurrence.
+
+For continuous-valued transitions the same boundary is an information-rate
+condition. A fixed-width recurrent state can reproduce an unbounded stream
+exactly only when the stream lies in a finitely representable deterministic
+dynamical family. Unpredictable transition residuals require additional state
+or an approximation tolerance.
+
 ### Theorem 3: approximate update bound
 
 Suppose code-local update error is at most \(\epsilon_{\mathrm{code}}\), local

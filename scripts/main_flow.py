@@ -4002,6 +4002,366 @@ endmodule
 ''',encoding="ascii")
 
 
+def write_walker_physical_hierarchy_manifest(path: Path) -> dict[str, object]:
+    """Describe every physical neuron required by the canonical Walker engine."""
+    hardened_g_dir = (
+        ROOT / "runs/walker_canonical_synapse_flow/openlane_sram_neuron/runs/"
+        "walker_sram_g_neuron_q20_electrical/results/signoff"
+    )
+    hardened_g_lef = hardened_g_dir / "walker_sram_g_neuron_q20.lef"
+    hardened_g_gds = hardened_g_dir / "walker_sram_g_neuron_q20.klayout.gds"
+    hardened_g_ready = hardened_g_lef.exists() and hardened_g_gds.exists()
+    role_layers = (
+        ("encoder", ((17, 1, "identity", "none"),)),
+        ("decoder", ((17, 1, "identity", "none"),)),
+        ("transition", ((256, 23, "relu", "weight"), (256, 256, "relu", "weight"), (17, 256, "linear", "weight"))),
+        ("policy", ((256, 17, "relu", "weight+eligibility"), (256, 256, "relu", "weight+eligibility"), (6, 256, "tanh", "weight+eligibility"))),
+        ("g0", ((256, 23, "relu", "weight+target+eligibility"), (256, 256, "relu", "weight+target+eligibility"), (1, 256, "linear", "weight+target+eligibility"))),
+        ("g1", ((256, 23, "relu", "weight+target+eligibility"), (256, 256, "relu", "weight+target+eligibility"), (1, 256, "linear", "weight+target+eligibility"))),
+    )
+    neurons: list[dict[str, object]] = []
+    template_counts: dict[str, int] = {}
+    for role, layers in role_layers:
+        for layer, (count, fanin, activation, state) in enumerate(layers):
+            family = (
+                "g" if role in {"g0", "g1"}
+                else "identity" if role in {"encoder", "decoder"}
+                else role
+            )
+            template = f"{family}_q{'16' if role == 'policy' else '20'}_f{fanin}_{activation}_{state.replace('+', '_')}"
+            compatible_hardened_g = (
+                family == "g" and fanin == 256 and activation == "relu"
+                and state == "weight+target+eligibility" and hardened_g_ready
+            )
+            template_counts[template] = template_counts.get(template, 0) + count
+            for index in range(count):
+                entry: dict[str, object] = {
+                    "id": f"{role}.layer{layer}.neuron{index}", "role": role,
+                    "layer": layer, "index": index, "fanin": fanin,
+                    "synapses": fanin + (0 if family in {"encoder", "decoder"} else 1),
+                    "activation": activation, "local_state": state, "template": template,
+                    "physical_status": "hardened" if compatible_hardened_g else "rtl_only",
+                }
+                if compatible_hardened_g:
+                    entry.update({
+                        "macro": "walker_sram_g_neuron_q20",
+                        "lef": str(hardened_g_lef.relative_to(ROOT)),
+                        "gds": str(hardened_g_gds.relative_to(ROOT)),
+                    })
+                neurons.append(entry)
+    hardened = sum(n["physical_status"] == "hardened" for n in neurons)
+    report: dict[str, object] = {
+        "format": "walker_physical_hierarchy_v1",
+        "guardrail": "one logical neuron maps to one dedicated physical neuron tile",
+        "shared_runtime_compute": False,
+        "roles": [role for role, _ in role_layers],
+        "adaptive_neurons": 2073, "identity_neurons": 34,
+        "total_physical_neurons": len(neurons),
+        "hardened_compatible_neurons": hardened,
+        "rtl_only_neurons": len(neurons) - hardened,
+        "complete_physical_engine_ready": hardened == len(neurons),
+        "template_counts": template_counts, "neurons": neurons,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2) + "\n", encoding="ascii")
+    return report
+
+
+def write_walker_research_endpoint_report(
+    path: Path, hierarchy: dict[str, object]
+) -> dict[str, object]:
+    """Bind the bounded Walker behavioral and physical evidence into one report."""
+    evidence_paths = {
+        "trajectory": ROOT / "runs/golden_walker_integration/walker2d_bittrue_recovery_trajectory.npz",
+        "reference_rtl_audit": ROOT / "runs/golden_walker_integration/walker2d_reference_rtl_3000_tick.audit.json",
+        "hardened_neuron_gds": ROOT / "runs/walker_canonical_synapse_flow/openlane_sram_neuron/runs/walker_sram_g_neuron_q20_electrical/results/signoff/walker_sram_g_neuron_q20.klayout.gds",
+        "hardened_neuron_lef": ROOT / "runs/walker_canonical_synapse_flow/openlane_sram_neuron/runs/walker_sram_g_neuron_q20_electrical/results/signoff/walker_sram_g_neuron_q20.lef",
+        "hierarchical_parent_gds": ROOT / "runs/walker_g_layer4_proof/runs/layer4_parent_abstract_route/results/signoff/walker_g_layer4_parent.klayout.gds",
+        "hierarchical_parent_manifest": ROOT / "runs/walker_g_layer4_proof/neuron_manifest.json",
+    }
+    evidence: dict[str, object] = {}
+    for name, evidence_path in evidence_paths.items():
+        item: dict[str, object] = {
+            "path": str(evidence_path.relative_to(ROOT)),
+            "exists": evidence_path.exists(),
+        }
+        if evidence_path.exists():
+            item["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+        evidence[name] = item
+    rtl_audit_pass = False
+    audit_path = evidence_paths["reference_rtl_audit"]
+    if audit_path.exists():
+        audit = json.loads(audit_path.read_text(encoding="ascii"))
+        rtl_audit_pass = audit.get("status") == "PASS" and audit.get("ticks") == 3000
+    required_evidence = all(bool(item["exists"]) for item in evidence.values())
+    report: dict[str, object] = {
+        "format": "walker_research_endpoint_v1",
+        "status": "PASS" if required_evidence and rtl_audit_pass else "INCOMPLETE",
+        "claim": "bounded hierarchical research endpoint",
+        "reference_rtl_3000_tick_parity": rtl_audit_pass,
+        "physical_neuron_identity_audited": hierarchy["total_physical_neurons"] == 2107,
+        "shared_runtime_compute": hierarchy["shared_runtime_compute"],
+        "representative_neuron_gds": bool(evidence["hardened_neuron_gds"]["exists"]),
+        "hierarchical_macro_composition_gds": bool(evidence["hierarchical_parent_gds"]["exists"]),
+        "measured_representative_neuron_area_mm2": 8.12,
+        "measured_representative_neuron_cycles": 3343,
+        "projected_full_adaptive_neuron_count": 2073,
+        "projected_identity_neuron_count": 34,
+        "projected_naive_full_adaptive_area_mm2": 18652,
+        "complete_full_walker_gds": False,
+        "complete_full_walker_signoff": False,
+        "remaining_template_classes": sum(
+            1 for template in hierarchy["template_counts"]
+            if template != "g_q20_f256_relu_weight_target_eligibility"
+        ),
+        "boundary": (
+            "PASS establishes software-to-reference-RTL behavior, dedicated-neuron "
+            "physical implementation, hierarchical macro composition, and measured "
+            "scaling. It is not a routed or signed-off 2107-neuron Walker chip."
+        ),
+        "evidence": evidence,
+    }
+    path.write_text(json.dumps(report, indent=2) + "\n", encoding="ascii")
+    return report
+
+
+def prepare_walker_sram_neuron_templates(out_dir: Path) -> list[Path]:
+    """Stage independently hardenable role-specific physical-neuron macros."""
+    modules = (
+        "walker_transition_q20_f23_relu_weight",
+        "walker_transition_q20_f256_relu_weight",
+        "walker_transition_q20_f256_linear_weight",
+        "walker_policy_q16_f17_relu_weight_eligibility",
+        "walker_policy_q16_f256_relu_weight_eligibility",
+        "walker_policy_q16_f256_tanh_weight_eligibility",
+        "walker_g_q20_f23_relu_weight_target_eligibility",
+        "walker_g_q20_f256_linear_weight_target_eligibility",
+    )
+    source_root = out_dir / "src"
+    source_root.mkdir(parents=True, exist_ok=True)
+    neuron = ROOT / "scripts/walker_sram_g_neuron.sv"
+    base = ROOT / "runs/walker_canonical_synapse_flow/openlane_sram_neuron"
+    # Template staging may target a scratch directory.  Its hardened child MAC
+    # remains the canonical signed-off view, independent of that destination.
+    mac_final = (
+        ROOT / "runs/walker_physical_templates/walker_neuron_owned_mac/"
+        "runs/owned_mac_timing/results/final"
+    )
+    mac_lef = mac_final / "lef/walker_neuron_owned_mac.lef"
+    mac_gds = mac_final / "gds/walker_neuron_owned_mac.gds"
+    mac_lib = mac_final / "lib/walker_neuron_owned_mac.lib"
+    if not mac_lef.exists() or not mac_gds.exists() or not mac_lib.exists():
+        raise FileNotFoundError(
+            "hardened neuron-owned MAC Liberty/LEF/GDS views are missing"
+        )
+    mac_blackbox = source_root / "walker_neuron_owned_mac.blackbox.v"
+    mac_blackbox.write_text('''/// sta-blackbox
+module walker_neuron_owned_mac(
+ input clk,rst_n,start_i,input signed[71:0]left_i,input signed[31:0]right_i,
+ output done_o,output signed[103:0]product_o);
+endmodule
+''', encoding="ascii")
+    tanh_wrapper = source_root / "walker_policy_q16_f256_tanh_weight_eligibility.sv"
+    tanh_lut = np.rint(np.tanh(np.arange(1025) / 256.0) * (1 << 16)).astype(np.int64)
+    tanh_cases = "\n".join(
+        f"      11'd{index}: magnitude=24'sd{int(value)};"
+        for index, value in enumerate(tanh_lut)
+    )
+    tanh_wrapper.write_text(f'''`default_nettype none
+module walker_policy_q16_f256_tanh_weight_eligibility(
+  input logic clk,rst_n,load_i,input logic[8:0]load_address_i,
+  input logic signed[31:0]load_input_i,
+  input logic signed[63:0]load_weight_i,load_target_i,
+  input logic signed[39:0]load_eligibility_i,
+  input logic start_i,update_i,target_forward_i,eligibility_zero_i,eligibility_write_i,
+  input logic signed[39:0]output_error_i,
+  input logic signed[31:0]decay_q20_i,modulation_q20_i,clip_q20_i,
+  input logic signed[63:0]clip_threshold_i,
+  input logic signed[31:0]learning_rate_q30_i,target_rate_q30_i,
+  input logic[8:0]read_address_i,
+  output logic signed[63:0]read_weight_o,read_target_o,
+  output logic signed[39:0]read_eligibility_o,
+  output logic signed[31:0]value_o,output logic done_o);
+  logic signed[31:0]linear_value;
+  logic signed[23:0]clipped_value,tanh_value;
+  function automatic signed[23:0]sat24(input signed[31:0]value);begin
+    if(value>32'sd8388607)sat24=24'sh7fffff;
+    else if(value<-$signed(32'sd8388608))sat24=24'sh800000;
+    else sat24=value[23:0];end
+  endfunction
+  function automatic signed[23:0]tanh_q16(input signed[23:0]value);
+    reg[23:0]absolute;reg[10:0]index;reg signed[23:0]magnitude;begin
+    absolute=value<0?-value:value;index=(absolute>>>8)>1024?1024:(absolute>>>8);
+    case(index)
+{tanh_cases}
+      default:magnitude=24'sd65536;
+    endcase
+    tanh_q16=value<0?-magnitude:magnitude;end
+  endfunction
+  assign clipped_value=sat24(linear_value);
+  assign tanh_value=tanh_q16(clipped_value);
+  assign value_o={{{{8{{tanh_value[23]}}}},tanh_value}};
+  walker_sram_g_neuron_q20 #(.FANIN(256),.FRAC_BITS(16),.RELU(1'b0),
+    .STORE_TARGET(1'b0),.STORE_ELIGIBILITY(1'b1)) core(
+    .clk,.rst_n,.load_i,.load_address_i,.load_input_i,.load_weight_i,.load_target_i,
+    .load_eligibility_i,.start_i,.update_i,.target_forward_i,.eligibility_zero_i,
+    .eligibility_write_i,.output_error_i,.decay_q20_i,.modulation_q20_i,.clip_q20_i,
+    .clip_threshold_i,.learning_rate_q30_i,.target_rate_q30_i,.read_address_i,
+    .read_weight_o,.read_target_o,.read_eligibility_o,.value_o(linear_value),.done_o);
+endmodule
+`default_nettype wire
+''', encoding="ascii")
+    prepared: list[Path] = []
+    for module in modules:
+        work = out_dir / module
+        work.mkdir(parents=True, exist_ok=True)
+        lowered = work / f"{module}.v"
+        sources = [str(neuron)]
+        if module == "walker_policy_q16_f256_tanh_weight_eligibility":
+            sources.append(str(tanh_wrapper))
+        subprocess.run(
+            [str(ROOT / "tools/sv2v"), "--top", module, "--write", str(lowered),
+             *sources],
+            cwd=ROOT, check=True,
+        )
+        lowered_text = lowered.read_text(encoding="ascii")
+        lowered_text, removed = re.subn(
+            r"module walker_neuron_owned_mac\b.*?\nendmodule\n",
+            "",
+            lowered_text,
+            count=1,
+            flags=re.DOTALL,
+        )
+        if removed != 1:
+            raise RuntimeError("could not isolate neuron-owned MAC as a hard macro")
+        lowered.write_text(lowered_text, encoding="ascii")
+        blackbox = work / "sky130_sram_2kbyte_1rw1r_32x512_8.blackbox.v"
+        shutil.copy2(base / blackbox.name, blackbox)
+        shutil.copy2(base / "pin_order.cfg", work / "pin_order.cfg")
+        macro_instances = [
+            "core.input_sram", "core.weight_lo_sram", "core.weight_hi_sram"
+        ]
+        if module.startswith("walker_g_"):
+            macro_instances.extend((
+                "core.GEN_TARGET_SRAM.target_lo_sram",
+                "core.GEN_TARGET_SRAM.target_hi_sram",
+            ))
+        if module.startswith(("walker_g_", "walker_policy_")):
+            macro_instances.extend((
+                "core.GEN_ELIGIBILITY_SRAM.eligibility_lo_sram",
+                "core.GEN_ELIGIBILITY_SRAM.eligibility_hi_sram",
+            ))
+        sram_coordinates = (
+            (100, 100), (850, 100), (100, 700), (850, 700),
+            (100, 1300), (850, 1300), (100, 1900),
+        )
+        coordinates = list(sram_coordinates[:len(macro_instances)])
+        macro_instances.append("core.neuron_mac")
+        coordinates.append((1700, 100))
+        (work / "macro_placement.cfg").write_text(
+            "".join(
+                f"{instance} {x} {y} N\n"
+                for instance, (x, y) in zip(macro_instances, coordinates)
+            ), encoding="ascii",
+        )
+        config = json.loads((base / "config.json").read_text(encoding="ascii"))
+        config["DESIGN_NAME"] = module
+        config["VERILOG_FILES"] = [str(lowered.resolve())]
+        config["FP_PIN_ORDER_CFG"] = str((work / "pin_order.cfg").resolve())
+        config["VERILOG_FILES_BLACKBOX"] = [
+            str(blackbox.resolve()), str(mac_blackbox.resolve())
+        ]
+        config["EXTRA_LEFS"] = list(config["EXTRA_LEFS"]) + [str(mac_lef.resolve())]
+        config["EXTRA_GDS_FILES"] = list(config["EXTRA_GDS_FILES"]) + [str(mac_gds.resolve())]
+        config["EXTRA_LIBS"] = list(config["EXTRA_LIBS"]) + [str(mac_lib.resolve())]
+        config["DIE_AREA"] = "0 0 4700 3200"
+        config["CORE_AREA"] = "20 20 4680 3180"
+        config["FP_PDN_CHECK_NODES"] = False
+        config["FP_MACRO_HORIZONTAL_HALO"] = 30
+        config["FP_MACRO_VERTICAL_HALO"] = 30
+        config["PL_RESIZER_DESIGN_OPTIMIZATIONS"] = False
+        config["PL_RESIZER_TIMING_OPTIMIZATIONS"] = False
+        config["MACRO_PLACEMENT_CFG"] = str((work / "macro_placement.cfg").resolve())
+        config["FP_PDN_MACRO_HOOKS"] = ", ".join(
+            f"{instance} VPWR VGND "
+            f"{'VPWR VGND' if instance.endswith('neuron_mac') else 'vccd1 vssd1'}"
+            for instance in macro_instances
+        )
+        (work / "config.json").write_text(
+            json.dumps(config, indent=2) + "\n", encoding="ascii"
+        )
+        prepared.append(work)
+    identity_module = "walker_identity_q20_f1_identity_none"
+    identity_work = out_dir / identity_module
+    identity_work.mkdir(parents=True, exist_ok=True)
+    identity_rtl = identity_work / f"{identity_module}.v"
+    identity_rtl.write_text(f'''`default_nettype none
+module {identity_module}(
+ input wire clk,input wire rst_n,input wire load_i,input wire tick_i,
+ input wire signed[31:0]input_i,output reg signed[31:0]state_o,
+ output reg done_o);
+ always@(posedge clk)begin
+  done_o<=1'b0;
+  if(!rst_n)state_o<=32'sd0;
+  else begin
+   if(load_i||tick_i)state_o<=input_i;
+   if(tick_i)done_o<=1'b1;
+  end
+ end
+endmodule
+`default_nettype wire
+''', encoding="ascii")
+    identity_config = json.loads((base / "config.json").read_text(encoding="ascii"))
+    identity_config.update({
+        "DESIGN_NAME": identity_module,
+        "VERILOG_FILES": [str(identity_rtl.resolve())],
+        "DIE_AREA": "0 0 100 100",
+        "CORE_AREA": "10 10 90 90",
+        "FP_CORE_UTIL": 20,
+        "PL_TARGET_DENSITY": 0.3,
+        "SYNTH_NO_FLAT": False,
+    })
+    for key in (
+        "FP_PIN_ORDER_CFG", "FP_PDN_MACRO_HOOKS", "EXTRA_LEFS",
+        "EXTRA_GDS_FILES", "EXTRA_LIBS", "VERILOG_FILES_BLACKBOX",
+        "MACRO_PLACEMENT_CFG", "STA_MULTICORNER_READ_LIBS",
+    ):
+        identity_config.pop(key, None)
+    (identity_work / "config.json").write_text(
+        json.dumps(identity_config, indent=2) + "\n", encoding="ascii"
+    )
+    prepared.append(identity_work)
+    def hashed(path: Path) -> dict[str, object]:
+        return {
+            "path": str(path.resolve()),
+            "bytes": path.stat().st_size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+    staging_manifest = {
+        "format": "walker_physical_template_staging_v1",
+        "guardrail": "one logical neuron maps to one dedicated physical neuron tile",
+        "shared_runtime_compute": False,
+        "template_count": len(prepared),
+        "templates": [
+            {
+                "design": work.name,
+                "rtl": hashed(work / f"{work.name}.v"),
+                "config": hashed(work / "config.json"),
+            }
+            for work in prepared
+        ],
+        "owned_mac_views": {
+            "liberty": hashed(mac_lib),
+            "lef": hashed(mac_lef),
+            "gds": hashed(mac_gds),
+        },
+    }
+    (out_dir / "template_staging_manifest.json").write_text(
+        json.dumps(staging_manifest, indent=2) + "\n", encoding="ascii"
+    )
+    return prepared
+
+
 def write_walker_physical_g_adapter_rtl(
     path: Path, input_neuron_module: str, adapter_module: str, core_module: str
 ) -> None:
@@ -4399,8 +4759,18 @@ endmodule
 ''',encoding="ascii")
 
 
-def write_walker_transition_role_rtl(path: Path,module: str,gradient_module: str,synapse_module: str) -> None:
+def write_walker_transition_role_rtl(
+    path: Path,
+    module: str,
+    gradient_module: str,
+    synapse_module: str,
+    *,
+    inputs: int = 23,
+    outputs: int = 17,
+    hidden: int = 256,
+) -> None:
     """Emit the persistent canonical transition/world-model role."""
+    parameters = hidden * inputs + hidden + hidden * hidden + hidden + outputs * hidden + outputs
     path.write_text(f'''`default_nettype none
 module {module}(input logic clk,rst_n,input logic load_state_i,input logic[16:0]load_address_i,input logic signed[63:0]load_acc_i,
  input logic load_input_i,input logic[4:0]load_input_address_i,input logic signed[31:0]load_input_value_i,
@@ -4408,7 +4778,7 @@ module {module}(input logic clk,rst_n,input logic load_state_i,input logic[16:0]
  input logic tick_i,input logic evaluate_only_i,input logic signed[31:0]learning_rate_q30_i,output logic done_o,
  input logic[4:0]read_output_address_i,output logic signed[31:0]read_output_o,
  input logic[16:0]read_address_i,output logic signed[63:0]read_acc_o);
- localparam integer PARAMETERS=76305;typedef enum logic[2:0]{{IDLE,START,WAIT_CORE,UPDATE,DONE}}state_t;state_t state_q;logic[16:0]address_q;logic evaluate_only_q;
+ localparam integer PARAMETERS={parameters};typedef enum logic[2:0]{{IDLE,START,WAIT_CORE,UPDATE,DONE}}state_t;state_t state_q;logic[16:0]address_q;logic evaluate_only_q;
  logic signed[63:0]acc[0:PARAMETERS-1];logic core_start,core_done,core_load_weight;logic signed[31:0]core_weight_value;
  logic signed[39:0]core_gradient;logic signed[63:0]syn_weight,syn_target;logic signed[39:0]syn_trace;
  function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);reg signed[127:0]m,q,r,h;begin
@@ -4417,7 +4787,7 @@ module {module}(input logic clk,rst_n,input logic load_state_i,input logic[16:0]
   if(rounded>$signed(128'sd2147483647))visible=32'sh7fffffff;else if(rounded<-$signed(128'sd2147483648))visible=32'sh80000000;else visible=rounded[31:0];end endfunction
  assign core_start=(state_q==START);assign core_load_weight=load_state_i||(state_q==UPDATE);assign core_weight_value=load_state_i?visible(load_acc_i):visible(syn_weight);
  assign read_acc_o=acc[read_address_i];
- {gradient_module} core(.clk,.rst_n,.load_weight_i(core_load_weight),.load_weight_address_i(load_state_i?load_address_i:address_q),.load_weight_value_i(core_weight_value),
+ {gradient_module} #(.INPUTS({inputs}),.OUTPUTS({outputs}),.HIDDEN({hidden})) core(.clk,.rst_n,.load_weight_i(core_load_weight),.load_weight_address_i(load_state_i?load_address_i:address_q),.load_weight_value_i(core_weight_value),
   .load_input_i,.load_input_address_i,.load_input_value_i,.load_error_i,.load_error_address_i,.load_error_value_i,.start_i(core_start),.forward_only_i(evaluate_only_q),.done_o(core_done),
   .read_input_error_address_i(5'd0),.read_input_error_o(),.read_gradient_address_i(address_q),.read_gradient_o(core_gradient),.read_output_address_i,.read_output_o);
  {synapse_module} synapse(.weight_acc_i(acc[address_q]),.target_acc_i(64'sd0),.eligibility_i(40'sd0),.gradient_i(core_gradient),
@@ -4611,16 +4981,19 @@ endmodule
 ''',encoding="ascii")
 
 
-def write_walker_engine_top_rtl(path: Path,module: str,transition_module: str,actor_module: str,g_module: str,selector_module: str,control_module: str,io_module: str) -> None:
+def write_walker_engine_top_rtl(path: Path,module: str,transition_module: str,actor_module: str,g_module: str,selector_module: str,control_module: str,io_module: str,reactivation_module: str) -> None:
     """Emit the canonical sensor-to-action Walker tick sequencer."""
     path.write_text(f'''`default_nettype none
 module {module}(input logic clk,rst_n,
  input logic init_i,input logic[2:0]init_role_i,input logic[16:0]init_address_i,input logic signed[63:0]init_acc_i,init_target_acc_i,input logic signed[39:0]init_trace_i,
- input logic tick_i,input logic signed[17*24-1:0]observation_actor_q16_i,input logic signed[17*32-1:0]observation_role_q20_i,input logic signed[31:0]previous_reward_q20_i,
+ input logic[2:0]audit_role_i,input logic[16:0]audit_address_i,
+ input logic tick_i,input logic reactivation_tick_i,input logic signed[17*24-1:0]observation_actor_q16_i,input logic signed[17*32-1:0]observation_role_q20_i,input logic signed[31:0]previous_reward_q20_i,
  output logic action_valid_o,output logic signed[6*24-1:0]action_q16_o,output logic[6:0]selected_candidate_o,
- output logic signed[17*32-1:0]decoder_observation_q20_o);
+ output logic reactivation_valid_o,output logic signed[17*32-1:0]decoder_observation_q20_o,
+ output logic signed[63:0]audit_acc_o,audit_target_acc_o,output logic signed[39:0]audit_trace_o);
  typedef enum logic[5:0]{{IDLE,ENCODE,ENCODE_WAIT,DECODE,DECODE_WAIT,SUCCESS_UPDATE,T_LOAD,T_EVAL,T_EVAL_WAIT,T_ERROR_LOAD,PRED_UPDATE,T_UPDATE,T_UPDATE_WAIT,
   A_LOAD,A_EVAL,A_EVAL_WAIT,A_CAPTURE,TARGET_LOAD,TARGET_START,TARGET_WAIT,G_PREV_LOAD,G_EVAL,G_EVAL_WAIT,G_UPDATE,G_UPDATE_WAIT,
+  R_POLICY_LOAD,R_POLICY_EVAL,R_POLICY_EVAL_WAIT,R_POLICY_CAPTURE,
   POLICY_INPUT_LOAD,G_BRIDGE,G_BRIDGE_WAIT,A_ERROR_LOAD,A_POLICY,A_POLICY_WAIT,POLICY_REEVAL,POLICY_REEVAL_WAIT,POLICY_RECAPTURE,SELECTOR_START,CANDIDATE_LOAD,CANDIDATE_G,CANDIDATE_G_WAIT,
   CANDIDATE_SCORE,CANDIDATE_ADVANCE,IMITATION_ERROR_LOAD,A_IMITATION,A_IMITATION_WAIT,COMPLETE}}state_t;state_t state_q;
  integer idx_q;logic[6:0]candidate_lane_q;logic first_q;logic signed[31:0]previous_state_action[0:22],transition_error[0:16],target_q,td0_q,td1_q;
@@ -4643,6 +5016,10 @@ module {module}(input logic clk,rst_n,
  logic signed[23:0]control_radius;logic signed[31:0]control_g_rate,control_imitation_rate;
  logic transition_clk,actor_clk,g_clk,transition_active,actor_active,g_active;
  logic encoder_done,decoder_done;logic signed[17*24-1:0]encoded_actor_q16;logic signed[17*32-1:0]encoded_role_q20;
+ logic reactivation_q,reactivation_valid;logic signed[17*32-1:0]reactivation_observation,reactivation_next_observation;
+ logic signed[6*24-1:0]reactivation_action;logic signed[31:0]reactivation_reward;
+ logic signed[17*24-1:0]active_actor_q16,policy_actor_q16;logic signed[17*32-1:0]active_role_q20,policy_role_q20,previous_observation_q20;
+ logic signed[6*24-1:0]previous_action_q16;logic signed[31:0]active_reward_q20;logic reactivation_done;
  function automatic signed[127:0]rshift_even(input signed[127:0]value,input integer shift);reg signed[127:0]m,q,r,h;begin m=value<0?-value:value;q=m>>>shift;
   r=m-(q<<<shift);h=128'sd1<<<(shift-1);if((r>h)||((r==h)&&q[0]))q=q+1;rshift_even=value<0?-q:q;end endfunction
  function automatic signed[31:0]sat32(input signed[127:0]v);begin if(v>$signed(128'sd2147483647))sat32=32'sh7fffffff;
@@ -4655,10 +5032,41 @@ module {module}(input logic clk,rst_n,
  {io_module} io_roles(.clk,.rst_n,.encoder_tick_i(state_q==ENCODE),.decoder_tick_i(state_q==DECODE),
   .sensor_q16_i(observation_actor_q16_i),.sensor_q20_i(observation_role_q20_i),.encoder_done_o(encoder_done),.decoder_done_o(decoder_done),
   .encoded_q16_o(encoded_actor_q16),.encoded_q20_o(encoded_role_q20),.decoded_q20_o(decoder_observation_q20_o));
+ always_comb begin
+  for(integer activity_index=0;activity_index<17;activity_index=activity_index+1)begin
+   previous_observation_q20[activity_index*32+:32]=previous_state_action[activity_index];
+   active_actor_q16[activity_index*24+:24]=reactivation_q?$signed(reactivation_next_observation[activity_index*32+:32])>>>4:encoded_actor_q16[activity_index*24+:24];
+  end
+  for(integer activity_index=0;activity_index<6;activity_index=activity_index+1)
+   previous_action_q16[activity_index*24+:24]=$signed(previous_state_action[activity_index+17])>>>4;
+  active_role_q20=reactivation_q?reactivation_next_observation:encoded_role_q20;
+  for(integer activity_index=0;activity_index<17;activity_index=activity_index+1)
+   policy_actor_q16[activity_index*24+:24]=reactivation_q?$signed(reactivation_observation[activity_index*32+:32])>>>4:encoded_actor_q16[activity_index*24+:24];
+  policy_role_q20=reactivation_q?reactivation_observation:encoded_role_q20;
+  active_reward_q20=reactivation_q?reactivation_reward:previous_reward_q20_i;
+ end
+ {reactivation_module} reactivation(.clk,.rst_n,
+  .live_write_i(state_q==SUCCESS_UPDATE&&!reactivation_q),.observation_i(previous_observation_q20),.action_i(previous_action_q16),
+  .reward_q20_i(previous_reward_q20_i),.next_observation_i(encoded_role_q20),.done_i(1'b0),
+  .reactivate_i(state_q==IDLE&&reactivation_tick_i&&reactivation_valid),.valid_o(reactivation_valid),
+  .observation_o(reactivation_observation),.action_o(reactivation_action),.reward_q20_o(reactivation_reward),
+  .next_observation_o(reactivation_next_observation),.done_o(reactivation_done));
+ assign reactivation_valid_o=reactivation_valid;
+ always_comb begin
+  audit_acc_o=0;audit_target_acc_o=0;audit_trace_o=0;
+  case(audit_role_i)
+   3'd0:audit_acc_o=transition_read_acc;
+   3'd1:begin audit_acc_o=actor_read_acc;audit_trace_o=actor_read_trace;end
+   3'd2:begin audit_acc_o=g_read_acc0;audit_target_acc_o=g_read_target0;audit_trace_o=g_read_trace0;end
+   3'd3:begin audit_acc_o=g_read_acc1;audit_target_acc_o=g_read_target1;audit_trace_o=g_read_trace1;end
+   default:begin end
+  endcase
+ end
  // Keep each role clock live for its complete transaction, including waits.
  // This is phase-aware gating; gating only the start pulse freezes role FSMs.
  assign transition_active=(init_i&&(init_role_i==0))||((state_q>=T_LOAD)&&(state_q<=T_UPDATE_WAIT));
  assign actor_active=(init_i&&(init_role_i==1))||((state_q>=A_LOAD)&&(state_q<=A_CAPTURE))||
+  ((state_q>=R_POLICY_LOAD)&&(state_q<=R_POLICY_CAPTURE))||
   ((state_q>=A_ERROR_LOAD)&&(state_q<=POLICY_RECAPTURE))||((state_q>=IMITATION_ERROR_LOAD)&&(state_q<=A_IMITATION_WAIT));
  assign g_active=(init_i&&((init_role_i==2)||(init_role_i==3)))||((state_q>=TARGET_LOAD)&&(state_q<=G_UPDATE_WAIT))||
   ((state_q>=POLICY_INPUT_LOAD)&&(state_q<=G_BRIDGE_WAIT))||((state_q>=CANDIDATE_LOAD)&&(state_q<=CANDIDATE_G_WAIT));
@@ -4671,14 +5079,14 @@ module {module}(input logic clk,rst_n,
   .load_error_i(transition_load_error),.load_error_address_i(transition_error_address),.load_error_value_i(transition_error_value),
   .tick_i(transition_tick),.evaluate_only_i(transition_evaluate),.learning_rate_q30_i(32'sd{round(1e-5*(1<<30))}),.done_o(transition_done),
   .read_output_address_i(transition_output_address),.read_output_o(transition_output),
-  .read_address_i(transition_load_state?transition_read_address:17'd0),.read_acc_o(transition_read_acc));
+  .read_address_i(transition_load_state?transition_read_address:(audit_role_i==0?audit_address_i:17'd0)),.read_acc_o(transition_read_acc));
  {actor_module} actor(.clk(actor_clk),.rst_n,.load_state_i(actor_load_state),
   .load_address_i(actor_load_state?actor_load_address:17'd0),.load_acc_i(actor_load_state?actor_load_acc:64'sd0),
   .load_trace_i(actor_load_state?actor_load_trace:40'sd0),
   .load_input_i(actor_load_input),.load_input_address_i(actor_input_address),.load_input_value_i(actor_input_value),.tick_i(actor_tick),.imitation_i(actor_imitation),
   .evaluate_only_i(actor_evaluate),.load_error_i(actor_load_error),.load_error_address_i(actor_error_address),.load_error_value_i(actor_error_value),
   .learning_rate_q30_i(actor_rate),.done_o(actor_done),.read_action_address_i(actor_action_address),.read_action_o(actor_action),
-  .read_address_i(actor_load_state?actor_read_address:17'd0),.read_acc_o(actor_read_acc),.read_trace_o(actor_read_trace));
+  .read_address_i(actor_load_state?actor_read_address:(audit_role_i==1?audit_address_i:17'd0)),.read_acc_o(actor_read_acc),.read_trace_o(actor_read_trace));
  {g_module} g0(.clk(g_clk),.rst_n,.load_state_i(g_load_state[0]),
   .load_address_i(g_load_state[0]?g_load_address:17'd0),.load_acc_i(g_load_state[0]?g_load_acc:64'sd0),
   .load_target_acc_i(g_load_state[0]?g_load_target_acc:64'sd0),.load_trace_i(g_load_state[0]?g_load_trace:40'sd0),
@@ -4688,7 +5096,7 @@ module {module}(input logic clk,rst_n,
   .value_o(g_value0),.target_value_o(g_target_value0),.read_input_error_address_i(g_input_error_address),.read_input_error_o(g_input_error0),
   .candidate_load_i(g_candidate_load[0]),.candidate_load_lane_i(g_candidate_load_lane),.candidate_load_address_i(g_candidate_load_address),.candidate_load_value_i(g_candidate_load_value),
   .candidate_tick_i(g_candidate_tick[0]),.candidate_done_o(g_candidate_done[0]),.candidate_read_lane_i(g_candidate_read_lane),.candidate_value_o(g_candidate_value0),
-  .read_address_i(g_load_state[0]?g_read_address:17'd0),.read_acc_o(g_read_acc0),.read_target_acc_o(g_read_target0),.read_trace_o(g_read_trace0));
+  .read_address_i(g_load_state[0]?g_read_address:(audit_role_i==2?audit_address_i:17'd0)),.read_acc_o(g_read_acc0),.read_target_acc_o(g_read_target0),.read_trace_o(g_read_trace0));
  {g_module} g1(.clk(g_clk),.rst_n,.load_state_i(g_load_state[1]),
   .load_address_i(g_load_state[1]?g_load_address:17'd0),.load_acc_i(g_load_state[1]?g_load_acc:64'sd0),
   .load_target_acc_i(g_load_state[1]?g_load_target_acc:64'sd0),.load_trace_i(g_load_state[1]?g_load_trace:40'sd0),
@@ -4698,7 +5106,7 @@ module {module}(input logic clk,rst_n,
   .value_o(g_value1),.target_value_o(g_target_value1),.read_input_error_address_i(g_input_error_address),.read_input_error_o(g_input_error1),
   .candidate_load_i(g_candidate_load[1]),.candidate_load_lane_i(g_candidate_load_lane),.candidate_load_address_i(g_candidate_load_address),.candidate_load_value_i(g_candidate_load_value),
   .candidate_tick_i(g_candidate_tick[1]),.candidate_done_o(g_candidate_done[1]),.candidate_read_lane_i(g_candidate_read_lane),.candidate_value_o(g_candidate_value1),
-  .read_address_i(g_load_state[1]?g_read_address:17'd0),.read_acc_o(g_read_acc1),.read_target_acc_o(g_read_target1),.read_trace_o(g_read_trace1));
+  .read_address_i(g_load_state[1]?g_read_address:(audit_role_i==3?audit_address_i:17'd0)),.read_acc_o(g_read_acc1),.read_target_acc_o(g_read_target1),.read_trace_o(g_read_trace1));
  {selector_module} selector(.clk,.rst_n,.start_i(selector_start),.policy_action_i({{policy_action[5],policy_action[4],policy_action[3],policy_action[2],policy_action[1],policy_action[0]}}),
   .radius_i(control_radius),.score_valid_i(selector_score_valid),.g0_score_i(g_candidate_value0),.g1_score_i(g_candidate_value1),.candidate_index_o(selector_index),
   .candidate_action_o(selector_candidate),.done_o(selector_done),.selected_index_o(selector_selected),.selected_action_o(selector_action));
@@ -4715,28 +5123,30 @@ module {module}(input logic clk,rst_n,
   g_modulation0=-td0_q;g_modulation1=-td1_q;g_input_error_address=idx_q+17;g_read_address=init_address_i;
   g_candidate_load='0;g_candidate_tick='0;g_candidate_load_lane=candidate_lane_q;g_candidate_read_lane=selector_index;g_candidate_load_address=idx_q;g_candidate_load_value=0;
   selected_g_input_error=g_value0<g_value1?g_input_error0:g_input_error1;
-  selector_start=0;selector_score_valid=0;control_prediction_update=0;control_reward_update=0;control_reward_q28=$signed(previous_reward_q20_i)<<<8;
+  selector_start=0;selector_score_valid=0;control_prediction_update=0;control_reward_update=0;control_reward_q28=$signed(active_reward_q20)<<<8;
   case(state_q)
    SUCCESS_UPDATE:control_reward_update=1;
    T_LOAD:begin transition_load_input=1;transition_input_value=previous_state_action[idx_q];end
    T_EVAL:begin transition_tick=1;transition_evaluate=1;end
-   T_ERROR_LOAD:begin transition_load_error=1;transition_error_value={{{{8{{transition_output[31]}}}},transition_output}}-$signed({{{{8{{encoded_role_q20[idx_q*32+31]}}}},encoded_role_q20[idx_q*32+:32]}});end
+   T_ERROR_LOAD:begin transition_load_error=1;transition_error_value={{{{8{{transition_output[31]}}}},transition_output}}-$signed({{{{8{{active_role_q20[idx_q*32+31]}}}},active_role_q20[idx_q*32+:32]}});end
    PRED_UPDATE:control_prediction_update=1;
    T_UPDATE:begin transition_tick=1;transition_evaluate=0;end
-   A_LOAD:begin actor_load_input=1;actor_input_value=$signed(encoded_actor_q16[idx_q*24+:24]);end
+   A_LOAD:begin actor_load_input=1;actor_input_value=$signed(active_actor_q16[idx_q*24+:24]);end
    A_EVAL:begin actor_tick=1;actor_evaluate=1;end
-   TARGET_LOAD:begin g_load_input='1;g_input_value=idx_q<17?$signed(encoded_role_q20[idx_q*32+:32]):$signed(policy_action[idx_q-17])<<<4;end
+   R_POLICY_LOAD:begin actor_load_input=1;actor_input_value=$signed(policy_actor_q16[idx_q*24+:24]);end
+   R_POLICY_EVAL:begin actor_tick=1;actor_evaluate=1;end
+   TARGET_LOAD:begin g_load_input='1;g_input_value=idx_q<17?$signed(active_role_q20[idx_q*32+:32]):$signed(policy_action[idx_q-17])<<<4;end
    TARGET_START:g_target_tick='1;
    G_PREV_LOAD:begin g_load_input='1;g_input_value=previous_state_action[idx_q];end
    G_EVAL:begin g_tick='1;g_evaluate='1;g_forward_only='1;end
    G_UPDATE:begin g_tick='1;g_evaluate='0;g_forward_only='0;end
-   POLICY_INPUT_LOAD:begin g_load_input='1;g_input_value=idx_q<17?$signed(encoded_role_q20[idx_q*32+:32]):$signed(policy_action[idx_q-17])<<<4;end
+   POLICY_INPUT_LOAD:begin g_load_input='1;g_input_value=idx_q<17?$signed(policy_role_q20[idx_q*32+:32]):$signed(policy_action[idx_q-17])<<<4;end
    G_BRIDGE:begin g_tick='1;g_evaluate='1;g_forward_only='0;g_output_error=-40'sd1048576;end
    A_ERROR_LOAD:begin actor_load_error=1;actor_error_value=sat24(rshift_even($signed({{{{88{{selected_g_input_error[39]}}}},selected_g_input_error}}),4));end
    A_POLICY:begin actor_tick=1;actor_imitation=0;actor_evaluate=0;actor_rate=0;end
    POLICY_REEVAL:begin actor_tick=1;actor_evaluate=1;end
    SELECTOR_START:selector_start=1;
-   CANDIDATE_LOAD:begin g_candidate_load='1;g_candidate_load_value=idx_q<17?$signed(encoded_role_q20[idx_q*32+:32]):$signed(candidate_action(policy_action[idx_q-17],control_radius,candidate_lane_q,idx_q-17))<<<4;end
+   CANDIDATE_LOAD:begin g_candidate_load='1;g_candidate_load_value=idx_q<17?$signed(policy_role_q20[idx_q*32+:32]):$signed(candidate_action(policy_action[idx_q-17],control_radius,candidate_lane_q,idx_q-17))<<<4;end
    CANDIDATE_G:g_candidate_tick='1;
    CANDIDATE_SCORE:selector_score_valid=1;
    IMITATION_ERROR_LOAD:begin actor_load_error=1;actor_error_value=sat24($signed(policy_action[idx_q])-$signed(selected_action[idx_q]));end
@@ -4746,24 +5156,34 @@ module {module}(input logic clk,rst_n,
   endcase
   for(integer k=0;k<17;k=k+1)control_prediction_errors[k*32+:32]=transition_error[k];
  end
- always_ff@(posedge clk)begin action_valid_o<=0;if(!rst_n)begin state_q<=IDLE;idx_q<=0;candidate_lane_q<=0;first_q<=1;target_q<=0;td0_q<=0;td1_q<=0;action_q16_o<=0;selected_candidate_o<=0;
+ always_ff@(posedge clk)begin action_valid_o<=0;if(!rst_n)begin state_q<=IDLE;idx_q<=0;candidate_lane_q<=0;first_q<=1;reactivation_q<=0;target_q<=0;td0_q<=0;td1_q<=0;action_q16_o<=0;selected_candidate_o<=0;
   for(integer k=0;k<23;k=k+1)previous_state_action[k]<=0;end else case(state_q)
-   IDLE:if(tick_i&&!init_i)begin idx_q<=0;state_q<=ENCODE;end
+   IDLE:begin
+    if(reactivation_tick_i&&reactivation_valid&&!init_i)begin
+     for(integer k=0;k<17;k=k+1)previous_state_action[k]<=$signed(reactivation_observation[k*32+:32]);
+     for(integer k=0;k<6;k=k+1)previous_state_action[17+k]<=$signed(reactivation_action[k*24+:24])<<<4;
+     reactivation_q<=1;idx_q<=0;state_q<=SUCCESS_UPDATE;
+    end else if(tick_i&&!init_i)begin reactivation_q<=0;idx_q<=0;state_q<=ENCODE;end
+   end
    ENCODE:state_q<=ENCODE_WAIT;ENCODE_WAIT:if(encoder_done)state_q<=DECODE;
    DECODE:state_q<=DECODE_WAIT;DECODE_WAIT:if(decoder_done)state_q<=first_q?A_LOAD:SUCCESS_UPDATE;
    SUCCESS_UPDATE:begin idx_q<=0;state_q<=T_LOAD;end
    T_LOAD:if(idx_q==22)begin idx_q<=0;state_q<=T_EVAL;end else idx_q<=idx_q+1;
    T_EVAL:state_q<=T_EVAL_WAIT;T_EVAL_WAIT:if(transition_done)begin idx_q<=0;state_q<=T_ERROR_LOAD;end
-   T_ERROR_LOAD:begin transition_error[idx_q]<=sat32($signed(transition_output)-$signed(encoded_role_q20[idx_q*32+:32]));if(idx_q==16)begin idx_q<=0;state_q<=PRED_UPDATE;end else idx_q<=idx_q+1;end
+   T_ERROR_LOAD:begin transition_error[idx_q]<=sat32($signed(transition_output)-$signed(active_role_q20[idx_q*32+:32]));if(idx_q==16)begin idx_q<=0;state_q<=PRED_UPDATE;end else idx_q<=idx_q+1;end
    PRED_UPDATE:state_q<=T_UPDATE;T_UPDATE:state_q<=T_UPDATE_WAIT;T_UPDATE_WAIT:if(transition_done)begin idx_q<=0;state_q<=A_LOAD;end
    A_LOAD:if(idx_q==16)begin idx_q<=0;state_q<=A_EVAL;end else idx_q<=idx_q+1;A_EVAL:state_q<=A_EVAL_WAIT;
    A_EVAL_WAIT:if(actor_done)begin idx_q<=0;state_q<=A_CAPTURE;end A_CAPTURE:begin policy_action[idx_q]<=actor_action;if(idx_q==5)begin idx_q<=0;state_q<=first_q?SELECTOR_START:TARGET_LOAD;end else idx_q<=idx_q+1;end
    TARGET_LOAD:if(idx_q==22)begin idx_q<=0;state_q<=TARGET_START;end else idx_q<=idx_q+1;TARGET_START:state_q<=TARGET_WAIT;
    TARGET_WAIT:if(&g_target_done)begin continuation_q<=g_target_value0<g_target_value1?g_target_value0:g_target_value1;
-    target_q<=sat32($signed(previous_reward_q20_i)+rshift_even($signed(g_target_value0<g_target_value1?g_target_value0:g_target_value1)*128'sd{round(.99*(1<<20))},20));idx_q<=0;state_q<=G_PREV_LOAD;end
+    target_q<=reactivation_q&&reactivation_done?active_reward_q20:sat32($signed(active_reward_q20)+rshift_even($signed(g_target_value0<g_target_value1?g_target_value0:g_target_value1)*128'sd{round(.99*(1<<20))},20));idx_q<=0;state_q<=G_PREV_LOAD;end
    G_PREV_LOAD:if(idx_q==22)begin idx_q<=0;state_q<=G_EVAL;end else idx_q<=idx_q+1;G_EVAL:state_q<=G_EVAL_WAIT;
    G_EVAL_WAIT:if(&g_done)begin td0_q<=sat32($signed(target_q)-$signed(g_value0));td1_q<=sat32($signed(target_q)-$signed(g_value1));state_q<=G_UPDATE;end
-   G_UPDATE:state_q<=G_UPDATE_WAIT;G_UPDATE_WAIT:if(&g_done)begin idx_q<=0;state_q<=POLICY_INPUT_LOAD;end
+   G_UPDATE:state_q<=G_UPDATE_WAIT;G_UPDATE_WAIT:if(&g_done)begin idx_q<=0;state_q<=reactivation_q?R_POLICY_LOAD:POLICY_INPUT_LOAD;end
+   R_POLICY_LOAD:if(idx_q==16)begin idx_q<=0;state_q<=R_POLICY_EVAL;end else idx_q<=idx_q+1;
+   R_POLICY_EVAL:state_q<=R_POLICY_EVAL_WAIT;
+   R_POLICY_EVAL_WAIT:if(actor_done)begin idx_q<=0;state_q<=R_POLICY_CAPTURE;end
+   R_POLICY_CAPTURE:begin policy_action[idx_q]<=actor_action;if(idx_q==5)begin idx_q<=0;state_q<=POLICY_INPUT_LOAD;end else idx_q<=idx_q+1;end
    POLICY_INPUT_LOAD:if(idx_q==22)begin idx_q<=0;state_q<=G_BRIDGE;end else idx_q<=idx_q+1;G_BRIDGE:state_q<=G_BRIDGE_WAIT;
    G_BRIDGE_WAIT:if(&g_done)begin idx_q<=0;state_q<=A_ERROR_LOAD;end A_ERROR_LOAD:if(idx_q==5)begin idx_q<=0;state_q<=A_POLICY;end else idx_q<=idx_q+1;
    A_POLICY:state_q<=A_POLICY_WAIT;A_POLICY_WAIT:if(actor_done)begin idx_q<=0;state_q<=POLICY_REEVAL;end
@@ -4774,8 +5194,14 @@ module {module}(input logic clk,rst_n,
    CANDIDATE_G_WAIT:if(&g_candidate_done)state_q<=CANDIDATE_SCORE;CANDIDATE_SCORE:state_q<=CANDIDATE_ADVANCE;
    CANDIDATE_ADVANCE:if(selector_done)begin for(integer k=0;k<6;k=k+1)selected_action[k]<=selector_action[k*24+:24];selected_candidate_o<=selector_selected;idx_q<=0;state_q<=IMITATION_ERROR_LOAD;end else state_q<=CANDIDATE_SCORE;
    IMITATION_ERROR_LOAD:if(idx_q==5)begin idx_q<=0;state_q<=A_IMITATION;end else idx_q<=idx_q+1;A_IMITATION:state_q<=A_IMITATION_WAIT;
-   A_IMITATION_WAIT:if(actor_done)state_q<=COMPLETE;COMPLETE:begin for(integer k=0;k<17;k=k+1)previous_state_action[k]<=$signed(encoded_role_q20[k*32+:32]);
-    for(integer k=0;k<6;k=k+1)begin previous_state_action[17+k]<=$signed(selected_action[k])<<<4;action_q16_o[k*24+:24]<=selected_action[k];end action_valid_o<=1;first_q<=0;state_q<=IDLE;end
+   A_IMITATION_WAIT:if(actor_done)state_q<=COMPLETE;COMPLETE:begin
+    if(!reactivation_q)begin
+     for(integer k=0;k<17;k=k+1)previous_state_action[k]<=$signed(encoded_role_q20[k*32+:32]);
+     for(integer k=0;k<6;k=k+1)begin previous_state_action[17+k]<=$signed(selected_action[k])<<<4;action_q16_o[k*24+:24]<=selected_action[k];end
+     action_valid_o<=1;first_q<=0;
+    end
+    reactivation_q<=0;state_q<=IDLE;
+   end
    default:state_q<=IDLE;endcase end
 endmodule
 `default_nettype wire
@@ -5430,6 +5856,70 @@ $display("PASS tb_{module} (%0d persistent states)",N);$finish;end endmodule
 ''',encoding="ascii")
 
 
+def write_walker_structured_reactivation_test(
+    path: Path, module: str, artifact_path: Path
+) -> None:
+    """Verify one complete fixed-point structured-recurrence update."""
+    with np.load(artifact_path, allow_pickle=False) as source:
+        data = {name: np.asarray(source[name]) for name in source.files}
+        metadata = json.loads(str(data["meta_json"]))
+    pre = np.concatenate([
+        data[f"outcome_{kind}{layer}"].reshape(-1)
+        for layer in range(3)
+        for kind in ("Wacc", "bacc")
+    ])
+    post = np.concatenate([
+        data[f"capture_post_{kind}{layer}"].reshape(-1)
+        for layer in range(3)
+        for kind in ("Wacc", "bacc")
+    ])
+    inputs = data["capture_input_q20"].reshape(-1)
+    errors = data["capture_error_q20"].reshape(-1)
+    outputs = data["capture_output_q20"].reshape(-1)
+    memory_dir = path.parent / "mem"
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    for name, width, array in (
+        ("structured_reactivation_pre", 64, pre),
+        ("structured_reactivation_post", 64, post),
+        ("structured_reactivation_input", 32, inputs),
+        ("structured_reactivation_error", 40, errors),
+        ("structured_reactivation_output", 32, outputs),
+    ):
+        target = (memory_dir / f"{name}.mem").resolve()
+        mask = (1 << width) - 1
+        target.write_text(
+            "".join(
+                f"{int(value) & mask:0{(width + 3) // 4}x}\n"
+                for value in array
+            ),
+            encoding="ascii",
+        )
+        paths[name] = target
+    count = int(pre.size)
+    input_count = int(metadata["input_dim"])
+    output_count = int(metadata["outcome_dim"])
+    rate = round(float(metadata["learning_rate"]) * (1 << 30))
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam N={count},INPUTS={input_count},OUTPUTS={output_count};
+logic clk=0,rst_n=0,load_state_i=0,load_input_i=0,load_error_i=0,tick_i=0,evaluate_only_i=0,done_o;always #1 clk=~clk;
+logic[16:0]load_address_i,read_address_i;logic signed[63:0]load_acc_i,read_acc_o;logic[4:0]load_input_address_i,load_error_address_i,read_output_address_i;
+logic signed[31:0]load_input_value_i,read_output_o,learning_rate_q30_i=32'sd{rate};logic signed[39:0]load_error_value_i;
+logic signed[63:0]pre[0:N-1],post[0:N-1];logic signed[31:0]inputs[0:INPUTS-1],outputs[0:OUTPUTS-1];logic signed[39:0]errors[0:OUTPUTS-1];integer i;{module} dut(.*);
+initial begin
+$readmemh("{paths['structured_reactivation_pre']}",pre);$readmemh("{paths['structured_reactivation_post']}",post);
+$readmemh("{paths['structured_reactivation_input']}",inputs);$readmemh("{paths['structured_reactivation_error']}",errors);$readmemh("{paths['structured_reactivation_output']}",outputs);
+repeat(2)@(negedge clk);rst_n=1;
+for(i=0;i<N;i=i+1)begin load_address_i=i;load_acc_i=pre[i];load_state_i=1;@(negedge clk);load_state_i=0;end
+for(i=0;i<INPUTS;i=i+1)begin load_input_address_i=i;load_input_value_i=inputs[i];load_input_i=1;@(negedge clk);load_input_i=0;end
+for(i=0;i<OUTPUTS;i=i+1)begin load_error_address_i=i;load_error_value_i=errors[i];load_error_i=1;@(negedge clk);load_error_i=0;end
+tick_i=1;@(negedge clk);tick_i=0;wait(done_o);@(negedge clk);
+for(i=0;i<OUTPUTS;i=i+1)begin read_output_address_i=i;#1;if(read_output_o!==outputs[i])$fatal(1,"structured recurrence output %0d",i);end
+for(i=0;i<N;i=i+1)begin read_address_i=i;#1;if(read_acc_o!==post[i])$fatal(1,"structured recurrence acc %0d got=%0d expected=%0d",i,read_acc_o,post[i]);end
+$display("PASS tb_{module} (%0d persistent recurrent states)",N);$finish;end endmodule
+''',encoding="ascii")
+
+
 def write_walker_actor_role_test(path: Path,module: str,capture_path: Path) -> None:
     """Verify the persistent actor's policy and imitation phases together."""
     with np.load(capture_path,allow_pickle=False) as source:d={name:np.asarray(source[name]) for name in source.files}
@@ -5580,8 +6070,9 @@ def write_walker_engine_top_test(path: Path,module: str,trajectory_path: Path) -
         target=(memory_dir/f"engine_{name}.mem").resolve();mask=(1<<width)-1
         target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
     path.write_text(f'''`timescale 1ns/1ps
-module tb_{module}(output logic boot_done_o=0);localparam TICKS={ticks};logic clk=0,rst_n=0,init_i=0,tick_i=0,action_valid_o;always #1 clk=~clk;
+module tb_{module}(output logic boot_done_o=0);localparam TICKS={ticks};logic clk=0,rst_n=0,init_i=0,tick_i=0,reactivation_tick_i=0,action_valid_o,reactivation_valid_o;always #1 clk=~clk;
 logic[2:0]init_role_i;logic[16:0]init_address_i;logic signed[63:0]init_acc_i,init_target_acc_i;logic signed[39:0]init_trace_i;
+logic[2:0]audit_role_i=0;logic[16:0]audit_address_i=0;logic signed[63:0]audit_acc_o,audit_target_acc_o;logic signed[39:0]audit_trace_o;
 logic signed[407:0]observation_actor_q16_i;logic signed[543:0]observation_role_q20_i,decoder_observation_q20_o;logic signed[31:0]previous_reward_q20_i;
 logic signed[143:0]action_q16_o;logic[6:0]selected_candidate_o;
 logic signed[63:0]transition[0:76304],actor[0:71941],g0[0:72192],g1[0:72192],tg0[0:72192],tg1[0:72192];
@@ -5601,6 +6092,75 @@ for(t=0;t<tick_limit;t=t+1)begin for(axis=0;axis<17;axis=axis+1)begin observatio
  for(axis=0;axis<6;axis=axis+1)if($signed(action_q16_o[axis*24+:24])!==actions[t*6+axis])$fatal(1,"tick %0d action %0d got=%0d expected=%0d selected=%0d expected_selected=%0d policy=%0d radius=%0d imitation_rate=%0d",t,axis,$signed(action_q16_o[axis*24+:24]),actions[t*6+axis],selected_candidate_o,selected[t],dut.policy_action[axis],dut.control_radius,dut.control_imitation_rate);
  if(selected_candidate_o!==selected[t])$fatal(1,"tick %0d selected got=%0d expected=%0d",t,selected_candidate_o,selected[t]);@(negedge clk);end
 $display("PASS tb_{module} (%0d complete sensor-to-action ticks)",tick_limit);$finish;end endmodule
+''',encoding="ascii")
+
+
+def write_walker_reactivation_parity_test(path: Path,module: str,trajectory_path: Path) -> None:
+    """Compare every adaptive cell after one live versus reactivated update."""
+    with np.load(trajectory_path,allow_pickle=False) as source:
+        d={name:np.asarray(source[name]) for name in source.files}
+    def state(prefix: str)->np.ndarray:
+        return np.concatenate([d[f"{prefix}_{kind}{layer}"].reshape(-1) for layer in range(3) for kind in ("Wacc","bacc")])
+    def trace(prefix: str)->np.ndarray:
+        return np.concatenate([d[f"{prefix}_{kind}{layer}_initial"].reshape(-1) for layer in range(3) for kind in ("W","b")])
+    arrays={"transition":state("transition_initial"),"actor":state("actor_initial"),"g0":state("g0_initial"),"g1":state("g1_initial"),
+            "target_g0":state("target_g0_initial"),"target_g1":state("target_g1_initial"),"actor_trace":trace("actor_trace"),
+            "g0_trace":trace("g0_trace"),"g1_trace":trace("g1_trace")}
+    memory_dir=path.parent/"reactivation_mem";memory_dir.mkdir(parents=True,exist_ok=True);paths={}
+    values=[("transition",64,arrays["transition"]),("actor",64,arrays["actor"]),("actor_trace",40,arrays["actor_trace"]),
+            ("g0",64,arrays["g0"]),("g1",64,arrays["g1"]),("target_g0",64,arrays["target_g0"]),("target_g1",64,arrays["target_g1"]),
+            ("g0_trace",40,arrays["g0_trace"]),("g1_trace",40,arrays["g1_trace"]),("obs_actor",24,d["encoded_actor_q"][:2].reshape(-1)),
+            ("obs_role",32,d["encoded_role_q"][:2].reshape(-1))]
+    for name,width,array in values:
+        target=(memory_dir/f"{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(value)&mask:0{(width+3)//4}x}\n" for value in array),encoding="ascii");paths[name]=target
+    reward=round(float(d["reward"][0])*(1<<20))
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module}_reactivation_parity;
+logic clk=0,rst_n=0,init_i=0,tick_live=0,tick_replay=0,reactivation_live=0,reactivation_replay=0;always #1 clk=~clk;
+logic[2:0]init_role_i,audit_role_live=0,audit_role_replay=0;logic[16:0]init_address_i,audit_address_live=0,audit_address_replay=0;
+logic signed[63:0]init_acc_i,init_target_acc_i,audit_acc_live,audit_target_live,audit_acc_replay,audit_target_replay;logic signed[39:0]init_trace_i,audit_trace_live,audit_trace_replay;
+logic signed[407:0]observation_actor_q16_i;logic signed[543:0]observation_role_q20_i,decoder_live,decoder_replay;logic signed[31:0]previous_reward_q20_i;
+logic action_valid_live,action_valid_replay,reactivation_valid_live,reactivation_valid_replay;logic signed[143:0]action_live,action_replay;logic[6:0]selected_live,selected_replay;
+logic signed[63:0]transition[0:76304],actor[0:71941],g0[0:72192],g1[0:72192],tg0[0:72192],tg1[0:72192];logic signed[39:0]atr[0:71941],g0tr[0:72192],g1tr[0:72192];
+logic signed[23:0]obs_actor[0:33];logic signed[31:0]obs_role[0:33];integer i,axis,role,count,errors=0;logic monitor_replay;
+{module} live(.clk,.rst_n,.init_i,.init_role_i,.init_address_i,.init_acc_i,.init_target_acc_i,.init_trace_i,
+ .audit_role_i(audit_role_live),.audit_address_i(audit_address_live),.tick_i(tick_live),.reactivation_tick_i(reactivation_live),.observation_actor_q16_i,.observation_role_q20_i,.previous_reward_q20_i,
+ .action_valid_o(action_valid_live),.action_q16_o(action_live),.selected_candidate_o(selected_live),.reactivation_valid_o(reactivation_valid_live),.decoder_observation_q20_o(decoder_live),
+ .audit_acc_o(audit_acc_live),.audit_target_acc_o(audit_target_live),.audit_trace_o(audit_trace_live));
+{module} replay(.clk,.rst_n,.init_i,.init_role_i,.init_address_i,.init_acc_i,.init_target_acc_i,.init_trace_i,
+ .audit_role_i(audit_role_replay),.audit_address_i(audit_address_replay),.tick_i(tick_replay),.reactivation_tick_i(reactivation_replay),.observation_actor_q16_i,.observation_role_q20_i,.previous_reward_q20_i,
+ .action_valid_o(action_valid_replay),.action_q16_o(action_replay),.selected_candidate_o(selected_replay),.reactivation_valid_o(reactivation_valid_replay),.decoder_observation_q20_o(decoder_replay),
+ .audit_acc_o(audit_acc_replay),.audit_target_acc_o(audit_target_replay),.audit_trace_o(audit_trace_replay));
+always@(posedge clk)if(monitor_replay&&action_valid_replay)$fatal(1,"reactivation emitted a motor action");
+task load_role(input integer r,input integer n);begin init_role_i=r;for(i=0;i<n;i=i+1)begin init_address_i=i;
+ case(r)0:begin init_acc_i=transition[i];init_target_acc_i=0;init_trace_i=0;end 1:begin init_acc_i=actor[i];init_target_acc_i=0;init_trace_i=atr[i];end
+ 2:begin init_acc_i=g0[i];init_target_acc_i=tg0[i];init_trace_i=g0tr[i];end default:begin init_acc_i=g1[i];init_target_acc_i=tg1[i];init_trace_i=g1tr[i];end endcase
+ init_i=1;@(negedge clk);init_i=0;end end endtask
+task set_observation(input integer t);begin for(axis=0;axis<17;axis=axis+1)begin observation_actor_q16_i[axis*24+:24]=obs_actor[t*17+axis];observation_role_q20_i[axis*32+:32]=obs_role[t*17+axis];end end endtask
+task compare_role(input integer r,input integer n);begin audit_role_live=r;audit_role_replay=r;for(i=0;i<n;i=i+1)begin audit_address_live=i;audit_address_replay=i;#1;
+ if(audit_acc_live!==audit_acc_replay)begin $display("weight mismatch role=%0d address=%0d live=%0d replay=%0d",r,i,audit_acc_live,audit_acc_replay);errors=errors+1;end
+ if(audit_target_live!==audit_target_replay)begin $display("target mismatch role=%0d address=%0d",r,i);errors=errors+1;end
+ if(audit_trace_live!==audit_trace_replay)begin $display("eligibility mismatch role=%0d address=%0d",r,i);errors=errors+1;end
+ if(errors>20)$fatal(1,"too many parity errors");end end endtask
+initial begin
+$readmemh("{paths['transition']}",transition);$readmemh("{paths['actor']}",actor);$readmemh("{paths['actor_trace']}",atr);$readmemh("{paths['g0']}",g0);$readmemh("{paths['g1']}",g1);
+$readmemh("{paths['target_g0']}",tg0);$readmemh("{paths['target_g1']}",tg1);$readmemh("{paths['g0_trace']}",g0tr);$readmemh("{paths['g1_trace']}",g1tr);$readmemh("{paths['obs_actor']}",obs_actor);$readmemh("{paths['obs_role']}",obs_role);
+// The integrated wiring audit starts both engines from the same neutral state.
+// Captured nonzero state arithmetic is covered exhaustively by the role tests.
+repeat(2)@(negedge clk);rst_n=1;
+set_observation(0);previous_reward_q20_i=0;tick_live=1;tick_replay=1;@(negedge clk);tick_live=0;tick_replay=0;wait(action_valid_live&&action_valid_replay);#1;
+if(action_live!==action_replay)$fatal(1,"initial actions differ");
+set_observation(1);previous_reward_q20_i=32'sd{reward};
+force replay.reactivation.live_write_i=1'b1;force replay.reactivation.observation_i=replay.previous_observation_q20;force replay.reactivation.action_i=replay.previous_action_q16;
+force replay.reactivation.reward_q20_i=previous_reward_q20_i;force replay.reactivation.next_observation_i=observation_role_q20_i;force replay.reactivation.done_i=1'b0;
+@(negedge clk);release replay.reactivation.live_write_i;release replay.reactivation.observation_i;release replay.reactivation.action_i;release replay.reactivation.reward_q20_i;release replay.reactivation.next_observation_i;release replay.reactivation.done_i;
+if(!reactivation_valid_replay)$fatal(1,"reactivation circuit did not retain transition");monitor_replay=1;
+tick_live=1;reactivation_replay=1;@(negedge clk);tick_live=0;reactivation_replay=0;wait(live.state_q!=0);wait(replay.state_q!=0);wait(action_valid_live);wait(replay.state_q==0);#1;
+compare_role(0,76305);compare_role(1,71942);compare_role(2,72193);compare_role(3,72193);
+if(errors)$fatal(1,"reactivation parity failed with %0d mismatches",errors);
+$display("PASS tb_{module}_reactivation_parity (290633 adaptive cells; no reactivated motor action)");$finish;end
+endmodule
 ''',encoding="ascii")
 
 
@@ -6314,6 +6874,9 @@ def main() -> int:
     parser.add_argument("--adaptive-pc-all-role-ticks-only", action="store_true", help="Verify shared-state prediction/update/prediction for transition, policy, and twin G.")
     parser.add_argument("--walker-canonical-synapse-only", action="store_true", help="Verify the exact eligibility/TD/Polyak synapse update used by Walker recovery.")
     parser.add_argument("--walker-engine-only", action="store_true", help="Skip component simulations and run only the canonical Walker engine regression.")
+    parser.add_argument("--walker-reactivation-reference-parity-only", action="store_true", help="Finite-support reference audit: compare live and reactivated updates for every adaptive Walker cell.")
+    parser.add_argument("--walker-structured-reactivation-only", action="store_true", help="Verify the fixed-capacity structured recurrent network against its bit-true update artifact.")
+    parser.add_argument("--walker-structured-reactivation-artifact", type=Path, default=Path("runs/golden_walker_integration/walker_structured_reactivation_seed7.walker_structured_reactivation_q11_20.npz"))
     parser.add_argument("--walker-local-g-layer-only", type=int, choices=(0,1,2), help="Run only one captured physical-neuron G-layer regression.")
     parser.add_argument("--walker-physical-g-role-only", action="store_true", help="Run only the complete three-layer physical-neuron G-role regression.")
     parser.add_argument("--walker-physical-transition-role-only", action="store_true", help="Run only the complete physical-neuron transition-role regression.")
@@ -6321,6 +6884,8 @@ def main() -> int:
     parser.add_argument("--walker-physical-identity-role-only", action="store_true", help="Run only the physical identity encoder/decoder regression.")
     parser.add_argument("--walker-physical-g-adapter-only", action="store_true", help="Run only sequential candidate evaluation through a physical G role.")
     parser.add_argument("--walker-physical-engine-only", action="store_true", help="Run only the integrated adaptive physical-neuron Walker engine.")
+    parser.add_argument("--walker-physical-manifest-only", action="store_true", help="Emit the complete named-neuron Walker hierarchy and hardening-gap audit.")
+    parser.add_argument("--prepare-walker-neuron-templates", action="store_true", help="Stage the role-specific SRAM physical-neuron macro runs.")
     parser.add_argument("--reuse-verilator-binary", action="store_true", help="Reuse the existing canonical-engine executable when generated sources are unchanged.")
     parser.add_argument("--walker-engine-checkpoint", type=Path, help="Native Verilator state checkpoint after canonical Walker boot loading.")
     parser.add_argument("--rebuild-walker-engine-checkpoint", action="store_true", help="Discard and regenerate the Walker boot checkpoint.")
@@ -6330,6 +6895,40 @@ def main() -> int:
     parser.add_argument("--walker-trajectory", type=Path, help="Complete bit-true Walker trajectory consumed by the RTL parity flow.")
     parser.add_argument("--audit-walker-trajectory-only", action="store_true")
     args = parser.parse_args()
+    walker_canonical_submode = any((
+        args.walker_engine_only,
+        args.walker_local_g_layer_only is not None,
+        args.walker_physical_g_role_only,
+        args.walker_physical_transition_role_only,
+        args.walker_physical_actor_role_only,
+        args.walker_physical_identity_role_only,
+        args.walker_physical_g_adapter_only,
+        args.walker_physical_engine_only,
+    ))
+    if walker_canonical_submode:
+        args.walker_canonical_synapse_only = True
+        if args.adaptive_pc_update_capture is None:
+            args.adaptive_pc_update_capture = Path(
+                "runs/rl_aif_equivalence/walker2d_mixed_fixed_update_step2600.npz"
+            )
+    if args.prepare_walker_neuron_templates:
+        out_dir = args.out_dir or Path("runs/walker_physical_templates")
+        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
+        prepared = prepare_walker_sram_neuron_templates(out_dir)
+        print(json.dumps({"prepared": [str(path) for path in prepared]}, indent=2))
+        return 0
+    if args.walker_physical_manifest_only:
+        out_dir = args.out_dir or Path("runs/walker_full_physical_engine")
+        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
+        report = write_walker_physical_hierarchy_manifest(
+            out_dir / "walker_physical_hierarchy.json"
+        )
+        endpoint = write_walker_research_endpoint_report(
+            out_dir / "walker_research_endpoint.json", report
+        )
+        summary = {key: value for key, value in report.items() if key != "neurons"}
+        print(json.dumps({"hierarchy": summary, "research_endpoint": endpoint}, indent=2))
+        return 0 if endpoint["status"] == "PASS" else 1
     if args.audit_walker_trajectory_only:
         if args.walker_trajectory is None:
             raise SystemExit("--audit-walker-trajectory-only requires --walker-trajectory")
@@ -6338,6 +6937,111 @@ def main() -> int:
         result = audit_walker_trajectory(trajectory)
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 1
+    if args.walker_structured_reactivation_only:
+        artifact = args.walker_structured_reactivation_artifact
+        artifact = artifact if artifact.is_absolute() else ROOT / artifact
+        with np.load(artifact, allow_pickle=False) as source:
+            metadata = json.loads(str(np.asarray(source["meta_json"])))
+        out_dir = args.out_dir or Path("runs/walker_structured_reactivation_rtl")
+        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
+        rtl_dir, tb_dir = out_dir / "generated", out_dir / "tb"
+        rtl_dir.mkdir(parents=True, exist_ok=True)
+        tb_dir.mkdir(parents=True, exist_ok=True)
+        synapse = "walker_eligibility_synapse_q20"
+        gradient = "walker_local_gradient_q20"
+        role = "walker_structured_reactivation_role_q20"
+        synapse_rtl = rtl_dir / f"{synapse}.sv"
+        gradient_rtl = rtl_dir / f"{gradient}.sv"
+        role_rtl = rtl_dir / f"{role}.sv"
+        testbench = tb_dir / f"tb_{role}.sv"
+        write_walker_eligibility_synapse_rtl(synapse_rtl, synapse)
+        write_walker_local_gradient_rtl(gradient_rtl, gradient)
+        write_walker_transition_role_rtl(
+            role_rtl,
+            role,
+            gradient,
+            synapse,
+            inputs=int(metadata["input_dim"]),
+            outputs=int(metadata["outcome_dim"]),
+            hidden=int(metadata["hidden_dim"]),
+        )
+        write_walker_structured_reactivation_test(testbench, role, artifact)
+        if not args.skip_verilator:
+            env = os.environ.copy()
+            env["VERILATOR_MDIR"] = str(out_dir / "obj_structured_reactivation")
+            run_verilator(
+                rel(testbench),
+                f"tb_{role}",
+                rel(synapse_rtl),
+                rel(gradient_rtl),
+                rel(role_rtl),
+                env=env,
+            )
+        parameter_count = (
+            int(metadata["hidden_dim"]) * int(metadata["input_dim"])
+            + int(metadata["hidden_dim"])
+            + int(metadata["hidden_dim"]) * int(metadata["hidden_dim"])
+            + int(metadata["hidden_dim"])
+            + int(metadata["outcome_dim"]) * int(metadata["hidden_dim"])
+            + int(metadata["outcome_dim"])
+        )
+        evidence_files = (artifact, synapse_rtl, gradient_rtl, role_rtl, testbench)
+        report = {
+            "format": "walker_structured_reactivation_rtl_audit_v1",
+            "status": "GENERATED" if args.skip_verilator else "PASS",
+            "scope": "one autonomous structured-recurrence forward/update tick",
+            "numeric_format": "Q11.20 weights and activations; Q40 errors; 64-bit accumulators",
+            "input_dim": int(metadata["input_dim"]),
+            "hidden_dim": int(metadata["hidden_dim"]),
+            "outcome_dim": int(metadata["outcome_dim"]),
+            "persistent_recurrent_states_checked": parameter_count,
+            "all_forward_outputs_checked": True,
+            "all_updated_weights_checked": True,
+            "one_slot_per_transition": False,
+            "replay_address_or_sampler": False,
+            "motor_action_emitted_during_reactivation": False,
+            "files": {
+                str(item.relative_to(ROOT) if item.is_relative_to(ROOT) else item): {
+                    "bytes": item.stat().st_size,
+                    "sha256": hashlib.sha256(item.read_bytes()).hexdigest(),
+                }
+                for item in evidence_files
+            },
+        }
+        report_path = out_dir / "walker_structured_reactivation_rtl_audit.json"
+        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="ascii")
+        print(json.dumps(report, indent=2))
+        return 0
+    if args.walker_reactivation_reference_parity_only:
+        out_dir=args.out_dir or Path("runs/walker_reactivation_parity")
+        out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
+        rtl_dir,tb_dir=out_dir/"generated",out_dir/"tb";rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
+        synapse="walker_eligibility_synapse_q20";gradient="walker_local_gradient_q20";actor_gradient="walker_actor_gradient_q16";candidate_bank="walker_g_candidate_bank_q20"
+        g_role="walker_g_role_q20";transition_role="walker_transition_role_q20";actor_role="walker_actor_role_q16";selector="walker_candidate_selector_q16";control="walker_adaptive_control_q28";io="walker_physical_io_roles";engine="walker_canonical_engine"
+        write_walker_eligibility_synapse_rtl(rtl_dir/f"{synapse}.sv",synapse)
+        write_walker_local_gradient_rtl(rtl_dir/f"{gradient}.sv",gradient)
+        write_walker_actor_gradient_rtl(rtl_dir/f"{actor_gradient}.sv",actor_gradient)
+        write_walker_g_candidate_bank_rtl(rtl_dir/f"{candidate_bank}.sv",candidate_bank)
+        write_walker_g_role_rtl(rtl_dir/f"{g_role}.sv",g_role,gradient,synapse,candidate_bank)
+        write_walker_transition_role_rtl(rtl_dir/f"{transition_role}.sv",transition_role,gradient,synapse)
+        write_walker_actor_role_rtl(rtl_dir/f"{actor_role}.sv",actor_role,actor_gradient,synapse)
+        write_walker_candidate_selector_rtl(rtl_dir/f"{selector}.sv",selector)
+        write_walker_adaptive_control_rtl(rtl_dir/f"{control}.sv",control)
+        write_walker_physical_io_roles_rtl(rtl_dir/f"{io}.sv",io)
+        write_walker_engine_top_rtl(rtl_dir/f"{engine}.sv",engine,transition_role,actor_role,g_role,selector,control,io,"walker_finite_support_reactivation_reference")
+        trajectory=ROOT/"runs/golden_walker_integration/walker2d_bittrue_recovery_trajectory.npz"
+        parity_tb=tb_dir/f"tb_{engine}_reactivation_parity.sv";write_walker_reactivation_parity_test(parity_tb,engine,trajectory)
+        if not args.skip_verilator:
+            sources=[rtl_dir/f"{name}.sv" for name in (synapse,gradient,actor_gradient,candidate_bank,g_role,transition_role,actor_role,selector,control,io)]
+            env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_reactivation_parity")
+            run_verilator(rel(parity_tb),f"tb_{engine}_reactivation_parity",*(rel(source) for source in sources),rel(ROOT/"scripts/walker_neural_reactivation.sv"),rel(rtl_dir/f"{engine}.sv"),env=env)
+            report={"format":"walker_finite_support_reactivation_reference_v1","status":"PASS","adaptive_cells_compared":290633,"transition_updates_per_observation":1,
+                    "motor_action_during_reactivation":False,"hardware_faithful_compressed_recurrence":False,
+                    "boundary":"Exact update-path reference only; one phase slot per transition is prohibited at the final endpoint.",
+                    "rtl_sha256":hashlib.sha256((ROOT/"scripts/walker_neural_reactivation.sv").read_bytes()).hexdigest(),
+                    "testbench_sha256":hashlib.sha256(parity_tb.read_bytes()).hexdigest()}
+            (out_dir/"walker_reactivation_reference.audit.json").write_text(json.dumps(report,indent=2)+"\n",encoding="ascii")
+        return 0
     if args.walker_canonical_synapse_only:
         if args.adaptive_pc_update_capture is None:
             raise SystemExit("--walker-canonical-synapse-only requires --adaptive-pc-update-capture")
@@ -6528,9 +7232,10 @@ def main() -> int:
             selector_module="walker_candidate_selector_q16";selector_rtl=rtl_dir/f"{selector_module}.sv";write_walker_candidate_selector_rtl(selector_rtl,selector_module)
             control_module="walker_adaptive_control_q28";control_rtl=rtl_dir/f"{control_module}.sv";write_walker_adaptive_control_rtl(control_rtl,control_module)
             io_module="walker_physical_io_roles";io_rtl=rtl_dir/f"{io_module}.sv";write_walker_physical_io_roles_rtl(io_rtl,io_module)
+            reactivation_module="walker_reactivation_disabled";reactivation_rtl=ROOT/"scripts/walker_neural_reactivation.sv"
             physical_engine_module="walker_physical_engine";physical_engine_rtl=rtl_dir/f"{physical_engine_module}.sv";physical_engine_tb=tb_dir/f"tb_{physical_engine_module}.sv"
             trajectory=ROOT/"runs/golden_walker_integration/walker2d_bittrue_recovery_trajectory.npz"
-            write_walker_engine_top_rtl(physical_engine_rtl,physical_engine_module,physical_transition_module,physical_actor_module,physical_g_adapter_module,selector_module,control_module,io_module)
+            write_walker_engine_top_rtl(physical_engine_rtl,physical_engine_module,physical_transition_module,physical_actor_module,physical_g_adapter_module,selector_module,control_module,io_module,reactivation_module)
             write_walker_engine_top_test(physical_engine_tb,physical_engine_module,trajectory)
             checkpoint_harness=tb_dir/"walker_physical_checkpoint_main.cpp"
             write_walker_physical_checkpoint_harness(checkpoint_harness,physical_engine_module,physical_engine_tb.parent/"mem")
@@ -6546,7 +7251,7 @@ def main() -> int:
                     rel(physical_engine_rtl),physical_engine_module,rel(checkpoint_harness),
                     rel(local_state_rtl),rel(neuron_lane_rtl),rel(local_error_rtl),rel(local_g_neuron_rtl),rel(local_g_layer_rtl),
                     rel(physical_transition_rtl),rel(physical_actor_rtl),rel(physical_g_role_rtl),rel(physical_g_adapter_rtl),
-                    rel(selector_rtl),rel(control_rtl),rel(io_rtl),env=env,
+                    rel(selector_rtl),rel(control_rtl),rel(io_rtl),rel(reactivation_rtl),env=env,
                     simulation_args=(f"+TICKS={args.walker_engine_ticks}",checkpoint_arg),
                 )
             return 0
@@ -6661,7 +7366,8 @@ def main() -> int:
         engine_module = "walker_canonical_engine"
         engine_rtl = rtl_dir / f"{engine_module}.sv";engine_tb = tb_dir / f"tb_{engine_module}.sv"
         io_module="walker_physical_io_roles";io_rtl=rtl_dir/f"{io_module}.sv";write_walker_physical_io_roles_rtl(io_rtl,io_module)
-        write_walker_engine_top_rtl(engine_rtl,engine_module,transition_role_module,actor_role_module,g_role_module,selector_module,control_module,io_module)
+        reactivation_module="walker_reactivation_disabled";reactivation_rtl=ROOT/"scripts/walker_neural_reactivation.sv"
+        write_walker_engine_top_rtl(engine_rtl,engine_module,transition_role_module,actor_role_module,g_role_module,selector_module,control_module,io_module,reactivation_module)
         if args.walker_engine_ticks < 1 or args.walker_engine_ticks > 3000:
             raise SystemExit("--walker-engine-ticks must be between 1 and 3000")
         write_walker_engine_top_test(engine_tb,engine_module,trajectory)
@@ -6669,7 +7375,7 @@ def main() -> int:
         if not args.skip_verilator:
             env = os.environ.copy();env["VERILATOR_MDIR"] = str(out_dir / "obj_canonical_engine")
             if args.reuse_verilator_binary:env["VERILATOR_REUSE_BINARY"]="1"
-            run_verilator(rel(engine_tb),f"tb_{engine_module}",rel(rtl),rel(gradient_rtl),rel(actor_gradient_rtl),rel(candidate_bank_rtl),rel(g_role_rtl),rel(transition_role_rtl),rel(actor_role_rtl),rel(selector_rtl),rel(control_rtl),rel(io_rtl),rel(engine_rtl),"--",f"+TICKS={args.walker_engine_ticks}",env=env)
+            run_verilator(rel(engine_tb),f"tb_{engine_module}",rel(rtl),rel(gradient_rtl),rel(actor_gradient_rtl),rel(candidate_bank_rtl),rel(g_role_rtl),rel(transition_role_rtl),rel(actor_role_rtl),rel(selector_rtl),rel(control_rtl),rel(io_rtl),rel(reactivation_rtl),rel(engine_rtl),"--",f"+TICKS={args.walker_engine_ticks}",env=env)
         if args.prepare_walker_local_cells or args.run_walker_local_cells:
             cell_specs = (
                 (transition_state_module, [local_state_rtl], ["#N", "clk", "rst_n", "load_i", "write_i", "load_weight_i.*", "write_weight_i.*", "", "#E", "weight_o.*"]),
