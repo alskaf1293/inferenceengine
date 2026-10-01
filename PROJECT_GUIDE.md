@@ -49,10 +49,22 @@ software behavior
 ## Canonical Handoff
 
 ```text
+runs/millidge_m3/m3_from_start_live_batch1_seed7_100k.json
+runs/millidge_m3/m3_from_start_live_batch1_seed7_100k.pt
+```
+
+This is the current software anchor. It loads the transferred M0 Walker state,
+uses the M3 variational-policy and bootstrapped-G rule on every subsequent live
+transition, performs 100,000 updates without replay, and retains five complete
+1,000-step evaluation episodes at a mean return of `2178.787`.
+
+The current software-to-RTL handoff artifact remains:
+
+```text
 runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz
 ```
 
-This is the current software-to-RTL anchor. It contains all five forward roles
+It contains all five forward roles
 and adaptive transition, twin-G, target-G, eligibility, accumulator, and policy
 state. Its embedded seed-37 comparison recovers a withheld fallen pose at step
 `375` online versus `1510` frozen, a `4.03x` recovery-time advantage. The
@@ -82,12 +94,15 @@ LunarLanderContinuous work. They were removed from the active ladder.
 Current hardware-facing claim:
 
 ```text
-from-neutral five-role local acquisition is the active gait-learning path
-no-addressable-replay neuron-local acquisition/adaptation endpoint; distributed
-recurrent neural reactivation is permitted under `ARCHITECTURE_GUARDRAILS.md`
-real Gym perturbation tests
-same artifact shape feeds RTL/GDS
+transferred M0 Walker state
+-> M3 rule on every live transition
+-> 100,000 updates without replay
+-> retained Walker gait
 ```
+
+The hardware task is to preserve this exact update while replacing autograd,
+Adam, floating-point tensor execution, and host scheduling with explicit
+neuron/synapse-owned state and RTL timing.
 
 Do not claim strict reward-only live G learning for every task. That path was
 tested and was brittle. The current story is fixed/prelearned G plus online
@@ -156,15 +171,15 @@ scripts/main_flow.py             artifact audit, manifest/testbench generation,
 Current strongest software claim:
 
 ```text
-from-neutral five-role local gait acquisition
-online encoder/decoder/transition/G/policy updates
-no-addressable-replay neuron-local acquisition/adaptation endpoint; distributed
-recurrent neural reactivation is permitted under `ARCHITECTURE_GUARDRAILS.md`
-real Gym perturbation tests
+transferred M0 Walker state
+M3 variational-policy and bootstrapped-G update from the first live transition
+100,000 current-transition updates without replay
+five of five 1,000-step evaluations
+2178.787 mean return
 ```
 
-This is not the same as "strict reward-only G learned live for every task."
-That stricter path is not the current locked claim.
+The software still uses transferred initialization, autograd, Adam, and
+target-G weights. Those are the remaining software-to-hardware transformations.
 
 ## Hardware Story
 

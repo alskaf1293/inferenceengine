@@ -3567,3 +3567,248 @@ guardrails simultaneously forbid one state/slot per transition and require
 exact state-for-state equivalence. Those requirements are jointly satisfiable
 only if the canonical Walker update stream has enough predictable redundancy.
 The measured transition-residual stream has not demonstrated that redundancy.
+
+A corrected competitive-assembly audit removed a prototype-occupancy counting
+error and now reports update mismatch separately for transition, twin-G, and
+policy roles.  On 1,024 canonical candidate-selected transitions, 512 fixed
+assemblies reduce normalized activity-reconstruction RMSE to `0.09175`.  When
+weighted by the empirical live occupancy, their relative expected-update error
+is `0.1180`; the role errors are `0.2208` (transition), `0.2179` (G0), `0.1002`
+(G1), and `0.3468` (policy).  The autonomously learned temporal chain does not
+preserve that occupancy: its total variation is `0.1191`, raising total update
+error to `0.3308`.  Increasing capacity to 768 does not solve the mechanism:
+589 assemblies are used, empirical-code update error remains `0.1114`, and the
+autonomous chain becomes effectively nonergodic (`0.9971` total variation).
+Thus raw-transition prototypes plus pairwise Hebbian temporal edges are
+rejected.  The next accepted recurrence must represent the layer-local
+activation/error factors that determine synaptic updates and must maintain an
+autonomous ergodic activity distribution; merely increasing prototype count is
+not an acceptable substitute.
+
+The local-factor audit now decomposes every current-weight Walker update into
+`4,207` neuron-owned presynaptic-activity and postsynaptic-error quantities.
+Reconstructing synaptic gradients from their local outer products is exact in
+floating point. Direct Q11.20 factor neurons retain the expected update to
+`6.61e-8` relative error and the statewise updates to `9.05e-8`. A 32-level
+product code reaches `0.0411` expected-update error, but uses offline
+full-window scales and has no passing autonomous recurrence; it is therefore a
+representation diagnostic only.
+
+A Q19.20 synapse-local accumulator represents the static-weight mean update
+with `1.27e-7` relative error, and the physical transition role now retains
+eligibility in every synapse while preserving all `76,305` checked role states.
+The autonomous one-state phase neuron also passes its RTL handshake, including
+a simultaneous live-update/reactivation collision. This does **not** close the
+reactivation gate: accumulated eligibility is tied to the weights at which it
+was observed and cannot recompute current-weight updates after parameters move.
+Consequently it is not connected as the canonical replay-equivalent recurrence.
+
+An intrinsic-rank audit on those same 128 local-factor samples gives ranks
+`17`, `46`, and `88` for 95%, 99%, and 99.9% explained variance. Reconstructing
+through 64 dimensions preserves the expected five-role update to `0.00820`
+relative error; 96 dimensions reaches `0.00131`. The corresponding statewise
+errors are `0.0914` and `0.0265`. This is concrete evidence that the canonical
+Walker update stream has useful low-dimensional structure, so a fixed-capacity
+64--96-neuron local predictive code is a justified target. The reported basis
+was obtained by offline SVD and is not endpoint evidence; acceptance still
+requires learning the basis online with local fixed-point rules and generating
+the correct autonomous activity distribution.
+
+A fixed-capacity stochastic positive/negative-phase reference was tested and
+then removed from the active code. It used 42 visible transition neurons, 64
+hidden neurons, 2,688 locally updated synapses, streaming per-visible
+normalization, no transition slots, and no replay index. One local update per
+observation produced `6.97` relative expected-update error; the declared
+16-settling-tick configuration still produced `3.25`. The mechanism therefore
+fails the `0.05` gate and is not an RTL candidate. This prevents an unverified
+Boltzmann-style branch from accumulating in the canonical flow.
+
+Plain local Sanger/Oja acquisition of the low-rank factor basis was also tested
+and removed. With 64 latent neurons, 128 observations and 16 local updates per
+observation, expected-update error was `1.16`. Extending the uninterrupted
+stream to 4,224 observations with one update each produced `1.50`; correcting
+the objective to preserve physical factor scale with a permitted inferred
+population-precision scalar produced `1.85`. Offline rank-64 representability
+therefore does not imply that one-pass Oja acquires the required subspace. The
+existing predictive-code representation result remains stronger; autonomous
+latent-distribution generation, not another basis learner, is the open gate.
+
+The synapse-local expected-eligibility path was then tested under parameter
+drift using the canonical role rates (`1e-5` transition/G, `1e-7` policy) and
+the physical `+-10` local clip. After one internally reactivated update, the
+current-weight mismatch is `0.0204` for transition, which passes the `0.05`
+gate. It is `0.2196` for G0, `0.2078` for G1, `0.2029` for policy, and `0.2159`
+for the complete update, which fail. At ten ticks even transition reaches
+`0.2642`. Therefore eligibility plus an autonomous phase is accepted only as a
+bounded one-tick transition-learning mechanism. The remaining recurrence must
+regenerate sufficient state/action/outcome activity so current G and policy
+errors are recomputed; it cannot repeatedly apply stale all-role traces.
+
+Role-wise attribution of the existing 128-neuron predictive-code recurrence
+over 4,224 streaming transitions shows that its teacher-forced representation
+is already sufficient: expected-update errors are `4.81e-8` (transition),
+`1.02e-5` (G0), `7.71e-6` (G1), and `1.19e-7` (policy). Under one-step
+interleaving from live activity, policy remains effectively exact at `3.85e-7`,
+but transition is `13.59`, G0 is `598.57`, and G1 is `530.84`. Repairing only
+the generated successor-state field reduces aggregate error from `562.45` to
+`4.26`, whereas repairing reward alone leaves `558.22`. The remaining
+autonomous-content problem is therefore specifically accurate successor/outcome
+activity for recomputing current G targets. It is not policy-gradient transport
+or predictive-code representation capacity.
+
+Retaining only the currently executing neural activity for one additional
+current-weight update was compared against a matched two-phase reference:
+every live transition was followed either by one deterministic uniform replay
+sample or by reactivation of that same current transition. Both paths used 128
+live transitions, 128 second-phase updates, canonical clipping, and canonical
+role rates from identical initial parameters. Relative final-parameter error
+against the replay displacement is `0.8038` overall: `0.2898` transition,
+`0.9518` G0, `0.6426` G1, and `0.4561` policy. Current-activity repetition is
+therefore not replay/update-distribution equivalent and is rejected as the
+canonical recurrence. The reference permutation exists only inside this audit;
+no replay sampler was added to the endpoint engine.
+
+The unresolved boundary is now explicit. Exact current-weight regeneration of
+arbitrary update-distinct experience requires distinguishable recurrent state;
+the guardrails prohibit scaling that state as a disguised transition store.
+The Walker stream has a low-rank approximate expected update, but the tested
+online local predictive, Hebbian, competitive, stochastic, Oja, eligibility,
+and current-activity mechanisms have not autonomously learned a compressed
+distribution inside the `0.05` complete-engine gate. `walker_reactivation_disabled`
+must remain in the canonical physical top until that conflict is resolved by a
+passing mechanism or an explicit architecture-contract revision.
+## Distributed Walker experience memory (2026-09-30)
+
+The memory architecture was clarified and implemented as bounded distributed
+neuromorphic replay rather than mandatory memory-free recurrence. Walker
+experience fields are partitioned across 42 owners: 17 observation neurons,
+six action neurons, one reward/preference neuron, 17 successor neurons, and
+one terminal neuron. Each owner has a local circular bank; the shared phase
+state contains no experience content.
+
+The hardware-shaped software audit passes with zero float delivery error, zero
+raw fixed-point LSB error, exact phase synchronization, and exact circular
+replacement. The replay/reactivation expected-update audit remains exact.
+The owner-local RTL then passed the exhaustive live/reactivated comparison for
+all 290,633 adaptive states. The canonical engine passed one complete
+sensor-to-action tick, and the complete 2,107-neuron physical top elaborated
+with the distributed memory connected.
+
+The checked RTL capacity is 32 entries. A controlled capacity ladder reran the
+exact accepted commit, seed, CUDA learner, 100,000-step stream, and five
+evaluation seeds while changing only distributed-memory capacity:
+
+```text
+capacity   mean return   full episodes   result
+100,000      2176.12          5/5        PASS
+ 90,000       592.30          0/5        FAIL
+ 75,000       693.78          0/5        FAIL
+ 50,000       626.37          0/5        FAIL
+```
+
+The 100,000-entry run exactly reproduced every accepted evaluation return.
+It is therefore the smallest demonstrated capacity and the default hardware
+target. At 1,265 bits per experience, it requires 126.5 Mbit (15.08 MiB).
+Smaller capacities are not claimed. Full-capacity SRAM mapping, uninterrupted
+RTL acquisition parity, and GDS signoff remain open; no centralized replay
+buffer or sampler was introduced.
+
+## Walker 100k Distributed-SRAM Integration (2026-09-30)
+
+The accepted 100,000-entry distributed experience memory is now mapped to 42
+field owners and 8,043 private Sky130 512x32 SRAM macros. The generated physical
+Walker top instantiates the SRAM-backed memory, not the behavioral memory model.
+
+Verified gates:
+
+- Real foundry SRAM model hierarchy elaboration: PASS.
+- Owner-bank boundaries at entries 0, 511, 512, and 99,999, including packed
+  terminal flags: PASS.
+- Complete physical-neuron Walker sensor-to-action tick with the SRAM hierarchy:
+  PASS, exact action and selected-candidate comparison.
+- Live-transition versus SRAM-reactivated update parity: PASS across all
+  290,633 transition, policy, twin-G, target-G, and eligibility states.
+- Reactivation motor-action suppression: PASS.
+- Ownership manifest: 42 owners, 8,043 macros, 126,500,000 used experience bits,
+  no centralized memory and no global sampler.
+
+Functional parity uses a clock-accurate, delay-free model of the same SRAM macro.
+The real foundry model separately passes hierarchy elaboration and direct
+boundary simulation. Analog delay is reserved for synthesis and extracted
+timing signoff.
+
+Boundary: this establishes integrated SRAM-timed functional update parity for a
+bounded transition and one complete physical action tick. It does not yet
+establish uninterrupted 100,000-step RTL acquisition, complete trajectory
+parity, routed full-Walker GDS, or extracted timing/power signoff.
+
+### Full-capacity owner-column physical boundary
+
+One complete 32-bit observation-field owner was instantiated at the accepted
+100,000-entry capacity using 196 private Sky130 512x32 SRAM macros. The staged
+owner occupies a `10,422 um x 6,698 um` die envelope. OpenLane preserved all 196
+macros and passed synthesis, static timing setup, exact manual macro placement,
+tap/decap insertion, and PDN generation. The bounded 30-minute run remained in
+global placement and produced no signed-off GDS. This result is therefore
+`PARTIAL`, not a routed-owner or full-Walker GDS pass.
+
+After adding event-gated clocks to the distributed memory, the complete SRAM
+reactivation regression was rerun. It again passed exact live-versus-reactivated
+parity across all 290,633 adaptive states, with no motor action emitted during
+reactivation. Clock gating therefore changes idle switching activity without
+changing the accepted learning update.
+
+The remaining verification boundary is unchanged: a scalable complete-state
+loader is needed for multi-tick physical-hierarchy simulation, and physical
+placement/routing must converge before owner-bank or full-Walker signoff can be
+claimed.
+
+### Hierarchical owner-local SRAM sharding
+
+The flat 196-SRAM owner reached global and detailed routing but produced 57,026
+initial detailed-route violations. The dominant problem was the flat 196-way
+read-mux wiring, not memory ownership or functional behavior. The owner was
+therefore refactored physically into fourteen owner-local shards, each containing
+fourteen private SRAMs and a first-level local read mux. The full hierarchy still
+contains exactly 196 SRAM macros and keeps one declared field owner.
+
+The hierarchical RTL reran the complete SRAM reactivation audit and passed exact
+parity across all 290,633 adaptive states with no reactivated motor action. One
+14-SRAM shard then completed OpenLane and produced Magic and KLayout GDS. It
+passed detailed-route DRC, LVS, setup/hold timing at a 100 ns clock, and GDS XOR.
+Its extracted critical path was 60.83 ns.
+
+The shard is not clean signoff yet. The retained audit reports one non-macro
+`nwell.4` marker, 204 antenna nets, 1,363 max-slew violations, 81 max-capacitance
+violations, and 84 unconstrained endpoints. A resizer-heavy experiment reduced
+capacitance and fanout warnings but increased antenna violations, so it is
+rejected as the canonical configuration. The next physical task is focused
+antenna/electrical closure of this shard, followed by composition of fourteen
+hardened shard macros into the complete 100k owner.
+
+## Current Walker M3 Software Result (2026-10-01)
+
+The transferred M0 Walker state was loaded once. Every subsequent learning
+event used the M3 variational-policy and bootstrapped-G rule on the current
+physical transition, with no replay or conversion schedule:
+
+```text
+M3 updates:          100,000
+replay:              none
+initial mean return: 2176.119
+final mean return:   2178.787
+full evaluations:    5 / 5
+result:              PASS
+```
+
+Canonical evidence:
+
+```text
+runs/millidge_m3/m3_from_start_live_batch1_seed7_100k.json
+runs/millidge_m3/m3_from_start_live_batch1_seed7_100k.pt
+```
+
+This is the current software anchor. It establishes that the M3 rule preserves
+the transferred Walker gait for 100,000 live updates. The initial state is
+transferred, and the software update still uses autograd, Adam, and target-G
+weights.

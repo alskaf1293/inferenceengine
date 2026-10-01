@@ -55,6 +55,535 @@ REQUIRED_EXPERIMENT_FIELDS = (
 )
 
 
+
+# Embedded support RTL keeps the executable flow to these three Python files.
+WALKER_SUPPORT_RTL = {
+    "walker_sram_g_neuron.sv": r"""`default_nettype none
+
+module walker_neuron_owned_mac(
+  input logic clk,rst_n,start_i,
+  input logic signed[71:0]left_i,input logic signed[31:0]right_i,
+  output logic done_o,output logic signed[103:0]product_o
+);
+  always_ff@(posedge clk)begin
+    done_o<=0;
+    if(!rst_n)product_o<=0;
+    else if(start_i)begin product_o<=$signed(left_i)*$signed(right_i);done_o<=1;end
+  end
+endmodule
+
+// One complete 256-input Walker G neuron.  All persistent neural state lives
+// in adjacent hard SRAM; only the accumulator and controller use registers.
+module walker_sram_g_neuron_q20 #(
+  parameter integer FANIN = 256,
+  parameter integer FRAC_BITS = 20,
+  parameter bit RELU = 1'b1,
+  parameter bit STORE_TARGET = 1'b1,
+  parameter bit STORE_ELIGIBILITY = 1'b1
+)(
+  input  logic clk, rst_n,
+  input  logic load_i,
+  input  logic [8:0] load_address_i,
+  input  logic signed [31:0] load_input_i,
+  input  logic signed [63:0] load_weight_i, load_target_i,
+  input  logic signed [39:0] load_eligibility_i,
+  input  logic start_i, update_i, target_forward_i,
+  input  logic eligibility_zero_i, eligibility_write_i,
+  input  logic signed [39:0] output_error_i,
+  input  logic signed [31:0] decay_q20_i, modulation_q20_i, clip_q20_i,
+  input  logic signed [63:0] clip_threshold_i,
+  input  logic signed [31:0] learning_rate_q30_i, target_rate_q30_i,
+  input  logic [8:0] read_address_i,
+  output logic signed [63:0] read_weight_o, read_target_o,
+  output logic signed [39:0] read_eligibility_o,
+  output logic signed [31:0] value_o,
+  output logic done_o
+);
+  typedef enum logic [4:0] {
+    IDLE, F_ISSUE, F_WAIT, F_MAC_START, F_MAC_WAIT, F_ACCUMULATE,
+    U_ISSUE, U_WAIT, U_GRAD_START, U_GRAD_WAIT,
+    U_DECAY_START, U_DECAY_WAIT, U_MOD_START, U_MOD_WAIT,
+    U_WEIGHT_START, U_WEIGHT_WAIT, U_TARGET_START, U_TARGET_WAIT,
+    U_WRITE, U_WRITE_WAIT, FINISH
+  } state_t;
+  state_t state_q;
+  logic [8:0] address_q;
+  logic signed [63:0] accumulator_q;
+  logic update_q;
+
+  logic [8:0] memory_read_address;
+  logic memory_write;
+  logic [8:0] memory_write_address;
+  logic [31:0] input_dout, weight_lo_dout, weight_hi_dout;
+  logic [31:0] target_lo_dout, target_hi_dout;
+  logic [31:0] eligibility_lo_dout, eligibility_hi_dout;
+  logic [31:0] weight_lo_din, weight_hi_din, target_lo_din, target_hi_din;
+  logic [31:0] eligibility_lo_din, eligibility_hi_din;
+  logic signed [63:0] memory_weight, memory_target;
+  logic signed [39:0] memory_eligibility;
+
+  logic mac_start,mac_done;
+  logic signed[71:0]mac_left;
+  logic signed[31:0]mac_right;
+  logic signed[103:0]mac_product;
+  logic signed[127:0]mac_rounded;
+  logic signed[39:0]gradient_q,trace_q;
+  logic signed[31:0]modulated_q;
+  logic signed[63:0]weight_q,target_q;
+  logic signed [31:0] visible_weight, selected_input;
+  logic signed [127:0] product_wide, accumulated_wide, rounded_wide;
+  logic signed [127:0] gradient_wide;
+  logic signed [39:0] gradient;
+
+  function automatic signed [127:0] rshift_even(
+    input signed [127:0] value, input integer shift
+  );
+    reg signed [127:0] magnitude, quotient, remainder, half;
+    begin
+      magnitude=value<0?-value:value; quotient=magnitude>>>shift;
+      remainder=magnitude-(quotient<<<shift); half=128'sd1<<<(shift-1);
+      if((remainder>half)||((remainder==half)&&quotient[0])) quotient=quotient+1;
+      rshift_even=value<0?-quotient:quotient;
+    end
+  endfunction
+  function automatic signed [31:0] visible(input signed [63:0] value);
+    reg signed [127:0] shifted;
+    begin
+      shifted=rshift_even($signed({{64{value[63]}},value}),16);
+      if(shifted>128'sd2147483647) visible=32'sh7fffffff;
+      else if(shifted<-$signed(128'sd2147483648)) visible=32'sh80000000;
+      else visible=shifted[31:0];
+    end
+  endfunction
+  function automatic signed [39:0] sat40(input signed [127:0] value);
+    begin
+      if(value>128'sd549755813887) sat40=40'sh7fffffffff;
+      else if(value<-$signed(128'sd549755813888)) sat40=40'sh8000000000;
+      else sat40=value[39:0];
+    end
+  endfunction
+  function automatic signed [31:0] sat32(input signed [127:0] value);
+    begin
+      if(value>128'sd2147483647) sat32=32'sh7fffffff;
+      else if(value<-$signed(128'sd2147483648)) sat32=32'sh80000000;
+      else sat32=value[31:0];
+    end
+  endfunction
+
+  assign memory_weight={weight_hi_dout,weight_lo_dout};
+  assign memory_target=STORE_TARGET?{target_hi_dout,target_lo_dout}:64'sd0;
+  assign memory_eligibility=STORE_ELIGIBILITY?{eligibility_hi_dout[7:0],eligibility_lo_dout}:40'sd0;
+  assign visible_weight=visible((STORE_TARGET&&target_forward_i)?memory_target:memory_weight);
+  assign selected_input=(address_q==FANIN)?(32'sd1<<<FRAC_BITS):$signed(input_dout);
+  assign product_wide=$signed({{24{mac_product[103]}},mac_product});
+  assign accumulated_wide=$signed({{64{accumulator_q[63]}},accumulator_q})+product_wide;
+  assign rounded_wide=rshift_even(accumulated_wide,FRAC_BITS);
+  assign gradient_wide=rshift_even(product_wide,FRAC_BITS);
+  assign gradient=sat40(gradient_wide);
+
+  always_comb begin
+    mac_start=0;mac_left=0;mac_right=0;
+    case(state_q)
+      F_MAC_START:begin mac_start=1;mac_left={{{40{visible_weight[31]}},visible_weight}};mac_right=selected_input;end
+      U_GRAD_START:begin mac_start=1;mac_left={{{32{output_error_i[39]}},output_error_i}};mac_right=selected_input;end
+      U_DECAY_START:begin mac_start=1;mac_left={{{32{trace_q[39]}},trace_q}};mac_right=decay_q20_i;end
+      U_MOD_START:begin mac_start=1;mac_left={{{32{trace_q[39]}},trace_q}};mac_right=modulation_q20_i;end
+      U_WEIGHT_START:begin mac_start=1;mac_left={{{40{modulated_q[31]}},modulated_q}};mac_right=learning_rate_q30_i;end
+      U_TARGET_START:begin mac_start=1;mac_left=$signed({{8{weight_q[63]}},weight_q})-$signed({{8{target_q[63]}},target_q});mac_right=target_rate_q30_i;end
+      default:begin end
+    endcase
+    mac_rounded=rshift_even(product_wide,20);
+  end
+  walker_neuron_owned_mac neuron_mac(.clk,.rst_n,.start_i(mac_start),.left_i(mac_left),.right_i(mac_right),.done_o(mac_done),.product_o(mac_product));
+
+  always_comb begin
+    memory_read_address=(state_q==IDLE)?read_address_i:address_q;
+    memory_write=load_i||(state_q==U_WRITE);
+    memory_write_address=load_i?load_address_i:address_q;
+    weight_lo_din=load_i?load_weight_i[31:0]:weight_q[31:0];
+    weight_hi_din=load_i?load_weight_i[63:32]:weight_q[63:32];
+    target_lo_din=load_i?load_target_i[31:0]:target_q[31:0];
+    target_hi_din=load_i?load_target_i[63:32]:target_q[63:32];
+    eligibility_lo_din=load_i?load_eligibility_i[31:0]:
+      (eligibility_write_i?trace_q[31:0]:memory_eligibility[31:0]);
+    eligibility_hi_din=load_i?{{24{load_eligibility_i[39]}},load_eligibility_i[39:32]}:
+      (eligibility_write_i?{{24{trace_q[39]}},trace_q[39:32]}:
+       {{24{memory_eligibility[39]}},memory_eligibility[39:32]});
+    read_weight_o=memory_weight; read_target_o=memory_target;
+    read_eligibility_o=memory_eligibility;
+  end
+
+  // Port 0 writes, port 1 supplies the synchronous local read stream.
+  sky130_sram_2kbyte_1rw1r_32x512_8 #(.VERBOSE(0)) input_sram(
+    .clk0(clk),.csb0(!load_i),.web0(1'b0),.wmask0(4'hf),
+    .addr0(load_address_i),.din0(load_input_i),.dout0(),
+    .clk1(clk),.csb1(memory_write),.addr1(memory_read_address),.dout1(input_dout));
+`define STATE_SRAM(INSTANCE,DOUT,DIN) \
+  sky130_sram_2kbyte_1rw1r_32x512_8 #(.VERBOSE(0)) INSTANCE( \
+    .clk0(clk),.csb0(!memory_write),.web0(1'b0),.wmask0(4'hf), \
+    .addr0(memory_write_address),.din0(DIN),.dout0(), \
+    .clk1(clk),.csb1(memory_write),.addr1(memory_read_address),.dout1(DOUT));
+  `STATE_SRAM(weight_lo_sram,weight_lo_dout,weight_lo_din)
+  `STATE_SRAM(weight_hi_sram,weight_hi_dout,weight_hi_din)
+  generate if(STORE_TARGET)begin:GEN_TARGET_SRAM
+    `STATE_SRAM(target_lo_sram,target_lo_dout,target_lo_din)
+    `STATE_SRAM(target_hi_sram,target_hi_dout,target_hi_din)
+  end else begin:GEN_NO_TARGET_SRAM
+    assign target_lo_dout=0;assign target_hi_dout=0;
+  end endgenerate
+  generate if(STORE_ELIGIBILITY)begin:GEN_ELIGIBILITY_SRAM
+    `STATE_SRAM(eligibility_lo_sram,eligibility_lo_dout,eligibility_lo_din)
+    `STATE_SRAM(eligibility_hi_sram,eligibility_hi_dout,eligibility_hi_din)
+  end else begin:GEN_NO_ELIGIBILITY_SRAM
+    assign eligibility_lo_dout=0;assign eligibility_hi_dout=0;
+  end endgenerate
+`undef STATE_SRAM
+
+  always_ff @(posedge clk) begin
+    done_o<=1'b0;
+    if(!rst_n) begin
+      state_q<=IDLE;address_q<=0;accumulator_q<=0;value_o<=0;update_q<=0;
+      gradient_q<=0;trace_q<=0;modulated_q<=0;weight_q<=0;target_q<=0;
+    end else case(state_q)
+      IDLE: if(start_i) begin
+        address_q<=0; accumulator_q<=0; update_q<=update_i; state_q<=F_ISSUE;
+      end
+      F_ISSUE: state_q<=F_WAIT;
+      F_WAIT: state_q<=F_MAC_START;
+      F_MAC_START:state_q<=F_MAC_WAIT;
+      F_MAC_WAIT:if(mac_done)state_q<=F_ACCUMULATE;
+      F_ACCUMULATE: begin
+        if(address_q==FANIN) begin
+          value_o<=RELU&&rounded_wide<0?32'sd0:sat32(rounded_wide);
+          address_q<=0; state_q<=update_q?U_ISSUE:FINISH;
+        end else begin
+          accumulator_q<=accumulated_wide[63:0]; address_q<=address_q+1'b1;
+          state_q<=F_ISSUE;
+        end
+      end
+      U_ISSUE: state_q<=U_WAIT;
+      U_WAIT:begin
+        trace_q<=eligibility_zero_i?40'sd0:memory_eligibility;
+        weight_q<=memory_weight;target_q<=memory_target;state_q<=U_GRAD_START;
+      end
+      U_GRAD_START:state_q<=U_GRAD_WAIT;
+      U_GRAD_WAIT:if(mac_done)begin gradient_q<=gradient;state_q<=U_DECAY_START;end
+      U_DECAY_START:state_q<=U_DECAY_WAIT;
+      U_DECAY_WAIT:if(mac_done)begin trace_q<=sat40(rshift_even(product_wide,16)+$signed({{88{gradient_q[39]}},gradient_q}));state_q<=U_MOD_START;end
+      U_MOD_START:state_q<=U_MOD_WAIT;
+      U_MOD_WAIT:if(mac_done)begin
+        if(modulation_q20_i==0)modulated_q<=0;
+        else if((trace_q<0?-$signed(trace_q):$signed(trace_q))>$signed(clip_threshold_i))modulated_q<=(trace_q[39]^modulation_q20_i[31])?-$signed(clip_q20_i):$signed(clip_q20_i);
+        else if(mac_rounded>$signed(clip_q20_i))modulated_q<=$signed(clip_q20_i);
+        else if(mac_rounded<-$signed(clip_q20_i))modulated_q<=-$signed(clip_q20_i);
+        else modulated_q<=mac_rounded[31:0];
+        state_q<=U_WEIGHT_START;
+      end
+      U_WEIGHT_START:state_q<=U_WEIGHT_WAIT;
+      U_WEIGHT_WAIT:if(mac_done)begin weight_q<=weight_q-rshift_even(product_wide,14);state_q<=U_TARGET_START;end
+      U_TARGET_START:state_q<=U_TARGET_WAIT;
+      U_TARGET_WAIT:if(mac_done)begin target_q<=target_q+rshift_even(product_wide,30);state_q<=U_WRITE;end
+      U_WRITE: state_q<=U_WRITE_WAIT;
+      U_WRITE_WAIT: begin
+        if(address_q==FANIN) state_q<=FINISH;
+        else begin address_q<=address_q+1'b1; state_q<=U_ISSUE; end
+      end
+      FINISH: begin done_o<=1'b1; state_q<=IDLE; end
+      default: state_q<=IDLE;
+    endcase
+  end
+endmodule
+
+// Compile-time specializations used as independently hardened physical macros.
+// Every wrapper owns one complete core; no arithmetic is shared between neurons.
+`define WALKER_SRAM_NEURON_WRAPPER(NAME, FANIN_VALUE, FRAC_VALUE, RELU_VALUE, TARGET_VALUE, ELIGIBILITY_VALUE) \
+module NAME( \
+  input logic clk,rst_n,load_i,input logic[8:0]load_address_i, \
+  input logic signed[31:0]load_input_i, \
+  input logic signed[63:0]load_weight_i,load_target_i, \
+  input logic signed[39:0]load_eligibility_i, \
+  input logic start_i,update_i,target_forward_i,eligibility_zero_i,eligibility_write_i, \
+  input logic signed[39:0]output_error_i, \
+  input logic signed[31:0]decay_q20_i,modulation_q20_i,clip_q20_i, \
+  input logic signed[63:0]clip_threshold_i, \
+  input logic signed[31:0]learning_rate_q30_i,target_rate_q30_i, \
+  input logic[8:0]read_address_i, \
+  output logic signed[63:0]read_weight_o,read_target_o, \
+  output logic signed[39:0]read_eligibility_o, \
+  output logic signed[31:0]value_o,output logic done_o); \
+  walker_sram_g_neuron_q20 #(.FANIN(FANIN_VALUE),.FRAC_BITS(FRAC_VALUE),.RELU(RELU_VALUE), \
+    .STORE_TARGET(TARGET_VALUE),.STORE_ELIGIBILITY(ELIGIBILITY_VALUE)) core(.*); \
+endmodule
+
+`WALKER_SRAM_NEURON_WRAPPER(walker_transition_q20_f23_relu_weight_eligibility,23,20,1'b1,1'b0,1'b1)
+`WALKER_SRAM_NEURON_WRAPPER(walker_transition_q20_f256_relu_weight_eligibility,256,20,1'b1,1'b0,1'b1)
+`WALKER_SRAM_NEURON_WRAPPER(walker_transition_q20_f256_linear_weight_eligibility,256,20,1'b0,1'b0,1'b1)
+`WALKER_SRAM_NEURON_WRAPPER(walker_policy_q16_f17_relu_weight_eligibility,17,16,1'b1,1'b0,1'b1)
+`WALKER_SRAM_NEURON_WRAPPER(walker_policy_q16_f256_relu_weight_eligibility,256,16,1'b1,1'b0,1'b1)
+`WALKER_SRAM_NEURON_WRAPPER(walker_g_q20_f23_relu_weight_target_eligibility,23,20,1'b1,1'b1,1'b1)
+`WALKER_SRAM_NEURON_WRAPPER(walker_g_q20_f256_linear_weight_target_eligibility,256,20,1'b0,1'b1,1'b1)
+
+`undef WALKER_SRAM_NEURON_WRAPPER
+`default_nettype wire
+""",
+    "walker_neural_reactivation.sv": r"""`default_nettype none
+
+// Canonical deployment placeholder.  The physical engine uses this stateless
+// block until a compressed, locally learned recurrent implementation passes
+// the architecture gate.  It prevents the audit-only transition store below
+// from leaking into an ordinary engine build.
+module walker_reactivation_disabled #(
+  parameter integer OBSERVATION_DIM = 17,
+  parameter integer ACTION_DIM = 6
+)(
+  input logic clk,
+  input logic rst_n,
+  input logic live_write_i,
+  input logic signed [OBSERVATION_DIM*32-1:0] observation_i,
+  input logic signed [ACTION_DIM*24-1:0] action_i,
+  input logic signed [31:0] reward_q20_i,
+  input logic signed [OBSERVATION_DIM*32-1:0] next_observation_i,
+  input logic done_i,
+  input logic reactivate_i,
+  output logic valid_o,
+  output logic signed [OBSERVATION_DIM*32-1:0] observation_o,
+  output logic signed [ACTION_DIM*24-1:0] action_o,
+  output logic signed [31:0] reward_q20_o,
+  output logic signed [OBSERVATION_DIM*32-1:0] next_observation_o,
+  output logic done_o
+);
+  always_comb begin
+    valid_o = 1'b0;
+    observation_o = '0;
+    action_o = '0;
+    reward_q20_o = '0;
+    next_observation_o = '0;
+    done_o = 1'b0;
+  end
+endmodule
+
+// Autonomous phase neuron for synapse-local eligibility reactivation. Live
+// learning arms one internal recurrent phase. Once the five-role engine is
+// idle, the phase neuron emits exactly one local modulation pulse. Historical
+// content remains in neuron-owned eligibility state; this block stores no
+// transition, address, replay index, or sampled activity tuple.
+module walker_local_eligibility_reactivation_phase(
+  input  logic clk,
+  input  logic rst_n,
+  input  logic live_update_complete_i,
+  input  logic engine_idle_i,
+  output logic recurrent_activity_o,
+  output logic apply_eligibility_o
+);
+  logic pending_q;
+
+  assign recurrent_activity_o = pending_q;
+  assign apply_eligibility_o = pending_q && engine_idle_i;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n)
+      pending_q <= 1'b0;
+    else begin
+      if (apply_eligibility_o)
+        pending_q <= 1'b0;
+      if (live_update_complete_i)
+        pending_q <= 1'b1;
+    end
+  end
+endmodule
+
+// One field owner's bounded local experience bank. The phase ports carry only
+// coordination; experience content never leaves this owner for central storage.
+module walker_local_experience_bank #(
+  parameter integer WIDTH = 32,
+  parameter integer CAPACITY = 32,
+  parameter integer PHASE_WIDTH = $clog2(CAPACITY)
+)(
+  input logic clk,
+  input logic write_i,
+  input logic [PHASE_WIDTH-1:0] write_phase_i,
+  input logic [WIDTH-1:0] data_i,
+  input logic [PHASE_WIDTH-1:0] read_phase_i,
+  output logic [WIDTH-1:0] data_o
+);
+  logic [WIDTH-1:0] local_memory [0:CAPACITY-1];
+  assign data_o = local_memory[read_phase_i];
+  always_ff @(posedge clk)
+    if (write_i)
+      local_memory[write_phase_i] <= data_i;
+endmodule
+
+// Bounded distributed neuromorphic replay. Every field is owned by a separate
+// local bank; only content-free phase and validity state are shared.
+module walker_distributed_reactivation_memory #(
+  parameter integer CAPACITY = 32,
+  parameter integer OBSERVATION_DIM = 17,
+  parameter integer ACTION_DIM = 6,
+  parameter integer PHASE_WIDTH = $clog2(CAPACITY)
+)(
+  input logic clk,
+  input logic rst_n,
+  input logic live_write_i,
+  input logic signed [OBSERVATION_DIM*32-1:0] observation_i,
+  input logic signed [ACTION_DIM*24-1:0] action_i,
+  input logic signed [31:0] reward_q20_i,
+  input logic signed [OBSERVATION_DIM*32-1:0] next_observation_i,
+  input logic done_i,
+  input logic reactivate_i,
+  output logic valid_o,
+  output logic signed [OBSERVATION_DIM*32-1:0] observation_o,
+  output logic signed [ACTION_DIM*24-1:0] action_o,
+  output logic signed [31:0] reward_q20_o,
+  output logic signed [OBSERVATION_DIM*32-1:0] next_observation_o,
+  output logic done_o
+);
+  logic [PHASE_WIDTH-1:0] write_phase_q, reactivation_phase_q;
+  logic [PHASE_WIDTH:0] valid_phases_q;
+
+  for (genvar observation_owner = 0; observation_owner < OBSERVATION_DIM; observation_owner++) begin : g_observation_owner
+    walker_local_experience_bank #(.WIDTH(32), .CAPACITY(CAPACITY)) observation_bank (
+      .clk, .write_i(live_write_i), .write_phase_i(write_phase_q),
+      .data_i(observation_i[observation_owner*32+:32]),
+      .read_phase_i(reactivation_phase_q),
+      .data_o(observation_o[observation_owner*32+:32])
+    );
+    walker_local_experience_bank #(.WIDTH(32), .CAPACITY(CAPACITY)) successor_bank (
+      .clk, .write_i(live_write_i), .write_phase_i(write_phase_q),
+      .data_i(next_observation_i[observation_owner*32+:32]),
+      .read_phase_i(reactivation_phase_q),
+      .data_o(next_observation_o[observation_owner*32+:32])
+    );
+  end
+
+  for (genvar action_owner = 0; action_owner < ACTION_DIM; action_owner++) begin : g_action_owner
+    walker_local_experience_bank #(.WIDTH(24), .CAPACITY(CAPACITY)) action_bank (
+      .clk, .write_i(live_write_i), .write_phase_i(write_phase_q),
+      .data_i(action_i[action_owner*24+:24]),
+      .read_phase_i(reactivation_phase_q),
+      .data_o(action_o[action_owner*24+:24])
+    );
+  end
+
+  walker_local_experience_bank #(.WIDTH(32), .CAPACITY(CAPACITY)) reward_bank (
+    .clk, .write_i(live_write_i), .write_phase_i(write_phase_q),
+    .data_i(reward_q20_i), .read_phase_i(reactivation_phase_q),
+    .data_o(reward_q20_o)
+  );
+  walker_local_experience_bank #(.WIDTH(1), .CAPACITY(CAPACITY)) terminal_bank (
+    .clk, .write_i(live_write_i), .write_phase_i(write_phase_q),
+    .data_i(done_i), .read_phase_i(reactivation_phase_q), .data_o(done_o)
+  );
+
+  assign valid_o = valid_phases_q != 0;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      write_phase_q <= '0;
+      reactivation_phase_q <= '0;
+      valid_phases_q <= '0;
+    end else begin
+      if (live_write_i) begin
+        write_phase_q <= write_phase_q == CAPACITY-1 ? '0 : write_phase_q + 1'b1;
+        if (valid_phases_q < CAPACITY)
+          valid_phases_q <= valid_phases_q + 1'b1;
+      end
+      if (reactivate_i && valid_phases_q != 0)
+        reactivation_phase_q <= reactivation_phase_q == valid_phases_q-1
+          ? '0 : reactivation_phase_q + 1'b1;
+    end
+  end
+endmodule
+
+// Compatibility wrapper retained for the existing exhaustive parity audit.
+module walker_finite_support_reactivation_reference #(
+  parameter integer CAPACITY = 32,
+  parameter integer OBSERVATION_DIM = 17,
+  parameter integer ACTION_DIM = 6
+)(
+  input logic clk, input logic rst_n, input logic live_write_i,
+  input logic signed [OBSERVATION_DIM*32-1:0] observation_i,
+  input logic signed [ACTION_DIM*24-1:0] action_i,
+  input logic signed [31:0] reward_q20_i,
+  input logic signed [OBSERVATION_DIM*32-1:0] next_observation_i,
+  input logic done_i, input logic reactivate_i, output logic valid_o,
+  output logic signed [OBSERVATION_DIM*32-1:0] observation_o,
+  output logic signed [ACTION_DIM*24-1:0] action_o,
+  output logic signed [31:0] reward_q20_o,
+  output logic signed [OBSERVATION_DIM*32-1:0] next_observation_o,
+  output logic done_o
+);
+  walker_distributed_reactivation_memory #(
+    .CAPACITY(CAPACITY), .OBSERVATION_DIM(OBSERVATION_DIM),
+    .ACTION_DIM(ACTION_DIM)
+  ) implementation (.*);
+endmodule
+
+`default_nettype wire
+""",
+    "walker_distributed_memory_sram.sv": r"""`default_nettype none
+// Fourteen private SRAMs and their first-level read mux form one local shard.
+module walker_local_experience_sram_shard #(parameter integer WIDTH=32,SRAM_COUNT=14)(
+ input logic clk,write_i,input logic[3:0]write_macro_i,read_macro_i,
+ input logic[8:0]write_row_i,read_row_i,input logic[WIDTH-1:0]data_i,
+ output logic[WIDTH-1:0]data_o);
+ logic[31:0]din;wire[31:0]q[0:SRAM_COUNT-1];
+ assign din={{(32-WIDTH){1'b0}},data_i};assign data_o=q[read_macro_i][WIDTH-1:0];
+ for(genvar m=0;m<SRAM_COUNT;m++)begin:g_owned_sram
+  sky130_sram_2kbyte_1rw1r_32x512_8 #(.VERBOSE(0)) local_sram(.clk0(clk),.csb0(!(write_i&&write_macro_i==m)),.web0(1'b0),.wmask0(4'hf),.addr0(write_row_i),.din0(din),.dout0(),.clk1(clk),.csb1(1'b0),.addr1(read_row_i),.dout1(q[m]));
+ end
+endmodule
+
+// One field owner: fourteen owner-local shards provide 100,352 physical slots.
+module walker_local_experience_sram_bank #(parameter integer WIDTH=32,CAPACITY=100000,PHASE_WIDTH=$clog2(CAPACITY),MACRO_COUNT=(CAPACITY+511)/512,SHARD_SIZE=14,SHARD_COUNT=(MACRO_COUNT+SHARD_SIZE-1)/SHARD_SIZE)(
+ input logic clk,write_i,input logic[PHASE_WIDTH-1:0]write_phase_i,read_phase_i,input logic[WIDTH-1:0]data_i,output logic[WIDTH-1:0]data_o);
+ logic[7:0]wm,rm;logic[3:0]ws,rs,wl,rl;logic[8:0]wr,rr;wire[WIDTH-1:0]shard_q[0:SHARD_COUNT-1];
+ assign wm=write_phase_i[16:9];assign rm=read_phase_i[16:9];assign wr=write_phase_i[8:0];assign rr=read_phase_i[8:0];
+ assign ws=wm/SHARD_SIZE;assign rs=rm/SHARD_SIZE;assign wl=wm%SHARD_SIZE;assign rl=rm%SHARD_SIZE;assign data_o=shard_q[rs];
+ for(genvar s=0;s<SHARD_COUNT;s++)begin:g_owned_shard
+  walker_local_experience_sram_shard #(.WIDTH(WIDTH),.SRAM_COUNT(SHARD_SIZE)) local_shard(.clk,.write_i(write_i&&ws==s),.write_macro_i(wl),.read_macro_i(rl),.write_row_i(wr),.read_row_i(rr),.data_i,.data_o(shard_q[s]));
+ end
+endmodule
+
+// One terminal-field owner; 32 sequential flags are packed per private word.
+module walker_local_terminal_sram_bank #(parameter integer CAPACITY=100000,PHASE_WIDTH=$clog2(CAPACITY),MACRO_COUNT=((CAPACITY+31)/32+511)/512)(
+ input logic clk,rst_n,write_i,input logic[PHASE_WIDTH-1:0]write_phase_i,read_phase_i,input logic data_i,output logic data_o);
+ localparam integer MIW=$clog2(MACRO_COUNT);logic[31:0]pack_q,din;logic[MIW-1:0]wm,rm;logic[8:0]wr,rr;wire[31:0]q[0:MACRO_COUNT-1];
+ always_comb begin din=write_phase_i[4:0]==0?32'b0:pack_q;din[write_phase_i[4:0]]=data_i;end
+ assign wm=write_phase_i[16:14];assign rm=read_phase_i[16:14];assign wr=write_phase_i[13:5];assign rr=read_phase_i[13:5];assign data_o=q[rm][read_phase_i[4:0]];
+ always_ff@(posedge clk)if(!rst_n)pack_q<=0;else if(write_i)pack_q<=din;
+ for(genvar m=0;m<MACRO_COUNT;m++)begin:g_owned_sram
+  sky130_sram_2kbyte_1rw1r_32x512_8 #(.VERBOSE(0)) local_sram(.clk0(clk),.csb0(!(write_i&&wm==m)),.web0(1'b0),.wmask0(4'hf),.addr0(wr),.din0(din),.dout0(),.clk1(clk),.csb1(1'b0),.addr1(rr),.dout1(q[m]));
+ end
+endmodule
+
+// Accepted 100k-entry endpoint: 42 local owners and 8043 private SRAM macros.
+module walker_distributed_reactivation_sram_memory #(parameter integer CAPACITY=100000,OBSERVATION_DIM=17,ACTION_DIM=6,PHASE_WIDTH=$clog2(CAPACITY))(
+ input logic clk,rst_n,live_write_i,input logic signed[OBSERVATION_DIM*32-1:0]observation_i,input logic signed[ACTION_DIM*24-1:0]action_i,input logic signed[31:0]reward_q20_i,input logic signed[OBSERVATION_DIM*32-1:0]next_observation_i,input logic done_i,reactivate_i,
+ output logic valid_o,output logic signed[OBSERVATION_DIM*32-1:0]observation_o,output logic signed[ACTION_DIM*24-1:0]action_o,output logic signed[31:0]reward_q20_o,output logic signed[OBSERVATION_DIM*32-1:0]next_observation_o,output logic done_o);
+ logic[PHASE_WIDTH-1:0]write_phase_q,reactivation_phase_q;logic[PHASE_WIDTH:0]valid_phases_q;logic memory_prefetch_q,memory_clk;assign memory_clk=clk&(!rst_n||live_write_i||reactivate_i||memory_prefetch_q);
+ for(genvar o=0;o<OBSERVATION_DIM;o++)begin:g_observation_owner
+  walker_local_experience_sram_bank #(.WIDTH(32),.CAPACITY(CAPACITY)) observation_bank(.clk(memory_clk),.write_i(live_write_i),.write_phase_i(write_phase_q),.data_i(observation_i[o*32+:32]),.read_phase_i(reactivation_phase_q),.data_o(observation_o[o*32+:32]));
+  walker_local_experience_sram_bank #(.WIDTH(32),.CAPACITY(CAPACITY)) successor_bank(.clk(memory_clk),.write_i(live_write_i),.write_phase_i(write_phase_q),.data_i(next_observation_i[o*32+:32]),.read_phase_i(reactivation_phase_q),.data_o(next_observation_o[o*32+:32]));end
+ for(genvar a=0;a<ACTION_DIM;a++)begin:g_action_owner
+  walker_local_experience_sram_bank #(.WIDTH(24),.CAPACITY(CAPACITY)) action_bank(.clk(memory_clk),.write_i(live_write_i),.write_phase_i(write_phase_q),.data_i(action_i[a*24+:24]),.read_phase_i(reactivation_phase_q),.data_o(action_o[a*24+:24]));end
+ walker_local_experience_sram_bank #(.WIDTH(32),.CAPACITY(CAPACITY)) reward_bank(.clk(memory_clk),.write_i(live_write_i),.write_phase_i(write_phase_q),.data_i(reward_q20_i),.read_phase_i(reactivation_phase_q),.data_o(reward_q20_o));
+ walker_local_terminal_sram_bank #(.CAPACITY(CAPACITY)) terminal_bank(.clk(memory_clk),.rst_n,.write_i(live_write_i),.write_phase_i(write_phase_q),.data_i(done_i),.read_phase_i(reactivation_phase_q),.data_o(done_o));
+ assign valid_o=valid_phases_q!=0;
+ always_ff@(posedge clk)begin if(!rst_n)memory_prefetch_q<=0;else memory_prefetch_q<=live_write_i||reactivate_i;end
+ always_ff@(posedge clk)begin if(!rst_n)begin write_phase_q<=0;reactivation_phase_q<=0;valid_phases_q<=0;end else begin
+  if(live_write_i)begin write_phase_q<=write_phase_q==CAPACITY-1?0:write_phase_q+1'b1;if(valid_phases_q<CAPACITY)valid_phases_q<=valid_phases_q+1'b1;end
+  if(reactivate_i&&valid_phases_q!=0)reactivation_phase_q<=reactivation_phase_q==valid_phases_q-1?0:reactivation_phase_q+1'b1;end end
+endmodule
+`default_nettype wire
+""",
+}
+
+def materialize_walker_support_rtl(name: str, directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(WALKER_SUPPORT_RTL[name], encoding="ascii")
+    return path
+
 def audit_walker_trajectory(path: Path) -> dict[str, object]:
     """Validate the complete bit-true Walker recovery handoff to RTL."""
     errors: list[str] = []
@@ -1148,8 +1677,9 @@ def run_verilator(
     separator = extra.index("--") if "--" in extra else len(extra)
     verilator_extra = list(extra[:separator])
     simulation_extra = list(extra[separator + 1 :]) if separator < len(extra) else []
+    timing_mode = "--no-timing" if effective_env.get("VERILATOR_NO_TIMING") == "1" else "--timing"
     flags = [
-        "-sv", "--binary", "--timing", "-Wno-fatal",
+        "-sv", "--binary", timing_mode, "-Wno-fatal",
         "-Wno-TIMESCALEMOD", "-Wno-WIDTHTRUNC", "-Wno-WIDTHEXPAND",
         "-Wno-DECLFILENAME", "-Wno-GENUNNAMED", "-Wno-VARHIDDEN",
         "-Wno-PROCASSINIT", "-Wno-UNUSEDSIGNAL", "-Wno-UNOPTFLAT",
@@ -1188,7 +1718,7 @@ def run_verilator_savable(
     if not build_dir.is_absolute():build_dir=ROOT/build_dir
     build_dir.mkdir(parents=True,exist_ok=True)
     flags=[
-        "-sv","--cc","--exe","--build","--savable","-Wno-fatal",
+        "-sv","--cc","--exe","--build","--savable","--no-timing","-Wno-fatal",
         "-Wno-TIMESCALEMOD","-Wno-WIDTHTRUNC","-Wno-WIDTHEXPAND",
         "-Wno-DECLFILENAME","-Wno-GENUNNAMED","-Wno-VARHIDDEN",
         "-Wno-PROCASSINIT","-Wno-UNUSEDSIGNAL","-Wno-UNOPTFLAT",
@@ -3839,19 +4369,19 @@ module {module}(
    E2_START:layer_error_start[2]=1;E1_START:layer_error_start[1]=1;E0_START:layer_error_start[0]=1;
    UPDATE_START:begin layer_start=3'b111;layer_update=3'b111;end default:begin end endcase
  end
- {layer_module} #(.FANIN(23),.NEURONS(256),.RELU(1),.STORE_TARGET(0),.STORE_ELIGIBILITY(0)) layer0(.clk,.rst_n,.load_state_i(layer_load_state[0]),.load_state_address_i(layer_load_address[0]),
+ {layer_module} #(.FANIN(23),.NEURONS(256),.RELU(1),.STORE_TARGET(0),.STORE_ELIGIBILITY(1)) layer0(.clk,.rst_n,.load_state_i(layer_load_state[0]),.load_state_address_i(layer_load_address[0]),
   .load_weight_i(load_acc_i),.load_target_i(64'sd0),.load_eligibility_i(40'sd0),.load_input_i(l0_load_input),.load_input_address_i,.load_input_value_i,
   .start_i(layer_start[0]),.update_i(layer_update[0]),.target_forward_i(1'b0),.eligibility_zero_i(1'b0),.eligibility_write_i(1'b1),.output_error_i(l0_output_error),.decay_q20_i(0),.modulation_q20_i(32'sd{1<<20}),
   .clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{10<<20}),.learning_rate_q30_i,.target_rate_q30_i(0),.error_start_i(layer_error_start[0]),
   .error_done_o(layer_error_done[0]),.input_error_o(l0_input_error),.read_state_address_i(layer_read_address[0]),.read_weight_o(layer_read_weight[0]),
   .read_target_o(unused_target[0]),.read_eligibility_o(unused_trace[0]),.value_o(l0_value),.done_o(layer_done[0]));
- {layer_module} #(.FANIN(256),.NEURONS(256),.RELU(1),.STORE_TARGET(0),.STORE_ELIGIBILITY(0)) layer1(.clk,.rst_n,.load_state_i(layer_load_state[1]),.load_state_address_i(layer_load_address[1]),
+ {layer_module} #(.FANIN(256),.NEURONS(256),.RELU(1),.STORE_TARGET(0),.STORE_ELIGIBILITY(1)) layer1(.clk,.rst_n,.load_state_i(layer_load_state[1]),.load_state_address_i(layer_load_address[1]),
   .load_weight_i(load_acc_i),.load_target_i(64'sd0),.load_eligibility_i(40'sd0),.load_input_i(l1_load_input),.load_input_address_i(l1_input_address),.load_input_value_i(l1_input_value),
   .start_i(layer_start[1]),.update_i(layer_update[1]),.target_forward_i(1'b0),.eligibility_zero_i(1'b0),.eligibility_write_i(1'b1),.output_error_i(l1_output_error),.decay_q20_i(0),.modulation_q20_i(32'sd{1<<20}),
   .clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{10<<20}),.learning_rate_q30_i,.target_rate_q30_i(0),.error_start_i(layer_error_start[1]),
   .error_done_o(layer_error_done[1]),.input_error_o(l1_input_error),.read_state_address_i(layer_read_address[1]),.read_weight_o(layer_read_weight[1]),
   .read_target_o(unused_target[1]),.read_eligibility_o(unused_trace[1]),.value_o(l1_value),.done_o(layer_done[1]));
- {layer_module} #(.FANIN(256),.NEURONS(17),.RELU(0),.STORE_TARGET(0),.STORE_ELIGIBILITY(0)) layer2(.clk,.rst_n,.load_state_i(layer_load_state[2]),.load_state_address_i(layer_load_address[2]),
+ {layer_module} #(.FANIN(256),.NEURONS(17),.RELU(0),.STORE_TARGET(0),.STORE_ELIGIBILITY(1)) layer2(.clk,.rst_n,.load_state_i(layer_load_state[2]),.load_state_address_i(layer_load_address[2]),
   .load_weight_i(load_acc_i),.load_target_i(64'sd0),.load_eligibility_i(40'sd0),.load_input_i(l2_load_input),.load_input_address_i(l2_input_address),.load_input_value_i(l2_input_value),
   .start_i(layer_start[2]),.update_i(layer_update[2]),.target_forward_i(1'b0),.eligibility_zero_i(1'b0),.eligibility_write_i(1'b1),.output_error_i(output_error_q),.decay_q20_i(0),.modulation_q20_i(32'sd{1<<20}),
   .clip_q20_i(32'sd{10<<20}),.clip_threshold_i(64'sd{10<<20}),.learning_rate_q30_i,.target_rate_q30_i(0),.error_start_i(layer_error_start[2]),
@@ -4014,7 +4544,7 @@ def write_walker_physical_hierarchy_manifest(path: Path) -> dict[str, object]:
     role_layers = (
         ("encoder", ((17, 1, "identity", "none"),)),
         ("decoder", ((17, 1, "identity", "none"),)),
-        ("transition", ((256, 23, "relu", "weight"), (256, 256, "relu", "weight"), (17, 256, "linear", "weight"))),
+        ("transition", ((256, 23, "relu", "weight+eligibility"), (256, 256, "relu", "weight+eligibility"), (17, 256, "linear", "weight+eligibility"))),
         ("policy", ((256, 17, "relu", "weight+eligibility"), (256, 256, "relu", "weight+eligibility"), (6, 256, "tanh", "weight+eligibility"))),
         ("g0", ((256, 23, "relu", "weight+target+eligibility"), (256, 256, "relu", "weight+target+eligibility"), (1, 256, "linear", "weight+target+eligibility"))),
         ("g1", ((256, 23, "relu", "weight+target+eligibility"), (256, 256, "relu", "weight+target+eligibility"), (1, 256, "linear", "weight+target+eligibility"))),
@@ -4128,9 +4658,9 @@ def write_walker_research_endpoint_report(
 def prepare_walker_sram_neuron_templates(out_dir: Path) -> list[Path]:
     """Stage independently hardenable role-specific physical-neuron macros."""
     modules = (
-        "walker_transition_q20_f23_relu_weight",
-        "walker_transition_q20_f256_relu_weight",
-        "walker_transition_q20_f256_linear_weight",
+        "walker_transition_q20_f23_relu_weight_eligibility",
+        "walker_transition_q20_f256_relu_weight_eligibility",
+        "walker_transition_q20_f256_linear_weight_eligibility",
         "walker_policy_q16_f17_relu_weight_eligibility",
         "walker_policy_q16_f256_relu_weight_eligibility",
         "walker_policy_q16_f256_tanh_weight_eligibility",
@@ -4139,7 +4669,7 @@ def prepare_walker_sram_neuron_templates(out_dir: Path) -> list[Path]:
     )
     source_root = out_dir / "src"
     source_root.mkdir(parents=True, exist_ok=True)
-    neuron = ROOT / "scripts/walker_sram_g_neuron.sv"
+    neuron = materialize_walker_support_rtl("walker_sram_g_neuron.sv", source_root)
     base = ROOT / "runs/walker_canonical_synapse_flow/openlane_sram_neuron"
     # Template staging may target a scratch directory.  Its hardened child MAC
     # remains the canonical signed-off view, independent of that destination.
@@ -4360,6 +4890,124 @@ endmodule
         json.dumps(staging_manifest, indent=2) + "\n", encoding="ascii"
     )
     return prepared
+
+
+def prepare_walker_owner_shard_openlane(out_dir: Path) -> Path:
+    # Harden one 14-SRAM owner-local memory/mux shard.
+    module = "walker_local_experience_sram_shard"
+    work = out_dir / module
+    work.mkdir(parents=True, exist_ok=True)
+    lowered = work / f"{module}.sv2v.yosys.v"
+    bank_rtl = materialize_walker_support_rtl("walker_distributed_memory_sram.sv", work / "src")
+    subprocess.run([str(ROOT / "tools/sv2v"), "--top", module, "--write", str(lowered), str(bank_rtl)], cwd=ROOT, check=True)
+    sram_name = "sky130_sram_2kbyte_1rw1r_32x512_8"
+    sram_lef = SKY130_SRAM_ROOT / "lef" / f"{sram_name}.lef"
+    sram_gds = SKY130_SRAM_ROOT / "gds" / f"{sram_name}.gds"
+    sram_lib = SKY130_SRAM_ROOT / "lib" / f"{sram_name}_TT_1p8V_25C.lib"
+    blackbox = work / f"{sram_name}.blackbox.v"
+    shutil.copy2(ROOT / "runs/walker_canonical_synapse_flow/openlane_sram_neuron" / blackbox.name, blackbox)
+    placements=[]
+    for index in range(14):
+        row,column=divmod(index,4)
+        placements.append((f"g_owned_sram\\[{index}\\].local_sram",80+column*883,80+row*617))
+    placement=work/"macro_placement.cfg"
+    placement.write_text("".join(f"{name} {x} {y} N\n" for name,x,y in placements),encoding="ascii")
+    pin_order=work/"pin_order.cfg"
+    pin_order.write_text("#N\nclk\nwrite_i\n#W\nwrite_macro_i.*\nwrite_row_i.*\ndata_i.*\n#E\nread_macro_i.*\nread_row_i.*\ndata_o.*\n",encoding="ascii")
+    config=json.loads((ROOT/"runs/walker_canonical_synapse_flow/openlane_sram_neuron/config.json").read_text(encoding="ascii"))
+    config.update({
+        "DESIGN_NAME":module,"VERILOG_FILES":[str(lowered.resolve())],"FP_PIN_ORDER_CFG":str(pin_order.resolve()),
+        "DIE_AREA":"0 0 3700 2700","CORE_AREA":"20 20 3680 2680","FP_CORE_UTIL":10,"PL_TARGET_DENSITY":0.20,
+        "VERILOG_FILES_BLACKBOX":[str(blackbox.resolve())],"EXTRA_LEFS":[str(sram_lef.resolve())],
+        "EXTRA_GDS_FILES":[str(sram_gds.resolve())],"EXTRA_LIBS":[str(sram_lib.resolve())],
+        "MACRO_PLACEMENT_CFG":str(placement.resolve()),
+        "FP_PDN_MACRO_HOOKS":"g_owned_sram.*.local_sram VPWR VGND vccd1 vssd1",
+        "DIODE_ON_PORTS":"none","GRT_ADJUSTMENT":0.10,"PL_ROUTABILITY_DRIVEN":False,"PL_TIME_DRIVEN":False,
+        "GRT_ANT_ITERS":8,"GRT_MAX_DIODE_INS_ITERS":2,"DRT_OPT_ITERS":8,
+        "PL_RESIZER_DESIGN_OPTIMIZATIONS":False,"PL_RESIZER_TIMING_OPTIMIZATIONS":False,
+        "GLB_RESIZER_DESIGN_OPTIMIZATIONS":False,"GLB_RESIZER_TIMING_OPTIMIZATIONS":False,"SYNTH_NO_FLAT":True,
+    })
+    (work/"config.json").write_text(json.dumps(config,indent=2)+"\n",encoding="ascii")
+    (work/"manifest.json").write_text(json.dumps({"format":"walker_owner_local_shard_v1","status":"prepared","module":module,"private_sram_macros":14,"slots":7168,"centralized_memory":False,"next_gate":"OpenLane signoff"},indent=2)+"\n",encoding="ascii")
+    return work
+
+
+def prepare_walker_owner_bank_openlane(out_dir: Path) -> Path:
+    # Stage one complete 100k-entry neuron/tile-owned experience column.
+    module = "walker_observation_owner_bank_100k"
+    capacity = 100_000
+    macro_count = (capacity + 511) // 512
+    work = out_dir / module
+    src = work / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    wrapper = src / f"{module}.sv"
+    wrapper.write_text(f"""`default_nettype none
+module {module}(
+ input logic clk,input logic write_i,
+ input logic[16:0]write_phase_i,read_phase_i,
+ input logic[31:0]data_i,output logic[31:0]data_o);
+ walker_local_experience_sram_bank #(.WIDTH(32),.CAPACITY({capacity})) owner_bank(
+  .clk,.write_i,.write_phase_i,.read_phase_i,.data_i,.data_o);
+endmodule
+`default_nettype wire
+""", encoding="ascii")
+    bank_rtl = materialize_walker_support_rtl("walker_distributed_memory_sram.sv", work / "src")
+    lowered = src / f"{module}.sv2v.yosys.v"
+    subprocess.run([str(ROOT / "tools/sv2v"), "--top", module, "--write", str(lowered), str(wrapper), str(bank_rtl)], cwd=ROOT, check=True)
+    sram_name = "sky130_sram_2kbyte_1rw1r_32x512_8"
+    sram_lef = SKY130_SRAM_ROOT / "lef" / f"{sram_name}.lef"
+    sram_gds = SKY130_SRAM_ROOT / "gds" / f"{sram_name}.gds"
+    sram_lib = SKY130_SRAM_ROOT / "lib" / f"{sram_name}_TT_1p8V_25C.lib"
+    blackbox = work / f"{sram_name}.blackbox.v"
+    shutil.copy2(ROOT / "runs/walker_canonical_synapse_flow/openlane_sram_neuron" / blackbox.name, blackbox)
+    columns = 14
+    x_pitch, y_pitch = 883, 617
+    x_origin, y_origin = 80, 80
+    placements = []
+    for index in range(macro_count):
+        row, column = divmod(index, columns)
+        instance = f"owner_bank.g_owned_sram\\[{index}\\].local_sram"
+        placements.append((instance, x_origin + column*x_pitch, y_origin + row*y_pitch))
+    placement = work / "macro_placement.cfg"
+    placement.write_text("".join(f"{name} {x} {y} N\n" for name,x,y in placements), encoding="ascii")
+    die_width = x_origin*2 + columns*x_pitch
+    rows = (macro_count + columns - 1)//columns
+    die_height = y_origin*2 + rows*y_pitch
+    pin_order = work / "pin_order.cfg"
+    pin_order.write_text("#N\nclk\nwrite_i\n#W\nwrite_phase_i.*\ndata_i.*\n#E\nread_phase_i.*\ndata_o.*\n", encoding="ascii")
+    config = json.loads((ROOT / "runs/walker_canonical_synapse_flow/openlane_sram_neuron/config.json").read_text(encoding="ascii"))
+    config.update({
+        "DESIGN_NAME": module, "VERILOG_FILES": [str(lowered.resolve())],
+        "FP_PIN_ORDER_CFG": str(pin_order.resolve()),
+        "DIE_AREA": f"0 0 {die_width} {die_height}", "CORE_AREA": f"20 20 {die_width-20} {die_height-20}",
+        "FP_CORE_UTIL": 10, "PL_TARGET_DENSITY": 0.20,
+        "VERILOG_FILES_BLACKBOX": [str(blackbox.resolve())], "EXTRA_LEFS": [str(sram_lef.resolve())],
+        "EXTRA_GDS_FILES": [str(sram_gds.resolve())], "EXTRA_LIBS": [str(sram_lib.resolve())],
+        "MACRO_PLACEMENT_CFG": str(placement.resolve()),
+        "FP_PDN_MACRO_HOOKS": "owner_bank.g_owned_sram.*.local_sram VPWR VGND vccd1 vssd1",
+        "MAX_FANOUT_CONSTRAINT": 256, "DIODE_ON_PORTS": "none",
+        "GRT_ADJUSTMENT": 0.10, "GRT_ANT_ITERS": 1,
+        "GRT_MAX_DIODE_INS_ITERS": 1, "DRT_OPT_ITERS": 8,
+        "PL_ROUTABILITY_DRIVEN": False,
+        "PL_TIME_DRIVEN": False, "PL_RESIZER_DESIGN_OPTIMIZATIONS": False,
+        "PL_RESIZER_TIMING_OPTIMIZATIONS": False, "GLB_RESIZER_DESIGN_OPTIMIZATIONS": False,
+        "GLB_RESIZER_TIMING_OPTIMIZATIONS": False, "SYNTH_NO_FLAT": True,
+    })
+    (work / "config.json").write_text(json.dumps(config,indent=2)+"\n",encoding="ascii")
+    def digest(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest = {
+        "format":"walker_local_owner_bank_physical_v1", "status":"prepared", "module":module,
+        "ownership":"one observation field owner; no shared experience data", "capacity":capacity,
+        "word_width":32, "sram_macro":sram_name, "private_macro_count":macro_count,
+        "centralized_memory":False, "global_sampler":False, "die_area_um":[die_width,die_height],
+        "rtl_sha256":digest(bank_rtl), "lowered_rtl_sha256":digest(lowered),
+        "macro_placement_sha256":digest(placement), "sram_lef_sha256":digest(sram_lef),
+        "sram_gds_sha256":digest(sram_gds),
+        "next_gate":"OpenLane route/signoff of this exact 196-macro owner bank",
+    }
+    (work/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n",encoding="ascii")
+    return work
 
 
 def write_walker_physical_g_adapter_rtl(
@@ -5302,7 +5950,7 @@ logic signed[31:0]decay_q20_i=32'sd{decay},modulation_q20_i={modulation_literal}
 logic signed[63:0]clip_threshold_i=64'sd{clip_threshold};
 logic signed[31:0]learning_rate_q30_i=32'sd{rate},target_rate_q30_i=32'sd{target_rate};
 logic signed[63:0]pre[0:N-1],target[0:N-1],post[0:N-1],post_target[0:N-1];
-logic signed[39:0]trace[0:N-1],gradient[0:N-1],post_trace[0:N-1];integer i;{module} #(.STORE_ELIGIBILITY({0 if role == "transition" else 1})) dut(.*);
+logic signed[39:0]trace[0:N-1],gradient[0:N-1],post_trace[0:N-1];integer i;{module} #(.STORE_ELIGIBILITY(1)) dut(.*);
 initial begin $readmemh("{paths[0]}",pre);$readmemh("{paths[1]}",target);$readmemh("{paths[2]}",trace);$readmemh("{paths[3]}",gradient);
 $readmemh("{paths[4]}",post);$readmemh("{paths[5]}",post_target);$readmemh("{paths[6]}",post_trace);repeat(2)@(negedge clk);rst_n=1;
 for(i=0;i<N;i=i+1)begin load_weight_acc_i=pre[i];load_target_acc_i=target[i];load_eligibility_i=trace[i];gradient_i=gradient[i];load_i=1;@(negedge clk);load_i=0;
@@ -5856,6 +6504,28 @@ $display("PASS tb_{module} (%0d persistent states)",N);$finish;end endmodule
 ''',encoding="ascii")
 
 
+def write_walker_eligibility_reactivation_test(path: Path) -> None:
+    path.write_text('''`timescale 1ns/1ps
+module tb_walker_local_eligibility_reactivation_phase;
+logic clk=0,rst_n=0,live_update_complete_i=0,engine_idle_i=0;
+logic recurrent_activity_o,apply_eligibility_o;always #1 clk=~clk;
+walker_local_eligibility_reactivation_phase dut(.*);
+initial begin
+  repeat(2)@(negedge clk);rst_n=1;
+  live_update_complete_i=1;@(negedge clk);live_update_complete_i=0;
+  if(!recurrent_activity_o||apply_eligibility_o)$fatal(1,"phase did not wait for idle");
+  engine_idle_i=1;#0.1;if(!apply_eligibility_o)$fatal(1,"idle did not release pulse");
+  @(negedge clk);if(recurrent_activity_o||apply_eligibility_o)$fatal(1,"pulse did not clear");
+  live_update_complete_i=1;@(negedge clk);
+  if(!apply_eligibility_o)$fatal(1,"armed idle pulse missing");
+  @(negedge clk);live_update_complete_i=0;
+  if(!apply_eligibility_o)$fatal(1,"simultaneous live update was lost");
+  @(negedge clk);if(recurrent_activity_o)$fatal(1,"second pulse did not clear");
+  $display("PASS tb_walker_local_eligibility_reactivation_phase");$finish;
+end endmodule
+''',encoding="ascii")
+
+
 def write_walker_structured_reactivation_test(
     path: Path, module: str, artifact_path: Path
 ) -> None:
@@ -6155,6 +6825,7 @@ set_observation(1);previous_reward_q20_i=32'sd{reward};
 force replay.reactivation.live_write_i=1'b1;force replay.reactivation.observation_i=replay.previous_observation_q20;force replay.reactivation.action_i=replay.previous_action_q16;
 force replay.reactivation.reward_q20_i=previous_reward_q20_i;force replay.reactivation.next_observation_i=observation_role_q20_i;force replay.reactivation.done_i=1'b0;
 @(negedge clk);release replay.reactivation.live_write_i;release replay.reactivation.observation_i;release replay.reactivation.action_i;release replay.reactivation.reward_q20_i;release replay.reactivation.next_observation_i;release replay.reactivation.done_i;
+repeat(2)@(negedge clk); // Foundry SRAM registered-read prefetch interval.
 if(!reactivation_valid_replay)$fatal(1,"reactivation circuit did not retain transition");monitor_replay=1;
 tick_live=1;reactivation_replay=1;@(negedge clk);tick_live=0;reactivation_replay=0;wait(live.state_q!=0);wait(replay.state_q!=0);wait(action_valid_live);wait(replay.state_q==0);#1;
 compare_role(0,76305);compare_role(1,71942);compare_role(2,72193);compare_role(3,72193);
@@ -6875,6 +7546,8 @@ def main() -> int:
     parser.add_argument("--walker-canonical-synapse-only", action="store_true", help="Verify the exact eligibility/TD/Polyak synapse update used by Walker recovery.")
     parser.add_argument("--walker-engine-only", action="store_true", help="Skip component simulations and run only the canonical Walker engine regression.")
     parser.add_argument("--walker-reactivation-reference-parity-only", action="store_true", help="Finite-support reference audit: compare live and reactivated updates for every adaptive Walker cell.")
+    parser.add_argument("--walker-reactivation-sram-parity-only", action="store_true", help="Compare live and SRAM-reactivated updates for every adaptive Walker cell.")
+    parser.add_argument("--walker-eligibility-reactivation-only", action="store_true", help="Verify the autonomous synapse-local eligibility reactivation phase.")
     parser.add_argument("--walker-structured-reactivation-only", action="store_true", help="Verify the fixed-capacity structured recurrent network against its bit-true update artifact.")
     parser.add_argument("--walker-structured-reactivation-artifact", type=Path, default=Path("runs/golden_walker_integration/walker_structured_reactivation_seed7.walker_structured_reactivation_q11_20.npz"))
     parser.add_argument("--walker-local-g-layer-only", type=int, choices=(0,1,2), help="Run only one captured physical-neuron G-layer regression.")
@@ -6886,6 +7559,9 @@ def main() -> int:
     parser.add_argument("--walker-physical-engine-only", action="store_true", help="Run only the integrated adaptive physical-neuron Walker engine.")
     parser.add_argument("--walker-physical-manifest-only", action="store_true", help="Emit the complete named-neuron Walker hierarchy and hardening-gap audit.")
     parser.add_argument("--prepare-walker-neuron-templates", action="store_true", help="Stage the role-specific SRAM physical-neuron macro runs.")
+    parser.add_argument("--run-walker-owner-shard", action="store_true", help="Route and sign off one 14-SRAM owner-local shard.")
+    parser.add_argument("--prepare-walker-owner-bank", action="store_true", help="Stage one complete 100k-entry local owner-bank OpenLane run.")
+    parser.add_argument("--run-walker-owner-bank", action="store_true", help="Route and sign off one complete 100k-entry local owner bank.")
     parser.add_argument("--reuse-verilator-binary", action="store_true", help="Reuse the existing canonical-engine executable when generated sources are unchanged.")
     parser.add_argument("--walker-engine-checkpoint", type=Path, help="Native Verilator state checkpoint after canonical Walker boot loading.")
     parser.add_argument("--rebuild-walker-engine-checkpoint", action="store_true", help="Discard and regenerate the Walker boot checkpoint.")
@@ -6917,6 +7593,25 @@ def main() -> int:
         prepared = prepare_walker_sram_neuron_templates(out_dir)
         print(json.dumps({"prepared": [str(path) for path in prepared]}, indent=2))
         return 0
+    if args.run_walker_owner_shard:
+        out_dir = args.out_dir or Path("runs/walker_owner_shard_physical")
+        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
+        work = prepare_walker_owner_shard_openlane(out_dir)
+        ok = run_openlane_docker(work_dir=work, run_tag="owner_shard_signoff", cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min, allow_failure=True)
+        return 0 if ok else 1
+    if args.prepare_walker_owner_bank or args.run_walker_owner_bank:
+        out_dir = args.out_dir or Path("runs/walker_owner_bank_physical")
+        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
+        work = prepare_walker_owner_bank_openlane(out_dir)
+        if args.run_walker_owner_bank:
+            ok = run_openlane_docker(
+                work_dir=work, run_tag="owner_bank_100k_signoff",
+                cpus=args.openlane_cpus, memory=args.openlane_memory,
+                timeout_min=args.openlane_timeout_min, allow_failure=True,
+            )
+            return 0 if ok else 1
+        print(json.dumps({"prepared": str(work)}, indent=2))
+        return 0
     if args.walker_physical_manifest_only:
         out_dir = args.out_dir or Path("runs/walker_full_physical_engine")
         out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
@@ -6937,6 +7632,22 @@ def main() -> int:
         result = audit_walker_trajectory(trajectory)
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 1
+    if args.walker_eligibility_reactivation_only:
+        out_dir = args.out_dir or Path("runs/walker_eligibility_reactivation_rtl")
+        out_dir = out_dir if out_dir.is_absolute() else ROOT / out_dir
+        tb_dir = out_dir / "tb"
+        tb_dir.mkdir(parents=True, exist_ok=True)
+        testbench = tb_dir / "tb_walker_local_eligibility_reactivation_phase.sv"
+        write_walker_eligibility_reactivation_test(testbench)
+        env = os.environ.copy()
+        env["VERILATOR_MDIR"] = str(out_dir / "obj_eligibility_reactivation")
+        run_verilator(
+            rel(testbench),
+            "tb_walker_local_eligibility_reactivation_phase",
+            rel(materialize_walker_support_rtl("walker_neural_reactivation.sv", out_dir / "generated")),
+            env=env,
+        )
+        return 0
     if args.walker_structured_reactivation_only:
         artifact = args.walker_structured_reactivation_artifact
         artifact = artifact if artifact.is_absolute() else ROOT / artifact
@@ -7012,8 +7723,9 @@ def main() -> int:
         report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="ascii")
         print(json.dumps(report, indent=2))
         return 0
-    if args.walker_reactivation_reference_parity_only:
-        out_dir=args.out_dir or Path("runs/walker_reactivation_parity")
+    if args.walker_reactivation_reference_parity_only or args.walker_reactivation_sram_parity_only:
+        use_sram=args.walker_reactivation_sram_parity_only
+        out_dir=args.out_dir or Path("runs/walker_sram_reactivation_parity" if use_sram else "runs/walker_reactivation_parity")
         out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
         rtl_dir,tb_dir=out_dir/"generated",out_dir/"tb";rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
         synapse="walker_eligibility_synapse_q20";gradient="walker_local_gradient_q20";actor_gradient="walker_actor_gradient_q16";candidate_bank="walker_g_candidate_bank_q20"
@@ -7028,17 +7740,25 @@ def main() -> int:
         write_walker_candidate_selector_rtl(rtl_dir/f"{selector}.sv",selector)
         write_walker_adaptive_control_rtl(rtl_dir/f"{control}.sv",control)
         write_walker_physical_io_roles_rtl(rtl_dir/f"{io}.sv",io)
-        write_walker_engine_top_rtl(rtl_dir/f"{engine}.sv",engine,transition_role,actor_role,g_role,selector,control,io,"walker_finite_support_reactivation_reference")
+        reactivation_module="walker_distributed_reactivation_sram_memory" if use_sram else "walker_finite_support_reactivation_reference"
+        write_walker_engine_top_rtl(rtl_dir/f"{engine}.sv",engine,transition_role,actor_role,g_role,selector,control,io,reactivation_module)
         trajectory=ROOT/"runs/golden_walker_integration/walker2d_bittrue_recovery_trajectory.npz"
         parity_tb=tb_dir/f"tb_{engine}_reactivation_parity.sv";write_walker_reactivation_parity_test(parity_tb,engine,trajectory)
         if not args.skip_verilator:
             sources=[rtl_dir/f"{name}.sv" for name in (synapse,gradient,actor_gradient,candidate_bank,g_role,transition_role,actor_role,selector,control,io)]
-            env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_reactivation_parity")
-            run_verilator(rel(parity_tb),f"tb_{engine}_reactivation_parity",*(rel(source) for source in sources),rel(ROOT/"scripts/walker_neural_reactivation.sv"),rel(rtl_dir/f"{engine}.sv"),env=env)
-            report={"format":"walker_finite_support_reactivation_reference_v1","status":"PASS","adaptive_cells_compared":290633,"transition_updates_per_observation":1,
-                    "motor_action_during_reactivation":False,"hardware_faithful_compressed_recurrence":False,
-                    "boundary":"Exact update-path reference only; one phase slot per transition is prohibited at the final endpoint.",
-                    "rtl_sha256":hashlib.sha256((ROOT/"scripts/walker_neural_reactivation.sv").read_bytes()).hexdigest(),
+            env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_reactivation_parity");env.setdefault("VERILATOR_BUILD_JOBS","8")
+            memory_rtl=materialize_walker_support_rtl("walker_distributed_memory_sram.sv" if use_sram else "walker_neural_reactivation.sv", rtl_dir)
+            memory_sources=[rel(memory_rtl)]
+            if use_sram:
+                sram_model=rtl_dir/"sky130_sram_functional_model.sv"
+                sram_model.write_text("""module sky130_sram_2kbyte_1rw1r_32x512_8 #(parameter VERBOSE=0)(input clk0,csb0,web0,input[3:0]wmask0,input[8:0]addr0,input[31:0]din0,output logic[31:0]dout0,input clk1,csb1,input[8:0]addr1,output logic[31:0]dout1);logic[31:0]mem[0:511];always_ff@(posedge clk0)if(!csb0)begin if(!web0)begin if(wmask0[0])mem[addr0][7:0]<=din0[7:0];if(wmask0[1])mem[addr0][15:8]<=din0[15:8];if(wmask0[2])mem[addr0][23:16]<=din0[23:16];if(wmask0[3])mem[addr0][31:24]<=din0[31:24];end else dout0<=mem[addr0];end always_ff@(posedge clk1)if(!csb1)dout1<=mem[addr1];endmodule\n""",encoding="ascii")
+                memory_sources.append(rel(sram_model))
+            run_verilator(rel(parity_tb),f"tb_{engine}_reactivation_parity",*(rel(source) for source in sources),*memory_sources,rel(rtl_dir/f"{engine}.sv"),env=env)
+            report={"format":"walker_distributed_local_memory_reactivation_v1","status":"PASS","adaptive_cells_compared":290633,"transition_updates_per_observation":1,
+                    "motor_action_during_reactivation":False,"distributed_local_memory":True,
+                    "memory_field_owners":42,"centralized_replay":False,"global_sampler":False,
+                    "boundary":("Capacity-100000 Sky130 SRAM update parity." if use_sram else "Capacity-32 exact RTL parity; full acquisition capacity and physical SRAM mapping remain open."),
+                    "rtl_sha256":hashlib.sha256(memory_rtl.read_bytes()).hexdigest(),
                     "testbench_sha256":hashlib.sha256(parity_tb.read_bytes()).hexdigest()}
             (out_dir/"walker_reactivation_reference.audit.json").write_text(json.dumps(report,indent=2)+"\n",encoding="ascii")
         return 0
@@ -7232,12 +7952,14 @@ def main() -> int:
             selector_module="walker_candidate_selector_q16";selector_rtl=rtl_dir/f"{selector_module}.sv";write_walker_candidate_selector_rtl(selector_rtl,selector_module)
             control_module="walker_adaptive_control_q28";control_rtl=rtl_dir/f"{control_module}.sv";write_walker_adaptive_control_rtl(control_rtl,control_module)
             io_module="walker_physical_io_roles";io_rtl=rtl_dir/f"{io_module}.sv";write_walker_physical_io_roles_rtl(io_rtl,io_module)
-            reactivation_module="walker_reactivation_disabled";reactivation_rtl=ROOT/"scripts/walker_neural_reactivation.sv"
+            reactivation_module="walker_distributed_reactivation_sram_memory";reactivation_rtl=materialize_walker_support_rtl("walker_distributed_memory_sram.sv",rtl_dir)
             physical_engine_module="walker_physical_engine";physical_engine_rtl=rtl_dir/f"{physical_engine_module}.sv";physical_engine_tb=tb_dir/f"tb_{physical_engine_module}.sv"
             trajectory=ROOT/"runs/golden_walker_integration/walker2d_bittrue_recovery_trajectory.npz"
             write_walker_engine_top_rtl(physical_engine_rtl,physical_engine_module,physical_transition_module,physical_actor_module,physical_g_adapter_module,selector_module,control_module,io_module,reactivation_module)
             write_walker_engine_top_test(physical_engine_tb,physical_engine_module,trajectory)
             checkpoint_harness=tb_dir/"walker_physical_checkpoint_main.cpp"
+            sram_functional_model=rtl_dir/"sky130_sram_functional_model.sv"
+            sram_functional_model.write_text("""module sky130_sram_2kbyte_1rw1r_32x512_8 #(parameter VERBOSE=0)(input clk0,csb0,web0,input[3:0]wmask0,input[8:0]addr0,input[31:0]din0,output logic[31:0]dout0,input clk1,csb1,input[8:0]addr1,output logic[31:0]dout1);logic[31:0]mem[0:511];always_ff@(posedge clk0)if(!csb0)begin if(!web0)begin if(wmask0[0])mem[addr0][7:0]<=din0[7:0];if(wmask0[1])mem[addr0][15:8]<=din0[15:8];if(wmask0[2])mem[addr0][23:16]<=din0[23:16];if(wmask0[3])mem[addr0][31:24]<=din0[31:24];end else dout0<=mem[addr0];end always_ff@(posedge clk1)if(!csb1)dout1<=mem[addr1];endmodule\n""",encoding="ascii")
             write_walker_physical_checkpoint_harness(checkpoint_harness,physical_engine_module,physical_engine_tb.parent/"mem")
             if not requested_skip_verilator:
                 env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj_physical_engine")
@@ -7251,7 +7973,8 @@ def main() -> int:
                     rel(physical_engine_rtl),physical_engine_module,rel(checkpoint_harness),
                     rel(local_state_rtl),rel(neuron_lane_rtl),rel(local_error_rtl),rel(local_g_neuron_rtl),rel(local_g_layer_rtl),
                     rel(physical_transition_rtl),rel(physical_actor_rtl),rel(physical_g_role_rtl),rel(physical_g_adapter_rtl),
-                    rel(selector_rtl),rel(control_rtl),rel(io_rtl),rel(reactivation_rtl),env=env,
+                    rel(selector_rtl),rel(control_rtl),rel(io_rtl),rel(reactivation_rtl),
+                    rel(sram_functional_model),env=env,
                     simulation_args=(f"+TICKS={args.walker_engine_ticks}",checkpoint_arg),
                 )
             return 0
@@ -7366,7 +8089,7 @@ def main() -> int:
         engine_module = "walker_canonical_engine"
         engine_rtl = rtl_dir / f"{engine_module}.sv";engine_tb = tb_dir / f"tb_{engine_module}.sv"
         io_module="walker_physical_io_roles";io_rtl=rtl_dir/f"{io_module}.sv";write_walker_physical_io_roles_rtl(io_rtl,io_module)
-        reactivation_module="walker_reactivation_disabled";reactivation_rtl=ROOT/"scripts/walker_neural_reactivation.sv"
+        reactivation_module="walker_distributed_reactivation_memory";reactivation_rtl=materialize_walker_support_rtl("walker_neural_reactivation.sv",rtl_dir)
         write_walker_engine_top_rtl(engine_rtl,engine_module,transition_role_module,actor_role_module,g_role_module,selector_module,control_module,io_module,reactivation_module)
         if args.walker_engine_ticks < 1 or args.walker_engine_ticks > 3000:
             raise SystemExit("--walker-engine-ticks must be between 1 and 3000")

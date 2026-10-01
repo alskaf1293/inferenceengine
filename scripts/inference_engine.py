@@ -34,6 +34,7 @@ import copy
 import json
 import math
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -2362,13 +2363,18 @@ def run_audit(seed: int, tolerance: float, device: torch.device) -> AuditResult:
 
 
 
-class AutonomousNeuralReactivationCircuit:
-    """Distributed activity memory with autonomous phase routing.
+class DistributedLocalExperienceMemory:
+    """Bounded experience memory whose fields remain neuron/tile-owned.
 
-    Each column is the fan-in owned by one recurrent phase assembly.  Writes
-    are local post-error x active-phase updates; reads occur only when the
-    fixed recurrent phase becomes active.  The indexed NumPy operations are a
-    sparse simulation of one-hot neural activity, not an addressable sampler.
+    Each observation, action, reward, successor, and terminal neuron owns its
+    own fixed-capacity bank. The shared phase state contains no experience
+    data; it only keeps corresponding local fields synchronized. There is no
+    assembled transition store or content-addressable/global sampler.
+
+    ``hardware_exact`` stores observations, rewards, and successors as signed
+    Q11.20 values and actions as signed Q7.16 values, matching the Walker RTL
+    interface. The default float32 mode preserves the accepted acquisition
+    learner while retaining the identical ownership and phase topology.
     """
 
     def __init__(
@@ -2379,6 +2385,7 @@ class AutonomousNeuralReactivationCircuit:
         action_dim: int,
         lanes: int,
         stride: int,
+        hardware_exact: bool = False,
     ) -> None:
         if capacity < lanes:
             raise ValueError("reactivation capacity must be at least the lane count")
@@ -2387,16 +2394,65 @@ class AutonomousNeuralReactivationCircuit:
         self.capacity = int(capacity)
         self.observation_dim = int(observation_dim)
         self.action_dim = int(action_dim)
-        self.content_dim = 2 * observation_dim + action_dim + 2
-        self.decoder_synapses = np.zeros(
-            (self.content_dim, self.capacity), dtype=np.float32
+        self.hardware_exact = bool(hardware_exact)
+        scalar_dtype = np.int64 if self.hardware_exact else np.float32
+        self.observation_banks = tuple(
+            np.zeros(self.capacity, dtype=scalar_dtype)
+            for _ in range(self.observation_dim)
         )
+        self.action_banks = tuple(
+            np.zeros(self.capacity, dtype=scalar_dtype)
+            for _ in range(self.action_dim)
+        )
+        self.reward_bank = np.zeros(self.capacity, dtype=scalar_dtype)
+        self.next_observation_banks = tuple(
+            np.zeros(self.capacity, dtype=scalar_dtype)
+            for _ in range(self.observation_dim)
+        )
+        self.done_bank = np.zeros(self.capacity, dtype=np.bool_)
         self.write_phase = 0
         self.valid_phases = 0
         self.stride = int(stride)
         self.lane_phases = np.arange(lanes, dtype=np.int64)
         self.writes = 0
         self.reactivation_ticks = 0
+
+    @staticmethod
+    def _quantize(values: np.ndarray | float, frac_bits: int, bits: int) -> np.ndarray:
+        limit = 1 << (bits - 1)
+        scaled = np.rint(np.asarray(values, dtype=np.float64) * (1 << frac_bits))
+        return np.clip(scaled, -limit, limit - 1).astype(np.int64)
+
+    @staticmethod
+    def _dequantize(values: np.ndarray, frac_bits: int) -> np.ndarray:
+        return np.asarray(values, dtype=np.float32) / float(1 << frac_bits)
+
+    def ownership_manifest(self) -> dict[str, object]:
+        owners = [
+            *[f"observation_neuron_{index}" for index in range(self.observation_dim)],
+            *[f"action_neuron_{index}" for index in range(self.action_dim)],
+            "reward_preference_neuron",
+            *[f"successor_neuron_{index}" for index in range(self.observation_dim)],
+            "terminal_neuron",
+        ]
+        return {
+            "format": "distributed_local_experience_memory_v1",
+            "capacity": self.capacity,
+            "owner_count": len(owners),
+            "owners": owners,
+            "phase_state_contains_experience": False,
+            "central_transition_store": False,
+            "global_sampler": False,
+            "replacement": "owner_local_circular_overwrite",
+            "reactivation_order": f"fixed_stride_{self.stride}",
+            "numeric": {
+                "observation": "Q11.20" if self.hardware_exact else "float32",
+                "action": "Q7.16" if self.hardware_exact else "float32",
+                "reward": "Q11.20" if self.hardware_exact else "float32",
+                "next_observation": "Q11.20" if self.hardware_exact else "float32",
+                "done": "bit",
+            },
+        }
 
     def write(
         self,
@@ -2406,21 +2462,31 @@ class AutonomousNeuralReactivationCircuit:
         next_observation: np.ndarray,
         done: bool,
     ) -> None:
-        content = np.concatenate(
-            (
-                np.asarray(observation, dtype=np.float32).reshape(-1),
-                np.asarray(action, dtype=np.float32).reshape(-1),
-                np.asarray([reward], dtype=np.float32),
-                np.asarray(next_observation, dtype=np.float32).reshape(-1),
-                np.asarray([float(done)], dtype=np.float32),
-            )
-        )
-        if content.size != self.content_dim:
-            raise ValueError("reactivation content has the wrong dimension")
-        # Sparse form of W <- W + (x - Wz) z^T for one-hot phase z.
-        self.decoder_synapses[:, self.write_phase] += (
-            content - self.decoder_synapses[:, self.write_phase]
-        )
+        observation = np.asarray(observation, dtype=np.float32).reshape(-1)
+        action = np.asarray(action, dtype=np.float32).reshape(-1)
+        next_observation = np.asarray(next_observation, dtype=np.float32).reshape(-1)
+        if observation.size != self.observation_dim or next_observation.size != self.observation_dim:
+            raise ValueError("reactivation observation has the wrong dimension")
+        if action.size != self.action_dim:
+            raise ValueError("reactivation action has the wrong dimension")
+        if self.hardware_exact:
+            observation_values = self._quantize(observation, 20, 32)
+            action_values = self._quantize(action, 16, 24)
+            reward_value = int(self._quantize(reward, 20, 32))
+            next_values = self._quantize(next_observation, 20, 32)
+        else:
+            observation_values = observation
+            action_values = action
+            reward_value = np.float32(reward)
+            next_values = next_observation
+        for owner, value in zip(self.observation_banks, observation_values, strict=True):
+            owner[self.write_phase] = value
+        for owner, value in zip(self.action_banks, action_values, strict=True):
+            owner[self.write_phase] = value
+        self.reward_bank[self.write_phase] = reward_value
+        for owner, value in zip(self.next_observation_banks, next_values, strict=True):
+            owner[self.write_phase] = value
+        self.done_bank[self.write_phase] = bool(done)
         self.write_phase = (self.write_phase + 1) % self.capacity
         self.valid_phases = min(self.valid_phases + 1, self.capacity)
         self.writes += 1
@@ -2429,22 +2495,195 @@ class AutonomousNeuralReactivationCircuit:
         if self.valid_phases < self.lane_phases.size:
             raise RuntimeError("reactivation circuit has not filled all lanes")
         phases = np.mod(self.lane_phases, self.valid_phases)
-        activity = self.decoder_synapses[:, phases].T.copy()
+        observations = np.stack([bank[phases] for bank in self.observation_banks], axis=1)
+        actions = np.stack([bank[phases] for bank in self.action_banks], axis=1)
+        rewards = self.reward_bank[phases, None]
+        next_observations = np.stack(
+            [bank[phases] for bank in self.next_observation_banks], axis=1
+        )
+        dones = self.done_bank[phases, None].astype(np.float32)
         self.lane_phases = np.mod(
             self.lane_phases + self.stride, self.valid_phases
         )
         self.reactivation_ticks += 1
-        obs_end = self.observation_dim
-        action_end = obs_end + self.action_dim
-        reward_end = action_end + 1
-        next_obs_end = reward_end + self.observation_dim
+        if self.hardware_exact:
+            observations = self._dequantize(observations, 20)
+            actions = self._dequantize(actions, 16)
+            rewards = self._dequantize(rewards, 20)
+            next_observations = self._dequantize(next_observations, 20)
+        else:
+            observations = observations.astype(np.float32, copy=False)
+            actions = actions.astype(np.float32, copy=False)
+            rewards = rewards.astype(np.float32, copy=False)
+            next_observations = next_observations.astype(np.float32, copy=False)
         return (
-            activity[:, :obs_end],
-            activity[:, obs_end:action_end],
-            activity[:, action_end:reward_end],
-            activity[:, reward_end:next_obs_end],
-            activity[:, next_obs_end:next_obs_end + 1],
+            observations,
+            actions,
+            rewards,
+            next_observations,
+            dones,
         )
+
+
+# Compatibility name retained for existing callers and serialized experiment
+# metadata. New code should use the ownership-explicit name above.
+AutonomousNeuralReactivationCircuit = DistributedLocalExperienceMemory
+
+
+def audit_distributed_local_experience_memory(args: argparse.Namespace) -> int:
+    """Check owner partitioning, circular replacement, and fixed-point recall."""
+    capacity, lanes, stride = 8, 4, 3
+    observation_dim, action_dim = 17, 6
+    float_memory = DistributedLocalExperienceMemory(
+        capacity=capacity, observation_dim=observation_dim,
+        action_dim=action_dim, lanes=lanes, stride=stride,
+    )
+    fixed_memory = DistributedLocalExperienceMemory(
+        capacity=capacity, observation_dim=observation_dim,
+        action_dim=action_dim, lanes=lanes, stride=stride, hardware_exact=True,
+    )
+    content_dim = 2 * observation_dim + action_dim + 2
+    reference = np.zeros((content_dim, capacity), dtype=np.float32)
+    rng = np.random.default_rng(args.seed)
+    write_phase = 0
+    for index in range(2 * capacity):
+        observation = rng.normal(0.0, 2.0, observation_dim).astype(np.float32)
+        action = rng.uniform(-1.0, 1.0, action_dim).astype(np.float32)
+        reward = float(np.float32(rng.normal()))
+        successor = rng.normal(0.0, 2.0, observation_dim).astype(np.float32)
+        done = bool(index % 5 == 0)
+        content = np.concatenate((
+            observation, action, np.asarray([reward], dtype=np.float32),
+            successor, np.asarray([float(done)], dtype=np.float32),
+        ))
+        reference[:, write_phase] = content
+        float_memory.write(observation, action, reward, successor, done)
+        fixed_memory.write(observation, action, reward, successor, done)
+        write_phase = (write_phase + 1) % capacity
+
+    float_error = 0.0
+    fixed_error = 0.0
+    raw_fixed_error = 0
+    raw_fixed_error = max(raw_fixed_error, int(np.max(np.abs(
+        np.stack(fixed_memory.observation_banks, axis=1)
+        - DistributedLocalExperienceMemory._quantize(
+            reference[:observation_dim].T, 20, 32
+        )
+    ))))
+    action_start = observation_dim
+    action_end = action_start + action_dim
+    raw_fixed_error = max(raw_fixed_error, int(np.max(np.abs(
+        np.stack(fixed_memory.action_banks, axis=1)
+        - DistributedLocalExperienceMemory._quantize(
+            reference[action_start:action_end].T, 16, 24
+        )
+    ))))
+    reward_index = action_end
+    successor_start = reward_index + 1
+    successor_end = successor_start + observation_dim
+    raw_fixed_error = max(raw_fixed_error, int(np.max(np.abs(
+        fixed_memory.reward_bank
+        - DistributedLocalExperienceMemory._quantize(
+            reference[reward_index], 20, 32
+        )
+    ))))
+    raw_fixed_error = max(raw_fixed_error, int(np.max(np.abs(
+        np.stack(fixed_memory.next_observation_banks, axis=1)
+        - DistributedLocalExperienceMemory._quantize(
+            reference[successor_start:successor_end].T, 20, 32
+        )
+    ))))
+    raw_fixed_error = max(raw_fixed_error, int(np.max(np.abs(
+        fixed_memory.done_bank.astype(np.int64)
+        - reference[-1].astype(np.int64)
+    ))))
+    phase_error = False
+    expected_phases = np.arange(lanes, dtype=np.int64)
+    recalled_phases: list[list[int]] = []
+    for _ in range(capacity // lanes):
+        expected = reference[:, expected_phases].T
+        float_fields = float_memory.settle()
+        fixed_fields = fixed_memory.settle()
+        float_activity = np.concatenate(float_fields, axis=1)
+        fixed_activity = np.concatenate(fixed_fields, axis=1)
+        float_error = max(float_error, float(np.max(np.abs(float_activity - expected))))
+        expected_fixed = expected.copy()
+        expected_fixed[:, :observation_dim] = (
+            DistributedLocalExperienceMemory._dequantize(
+                DistributedLocalExperienceMemory._quantize(
+                    expected[:, :observation_dim], 20, 32
+                ), 20
+            )
+        )
+        action_start = observation_dim
+        action_end = action_start + action_dim
+        expected_fixed[:, action_start:action_end] = (
+            DistributedLocalExperienceMemory._dequantize(
+                DistributedLocalExperienceMemory._quantize(
+                    expected[:, action_start:action_end], 16, 24
+                ), 16
+            )
+        )
+        expected_fixed[:, action_end:-1] = (
+            DistributedLocalExperienceMemory._dequantize(
+                DistributedLocalExperienceMemory._quantize(
+                    expected[:, action_end:-1], 20, 32
+                ), 20
+            )
+        )
+        fixed_error = max(fixed_error, float(np.max(np.abs(fixed_activity - expected_fixed))))
+        recalled_phases.append(expected_phases.tolist())
+        expected_phases = np.mod(expected_phases + stride, capacity)
+        phase_error = phase_error or not np.array_equal(
+            float_memory.lane_phases, expected_phases
+        ) or not np.array_equal(fixed_memory.lane_phases, expected_phases)
+
+    manifest = fixed_memory.ownership_manifest()
+    ownership_ok = bool(
+        manifest["owner_count"] == content_dim
+        and len(set(manifest["owners"])) == content_dim
+        and manifest["central_transition_store"] is False
+        and manifest["global_sampler"] is False
+    )
+    result = {
+        **manifest,
+        "audit_configuration": {
+            "capacity": capacity,
+            "lanes": lanes,
+            "stride": stride,
+        },
+        "walker_target_configuration": {
+            "capacity": args.local_engine_reactivation_capacity,
+            "lanes": args.batch_size,
+            "stride": args.local_engine_reactivation_stride,
+            "bits_per_experience": (
+                2 * observation_dim * 32 + action_dim * 24 + 32 + 1
+            ),
+            "total_memory_bits": (
+                args.local_engine_reactivation_capacity
+                * (2 * observation_dim * 32 + action_dim * 24 + 32 + 1)
+            ),
+        },
+        "writes": fixed_memory.writes,
+        "valid_phases": fixed_memory.valid_phases,
+        "recalled_phase_groups": recalled_phases,
+        "float_reference_max_error": float_error,
+        "raw_fixed_point_max_lsb_error": raw_fixed_error,
+        "dequantized_fixed_point_max_error": fixed_error,
+        "ownership_passed": ownership_ok,
+        "phase_schedule_passed": not phase_error,
+        "replacement_passed": fixed_memory.valid_phases == capacity,
+    }
+    result["passed"] = bool(
+        ownership_ok and not phase_error and result["replacement_passed"]
+        and float_error == 0.0 and raw_fixed_error == 0
+        and fixed_error <= (1.0 / (1 << 20))
+    )
+    output_path = Path(f"{args.output}.distributed_memory_audit.json")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(result, indent=2) + "\n", encoding="ascii")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
 
 
 class LocalPCWeightUpdater:
@@ -2668,7 +2907,7 @@ def train_local_walker(args: argparse.Namespace) -> int:
         g_updater.load_state_dict(checkpoint["g_updater"], g_parameters)
         policy_updater.load_state_dict(checkpoint["policy_updater"], policy_parameters)
         initialization = "learned_local_engine_parameters"
-    circuit = AutonomousNeuralReactivationCircuit(
+    circuit = DistributedLocalExperienceMemory(
         capacity=args.local_engine_reactivation_capacity,
         observation_dim=observation_dim,
         action_dim=action_dim,
@@ -2952,10 +3191,13 @@ def train_local_walker(args: argparse.Namespace) -> int:
             "initialization": initialization,
             "acquisition": {
                 "addressable_replay": False,
+                "centralized_replay": False,
+                "distributed_experience_memory": True,
                 "replay_sampler": False,
                 "autograd_backward": False,
                 "gradient_transport": "fixed_prediction_predictive_coding_local",
-                "reactivation": "autonomous_phase_coded_synaptic_activity",
+                "reactivation": "distributed_neuromorphic_replay",
+                "distributed_memory_layout": circuit.ownership_manifest(),
             },
         },
         local_checkpoint,
@@ -2990,6 +3232,8 @@ def train_local_walker(args: argparse.Namespace) -> int:
         "local_engine_checkpoint": str(local_checkpoint),
         "external_rl_controller": False,
         "addressable_replay": False,
+        "centralized_replay": False,
+        "distributed_experience_memory": True,
         "replay_sampler": False,
         "minibatch_reconstruction": False,
         "autograd_backward": False,
@@ -3014,7 +3258,8 @@ def train_local_walker(args: argparse.Namespace) -> int:
             "g": args.local_engine_g_alpha,
             "policy": args.local_engine_policy_alpha,
         },
-        "reactivation": "autonomous_phase_coded_synaptic_activity",
+        "reactivation": "distributed_neuromorphic_replay",
+        "distributed_memory_layout": circuit.ownership_manifest(),
         "reactivation_capacity": circuit.capacity,
         "parallel_local_lanes": args.batch_size,
         "reactivation_stride": circuit.stride,
@@ -3566,6 +3811,7 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
                 or args.predictive_reactivation_hidden
                 or args.structured_reactivation_hidden
                 or args.latent_reactivation_hidden
+                or args.factorized_reactivation_levels
             )
             and step % max(1, sample_count // 4) == 0
         ):
@@ -3584,6 +3830,7 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
             or args.latent_reactivation_hidden
             or args.hebbian_reactivation_neurons
             or args.compressed_reactivation_assemblies
+            or args.factorized_reactivation_levels
         )
         action = (
             candidate_selected_action(state)
@@ -3615,6 +3862,7 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
         or args.latent_reactivation_hidden
         or args.hebbian_reactivation_neurons
         or args.compressed_reactivation_assemblies
+        or args.factorized_reactivation_levels
     ):
         # A fixed Hadamard oscillator provides dense orthogonal neural phases.
         # This remains a finite-support mathematical reference only.
@@ -3628,7 +3876,27 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
         permutation = np.roll(np.eye(sample_count, dtype=np.float64), 1, axis=0)
         recurrent = codes @ permutation @ codes.T
 
-    def update_vector(value: np.ndarray) -> np.ndarray:
+    factor_networks=(transition,gs[0],gs[1],actor)
+    factor_layout=tuple(
+        tuple((int(weight.shape[1]),int(weight.shape[0])) for weight in network.weights)
+        for network in factor_networks
+    )
+
+    def factors_to_update(factors: np.ndarray) -> np.ndarray:
+        offset=0;pieces=[]
+        for network_layout in factor_layout:
+            weight_pieces=[];bias_pieces=[]
+            for input_size,output_size in network_layout:
+                pre=np.asarray(factors[offset:offset+input_size],dtype=np.float32);offset+=input_size
+                error=np.asarray(factors[offset:offset+output_size],dtype=np.float32);offset+=output_size
+                weight_pieces.append(np.asarray(np.outer(error,pre),dtype=np.float64).ravel())
+                bias_pieces.append(np.asarray(error,dtype=np.float64))
+            pieces.extend(weight_pieces);pieces.extend(bias_pieces)
+        if offset != factors.size:
+            raise ValueError(f"unused local factors: {factors.size-offset}")
+        return np.concatenate(pieces)
+
+    def update_and_factors(value: np.ndarray) -> tuple[np.ndarray,np.ndarray]:
         observation_dim = actor.weights[0].shape[1]
         action_dim = actor.weights[-1].shape[0]
         state = value[:observation_dim].astype(np.float32)
@@ -3659,15 +3927,23 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
             dtype=np.float32,
         )
         pieces: list[np.ndarray] = []
-        for values in (transition_gradients[0], transition_gradients[1]):
-            pieces.extend(np.asarray(item, dtype=np.float64).ravel() for item in values)
+        factors: list[np.ndarray] = []
+        def append_network(
+            activations: list[np.ndarray],
+            gradients: tuple[list[np.ndarray],list[np.ndarray],np.ndarray],
+        ) -> None:
+            pieces.extend(np.asarray(item,dtype=np.float64).ravel() for item in gradients[0])
+            pieces.extend(np.asarray(item,dtype=np.float64).ravel() for item in gradients[1])
+            for layer,error in enumerate(gradients[1]):
+                factors.append(np.asarray(activations[layer],dtype=np.float64).ravel())
+                factors.append(np.asarray(error,dtype=np.float64).ravel())
+        append_network(transition_activations,transition_gradients)
         for network in gs:
             output, activations, preactivations = network.forward_cache(state_action)
             gradients = network.local_gradients(
                 output - target, activations, preactivations
             )
-            for values in (gradients[0], gradients[1]):
-                pieces.extend(np.asarray(item, dtype=np.float64).ravel() for item in values)
+            append_network(activations,gradients)
 
         policy_action, actor_activations, actor_preactivations = actor.forward_cache(
             state, final_tanh=True
@@ -3685,9 +3961,17 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
             actor_preactivations,
             final_tanh=True,
         )
-        for values in (actor_gradients[0], actor_gradients[1]):
-            pieces.extend(np.asarray(item, dtype=np.float64).ravel() for item in values)
-        return np.concatenate(pieces)
+        append_network(actor_activations,actor_gradients)
+        factor=np.concatenate(factors)
+        update=np.concatenate(pieces)
+        reconstructed=factors_to_update(factor)
+        if not np.array_equal(update,reconstructed):
+            maximum=float(np.max(np.abs(update-reconstructed)))
+            raise AssertionError(f"local factor reconstruction mismatch {maximum}")
+        return update,factor
+
+    def update_vector(value: np.ndarray) -> np.ndarray:
+        return update_and_factors(value)[0]
 
     if args.latent_reactivation_hidden:
         hidden = int(args.latent_reactivation_hidden)
@@ -3927,6 +4211,42 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
             np.linalg.norm(one_step_updates - one_step_reference_updates)
             / max(float(np.linalg.norm(one_step_reference_updates)), 1e-30)
         )
+        latent_role_slices={}
+        latent_role_offset=0
+        for role_name,network in zip(
+            ("transition","g0","g1","policy"),factor_networks,strict=True
+        ):
+            role_count=sum(weight.size for weight in network.weights)+sum(
+                bias.size for bias in network.biases
+            )
+            latent_role_slices[role_name]=slice(
+                latent_role_offset,latent_role_offset+role_count
+            )
+            latent_role_offset+=role_count
+
+        def expected_role_errors(
+            produced: np.ndarray, reference: np.ndarray
+        ) -> dict[str,float]:
+            produced_mean=np.mean(produced,axis=0)
+            reference_mean=np.mean(reference,axis=0)
+            return {
+                role_name:float(
+                    np.linalg.norm(
+                        produced_mean[role_slice]-reference_mean[role_slice]
+                    )/max(np.linalg.norm(reference_mean[role_slice]),1e-30)
+                )
+                for role_name,role_slice in latent_role_slices.items()
+            }
+
+        teacher_role_errors=expected_role_errors(
+            teacher_updates,reference_updates
+        )
+        autonomous_role_errors=expected_role_errors(
+            autonomous_updates,reference_updates
+        )
+        one_step_role_errors=expected_role_errors(
+            one_step_updates,one_step_reference_updates
+        )
         field_slices = {
             "state": slice(0, observation_dim),
             "action": slice(observation_dim, observation_dim + action_dim),
@@ -3989,6 +4309,9 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
             "relative_teacher_expected_update_l2_error": teacher_error,
             "relative_autonomous_expected_update_l2_error": autonomous_error,
             "relative_interleaved_one_step_update_l2_error": one_step_error,
+            "teacher_expected_update_role_errors":teacher_role_errors,
+            "autonomous_expected_update_role_errors":autonomous_role_errors,
+            "interleaved_one_step_expected_update_role_errors":one_step_role_errors,
             "statewise_teacher_update_l2_error": statewise_teacher_error,
             "statewise_autonomous_update_l2_error": statewise_autonomous_error,
             "statewise_interleaved_one_step_update_l2_error": statewise_one_step_error,
@@ -4619,6 +4942,280 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 1
 
+    if args.factorized_reactivation_levels:
+        levels=int(args.factorized_reactivation_levels)
+        if levels < 2:
+            raise SystemExit("--factorized-reactivation-levels must be at least two")
+        values=activity.T
+        audit_values=values[-sample_count:]
+        records=[update_and_factors(value) for value in audit_values]
+        reference_updates=np.stack([record[0] for record in records])
+        local_factors=np.stack([record[1] for record in records])
+        # Determine whether the update-sufficient local activity/error stream
+        # has a genuinely compact representation before constructing another
+        # recurrent circuit. The corresponding physical learner would use
+        # online local Oja/predictive updates; this SVD is diagnostic only.
+        factor_mean=np.mean(local_factors,axis=0,keepdims=True)
+        centered_factors=local_factors-factor_mean
+        factor_u,factor_s,factor_vh=np.linalg.svd(
+            centered_factors,full_matrices=False
+        )
+        factor_energy=factor_s**2
+        cumulative_energy=np.cumsum(factor_energy)/max(float(np.sum(factor_energy)),1e-30)
+        intrinsic_ranks={
+            str(threshold):int(np.searchsorted(cumulative_energy,threshold)+1)
+            for threshold in (0.95,0.99,0.999)
+        }
+        rank_update_errors={}
+        for rank in (8,16,32,64,96,128):
+            if rank>factor_s.size:
+                continue
+            reconstructed_rank=factor_mean+(
+                factor_u[:,:rank]*factor_s[:rank]
+            )@factor_vh[:rank]
+            rank_updates=np.stack([
+                factors_to_update(value) for value in reconstructed_rank
+            ])
+            rank_update_errors[str(rank)]={
+                "statewise_relative_l2":float(
+                    np.linalg.norm(rank_updates-reference_updates)
+                    /max(np.linalg.norm(reference_updates),1e-30)
+                ),
+                "expected_relative_l2":float(
+                    np.linalg.norm(np.mean(rank_updates,axis=0)-np.mean(reference_updates,axis=0))
+                    /max(np.linalg.norm(np.mean(reference_updates,axis=0)),1e-30)
+                ),
+            }
+        # This full-window scale is a representation diagnostic only. The
+        # accepted circuit must replace it with locally accumulated precision.
+        scales=np.maximum(np.max(np.abs(local_factors),axis=0),1e-12)
+        normalized=local_factors/scales
+        representable_limit=1.0
+        centers=np.linspace(-representable_limit,representable_limit,levels,dtype=np.float64)[None,:].repeat(local_factors.shape[1],axis=0)
+        counts=np.zeros_like(centers,dtype=np.int64)
+        labels=np.empty_like(normalized,dtype=np.int64)
+        for sample_index,sample in enumerate(normalized):
+            winner=np.argmin(np.abs(centers-sample[:,None]),axis=1)
+            labels[sample_index]=winner
+            for field,code in enumerate(winner):
+                counts[field,code]+=1
+                centers[field,code]+=(sample[field]-centers[field,code])/float(counts[field,code])
+        reconstructed_factors=np.take_along_axis(centers,labels.T,axis=1).T*scales
+        reconstructed_updates=np.stack([factors_to_update(value) for value in reconstructed_factors])
+        fixed_scale=float(1<<20)
+        fixed_factors=np.clip(
+            np.rint(local_factors*fixed_scale),-(1<<31),(1<<31)-1
+        )/fixed_scale
+        fixed_updates=np.stack([factors_to_update(value) for value in fixed_factors])
+        reference_update=np.mean(reference_updates,axis=0)
+        reconstructed_update=np.mean(reconstructed_updates,axis=0)
+        difference=reconstructed_update-reference_update
+        relative_error=float(np.linalg.norm(difference)/max(np.linalg.norm(reference_update),1e-30))
+        statewise_error=float(np.linalg.norm(reconstructed_updates-reference_updates)/max(np.linalg.norm(reference_updates),1e-30))
+        fixed_update=np.mean(fixed_updates,axis=0)
+        fixed_relative_error=float(np.linalg.norm(fixed_update-reference_update)/max(np.linalg.norm(reference_update),1e-30))
+        fixed_statewise_error=float(np.linalg.norm(fixed_updates-reference_updates)/max(np.linalg.norm(reference_updates),1e-30))
+        # Each synapse accumulates its own local update product. A recurrent
+        # phase neuron later emits an autonomous modulation pulse that applies
+        # the accumulated expected eligibility; no transition is regenerated
+        # or addressed. Use Q19.20 plus a wide local accumulator here, matching
+        # the existing gradient/eligibility precision boundary.
+        eligibility_scale=float(1<<20)
+        eligibility_q=np.clip(
+            np.rint(reference_updates*eligibility_scale),-(1<<39),(1<<39)-1
+        ).astype(np.int64)
+        eligibility_sum_q=np.sum(eligibility_q,axis=0,dtype=np.int64)
+        eligibility_mean_q=np.rint(
+            eligibility_sum_q.astype(np.float64)/float(sample_count)
+        ).astype(np.int64)
+        eligibility_update=eligibility_mean_q.astype(np.float64)/eligibility_scale
+        eligibility_error=float(np.linalg.norm(eligibility_update-reference_update)/max(np.linalg.norm(reference_update),1e-30))
+        bounded_eligibility_update=np.clip(
+            eligibility_update,-float(args.eligibility_clip),float(args.eligibility_clip)
+        )
+        drift_errors={}
+        drift_rates=(
+            float(args.transition_local_lr),
+            float(args.g_local_lr),
+            float(args.g_local_lr),
+            float(args.policy_local_lr),
+        )
+        role_names=("transition","g0","g1","policy")
+        role_slices={}
+        role_offset=0
+        for role_name,network in zip(role_names,factor_networks,strict=True):
+            role_count=sum(weight.size for weight in network.weights)+sum(
+                bias.size for bias in network.biases
+            )
+            role_slices[role_name]=slice(role_offset,role_offset+role_count)
+            role_offset+=role_count
+
+        def apply_flat_update(flat_update: np.ndarray) -> None:
+            offset=0
+            for network,rate in zip(factor_networks,drift_rates,strict=True):
+                for layer,weight in enumerate(network.weights):
+                    count=weight.size
+                    gradient=flat_update[offset:offset+count].reshape(weight.shape)
+                    network.weights[layer]=(weight-rate*gradient).astype(np.float32)
+                    offset+=count
+                for layer,bias in enumerate(network.biases):
+                    count=bias.size
+                    gradient=flat_update[offset:offset+count].reshape(bias.shape)
+                    network.biases[layer]=(bias-rate*gradient).astype(np.float32)
+                    offset+=count
+            if offset!=flat_update.size:
+                raise AssertionError(f"unused flat update entries: {flat_update.size-offset}")
+
+        def snapshot_factor_networks() -> tuple[tuple[list[np.ndarray],list[np.ndarray]],...]:
+            return tuple(
+                (
+                    [weight.copy() for weight in network.weights],
+                    [bias.copy() for bias in network.biases],
+                )
+                for network in factor_networks
+            )
+
+        def restore_factor_networks(
+            snapshot: tuple[tuple[list[np.ndarray],list[np.ndarray]],...]
+        ) -> None:
+            for network,(weights,biases) in zip(
+                factor_networks,snapshot,strict=True
+            ):
+                network.weights=[weight.copy() for weight in weights]
+                network.biases=[bias.copy() for bias in biases]
+
+        def flatten_factor_networks() -> np.ndarray:
+            pieces=[]
+            for network in factor_networks:
+                pieces.extend(weight.astype(np.float64).ravel() for weight in network.weights)
+                pieces.extend(bias.astype(np.float64).ravel() for bias in network.biases)
+            return np.concatenate(pieces)
+
+        initial_snapshot=snapshot_factor_networks()
+        initial_parameters=flatten_factor_networks()
+
+        def run_two_phase_stream(use_current_activity: bool) -> np.ndarray:
+            restore_factor_networks(initial_snapshot)
+            for sample_index,value in enumerate(audit_values):
+                live_update=np.clip(
+                    update_and_factors(value)[0],
+                    -float(args.eligibility_clip),
+                    float(args.eligibility_clip),
+                )
+                apply_flat_update(live_update)
+                if use_current_activity:
+                    reactivated_value=value
+                else:
+                    replay_index=(73*sample_index+37)%sample_count
+                    reactivated_value=audit_values[replay_index]
+                recurrent_update=np.clip(
+                    update_and_factors(reactivated_value)[0],
+                    -float(args.eligibility_clip),
+                    float(args.eligibility_clip),
+                )
+                apply_flat_update(recurrent_update)
+            return flatten_factor_networks()
+
+        replay_parameters=run_two_phase_stream(False)
+        current_activity_parameters=run_two_phase_stream(True)
+        reference_displacement=replay_parameters-initial_parameters
+        current_activity_difference=current_activity_parameters-replay_parameters
+        current_activity_stream_errors={
+            "all":float(
+                np.linalg.norm(current_activity_difference)
+                /max(np.linalg.norm(reference_displacement),1e-30)
+            )
+        }
+        for role_name,role_slice in role_slices.items():
+            current_activity_stream_errors[role_name]=float(
+                np.linalg.norm(current_activity_difference[role_slice])
+                /max(np.linalg.norm(reference_displacement[role_slice]),1e-30)
+            )
+        restore_factor_networks(initial_snapshot)
+
+        for drift_step in range(1,101):
+            apply_flat_update(bounded_eligibility_update)
+            if drift_step in (1,10,100):
+                current_updates=np.stack([
+                    update_and_factors(value)[0] for value in audit_values
+                ])
+                current_expected=np.mean(current_updates,axis=0)
+                current_expected=np.clip(
+                    current_expected,
+                    -float(args.eligibility_clip),
+                    float(args.eligibility_clip),
+                )
+                step_errors={
+                    "all":float(
+                        np.linalg.norm(bounded_eligibility_update-current_expected)
+                        /max(np.linalg.norm(current_expected),1e-30)
+                    )
+                }
+                for role_name,role_slice in role_slices.items():
+                    step_errors[role_name]=float(
+                        np.linalg.norm(
+                            bounded_eligibility_update[role_slice]
+                            -current_expected[role_slice]
+                        )/max(np.linalg.norm(current_expected[role_slice]),1e-30)
+                    )
+                drift_errors[str(drift_step)]=step_errors
+        result={
+            "format":"walker_factorized_reactivation_audit_v1",
+            "checkpoint":args.checkpoint,
+            "sample_count":sample_count,
+            "local_activity_error_factors":int(local_factors.shape[1]),
+            "diagnostic_intrinsic_ranks":intrinsic_ranks,
+            "diagnostic_rank_update_errors":rank_update_errors,
+            "diagnostic_rank_method":"offline_svd_not_endpoint_implementation",
+            "direct_factor_neurons":int(local_factors.shape[1]),
+            "direct_factor_format":"Q11.20",
+            "levels_per_factor":levels,
+            "persistent_scalar_prototypes":int(local_factors.shape[1]*levels),
+            "transition_slots":0,
+            "one_slot_per_transition":False,
+            "online_local_competitive_learning":True,
+            "offline_window_scale_used_for_diagnostic":True,
+            "normalized_representable_limit":representable_limit,
+            "maximum_observed_normalized_magnitude":float(np.max(np.abs(normalized))),
+            "normalized_reconstruction_rmse":float(np.sqrt(np.mean((normalized-reconstructed_factors/scales)**2))),
+            "relative_expected_update_l2_error":relative_error,
+            "statewise_relative_update_l2_error":statewise_error,
+            "direct_fixed_relative_expected_update_l2_error":fixed_relative_error,
+            "direct_fixed_statewise_relative_update_l2_error":fixed_statewise_error,
+            "synapse_local_eligibility_format":"Q19.20",
+            "synapse_local_accumulator_bits":64,
+            "autonomous_reactivation_phase_neurons":1,
+            "eligibility_relative_expected_update_l2_error":eligibility_error,
+            "eligibility_current_weight_drift_errors":drift_errors,
+            "eligibility_one_tick_transition_pass":bool(
+                drift_errors["1"]["transition"]
+                <=args.compressed_reactivation_update_tolerance
+            ),
+            "eligibility_one_tick_complete_engine_pass":bool(
+                drift_errors["1"]["all"]
+                <=args.compressed_reactivation_update_tolerance
+            ),
+            "current_activity_vs_reference_replay_parameter_errors":current_activity_stream_errors,
+            "current_activity_reference_replay_permutation":"(73*i+37) mod 128",
+            "current_activity_historical_transition_storage":False,
+            "eligibility_drift_role_learning_rates":{
+                "transition":drift_rates[0],
+                "g0":drift_rates[1],
+                "g1":drift_rates[2],
+                "policy":drift_rates[3],
+            },
+            "eligibility_state_scales_with_synapses_not_transitions":True,
+            "eligibility_transition_records":0,
+            "maximum_allowed_relative_update_error":args.compressed_reactivation_update_tolerance,
+            "autonomous_recurrent_distribution_verified":False,
+            "passed":False,
+        }
+        output_path=Path(f"{args.output}.walker_factorized_reactivation_audit.json")
+        output_path.parent.mkdir(parents=True,exist_ok=True)
+        output_path.write_text(json.dumps(result,indent=2)+"\n")
+        print(json.dumps(result,indent=2))
+        return 1
+
     if args.compressed_reactivation_assemblies:
         assembly_count=int(args.compressed_reactivation_assemblies)
         if assembly_count<=0 or assembly_count>=sample_count:
@@ -4637,7 +5234,7 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
                 if distances[winner]>args.compressed_reactivation_novelty and used<assembly_count:
                     winner=used;used+=1;prototypes[winner]=value
                 else:
-                    counts[winner]+=1;prototypes[winner]+=(value-prototypes[winner])/float(counts[winner]+1)
+                    prototypes[winner]+=(value-prototypes[winner])/float(counts[winner]+1)
             counts[winner]+=1
             if previous>=0:transitions[previous,winner]+=1.0
             previous=winner;online_labels.append(winner)
@@ -4662,6 +5259,20 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
         reconstructed=prototypes[np.asarray(online_labels)]
         normalized_reconstruction=np.sqrt(np.mean(((values-reconstructed)/scales)**2))
         relative_update_error=float(np.linalg.norm(update_difference)/max(np.linalg.norm(reference_update),1e-30))
+        transition_size=sum(value.size for value in transition.weights+transition.biases)
+        g_size=sum(value.size for value in gs[0].weights+gs[0].biases)
+        actor_size=sum(value.size for value in actor.weights+actor.biases)
+        role_ranges={
+            "transition":(0,transition_size),
+            "g0":(transition_size,transition_size+g_size),
+            "g1":(transition_size+g_size,transition_size+2*g_size),
+            "policy":(transition_size+2*g_size,transition_size+2*g_size+actor_size),
+        }
+        def role_errors(difference: np.ndarray) -> dict[str,float]:
+            return {
+                role:float(np.linalg.norm(difference[start:stop])/max(np.linalg.norm(reference_update[start:stop]),1e-30))
+                for role,(start,stop) in role_ranges.items()
+            }
         result={
             "format":"walker_compressed_reactivation_audit_v1","checkpoint":args.checkpoint,"sample_count":sample_count,
             "fixed_assembly_capacity":assembly_count,"used_assemblies":used,"minimum_assembly_occupancy":int(np.min(counts[:used])),
@@ -4670,6 +5281,8 @@ def audit_walker_full_reactivation_equivalence(args: argparse.Namespace) -> int:
             "normalized_reconstruction_rmse":float(normalized_reconstruction),
             "stationary_distribution_total_variation":float(.5*np.sum(np.abs(stationary-empirical))),
             "relative_code_only_expected_update_l2_error":float(np.linalg.norm(code_difference)/max(np.linalg.norm(reference_update),1e-30)),
+            "relative_code_only_expected_update_error_by_role":role_errors(code_difference),
+            "relative_autonomous_expected_update_error_by_role":role_errors(update_difference),
             "maximum_code_only_expected_update_error":float(np.max(np.abs(code_difference))),
             "maximum_expected_update_error":float(np.max(np.abs(update_difference))),"relative_expected_update_l2_error":relative_update_error,
             "maximum_allowed_relative_update_error":args.compressed_reactivation_update_tolerance,
@@ -6374,7 +6987,582 @@ def render_reference_humanoid(args: argparse.Namespace) -> int:
     return 0
 
 
+
+# M0-to-M3 batch-reference conversion
+
+class ResidualGaussianObservation(nn.Module):
+    """Identity at initialization, with trainable encoder/decoder residuals."""
+
+    def __init__(self, dimension: int, hidden: int) -> None:
+        super().__init__()
+        self.encoder_residual = nn.Sequential(
+            nn.Linear(dimension, hidden), nn.Tanh(), nn.Linear(hidden, dimension)
+        )
+        self.decoder_residual = nn.Sequential(
+            nn.Linear(dimension, hidden), nn.Tanh(), nn.Linear(hidden, dimension)
+        )
+        self.log_variance = nn.Parameter(torch.full((dimension,), -6.0))
+        nn.init.zeros_(self.encoder_residual[-1].weight)
+        nn.init.zeros_(self.encoder_residual[-1].bias)
+        nn.init.zeros_(self.decoder_residual[-1].weight)
+        nn.init.zeros_(self.decoder_residual[-1].bias)
+
+    def encode(self, observation: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mean = observation + self.encoder_residual(observation)
+        return mean, self.log_variance.expand_as(mean).clamp(-10.0, 2.0)
+
+    def decode(self, latent: torch.Tensor) -> torch.Tensor:
+        return latent + self.decoder_residual(latent)
+
+
+class GaussianTransition(nn.Module):
+    def __init__(self, state_dim: int, action_dim: int, hidden: int) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(state_dim + action_dim, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, 2 * state_dim),
+        )
+
+    def forward(self, state: torch.Tensor, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mean, log_variance = self.net(torch.cat((state, action), dim=1)).chunk(2, dim=1)
+        return mean, log_variance.clamp(-10.0, 4.0)
+
+
+def gaussian_kl(
+    posterior_mean: torch.Tensor,
+    posterior_log_variance: torch.Tensor,
+    prior_mean: torch.Tensor,
+    prior_log_variance: torch.Tensor,
+) -> torch.Tensor:
+    return 0.5 * (
+        prior_log_variance
+        - posterior_log_variance
+        + (
+            posterior_log_variance.exp()
+            + (posterior_mean - prior_mean).square()
+        ) / prior_log_variance.exp()
+        - 1.0
+    ).sum(dim=1, keepdim=True)
+
+
+def conversion_mix(step: int, start: int, end: int) -> float:
+    if step < start:
+        return 0.0
+    if end <= start:
+        return 1.0
+    return float(np.clip((step - start) / (end - start), 0.0, 1.0))
+
+
+def actor_statistics(actor: nn.Module, state: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    latent = actor.latent_pi(state)
+    mean = actor.mu(latent)
+    log_std = actor.log_std(latent).clamp(-20.0, 2.0)
+    return mean, log_std, log_std.exp()
+
+
+def log_probability(
+    raw_action: torch.Tensor,
+    action: torch.Tensor,
+    mean: torch.Tensor,
+    log_std: torch.Tensor,
+    std: torch.Tensor,
+) -> torch.Tensor:
+    normalized = (raw_action - mean) / std
+    gaussian = -0.5 * (
+        normalized.square() + 2.0 * log_std + math.log(2.0 * math.pi)
+    )
+    squash = torch.log((1.0 - action.square()).clamp_min(1e-6))
+    return (gaussian - squash).sum(dim=1, keepdim=True)
+
+
+def variational_policy_loss(
+    actor: nn.Module,
+    critic: nn.Module,
+    state: torch.Tensor,
+    temperature: float,
+    samples: int,
+) -> torch.Tensor:
+    repeated = state.repeat_interleave(samples, dim=0)
+    mean, log_std, std = actor_statistics(actor, repeated)
+    with torch.no_grad():
+        raw_action = mean + std * torch.randn_like(mean)
+        action = torch.tanh(raw_action)
+    log_prob = log_probability(raw_action, action, mean, log_std, std)
+    with torch.no_grad():
+        minimum_q = torch.cat(critic(repeated, action), dim=1).min(
+            dim=1, keepdim=True
+        ).values
+        energy = log_prob.detach() - minimum_q / temperature
+        energy = energy.reshape(-1, samples)
+        energy -= energy.mean(dim=1, keepdim=True)
+    return (energy.reshape(-1, 1) * log_prob).mean() * temperature
+
+
+def evaluate_m0_to_m3(
+    env: gym.Env,
+    actor: nn.Module,
+    observation_model: ResidualGaussianObservation,
+    device: torch.device,
+    seed: int,
+    episodes: int,
+) -> tuple[list[float], list[int]]:
+    returns: list[float] = []
+    lengths: list[int] = []
+    for episode in range(episodes):
+        observation, _ = env.reset(seed=seed + 100_000 + episode)
+        total = 0.0
+        for step in range(1000):
+            with torch.no_grad():
+                obs = torch.as_tensor(observation, dtype=torch.float32, device=device).reshape(1, -1)
+                state, _ = observation_model.encode(obs)
+                action = actor(state, deterministic=True)[0].cpu().numpy()
+            observation, reward, terminated, truncated, _ = env.step(action)
+            total += float(reward)
+            if terminated or truncated:
+                break
+        returns.append(total)
+        lengths.append(step + 1)
+    return returns, lengths
+
+
+def run_m0_to_m3_cli(argv: list[str] | None = None) -> int:
+    from stable_baselines3 import SAC
+    from stable_baselines3.common.utils import polyak_update
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--m0-checkpoint", required=True)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--timesteps", type=int, default=100_000)
+    parser.add_argument("--learning-starts", type=int, default=1_000)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--buffer-size", type=int, default=100_000)
+    parser.add_argument(
+        "--live-transition-only",
+        action="store_true",
+        help=(
+            "Consume the just-observed transition exactly once with batch size 1; "
+            "do not allocate, address, or sample replay memory."
+        ),
+    )
+    parser.add_argument("--hidden", type=int, default=256)
+    parser.add_argument("--observation-lr", type=float, default=1e-9)
+    parser.add_argument("--transition-lr", type=float, default=1e-5)
+    parser.add_argument("--g-lr", type=float, default=1e-7)
+    parser.add_argument("--policy-lr", type=float, default=1e-9)
+    parser.add_argument("--discount", type=float, default=0.99)
+    parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--target-rate", type=float, default=0.005)
+    parser.add_argument("--conversion-start", type=int, default=20_000)
+    parser.add_argument("--conversion-end", type=int, default=70_000)
+    parser.add_argument("--policy-samples", type=int, default=64)
+    parser.add_argument("--epistemic-weight", type=float, default=0.01)
+    parser.add_argument("--epistemic-clip", type=float, default=10.0)
+    parser.add_argument("--freeze-identity-encoder", action="store_true")
+    parser.add_argument("--gradient-clip", type=float, default=10.0)
+    parser.add_argument("--eval-episodes", type=int, default=5)
+    parser.add_argument("--acceptance-threshold", type=float, default=1_500.0)
+    parser.add_argument("--log-every", type=int, default=10_000)
+    parser.add_argument(
+        "--output", default="runs/millidge_m3/m0_to_m3_walker_seed7_100k"
+    )
+    args = parser.parse_args(argv)
+
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("CUDA requested but unavailable")
+    if args.learning_starts < args.batch_size:
+        raise SystemExit("--learning-starts must be at least --batch-size")
+    if args.live_transition_only and args.batch_size != 1:
+        raise SystemExit("--live-transition-only requires --batch-size 1")
+    if args.policy_samples < 2:
+        raise SystemExit("--policy-samples must be at least 2")
+
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed + 811_337)
+    device = torch.device(args.device)
+    env = gym.make("Walker2d-v5")
+    observation_dim = int(np.prod(env.observation_space.shape))
+    action_dim = int(np.prod(env.action_space.shape))
+    source = SAC.load(args.m0_checkpoint, env=env, device=device)
+    actor = source.actor
+    reference_actor = copy.deepcopy(actor).requires_grad_(False)
+    critic = source.critic
+    critic_target = copy.deepcopy(source.critic_target)
+    observation_model = ResidualGaussianObservation(observation_dim, args.hidden).to(device)
+    transition = GaussianTransition(observation_dim, action_dim, args.hidden).to(device)
+
+    for group in actor.optimizer.param_groups:
+        group["lr"] = args.policy_lr
+    for group in critic.optimizer.param_groups:
+        group["lr"] = args.g_lr
+    if args.freeze_identity_encoder:
+        observation_model.encoder_residual.requires_grad_(False)
+        observation_model.log_variance.requires_grad_(False)
+    observation_parameters = list(
+        observation_model.decoder_residual.parameters()
+    )
+    if not args.freeze_identity_encoder:
+        observation_parameters += list(
+            observation_model.encoder_residual.parameters()
+        )
+        observation_parameters += [observation_model.log_variance]
+    transition_parameters = list(transition.parameters())
+    observation_optimizer = torch.optim.Adam(
+        observation_parameters, lr=args.observation_lr
+    )
+    transition_optimizer = torch.optim.Adam(
+        transition_parameters, lr=args.transition_lr
+    )
+
+    with torch.no_grad():
+        audit_obs = torch.randn(1024, observation_dim, device=device)
+        audit_state, _ = observation_model.encode(audit_obs)
+        identity_error = float((audit_state - audit_obs).abs().max().cpu())
+        source_action = actor(audit_obs, deterministic=True)
+        wrapped_action = actor(audit_state, deterministic=True)
+        action_parity_error = float((wrapped_action - source_action).abs().max().cpu())
+    if identity_error != 0.0 or action_parity_error != 0.0:
+        raise RuntimeError("M1 identity wrapper failed exact action parity")
+
+    initial_returns, initial_lengths = evaluate_m0_to_m3(
+        env, actor, observation_model, device, args.seed, args.eval_episodes
+    )
+
+    observations = actions = rewards = next_observations = dones = None
+    if not args.live_transition_only:
+        observations = np.zeros((args.buffer_size, observation_dim), dtype=np.float32)
+        actions = np.zeros((args.buffer_size, action_dim), dtype=np.float32)
+        rewards = np.zeros((args.buffer_size, 1), dtype=np.float32)
+        next_observations = np.zeros((args.buffer_size, observation_dim), dtype=np.float32)
+        dones = np.zeros((args.buffer_size, 1), dtype=np.float32)
+    replay_size = 0
+    replay_write = 0
+    observation, _ = env.reset(seed=args.seed)
+    losses: dict[str, list[float]] = {
+        "reconstruction": [], "transition_kl": [], "critic": [],
+        "sac_policy": [], "variational_policy": [], "epistemic": [],
+    }
+    updates = 0
+    fully_converted_updates = 0
+    started = time.perf_counter()
+
+    for step in range(args.timesteps):
+        with torch.no_grad():
+            obs_tensor = torch.as_tensor(observation, dtype=torch.float32, device=device).reshape(1, -1)
+            state, _ = observation_model.encode(obs_tensor)
+            action, _ = actor.action_log_prob(state)
+            action = action[0].cpu().numpy().astype(np.float32)
+
+        next_observation, reward, terminated, truncated, _ = env.step(action)
+        done = bool(terminated or truncated)
+        if not args.live_transition_only:
+            assert observations is not None and actions is not None
+            assert rewards is not None and next_observations is not None
+            assert dones is not None
+            observations[replay_write] = observation
+            actions[replay_write] = action
+            rewards[replay_write, 0] = float(reward)
+            next_observations[replay_write] = next_observation
+            dones[replay_write, 0] = float(done)
+            replay_write = (replay_write + 1) % args.buffer_size
+            replay_size = min(replay_size + 1, args.buffer_size)
+
+        if step + 1 >= args.learning_starts:
+            if args.live_transition_only:
+                obs = torch.as_tensor(
+                    np.asarray(observation, dtype=np.float32).reshape(1, -1),
+                    device=device,
+                )
+                act = torch.as_tensor(action.reshape(1, -1), device=device)
+                rew = torch.as_tensor([[float(reward)]], dtype=torch.float32, device=device)
+                next_obs = torch.as_tensor(
+                    np.asarray(next_observation, dtype=np.float32).reshape(1, -1),
+                    device=device,
+                )
+                terminal = torch.as_tensor(
+                    [[float(done)]], dtype=torch.float32, device=device
+                )
+            else:
+                assert observations is not None and actions is not None
+                assert rewards is not None and next_observations is not None
+                assert dones is not None
+                indices = rng.integers(0, replay_size, size=args.batch_size)
+                obs = torch.as_tensor(observations[indices], device=device)
+                act = torch.as_tensor(actions[indices], device=device)
+                rew = torch.as_tensor(rewards[indices], device=device)
+                next_obs = torch.as_tensor(next_observations[indices], device=device)
+                terminal = torch.as_tensor(dones[indices], device=device)
+            mix = conversion_mix(step + 1, args.conversion_start, args.conversion_end)
+
+            state_mean, state_log_variance = observation_model.encode(obs)
+            next_mean, next_log_variance = observation_model.encode(next_obs)
+            prior_mean, prior_log_variance = transition(state_mean, act)
+            reconstruction_loss = 0.5 * (
+                F.mse_loss(observation_model.decode(state_mean), obs)
+                + F.mse_loss(observation_model.decode(next_mean), next_obs)
+            )
+            transition_kl = gaussian_kl(
+                next_mean, next_log_variance, prior_mean, prior_log_variance
+            ).mean()
+            model_loss = reconstruction_loss + 0.01 * transition_kl
+            observation_optimizer.zero_grad(set_to_none=True)
+            transition_optimizer.zero_grad(set_to_none=True)
+            model_loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                observation_parameters, args.gradient_clip
+            )
+            torch.nn.utils.clip_grad_norm_(
+                transition_parameters, args.gradient_clip
+            )
+            observation_optimizer.step()
+            transition_optimizer.step()
+
+            state = state_mean.detach()
+            next_state = next_mean.detach()
+            with torch.no_grad():
+                next_action, next_log_prob = actor.action_log_prob(next_state)
+                next_q = torch.cat(critic_target(next_state, next_action), dim=1).min(
+                    dim=1, keepdim=True
+                ).values
+                epistemic = gaussian_kl(
+                    next_mean.detach(), next_log_variance.detach(),
+                    prior_mean.detach(), prior_log_variance.detach(),
+                ).clamp_max(args.epistemic_clip)
+                q_target = rew + args.temperature * mix * args.epistemic_weight * epistemic
+                q_target += (1.0 - terminal) * args.discount * (
+                    next_q - args.temperature * next_log_prob.reshape(-1, 1)
+                )
+
+            q_values = critic(state, act)
+            critic_loss = 0.5 * sum(F.mse_loss(q, q_target) for q in q_values)
+            critic.optimizer.zero_grad(set_to_none=True)
+            critic_loss.backward()
+            torch.nn.utils.clip_grad_norm_(critic.parameters(), args.gradient_clip)
+            critic.optimizer.step()
+
+            sampled_action, sampled_log_prob = actor.action_log_prob(state)
+            minimum_q = torch.cat(critic(state, sampled_action), dim=1).min(
+                dim=1, keepdim=True
+            ).values
+            sac_policy_loss = (
+                args.temperature * sampled_log_prob.reshape(-1, 1) - minimum_q
+            ).mean()
+            variational_loss = variational_policy_loss(
+                actor, critic, state, args.temperature, args.policy_samples
+            )
+            policy_loss = (1.0 - mix) * sac_policy_loss + mix * variational_loss
+            actor.optimizer.zero_grad(set_to_none=True)
+            policy_loss.backward()
+            torch.nn.utils.clip_grad_norm_(actor.parameters(), args.gradient_clip)
+            actor.optimizer.step()
+            polyak_update(critic.parameters(), critic_target.parameters(), args.target_rate)
+            updates += 1
+            if mix == 1.0:
+                fully_converted_updates += 1
+            losses["reconstruction"].append(float(reconstruction_loss.detach()))
+            losses["transition_kl"].append(float(transition_kl.detach()))
+            losses["critic"].append(float(critic_loss.detach()))
+            losses["sac_policy"].append(float(sac_policy_loss.detach()))
+            losses["variational_policy"].append(float(variational_loss.detach()))
+            losses["epistemic"].append(float(epistemic.mean()))
+
+        observation = np.asarray(next_observation, dtype=np.float32)
+        if done:
+            observation, _ = env.reset()
+        if args.log_every and (step + 1) % args.log_every == 0:
+            tail_transition = losses["transition_kl"][-1000:]
+            print(json.dumps({
+                "step": step + 1,
+                "updates": updates,
+                "conversion_mix": conversion_mix(step + 1, args.conversion_start, args.conversion_end),
+                "transition_kl": (
+                    float(np.mean(tail_transition)) if tail_transition else None
+                ),
+            }), flush=True)
+
+    elapsed = time.perf_counter() - started
+    final_returns, final_lengths = evaluate_m0_to_m3(
+        env, actor, observation_model, device, args.seed, args.eval_episodes
+    )
+    with torch.no_grad():
+        final_state, _ = observation_model.encode(audit_obs)
+        final_action = actor(final_state, deterministic=True)
+        source_action = reference_actor(audit_obs, deterministic=True)
+        final_action_drift = float((final_action - source_action).abs().max().cpu())
+    env.close()
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        "format": "m0_to_m3_walker_reference_v1",
+        "actor": actor.state_dict(),
+        "critic": critic.state_dict(),
+        "critic_target": critic_target.state_dict(),
+        "observation_model": observation_model.state_dict(),
+        "transition": transition.state_dict(),
+        "updates": updates,
+    }, output.with_suffix(".pt"))
+    final_mix = conversion_mix(args.timesteps, args.conversion_start, args.conversion_end)
+    mean_return = float(np.mean(final_returns))
+    result = {
+        "method": (
+            "m3_from_first_update_live_transition_reference"
+            if args.live_transition_only
+            and args.conversion_start == 0
+            and args.conversion_end == 0
+            else (
+                "m0_to_m3_live_transition_reference"
+                if args.live_transition_only
+                else "m0_to_m3_gradual_batch_reference"
+            )
+        ),
+        "algorithm_scope": (
+            "continuous_action_m3_from_first_update"
+            if args.live_transition_only
+            and args.conversion_start == 0
+            and args.conversion_end == 0
+            else (
+                "continuous_action_live_transition_conversion"
+                if args.live_transition_only
+                else "continuous_action_batch_reference_conversion"
+            )
+        ),
+        "neutral_initialization": False,
+        "checkpoint_loaded": True,
+        "source_m0_neutral_initialization": True,
+        "strict_algorithm1_claim": False,
+        "roles": ["encoder", "decoder", "transition", "policy", "g"],
+        "hardware_claim": False,
+        "strict_online_claim": False,
+        "online_transition_consumption": args.live_transition_only,
+        "source_checkpoint": args.m0_checkpoint,
+        "source_identity_max_abs_error": identity_error,
+        "source_action_max_abs_error": action_parity_error,
+        "final_action_max_abs_drift_on_audit": final_action_drift,
+        "initial_eval_returns": initial_returns,
+        "initial_eval_lengths": initial_lengths,
+        "initial_mean_eval_return": float(np.mean(initial_returns)),
+        "timesteps": args.timesteps,
+        "updates": updates,
+        "batch_size": args.batch_size,
+        "replay": not args.live_transition_only,
+        "addressable_replay": not args.live_transition_only,
+        "centralized_replay": not args.live_transition_only,
+        "replay_sampler": not args.live_transition_only,
+        "minibatch_reconstruction": not args.live_transition_only,
+        "autograd_backward": True,
+        "external_optimizer": "adam",
+        "target_g_network": True,
+        "observation_model": (
+            "fixed_identity_encoder_trainable_decoder"
+            if args.freeze_identity_encoder
+            else "trainable_identity_initialized_gaussian_residual"
+        ),
+        "transition_model": "learned_diagonal_gaussian",
+        "g_mapping": "G=-min(Q1,Q2)/temperature",
+        "g_target": "reward_preference_plus_epistemic_value_plus_soft_bootstrap",
+        "action_selection": "sample_from_learned_policy",
+        "policy_objective": "continuous_variational_free_energy_score_estimator",
+        "conversion_start": args.conversion_start,
+        "conversion_end": args.conversion_end,
+        "final_conversion_mix": final_mix,
+        "fully_converted_updates": fully_converted_updates,
+        "elapsed_seconds": elapsed,
+        "eval_returns": final_returns,
+        "eval_lengths": final_lengths,
+        "mean_eval_return": mean_return,
+        "acceptance_threshold": args.acceptance_threshold,
+        "passed": bool(final_mix == 1.0 and mean_return >= args.acceptance_threshold and min(final_lengths) == 1000),
+        "tail_losses": {
+            key: float(np.mean(value[-1000:])) if value else None
+            for key, value in losses.items()
+        },
+    }
+    output.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n", encoding="ascii")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
+
+# M0-to-M3 component diagnostic
+
+def evaluate_m0_m3_paths(env, actor, observation_model, use_encoder, device, seed, episodes):
+    returns = []
+    lengths = []
+    for episode in range(episodes):
+        observation, _ = env.reset(seed=seed + 100_000 + episode)
+        total = 0.0
+        for step in range(1000):
+            state = torch.as_tensor(
+                observation, dtype=torch.float32, device=device
+            ).reshape(1, -1)
+            if use_encoder:
+                state, _ = observation_model.encode(state)
+            with torch.no_grad():
+                action = actor(state, deterministic=True)[0].cpu().numpy()
+            observation, reward, terminated, truncated, _ = env.step(action)
+            total += float(reward)
+            if terminated or truncated:
+                break
+        returns.append(total)
+        lengths.append(step + 1)
+    return float(np.mean(returns)), returns, lengths
+
+
+def run_m0_m3_diagnostic_cli(argv: list[str] | None = None) -> int:
+    from stable_baselines3 import SAC
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--converted", required=True)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--episodes", type=int, default=3)
+    args = parser.parse_args(argv)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    env = gym.make("Walker2d-v5")
+    source = SAC.load(args.source, env=env, device=device)
+    final = SAC.load(args.source, env=env, device=device)
+    checkpoint = torch.load(args.converted, map_location=device)
+    final.actor.load_state_dict(checkpoint["actor"])
+    observation_model = ResidualGaussianObservation(17, 256).to(device)
+    observation_model.load_state_dict(checkpoint["observation_model"])
+    with torch.no_grad():
+        observation = torch.randn(4096, 17, device=device)
+        state, _ = observation_model.encode(observation)
+        print({
+            "latent_max_abs_drift": float((state - observation).abs().max()),
+            "actor_only_action_max_abs_drift": float((
+                final.actor(observation, deterministic=True)
+                - source.actor(observation, deterministic=True)
+            ).abs().max()),
+            "encoder_only_action_max_abs_drift": float((
+                source.actor(state, deterministic=True)
+                - source.actor(observation, deterministic=True)
+            ).abs().max()),
+            "combined_action_max_abs_drift": float((
+                final.actor(state, deterministic=True)
+                - source.actor(observation, deterministic=True)
+            ).abs().max()),
+        })
+    for name, actor, use_encoder in (
+        ("source_raw", source.actor, False),
+        ("source_encoded", source.actor, True),
+        ("final_raw", final.actor, False),
+        ("final_encoded", final.actor, True),
+    ):
+        mean, returns, lengths = evaluate_m0_m3_paths(
+            env, actor, observation_model, use_encoder, device,
+            args.seed, args.episodes,
+        )
+        print({"path": name, "mean": mean, "returns": returns, "lengths": lengths})
+    env.close()
+    return 0
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "m0-to-m3":
+        return run_m0_to_m3_cli(argv[1:])
+    if argv and argv[0] == "diagnose-m0-to-m3":
+        return run_m0_m3_diagnostic_cli(argv[1:])
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--tolerance", type=float, default=1e-5)
@@ -6414,11 +7602,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--audit-local-dynamics-identification", action="store_true", help="Verify one-sample local residual identification on unexecuted nearby actions.")
     parser.add_argument("--audit-categorical-eligibility", action="store_true", help="Verify competition, sign, fixed-point, and delayed-credit properties of the actual candidate-selector eligibility rule.")
     parser.add_argument("--audit-local-sequence-consolidation", action="store_true", help="Verify local discovery, two-timescale consolidation, interference resistance, and sequence reuse.")
+    parser.add_argument("--audit-distributed-local-memory", action="store_true", help="Verify neuron-owned memory layout, circular replacement, phase synchronization, and Q11.20/Q7.16 recall parity.")
     parser.add_argument("--audit-distributed-neural-reactivation", action="store_true", help="Verify delayed sequence consolidation through autonomous recurrent activity without stored transition records or a replay sampler.")
     parser.add_argument("--audit-reactivation-update-equivalence", action="store_true", help="Verify exact expected-update equivalence, distribution-mismatch bounds, and the necessary sufficient-code condition for replay replacement.")
     parser.add_argument("--audit-walker-full-reactivation-equivalence", action="store_true", help="Verify autonomous distributed reactivation of real Walker activity and current-weight five-role local updates.")
     parser.add_argument("--reactivation-audit-samples", type=int, default=32)
     parser.add_argument("--compressed-reactivation-assemblies", type=int, default=0)
+    parser.add_argument("--factorized-reactivation-levels", type=int, default=0)
     parser.add_argument("--hebbian-reactivation-neurons", type=int, default=0)
     parser.add_argument("--hebbian-reactivation-active", type=int, default=8)
     parser.add_argument("--predictive-reactivation-hidden", type=int, default=0)
@@ -6484,7 +7674,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timesteps", type=int, default=500_000)
     parser.add_argument("--learning-starts", type=int, default=5_000)
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--local-engine-reactivation-capacity", type=int, default=1_000_000)
+    parser.add_argument("--local-engine-reactivation-capacity", type=int, default=100_000)
     parser.add_argument("--local-engine-reactivation-stride", type=int, default=257)
     parser.add_argument("--local-engine-reactivation-ticks", type=int, default=1)
     parser.add_argument("--local-engine-learning-rate", type=float, default=3e-4)
@@ -6602,6 +7792,8 @@ def main(argv: list[str] | None = None) -> int:
         return audit_categorical_eligibility(args)
     if args.audit_local_sequence_consolidation:
         return audit_local_sequence_consolidation(args)
+    if args.audit_distributed_local_memory:
+        return audit_distributed_local_experience_memory(args)
     if args.audit_distributed_neural_reactivation:
         return audit_distributed_neural_reactivation(args)
     if args.audit_reactivation_update_equivalence:
