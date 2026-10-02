@@ -4076,3 +4076,69 @@ PASS: distributed neuron-owned memory/reactivation is wired into the generated
 NOT:  Walker trajectory/action/update parity, full acquisition, OpenLane route,
       post-layout parity, or GDS signoff.
 ```
+
+## Walker RTL Parity Ladder Recheck (2026-10-02)
+
+After slimming `scripts/inference_engine.py`, `scripts/main_flow.py` still needed
+the historical fixed-point oracle helpers `fixed_round_shift` and `FixedLocalMLP`
+to generate Walker RTL expected vectors. Those helpers were restored as
+compatibility/audit code only; the slim learner algorithm was not broadened.
+
+Verification commands:
+
+```text
+python3 scripts/main_flow.py --audit-walker-trajectory-only \
+  --walker-trajectory runs/golden_walker_integration/walker2d_bittrue_recovery_trajectory.npz
+
+python3 scripts/main_flow.py --walker-reactivation-sram-parity-only \
+  --out-dir runs/walker_sram_reactivation_parity_current
+
+python3 scripts/main_flow.py --walker-canonical-synapse-only \
+  --walker-engine-only \
+  --out-dir runs/walker_canonical_engine_current \
+  --walker-engine-ticks 2
+
+python3 scripts/main_flow.py --walker-canonical-synapse-only \
+  --walker-physical-engine-only \
+  --out-dir runs/walker_physical_engine_current \
+  --walker-engine-ticks 1
+```
+
+Observed results:
+
+```text
+trajectory audit: PASS
+trajectory_sha256: a20d550ebd128a7e621aea834b6f580dd1e8eb491b1a91f19ba6a94b03c1b8fc
+steps: 3000
+failure_step: 2576
+stable_recovery_step: 2693
+
+SRAM reactivation parity: PASS
+adaptive_cells_compared: 290633
+memory_field_owners: 42
+centralized_replay: false
+global_sampler: false
+motor_action_during_reactivation: false
+boundary: Capacity-100000 Sky130 SRAM update parity.
+
+canonical Walker engine: PASS
+checked: 2 complete sensor-to-action ticks
+
+physical-neuron Walker engine: PASS
+checked: 1 complete sensor-to-action tick
+checkpoint: runs/walker_physical_engine_current/walker_physical_boot.vlt
+```
+
+Completed boundary:
+
+```text
+PASS: hash-bound Walker trajectory oracle still audits; distributed SRAM
+      reactivation/memory update parity still passes across 290,633 adaptive
+      cells; canonical Walker RTL engine still passes two uninterrupted
+      sensor-to-action ticks; physical-neuron Walker engine still passes one
+      complete sensor-to-action tick and saves a boot checkpoint.
+NOT:  full 3000-tick physical trajectory parity, from-neutral hardware-faithful
+      Walker acquisition, post-layout representative trace replay, DRC/LVS,
+      extracted timing, or GDS signoff.
+```
+

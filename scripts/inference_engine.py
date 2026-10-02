@@ -956,6 +956,188 @@ def audit_local_target_copy(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 1
 
 
+def fixed_round_shift(value: np.ndarray, shift: int) -> np.ndarray:
+    """Signed ties-to-even integer shift used by the Q7.16 RTL."""
+    value = np.asarray(value, dtype=np.int64)
+    magnitude = np.abs(value)
+    quotient = magnitude >> shift
+    remainder = magnitude & ((1 << shift) - 1)
+    half = 1 << (shift - 1)
+    quotient += (
+        (remainder > half) | ((remainder == half) & ((quotient & 1) != 0))
+    ).astype(np.int64)
+    return np.where(value < 0, -quotient, quotient)
+
+
+@dataclass
+class FixedLocalMLP:
+    """Bit-true Q7.16 network with Q32 per-synapse update residue."""
+
+    weight_accumulators: list[np.ndarray]
+    bias_accumulators: list[np.ndarray]
+    frac_bits: int = 16
+    total_bits: int = 24
+    gradient_bits: int = 32
+
+    @classmethod
+    def from_local(
+        cls,
+        source: LocalMLP,
+        *,
+        frac_bits: int = 16,
+        total_bits: int = 24,
+        gradient_bits: int = 32,
+    ) -> "FixedLocalMLP":
+        scale = 1 << frac_bits
+        q_min, q_max = -(1 << (total_bits - 1)), (1 << (total_bits - 1)) - 1
+        weights = [
+            np.clip(np.rint(value * scale), q_min, q_max).astype(np.int64)
+            << 16
+            for value in source.weights
+        ]
+        biases = [
+            np.clip(np.rint(value * scale), q_min, q_max).astype(np.int64)
+            << 16
+            for value in source.biases
+        ]
+        return cls(weights, biases, frac_bits, total_bits, gradient_bits)
+
+    def visible_weights(self) -> list[np.ndarray]:
+        return [self.saturate(fixed_round_shift(value, 16)) for value in self.weight_accumulators]
+
+    def visible_biases(self) -> list[np.ndarray]:
+        return [self.saturate(fixed_round_shift(value, 16)) for value in self.bias_accumulators]
+
+    def saturate(self, value: np.ndarray) -> np.ndarray:
+        return np.clip(value, -(1 << (self.total_bits - 1)), (1 << (self.total_bits - 1)) - 1).astype(np.int64)
+
+    def quantize(self, value: np.ndarray | float) -> np.ndarray:
+        return self.saturate(np.rint(np.asarray(value) * (1 << self.frac_bits)).astype(np.int64))
+
+    def saturate_gradient(self, value: np.ndarray) -> np.ndarray:
+        return np.clip(
+            value,
+            -(1 << (self.gradient_bits - 1)),
+            (1 << (self.gradient_bits - 1)) - 1,
+        ).astype(np.int64)
+
+    def quantize_gradient(self, value: np.ndarray | float) -> np.ndarray:
+        return self.saturate_gradient(
+            np.rint(np.asarray(value) * (1 << self.frac_bits)).astype(np.int64)
+        )
+
+    def multiply(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        return self.saturate(fixed_round_shift(np.asarray(left, dtype=np.int64) * np.asarray(right, dtype=np.int64), self.frac_bits))
+
+    def forward_cache(self, value: np.ndarray, *, final_tanh: bool = False) -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
+        state = self.quantize(value) if not np.issubdtype(np.asarray(value).dtype, np.integer) else self.saturate(value)
+        activations = [state]
+        preactivations: list[np.ndarray] = []
+        weights, biases = self.visible_weights(), self.visible_biases()
+        for index, (weight, bias) in enumerate(zip(weights, biases)):
+            wide = weight @ state + (bias << self.frac_bits)
+            preactivation = self.saturate(fixed_round_shift(wide, self.frac_bits))
+            preactivations.append(preactivation)
+            state = preactivation
+            if index + 1 < len(weights):
+                state = np.maximum(state, 0)
+            elif final_tanh:
+                lut_index = np.minimum(np.abs(state) >> (self.frac_bits - 8), 1024)
+                lut = np.rint(np.tanh(np.arange(1025) / 256.0) * (1 << self.frac_bits)).astype(np.int64)
+                state = lut[lut_index] * np.where(state < 0, -1, 1)
+            activations.append(state)
+        return state, activations, preactivations
+
+    def forward_batch(self, values: np.ndarray, *, final_tanh: bool = False) -> np.ndarray:
+        """Evaluate independent hardware lanes with identical bit-true math."""
+        state = self.quantize(values) if not np.issubdtype(np.asarray(values).dtype, np.integer) else self.saturate(values)
+        weights, biases = self.visible_weights(), self.visible_biases()
+        for index, (weight, bias) in enumerate(zip(weights, biases)):
+            wide = state @ weight.T + (bias[None, :] << self.frac_bits)
+            state = self.saturate(fixed_round_shift(wide, self.frac_bits))
+            if index + 1 < len(weights):
+                state = np.maximum(state, 0)
+            elif final_tanh:
+                lut_index = np.minimum(np.abs(state) >> (self.frac_bits - 8), 1024)
+                lut = np.rint(np.tanh(np.arange(1025) / 256.0) * (1 << self.frac_bits)).astype(np.int64)
+                state = lut[lut_index] * np.where(state < 0, -1, 1)
+        return state
+
+    def local_gradients(self, output_error: np.ndarray, activations: list[np.ndarray], preactivations: list[np.ndarray], *, final_tanh: bool = False) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray]:
+        error = self.quantize_gradient(output_error) if not np.issubdtype(np.asarray(output_error).dtype, np.integer) else self.saturate_gradient(output_error)
+        weights = self.visible_weights()
+        weight_gradients = [np.empty(0, dtype=np.int64)] * len(weights)
+        bias_gradients = [np.empty(0, dtype=np.int64)] * len(weights)
+        one = 1 << self.frac_bits
+        for index in range(len(weights) - 1, -1, -1):
+            if index + 1 == len(weights) and final_tanh:
+                derivative = one - self.multiply(activations[index + 1], activations[index + 1])
+                error = self.saturate_gradient(fixed_round_shift(error * derivative, self.frac_bits))
+            elif index + 1 < len(weights):
+                error = np.where(preactivations[index] > 0, error, 0)
+            products = error[:, None] * activations[index][None, :]
+            weight_gradients[index] = self.saturate_gradient(fixed_round_shift(products, self.frac_bits))
+            bias_gradients[index] = error.copy()
+            error = self.saturate_gradient(fixed_round_shift(weights[index].T @ error, self.frac_bits))
+        return weight_gradients, bias_gradients, error
+
+    def apply_gradients(self, weight_gradients: list[np.ndarray], bias_gradients: list[np.ndarray], learning_rate: float, *, modulation: float = 1.0, clip: float = 10.0) -> None:
+        rate_q30 = int(np.rint(learning_rate * (1 << 30)))
+        modulation_q = int(self.quantize(modulation))
+        clip_q = int(self.quantize(clip))
+
+        def modulate_and_clip(gradient: np.ndarray) -> np.ndarray:
+            if modulation_q == 0:
+                return np.zeros_like(gradient, dtype=np.int64)
+            threshold = (clip_q << self.frac_bits) // abs(modulation_q)
+            large = np.abs(gradient) > threshold
+            result = np.empty_like(gradient, dtype=np.int64)
+            safe = ~large
+            result[safe] = fixed_round_shift(
+                gradient[safe] * modulation_q, self.frac_bits
+            )
+            result[large] = np.where(
+                (gradient[large] < 0) ^ (modulation_q < 0),
+                -clip_q,
+                clip_q,
+            )
+            return np.clip(result, -clip_q, clip_q)
+
+        for index in range(len(self.weight_accumulators)):
+            weight_modulated = modulate_and_clip(weight_gradients[index])
+            bias_modulated = modulate_and_clip(bias_gradients[index])
+            weight_delta = fixed_round_shift(weight_modulated * rate_q30, 14)
+            bias_delta = fixed_round_shift(bias_modulated * rate_q30, 14)
+            self.weight_accumulators[index] -= weight_delta
+            self.bias_accumulators[index] -= bias_delta
+
+    def supervised_step(self, value: np.ndarray, target: np.ndarray, learning_rate: float, *, final_tanh: bool = False) -> tuple[np.ndarray, float]:
+        output, activations, preactivations = self.forward_cache(value, final_tanh=final_tanh)
+        target_q = (
+            self.quantize(target)
+            if not np.issubdtype(np.asarray(target).dtype, np.integer)
+            else self.saturate(target)
+        )
+        error = self.saturate(output - target_q)
+        gradients = self.local_gradients(error, activations, preactivations, final_tanh=final_tanh)
+        self.apply_gradients(gradients[0], gradients[1], learning_rate)
+        return output, float(np.mean((error / (1 << self.frac_bits)) ** 2))
+
+    def polyak_from(self, source: "FixedLocalMLP", rate: float) -> None:
+        rate_q30 = int(np.rint(rate * (1 << 30)))
+        for index in range(len(self.weight_accumulators)):
+            self.weight_accumulators[index] += fixed_round_shift((source.weight_accumulators[index] - self.weight_accumulators[index]) * rate_q30, 30)
+            self.bias_accumulators[index] += fixed_round_shift((source.bias_accumulators[index] - self.bias_accumulators[index]) * rate_q30, 30)
+
+    def clone(self) -> "FixedLocalMLP":
+        return FixedLocalMLP(
+            [value.copy() for value in self.weight_accumulators],
+            [value.copy() for value in self.bias_accumulators],
+            self.frac_bits,
+            self.total_bits,
+            self.gradient_bits,
+        )
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
