@@ -4142,3 +4142,39 @@ NOT:  full 3000-tick physical trajectory parity, from-neutral hardware-faithful
       extracted timing, or GDS signoff.
 ```
 
+## Walker Physical-Neuron Three-Tick Parity Extension (2026-10-02)
+
+The existing saved physical-neuron Walker boot checkpoint was reused to extend
+bounded physical action/candidate parity from one tick to three consecutive
+sensor-to-action ticks. This run uses the already generated physical hierarchy
+and does not change the learning algorithm or replay/local-memory mechanism.
+
+Verification commands:
+
+```text
+runs/walker_physical_engine_current/obj_physical_engine/Vwalker_physical_engine \
+  +TICKS=2 \
+  +RESTORE_CHECKPOINT=runs/walker_physical_engine_current/walker_physical_boot.vlt
+
+runs/walker_physical_engine_current/obj_physical_engine/Vwalker_physical_engine \
+  +TICKS=3 \
+  +RESTORE_CHECKPOINT=runs/walker_physical_engine_current/walker_physical_boot.vlt
+```
+
+Observed results:
+
+```text
+PASS walker_physical_engine (2 complete sensor-to-action ticks)
+PASS walker_physical_engine (3 complete sensor-to-action ticks)
+```
+
+Completed boundary:
+
+```text
+PASS: physical-neuron Walker action vector and selected-candidate parity now
+      pass for three consecutive ticks from the saved boot checkpoint.
+NOT:  full 3000-tick physical trajectory parity, internal role-state/error/update
+      parity, from-neutral hardware-faithful acquisition, post-layout replay,
+      DRC/LVS, extracted timing, or GDS signoff.
+```
+
