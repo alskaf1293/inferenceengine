@@ -127,6 +127,163 @@ class LocalBatch:
     dones: torch.Tensor
 
 
+def local_batch_from_replay_data(replay_data) -> LocalBatch:
+    """Convert SB3 replay samples to the explicit batch record used by audits."""
+    return LocalBatch(
+        observations=replay_data.observations,
+        actions=replay_data.actions,
+        rewards=replay_data.rewards,
+        next_observations=replay_data.next_observations,
+        dones=replay_data.dones,
+    )
+
+
+def local_batch_from_replay_slots(model, indices: np.ndarray, device: torch.device) -> LocalBatch:
+    """Read fixed replay slots as a candidate local scheduled batch."""
+    buffer = model.replay_buffer
+    observations = buffer.observations[indices]
+    actions = buffer.actions[indices]
+    rewards = buffer.rewards[indices]
+    next_observations = buffer.next_observations[indices]
+    dones = buffer.dones[indices]
+    if observations.ndim >= 3 and observations.shape[1] == 1:
+        observations = observations[:, 0]
+        actions = actions[:, 0]
+        rewards = rewards[:, 0]
+        next_observations = next_observations[:, 0]
+        dones = dones[:, 0]
+    return LocalBatch(
+        observations=torch.as_tensor(observations, dtype=torch.float32, device=device),
+        actions=torch.as_tensor(actions, dtype=torch.float32, device=device),
+        rewards=torch.as_tensor(rewards, dtype=torch.float32, device=device).reshape(-1, 1),
+        next_observations=torch.as_tensor(next_observations, dtype=torch.float32, device=device),
+        dones=torch.as_tensor(dones, dtype=torch.float32, device=device).reshape(-1, 1),
+    )
+
+
+def flattened_gradients(parameters: Sequence[torch.nn.Parameter]) -> torch.Tensor:
+    parts: list[torch.Tensor] = []
+    for parameter in parameters:
+        if parameter.grad is None:
+            parts.append(torch.zeros_like(parameter).reshape(-1))
+        else:
+            parts.append(parameter.grad.detach().reshape(-1).clone())
+    return torch.cat(parts) if parts else torch.zeros(0)
+
+
+def cosine_similarity(left: torch.Tensor, right: torch.Tensor) -> float:
+    denominator = torch.linalg.vector_norm(left) * torch.linalg.vector_norm(right)
+    if float(denominator) == 0.0:
+        return 1.0 if torch.equal(left, right) else 0.0
+    return float(torch.dot(left, right) / denominator)
+
+
+def batch_update_signature(
+    model,
+    batch: LocalBatch,
+    args: argparse.Namespace,
+    ent_coef: torch.Tensor,
+    seed: int,
+) -> dict[str, float | int | torch.Tensor]:
+    """Measure the actual loss and gradient direction for one replay batch."""
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        next_actions, next_log_prob = model.actor.action_log_prob(batch.next_observations)
+        next_q = torch.cat(
+            model.critic_target(batch.next_observations, next_actions), dim=1
+        ).min(dim=1, keepdim=True).values
+        next_q -= ent_coef * next_log_prob.reshape(-1, 1)
+        target_q = batch.rewards + (1.0 - batch.dones) * args.discount * next_q
+
+    model.critic.optimizer.zero_grad()
+    current_q = model.critic(batch.observations, batch.actions)
+    critic_loss = 0.5 * sum(F.mse_loss(q, target_q) for q in current_q)
+    critic_loss.backward()
+    critic_grad = flattened_gradients(list(model.critic.parameters()))
+    model.critic.optimizer.zero_grad()
+
+    model.actor.optimizer.zero_grad()
+    if args.policy_objective == "sac":
+        torch.manual_seed(seed)
+        sampled_action, sampled_log_prob = model.actor.action_log_prob(batch.observations)
+        minimum_q = torch.cat(
+            model.critic(batch.observations, sampled_action), dim=1
+        ).min(dim=1, keepdim=True).values
+        actor_loss = (ent_coef * sampled_log_prob.reshape(-1, 1) - minimum_q).mean()
+    else:
+        torch.manual_seed(seed)
+        actor_loss = variational_policy_loss(
+            model.actor,
+            model.critic,
+            batch.observations,
+            ent_coef,
+            args.policy_samples,
+        )
+    actor_loss.backward()
+    actor_grad = flattened_gradients(list(model.actor.parameters()))
+    model.actor.optimizer.zero_grad()
+    model.critic.optimizer.zero_grad()
+
+    return {
+        "critic_loss": float(critic_loss.detach()),
+        "actor_loss": float(actor_loss.detach()),
+        "critic_grad_norm": float(torch.linalg.vector_norm(critic_grad)),
+        "actor_grad_norm": float(torch.linalg.vector_norm(actor_grad)),
+        "critic_grad_count": int(critic_grad.numel()),
+        "actor_grad_count": int(actor_grad.numel()),
+        "critic_grad": critic_grad.cpu(),
+        "actor_grad": actor_grad.cpu(),
+    }
+
+
+def compare_update_signatures(
+    central: dict[str, float | int | torch.Tensor],
+    local: dict[str, float | int | torch.Tensor],
+) -> dict[str, float]:
+    central_critic = central["critic_grad"]
+    central_actor = central["actor_grad"]
+    local_critic = local["critic_grad"]
+    local_actor = local["actor_grad"]
+    assert isinstance(central_critic, torch.Tensor)
+    assert isinstance(central_actor, torch.Tensor)
+    assert isinstance(local_critic, torch.Tensor)
+    assert isinstance(local_actor, torch.Tensor)
+    return {
+        "critic_loss_abs_delta": abs(float(central["critic_loss"]) - float(local["critic_loss"])),
+        "actor_loss_abs_delta": abs(float(central["actor_loss"]) - float(local["actor_loss"])),
+        "critic_grad_cosine": cosine_similarity(central_critic, local_critic),
+        "actor_grad_cosine": cosine_similarity(central_actor, local_actor),
+        "critic_grad_l2_delta": float(torch.linalg.vector_norm(central_critic - local_critic)),
+        "actor_grad_l2_delta": float(torch.linalg.vector_norm(central_actor - local_actor)),
+    }
+
+
+def strip_update_signature(signature: dict[str, float | int | torch.Tensor]) -> dict[str, float | int]:
+    return {
+        key: value
+        for key, value in signature.items()
+        if not isinstance(value, torch.Tensor)
+    }
+
+
+def parse_positive_ints(value: str | None, default: Sequence[int]) -> list[int]:
+    if not value:
+        return list(default)
+    parsed = [int(part.strip()) for part in value.split(",") if part.strip()]
+    if not parsed or any(item < 1 for item in parsed):
+        raise SystemExit("audit stride list must contain positive integers")
+    return parsed
+
+
+def local_candidate_indices(replay_size: int, batch_size: int, phase: int, stride: int) -> np.ndarray:
+    return (phase + np.arange(batch_size, dtype=np.int64) * stride) % replay_size
+
+
+def local_pseudorandom_indices(replay_size: int, batch_size: int, seed: int, draw: int) -> np.ndarray:
+    rng = np.random.default_rng(seed + 1_000_003 * draw)
+    return rng.integers(0, replay_size, size=batch_size, dtype=np.int64)
+
+
 class LocalTransitionMemory:
     """Bounded field-partitioned memory with fixed phase/stride recall.
 
@@ -166,6 +323,7 @@ class LocalTransitionMemory:
         self.recall_phase = 0
         self.permutation_epoch = -1
         self.permutation = np.arange(capacity, dtype=np.int64)
+        self.random_recall = np.random.default_rng(permutation_seed)
 
     def _refresh_permutation(self) -> None:
         epoch = self.recall_phase // self.capacity
@@ -175,7 +333,7 @@ class LocalTransitionMemory:
         if self.schedule == "permutation":
             rng = np.random.default_rng(self.permutation_seed + epoch)
             rng.shuffle(active)
-        elif self.schedule == "cyclic":
+        elif self.schedule in {"cyclic", "pseudorandom"}:
             pass
         else:
             raise ValueError(f"unsupported local schedule: {self.schedule}")
@@ -202,9 +360,12 @@ class LocalTransitionMemory:
     def scheduled_batch(self) -> LocalBatch:
         if self.size < self.batch_size:
             raise RuntimeError("not enough local memory to recall a full batch")
-        self._refresh_permutation()
-        positions = (self.recall_phase + np.arange(self.batch_size, dtype=np.int64) * self.recall_stride) % self.size
-        indices = self.permutation[positions]
+        if self.schedule == "pseudorandom":
+            indices = self.random_recall.integers(0, self.size, size=self.batch_size, dtype=np.int64)
+        else:
+            self._refresh_permutation()
+            positions = (self.recall_phase + np.arange(self.batch_size, dtype=np.int64) * self.recall_stride) % self.size
+            indices = self.permutation[positions]
         self.recall_phase += self.batch_size
         return LocalBatch(
             observations=torch.as_tensor(self.observations[indices], device=self.device),
@@ -422,6 +583,101 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                 else:
                     ent_coef = self.ent_coef_tensor
                 ent_coefs.append(float(ent_coef.detach()))
+
+                if (
+                    args.audit_replay_update
+                    and not getattr(self, "_replay_update_audit_done", False)
+                    and update_index >= args.audit_update_index
+                ):
+                    replay_size = self.replay_buffer.buffer_size if self.replay_buffer.full else self.replay_buffer.pos
+                    if replay_size < batch_size:
+                        raise RuntimeError("replay buffer is smaller than the audited batch")
+                    device = replay_data.observations.device
+                    central_batch = local_batch_from_replay_data(replay_data)
+                    signature_seed = args.seed + 1_000_003 + update_index
+                    central_signature = batch_update_signature(
+                        self, central_batch, args, ent_coef.detach(), signature_seed
+                    )
+                    candidates = []
+                    if args.audit_replay_mode == "fixed":
+                        base_phase = (update_index * batch_size) % replay_size
+                        strides = parse_positive_ints(args.audit_local_strides, [args.local_recall_stride])
+                        phase_count = min(args.audit_phase_count, replay_size)
+                        for stride in strides:
+                            for phase_offset in range(phase_count):
+                                phase = (base_phase + phase_offset) % replay_size
+                                local_indices = local_candidate_indices(replay_size, batch_size, phase, stride)
+                                local_batch = local_batch_from_replay_slots(self, local_indices, device)
+                                local_signature = batch_update_signature(
+                                    self, local_batch, args, ent_coef.detach(), signature_seed
+                                )
+                                comparison = compare_update_signatures(central_signature, local_signature)
+                                candidates.append({
+                                    "mode": "fixed_phase_stride",
+                                    "stride": int(stride),
+                                    "phase": int(phase),
+                                    "indices_preview": local_indices[: min(16, len(local_indices))].astype(int).tolist(),
+                                    "fixed_local_batch": strip_update_signature(local_signature),
+                                    "comparison": comparison,
+                                    "mean_gradient_cosine": float(
+                                        0.5 * (comparison["critic_grad_cosine"] + comparison["actor_grad_cosine"])
+                                    ),
+                                })
+                        format_name = "replay_update_schedule_audit_v1"
+                        claim_detail = "declared fixed phase/stride batches"
+                    else:
+                        for draw in range(args.audit_random_draws):
+                            local_indices = local_pseudorandom_indices(
+                                replay_size, batch_size, args.audit_random_seed, update_index + draw
+                            )
+                            local_batch = local_batch_from_replay_slots(self, local_indices, device)
+                            local_signature = batch_update_signature(
+                                self, local_batch, args, ent_coef.detach(), signature_seed
+                            )
+                            comparison = compare_update_signatures(central_signature, local_signature)
+                            candidates.append({
+                                "mode": "local_pseudorandom",
+                                "draw": int(draw),
+                                "seed": int(args.audit_random_seed),
+                                "indices_preview": local_indices[: min(16, len(local_indices))].astype(int).tolist(),
+                                "fixed_local_batch": strip_update_signature(local_signature),
+                                "comparison": comparison,
+                                "mean_gradient_cosine": float(
+                                    0.5 * (comparison["critic_grad_cosine"] + comparison["actor_grad_cosine"])
+                                ),
+                            })
+                        format_name = "replay_update_pseudorandom_audit_v1"
+                        claim_detail = "local pseudo-random slot batches"
+                    candidates.sort(key=lambda item: item["mean_gradient_cosine"], reverse=True)
+                    best = candidates[0]
+                    audit = {
+                        "format": format_name,
+                        "claim_boundary": (
+                            "Actual learner-state audit comparing one SB3 central-random replay batch "
+                            f"against {claim_detail} from the same live buffer. "
+                            "This measures the update gap; it is not a behavioral success claim."
+                        ),
+                        "policy_objective": args.policy_objective,
+                        "update_index": int(update_index),
+                        "batch_size": int(batch_size),
+                        "replay_size": int(replay_size),
+                        "audit_replay_mode": args.audit_replay_mode,
+                        "audit_random_seed": int(args.audit_random_seed) if args.audit_replay_mode == "pseudorandom" else None,
+                        "audit_random_draws": int(args.audit_random_draws) if args.audit_replay_mode == "pseudorandom" else None,
+                        "tested_strides": [int(stride) for stride in strides] if args.audit_replay_mode == "fixed" else None,
+                        "tested_phase_count": int(phase_count) if args.audit_replay_mode == "fixed" else None,
+                        "entropy_coefficient": float(ent_coef.detach()),
+                        "central_random_batch": strip_update_signature(central_signature),
+                        "best_local_candidate": best,
+                        "candidates": candidates,
+                        "hardware_claim": False,
+                        "passed": False,
+                    }
+                    audit_path = Path(args.audit_replay_update)
+                    audit_path.parent.mkdir(parents=True, exist_ok=True)
+                    audit_path.write_text(json.dumps(audit, indent=2) + "\n")
+                    print(json.dumps({"replay_update_audit": str(audit_path), "best": best["comparison"]}), flush=True)
+                    self._replay_update_audit_done = True
 
                 if (
                     ent_coef_loss is not None
@@ -723,7 +979,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="central uses SB3 replay; local-schedule uses bounded field memory and fixed recall.",
     )
     parser.add_argument("--local-recall-stride", type=int, default=1)
-    parser.add_argument("--local-schedule", choices=("permutation", "cyclic"), default="permutation")
+    parser.add_argument("--local-schedule", choices=("permutation", "cyclic", "pseudorandom"), default="permutation")
     parser.add_argument("--local-permutation-seed", type=int, default=104729)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--policy-learning-rate", type=float)
@@ -745,6 +1001,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
     parser.add_argument("--audit-memory-size", type=int, default=64)
     parser.add_argument("--audit-epochs", type=int, default=4)
+    parser.add_argument("--audit-replay-update", help="Write an actual central-vs-local update audit during central training.")
+    parser.add_argument("--audit-update-index", type=int, default=0)
+    parser.add_argument("--audit-replay-mode", choices=("fixed", "pseudorandom"), default="fixed")
+    parser.add_argument("--audit-local-strides", help="Comma-separated fixed local recall strides to audit.")
+    parser.add_argument("--audit-phase-count", type=int, default=1)
+    parser.add_argument("--audit-random-seed", type=int, default=104729)
+    parser.add_argument("--audit-random-draws", type=int, default=1)
     parser.add_argument("--tolerance", type=float, default=1e-12)
     return parser
 

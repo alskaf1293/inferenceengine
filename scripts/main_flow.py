@@ -38,7 +38,49 @@ DEFAULT_ARTIFACT = (
 )
 ENGINE_KERNELS = ["encoder", "transition", "decoder", "policy", "value"]
 
+LOCAL_RTL_STACK_TESTS = (
+    (
+        "local_replay_memory",
+        ("rtl/local_replay_memory.sv", "tb/tb_local_replay_memory.sv"),
+        "tb_local_replay_memory",
+    ),
+    (
+        "local_replay_neuron",
+        ("rtl/local_replay_memory.sv", "rtl/local_replay_neuron.sv", "tb/tb_local_replay_neuron.sv"),
+        "tb_local_replay_neuron",
+    ),
+    (
+        "local_pc_synapse",
+        ("rtl/local_pc_synapse.sv", "tb/tb_local_pc_synapse.sv"),
+        "tb_local_pc_synapse",
+    ),
+    (
+        "local_pc_neuron",
+        (
+            "rtl/local_replay_memory.sv",
+            "rtl/local_replay_neuron.sv",
+            "rtl/local_pc_synapse.sv",
+            "rtl/local_pc_neuron.sv",
+            "tb/tb_local_pc_neuron.sv",
+        ),
+        "tb_local_pc_neuron",
+    ),
+    (
+        "local_pc_network_slice",
+        (
+            "rtl/local_replay_memory.sv",
+            "rtl/local_replay_neuron.sv",
+            "rtl/local_pc_synapse.sv",
+            "rtl/local_pc_neuron.sv",
+            "rtl/local_pc_network_slice.sv",
+            "tb/tb_local_pc_network_slice.sv",
+        ),
+        "tb_local_pc_network_slice",
+    ),
+)
+
 ROLES = ("encoder", "decoder", "transition", "policy", "value")
+LOCAL_RTL_ENGINE_ROLES = ("encoder", "transition", "decoder", "policy", "value")
 REQUIRED_DEPLOYMENT_FIELDS = (
     "observation_preprocess",
     "role_io",
@@ -1652,6 +1694,380 @@ def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
     print("+ " + " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
 
+
+def run_local_rtl_stack() -> int:
+    build_dir = ROOT / "runs" / "rtl_local_replay"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    for name, sources, top in LOCAL_RTL_STACK_TESTS:
+        output = build_dir / f"{top}.vvp"
+        compile_cmd = [
+            "iverilog",
+            "-g2012",
+            "-Wall",
+            "-o",
+            str(output),
+            *sources,
+        ]
+        print("+ " + " ".join(compile_cmd), flush=True)
+        subprocess.run(compile_cmd, cwd=ROOT, check=True)
+        run_cmd = ["vvp", str(output)]
+        print("+ " + " ".join(run_cmd), flush=True)
+        subprocess.run(run_cmd, cwd=ROOT, check=True)
+
+        lint_cmd = ["verilator", "--lint-only", "--timing", "--Wall", *sources]
+        print("+ " + " ".join(lint_cmd), flush=True)
+        subprocess.run(lint_cmd, cwd=ROOT, check=True)
+        print(f"local RTL stack stage PASS: {name}", flush=True)
+    print("local RTL stack PASS")
+    return 0
+
+
+
+def default_local_rtl_engine_manifest() -> dict:
+    return {
+        "module": "local_rtl_engine_stub",
+        "roles": [
+            {"name": name, "index": idx, "neurons": 2, "fanin": 1}
+            for idx, name in enumerate(LOCAL_RTL_ENGINE_ROLES)
+        ],
+        "data_width": 16,
+        "frac_bits": 8,
+        "addr_width": 4,
+        "batch_size": 16,
+    }
+
+
+def load_local_rtl_engine_manifest(path: Path | None) -> dict:
+    manifest = default_local_rtl_engine_manifest()
+    if path is not None:
+        loaded = json.loads(path.read_text(encoding="ascii"))
+        manifest.update(loaded)
+    roles = manifest.get("roles", [])
+    if not roles:
+        raise ValueError("local RTL engine manifest must declare at least one role")
+    if len(roles) > 8:
+        raise ValueError("generated smoke shell supports up to 8 roles")
+    for idx, role in enumerate(roles):
+        role.setdefault("index", idx)
+        role.setdefault("neurons", 2)
+        role.setdefault("fanin", 1)
+        if role["neurons"] != 2 or role["fanin"] != 1:
+            raise ValueError("current generated shell requires neurons=2 and fanin=1 per role")
+    return manifest
+
+
+def write_generated_local_rtl_engine(out_dir: Path, manifest: dict) -> tuple[Path, Path, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rtl_dir = out_dir / "rtl"
+    tb_dir = out_dir / "tb"
+    rtl_dir.mkdir(parents=True, exist_ok=True)
+    tb_dir.mkdir(parents=True, exist_ok=True)
+
+    module_name = sv_ident(str(manifest.get("module", "local_rtl_engine_stub")))
+    tb_module = f"tb_{module_name}"
+    roles = manifest["roles"]
+    engine_path = rtl_dir / f"{module_name}.sv"
+    tb_path = tb_dir / f"{tb_module}.sv"
+    manifest_path = out_dir / "manifest.json"
+
+    port_decls = [
+        "input  logic clk",
+        "input  logic rst_n",
+        "input  logic recall_start_i",
+        "input  logic load_i",
+        "input  logic [2:0] load_role_i",
+        "input  logic load_neuron_i",
+        "input  logic signed [DATA_WIDTH-1:0] load_weight_i",
+        "input  logic signed [DATA_WIDTH-1:0] load_eligibility_i",
+        "input  logic live_write_i",
+        "input  logic update_i",
+        "input  logic signed [DATA_WIDTH-1:0] decay_i",
+        "input  logic signed [DATA_WIDTH-1:0] learning_rate_i",
+        "output logic recall_valid_o",
+        "output logic recall_done_o",
+    ]
+    for role in roles:
+        ident = sv_ident(role["name"])
+        port_decls.extend([
+            f"input  logic signed [DATA_WIDTH-1:0] {ident}_activity_i",
+            f"input  logic signed [DATA_WIDTH-1:0] {ident}_error_i",
+            f"output logic signed [DATA_WIDTH-1:0] {ident}_sum_o",
+            f"output logic signed [DATA_WIDTH-1:0] {ident}_recall_activity_o",
+        ])
+
+    lines = [
+        "`default_nettype none",
+        "/* verilator lint_off DECLFILENAME */",
+        "",
+        "// Generated composition smoke shell: five named roles built from local PC network slices.",
+        f"module {module_name} #(",
+        "  parameter integer DATA_WIDTH = 16,",
+        "  parameter integer FRAC_BITS = 8,",
+        "  parameter integer ADDR_WIDTH = 4,",
+        "  parameter integer BATCH_SIZE = 16",
+        ")(",
+    ]
+    for idx, decl in enumerate(port_decls):
+        comma = "," if idx + 1 < len(port_decls) else ""
+        lines.append(f"  {decl}{comma}")
+    lines.extend([
+        ");",
+        f"  localparam integer ROLE_COUNT = {len(roles)};",
+        "  logic [ROLE_COUNT-1:0] role_valid;",
+        "  logic [ROLE_COUNT-1:0] role_done;",
+        "  assign recall_valid_o = &role_valid;",
+        "  assign recall_done_o = &role_done;",
+        "",
+    ])
+
+    for role_pos, role in enumerate(roles):
+        ident = sv_ident(role["name"])
+        role_index = int(role["index"])
+        lines.extend([
+            "  /* verilator lint_off UNUSEDSIGNAL */",
+            f"  logic signed [DATA_WIDTH-1:0] {ident}_n1_sum;",
+            f"  logic signed [DATA_WIDTH-1:0] {ident}_n1_recall_activity;",
+            "  /* verilator lint_on UNUSEDSIGNAL */",
+            f"  local_pc_network_slice #(",
+            "    .DATA_WIDTH(DATA_WIDTH),",
+            "    .FRAC_BITS(FRAC_BITS),",
+            "    .ADDR_WIDTH(ADDR_WIDTH),",
+            "    .BATCH_SIZE(BATCH_SIZE)",
+            f"  ) u_{ident} (",
+            "    .clk(clk),",
+            "    .rst_n(rst_n),",
+            "    .recall_start_i(recall_start_i),",
+            f"    .load_i(load_i && (load_role_i == 3'd{role_index})),",
+            "    .load_neuron_i(load_neuron_i),",
+            "    .load_weight_i(load_weight_i),",
+            "    .load_eligibility_i(load_eligibility_i),",
+            "    .live_write_i(live_write_i),",
+            f"    .neuron0_activity_i({ident}_activity_i),",
+            f"    .neuron0_error_i({ident}_error_i),",
+            f"    .neuron1_activity_i({ident}_activity_i),",
+            f"    .neuron1_error_i({ident}_error_i),",
+            "    .update_i(update_i),",
+            "    .decay_i(decay_i),",
+            "    .learning_rate_i(learning_rate_i),",
+            f"    .recall_valid_o(role_valid[{role_pos}]),",
+            f"    .recall_done_o(role_done[{role_pos}]),",
+            f"    .neuron0_sum_o({ident}_sum_o),",
+            f"    .neuron1_sum_o({ident}_n1_sum),",
+            f"    .neuron0_recall_activity_o({ident}_recall_activity_o),",
+            f"    .neuron1_recall_activity_o({ident}_n1_recall_activity)",
+            "  );",
+            "",
+        ])
+    lines.extend([
+        "endmodule",
+        "",
+        "/* verilator lint_on DECLFILENAME */",
+        "`default_nettype wire",
+        "",
+    ])
+    engine_path.write_text("\n".join(lines), encoding="ascii")
+
+    tb = [
+        "`default_nettype none",
+        "",
+        f"module {tb_module};",
+        "  localparam integer DATA_WIDTH = 16;",
+        "",
+        "  logic clk;",
+        "  logic rst_n;",
+        "  logic recall_start;",
+        "  logic load;",
+        "  logic [2:0] load_role;",
+        "  logic load_neuron;",
+        "  logic signed [DATA_WIDTH-1:0] load_weight;",
+        "  logic signed [DATA_WIDTH-1:0] load_eligibility;",
+        "  logic live_write;",
+        "  logic update;",
+        "  logic signed [DATA_WIDTH-1:0] decay;",
+        "  logic signed [DATA_WIDTH-1:0] learning_rate;",
+        "  logic recall_valid;",
+        "  logic recall_done;",
+    ]
+    for role in roles:
+        ident = sv_ident(role["name"])
+        tb.extend([
+            f"  logic signed [DATA_WIDTH-1:0] {ident}_activity;",
+            f"  logic signed [DATA_WIDTH-1:0] {ident}_error;",
+            f"  logic signed [DATA_WIDTH-1:0] {ident}_sum;",
+            f"  logic signed [DATA_WIDTH-1:0] {ident}_recall_activity;",
+        ])
+    tb.extend([
+        "  integer i;",
+        "  integer observed;",
+        "",
+        "  always #5 clk = !clk;",
+        "",
+        f"  {module_name} dut (",
+        "    .clk(clk),",
+        "    .rst_n(rst_n),",
+        "    .recall_start_i(recall_start),",
+        "    .load_i(load),",
+        "    .load_role_i(load_role),",
+        "    .load_neuron_i(load_neuron),",
+        "    .load_weight_i(load_weight),",
+        "    .load_eligibility_i(load_eligibility),",
+        "    .live_write_i(live_write),",
+        "    .update_i(update),",
+        "    .decay_i(decay),",
+        "    .learning_rate_i(learning_rate),",
+        "    .recall_valid_o(recall_valid),",
+        "    .recall_done_o(recall_done),",
+    ])
+    role_ports = []
+    for role in roles:
+        ident = sv_ident(role["name"])
+        role_ports.extend([
+            f"    .{ident}_activity_i({ident}_activity)",
+            f"    .{ident}_error_i({ident}_error)",
+            f"    .{ident}_sum_o({ident}_sum)",
+            f"    .{ident}_recall_activity_o({ident}_recall_activity)",
+        ])
+    for idx, line in enumerate(role_ports):
+        comma = "," if idx + 1 < len(role_ports) else ""
+        tb.append(f"{line}{comma}")
+    tb.extend([
+        "  );",
+        "",
+        "  task load_role_weight(input logic [2:0] role, input logic neuron, input logic signed [DATA_WIDTH-1:0] value);",
+        "    begin",
+        "      @(negedge clk);",
+        "      load = 1'b1;",
+        "      load_role = role;",
+        "      load_neuron = neuron;",
+        "      load_weight = value;",
+        "      load_eligibility = '0;",
+        "      @(posedge clk);",
+        "      @(negedge clk);",
+        "      load = 1'b0;",
+        "    end",
+        "  endtask",
+        "",
+        "  initial begin",
+        "    clk = 1'b0;",
+        "    rst_n = 1'b0;",
+        "    recall_start = 1'b0;",
+        "    load = 1'b0;",
+        "    load_role = '0;",
+        "    load_neuron = 1'b0;",
+        "    load_weight = '0;",
+        "    load_eligibility = '0;",
+        "    live_write = 1'b0;",
+        "    update = 1'b0;",
+        "    decay = 16'sd230;",
+        "    learning_rate = 16'sd26;",
+        "    observed = 0;",
+    ])
+    for role_pos, role in enumerate(roles):
+        ident = sv_ident(role["name"])
+        tb.extend([
+            f"    {ident}_activity = '0;",
+            f"    {ident}_error = '0;",
+        ])
+    tb.extend([
+        "",
+        "    repeat (3) @(posedge clk);",
+        "    rst_n = 1'b1;",
+        "",
+    ])
+    for role_pos, role in enumerate(roles):
+        role_index = int(role["index"])
+        tb.extend([
+            f"    load_role_weight(3'd{role_index}, 1'b0, 16'sd{256 + 32 * role_pos});",
+            f"    load_role_weight(3'd{role_index}, 1'b1, 16'sd{384 + 32 * role_pos});",
+        ])
+    tb.extend([
+        "",
+        "    for (i = 0; i < 16; i = i + 1) begin",
+        "      @(negedge clk);",
+        "      live_write = 1'b1;",
+    ])
+    for role_pos, role in enumerate(roles):
+        ident = sv_ident(role["name"])
+        tb.extend([
+            f"      {ident}_activity = 16'sd{256 + 64 * role_pos} + i[15:0];",
+            f"      {ident}_error = 16'sd{16 + role_pos};",
+        ])
+    tb.extend([
+        "      @(posedge clk);",
+        "    end",
+        "    @(negedge clk);",
+        "    live_write = 1'b0;",
+        "",
+        "    @(negedge clk);",
+        "    recall_start = 1'b1;",
+        "    @(negedge clk);",
+        "    recall_start = 1'b0;",
+        "",
+        "    while (observed < 1) begin",
+        "      @(posedge clk);",
+        "      if (recall_valid) begin",
+        "        observed = observed + 1;",
+        "      end",
+        "    end",
+        "    #1;",
+        "    if (^recall_done === 1'bx) $fatal(1, \"recall_done unknown\");",
+        "",
+    ])
+    for role in roles:
+        ident = sv_ident(role["name"])
+        tb.extend([
+            f"    if (^{ident}_recall_activity === 1'bx) $fatal(1, \"{ident} recalled activity unknown\");",
+            f"    if (^{ident}_sum === 1'bx) $fatal(1, \"{ident} sum unknown\");",
+        ])
+    tb.extend([
+        "    update = 1'b1;",
+        "    @(posedge clk);",
+        "    @(negedge clk);",
+        "    update = 1'b0;",
+        "",
+        f"    $display(\"generated local RTL engine stub PASS: roles={len(roles)}\");",
+        "    $finish;",
+        "  end",
+        "endmodule",
+        "",
+        "`default_nettype wire",
+        "",
+    ])
+    tb_path.write_text("\n".join(tb), encoding="ascii")
+
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
+    return engine_path, tb_path, manifest_path
+
+
+def run_generated_local_rtl_engine(manifest_path: Path | None, out_dir: Path | None) -> int:
+    manifest = load_local_rtl_engine_manifest(manifest_path)
+    build_root = out_dir or Path("runs/local_rtl_engine_stub")
+    build_root = build_root if build_root.is_absolute() else ROOT / build_root
+    engine_path, tb_path, written_manifest = write_generated_local_rtl_engine(build_root, manifest)
+    build_dir = build_root / "build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    sources = [
+        "rtl/local_replay_memory.sv",
+        "rtl/local_replay_neuron.sv",
+        "rtl/local_pc_synapse.sv",
+        "rtl/local_pc_neuron.sv",
+        "rtl/local_pc_network_slice.sv",
+        str(engine_path.relative_to(ROOT)),
+        str(tb_path.relative_to(ROOT)),
+    ]
+    output = build_dir / f"tb_{sv_ident(str(manifest.get('module', 'local_rtl_engine_stub')))}.vvp"
+    compile_cmd = ["iverilog", "-g2012", "-Wall", "-o", str(output), *sources]
+    print("+ " + " ".join(compile_cmd), flush=True)
+    subprocess.run(compile_cmd, cwd=ROOT, check=True)
+    run_cmd = ["vvp", str(output)]
+    print("+ " + " ".join(run_cmd), flush=True)
+    subprocess.run(run_cmd, cwd=ROOT, check=True)
+    lint_cmd = ["verilator", "--lint-only", "--timing", "--Wall", *sources]
+    print("+ " + " ".join(lint_cmd), flush=True)
+    subprocess.run(lint_cmd, cwd=ROOT, check=True)
+    print(json.dumps({"generated_local_rtl_engine_stub": "PASS", "manifest": str(written_manifest.relative_to(ROOT))}, indent=2))
+    return 0
 
 def run_verilator(
     testbench: str,
@@ -7508,6 +7924,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Generate a local-neighbor manifest from a Python artifact, generate RTL, generate equivalence testbenches, and run Verilator.")
     legacy_help = argparse.SUPPRESS
     parser.add_argument("--artifact", type=Path, default=DEFAULT_ARTIFACT)
+    parser.add_argument("--run-local-rtl-stack", action="store_true", help="Run the checked-in local replay/synapse/neuron/network RTL smoke stack and exit.")
+    parser.add_argument("--run-generated-local-rtl-engine", action="store_true", help="Generate and run a tiny five-role local RTL engine shell from local neuron/network primitives and exit.")
+    parser.add_argument("--local-rtl-manifest", type=Path, default=None, help="Optional JSON manifest for --run-generated-local-rtl-engine.")
+    parser.add_argument("--local-rtl-out-dir", type=Path, default=None, help="Output directory for --run-generated-local-rtl-engine.")
     parser.add_argument("--audit-artifact-only", action="store_true", help="Validate the deployment artifact and exit before RTL generation.")
     parser.add_argument("--artifact-audit-report", type=Path, help="Write the deployment-artifact audit as JSON.")
     parser.add_argument("--degree", type=int, default=4)
@@ -7571,6 +7991,10 @@ def main() -> int:
     parser.add_argument("--walker-trajectory", type=Path, help="Complete bit-true Walker trajectory consumed by the RTL parity flow.")
     parser.add_argument("--audit-walker-trajectory-only", action="store_true")
     args = parser.parse_args()
+    if args.run_local_rtl_stack:
+        return run_local_rtl_stack()
+    if args.run_generated_local_rtl_engine:
+        return run_generated_local_rtl_engine(args.local_rtl_manifest, args.local_rtl_out_dir)
     walker_canonical_submode = any((
         args.walker_engine_only,
         args.walker_local_g_layer_only is not None,

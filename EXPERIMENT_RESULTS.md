@@ -3963,3 +3963,43 @@ runs/millidge_m3/local_schedule_variational_batch16_seed7_500k.json
 runs/millidge_m3/local_permutation_variational_batch16_seed7_500k.json
 runs/millidge_m3/slim_smoke_local_target_copy.json
 ```
+
+## Local RTL Stack And Generated Engine Shell (2026-10-02)
+
+A checked-in local RTL stack is now verified through:
+
+```text
+scripts/main_flow.py --run-local-rtl-stack
+```
+
+Passing stages:
+
+```text
+local_replay_memory
+local_replay_neuron
+local_pc_synapse
+local_pc_neuron
+local_pc_network_slice
+```
+
+A generated composition shell is also available through:
+
+```text
+scripts/main_flow.py --run-generated-local-rtl-engine
+```
+
+This shell instantiates the existing local PC network slice once for each named
+role: encoder, transition, decoder, policy, and value/G. It is a composition
+and verification checkpoint for neuron-owned replay memory plus synapse-owned
+PC update state.
+
+Evidence boundary:
+
+```text
+PASS: RTL smoke plus Verilator lint for local replay, neuron-owned replay,
+      synapse-local update, multi-synapse neuron, tiny network slice, and a
+      generated five-role composition shell.
+NOT:  full Walker RTL, GDS, complete Algorithm 1 hardware learner, or
+      hardware-faithful gait acquisition.
+```
+
