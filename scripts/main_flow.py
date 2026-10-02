@@ -1352,6 +1352,219 @@ def write_manifest_markdown(path: Path, manifest: dict[str, object]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+def build_role_ownership_manifest(role: str, module: str, manifest: dict[str, object]) -> dict[str, object]:
+    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+    networks = int(manifest.get("networks", 1))
+    pairs = manifest["layer_pairs"]
+    assert isinstance(pairs, list)
+    neurons: list[dict[str, object]] = []
+    synapses: list[dict[str, object]] = []
+    memories: list[dict[str, object]] = []
+
+    for network in range(networks):
+        for layer_idx, width in enumerate(widths):
+            for neuron_idx in range(width):
+                neuron_id = f"{role}.net{network}.layer{layer_idx}.neuron{neuron_idx}"
+                neurons.append(
+                    {
+                        "id": neuron_id,
+                        "role": role,
+                        "module": module,
+                        "network": network,
+                        "layer": layer_idx,
+                        "index": neuron_idx,
+                        "owner_scope": "neuron",
+                        "state_owned": ["activity", "prediction_error", "bias"],
+                    }
+                )
+                memories.append(
+                    {
+                        "id": f"{neuron_id}.experience_memory",
+                        "owner": neuron_id,
+                        "owner_scope": "neuron",
+                        "fields": ["activity", "prediction_error"],
+                        "bounded": True,
+                        "role_wide": False,
+                    }
+                )
+        for pair_idx, pair in enumerate(pairs):
+            assert isinstance(pair, dict)
+            edges = pair["edges"]
+            assert isinstance(edges, list)
+            for edge_idx, edge in enumerate(edges):
+                assert isinstance(edge, dict)
+                src = f"{role}.net{network}.layer{int(pair['from_layer'])}.neuron{int(edge['lower'])}"
+                dst = f"{role}.net{network}.layer{int(pair['to_layer'])}.neuron{int(edge['upper'])}"
+                synapses.append(
+                    {
+                        "id": f"{dst}.synapse_from.layer{int(pair['from_layer'])}.neuron{int(edge['lower'])}",
+                        "role": role,
+                        "module": module,
+                        "network": network,
+                        "layer_pair": pair_idx,
+                        "edge_index": edge_idx,
+                        "source_neuron": src,
+                        "destination_neuron": dst,
+                        "owner": dst,
+                        "owner_scope": "synapse",
+                        "state_owned": ["weight", "eligibility", "slow_weight_if_enabled"],
+                    }
+                )
+    return {
+        "role": role,
+        "module": module,
+        "numeric": manifest.get("numeric"),
+        "widths": widths,
+        "networks": networks,
+        "neurons": neurons,
+        "synapses": synapses,
+        "local_memories": memories,
+        "counts": {
+            "neurons": len(neurons),
+            "synapses": len(synapses),
+            "local_memories": len(memories),
+        },
+    }
+
+
+def build_engine_ownership_manifest(module: str, blocks: list[tuple[str, str, dict[str, object]]]) -> dict[str, object]:
+    roles = [build_role_ownership_manifest(role, block_module, manifest) for role, block_module, manifest in blocks]
+    return {
+        "schema": "neuron_synapse_ownership_manifest_v1",
+        "engine_module": module,
+        "global_coordination_allowed": ["clock", "reset", "phase", "fan_in_slot", "fixed_modulatory_scalars"],
+        "forbidden_global_owners": [
+            "central_replay_buffer",
+            "global_sampler",
+            "role_wide_experience_store",
+            "layer_wide_experience_store",
+            "central_training_datapath",
+        ],
+        "roles": roles,
+        "counts": {
+            "roles": len(roles),
+            "neurons": sum(int(role["counts"]["neurons"]) for role in roles),  # type: ignore[index]
+            "synapses": sum(int(role["counts"]["synapses"]) for role in roles),  # type: ignore[index]
+            "local_memories": sum(int(role["counts"]["local_memories"]) for role in roles),  # type: ignore[index]
+        },
+    }
+
+
+def audit_engine_ownership_manifest(manifest: dict[str, object]) -> dict[str, object]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    roles = manifest.get("roles")
+    if not isinstance(roles, list) or not roles:
+        errors.append("roles must be a non-empty list")
+        roles = []
+    seen_neurons: set[str] = set()
+    seen_synapses: set[str] = set()
+    for role in roles:
+        if not isinstance(role, dict):
+            errors.append("role entry is not an object")
+            continue
+        role_name = str(role.get("role", "<missing>"))
+        neurons = role.get("neurons")
+        synapses = role.get("synapses")
+        memories = role.get("local_memories")
+        if not isinstance(neurons, list):
+            errors.append(f"{role_name}: neurons must be a list")
+            neurons = []
+        if not isinstance(synapses, list):
+            errors.append(f"{role_name}: synapses must be a list")
+            synapses = []
+        if not isinstance(memories, list):
+            errors.append(f"{role_name}: local_memories must be a list")
+            memories = []
+        role_neurons: set[str] = set()
+        for neuron in neurons:
+            if not isinstance(neuron, dict):
+                errors.append(f"{role_name}: neuron entry is not an object")
+                continue
+            neuron_id = str(neuron.get("id", ""))
+            if not neuron_id:
+                errors.append(f"{role_name}: neuron without id")
+                continue
+            if neuron_id in seen_neurons:
+                errors.append(f"duplicate neuron id: {neuron_id}")
+            seen_neurons.add(neuron_id)
+            role_neurons.add(neuron_id)
+            if neuron.get("owner_scope") != "neuron":
+                errors.append(f"{neuron_id}: owner_scope must be neuron")
+            state_owned = neuron.get("state_owned")
+            if not isinstance(state_owned, list) or not {"activity", "prediction_error", "bias"}.issubset(set(state_owned)):
+                errors.append(f"{neuron_id}: missing required neuron-owned state")
+        for synapse in synapses:
+            if not isinstance(synapse, dict):
+                errors.append(f"{role_name}: synapse entry is not an object")
+                continue
+            synapse_id = str(synapse.get("id", ""))
+            if not synapse_id:
+                errors.append(f"{role_name}: synapse without id")
+                continue
+            if synapse_id in seen_synapses:
+                errors.append(f"duplicate synapse id: {synapse_id}")
+            seen_synapses.add(synapse_id)
+            if synapse.get("owner_scope") != "synapse":
+                errors.append(f"{synapse_id}: owner_scope must be synapse")
+            owner = str(synapse.get("owner", ""))
+            destination = str(synapse.get("destination_neuron", ""))
+            source = str(synapse.get("source_neuron", ""))
+            if owner != destination:
+                errors.append(f"{synapse_id}: synapse owner must equal destination neuron")
+            if destination not in role_neurons:
+                errors.append(f"{synapse_id}: destination neuron is undeclared")
+            if source not in role_neurons:
+                errors.append(f"{synapse_id}: source neuron is undeclared")
+            state_owned = synapse.get("state_owned")
+            if not isinstance(state_owned, list) or "weight" not in state_owned:
+                errors.append(f"{synapse_id}: missing synapse-owned weight")
+        for memory in memories:
+            if not isinstance(memory, dict):
+                errors.append(f"{role_name}: memory entry is not an object")
+                continue
+            memory_id = str(memory.get("id", ""))
+            owner = str(memory.get("owner", ""))
+            if memory.get("owner_scope") != "neuron":
+                errors.append(f"{memory_id}: memory owner_scope must be neuron")
+            if owner not in role_neurons:
+                errors.append(f"{memory_id}: memory owner is undeclared")
+            if memory.get("bounded") is not True:
+                errors.append(f"{memory_id}: memory must be bounded")
+            if memory.get("role_wide") is not False:
+                errors.append(f"{memory_id}: memory must not be role-wide")
+    forbidden = manifest.get("forbidden_global_owners")
+    if not isinstance(forbidden, list) or not forbidden:
+        errors.append("forbidden_global_owners must be declared")
+    counts = manifest.get("counts")
+    if isinstance(counts, dict):
+        if int(counts.get("neurons", -1)) != len(seen_neurons):
+            errors.append("neuron count does not match declared neurons")
+        if int(counts.get("synapses", -1)) != len(seen_synapses):
+            errors.append("synapse count does not match declared synapses")
+    else:
+        errors.append("counts object is missing")
+    return {
+        "schema": "neuron_synapse_ownership_audit_v1",
+        "passed": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "counts": counts if isinstance(counts, dict) else {},
+    }
+
+
+def write_engine_ownership_artifacts(out_dir: Path, module: str, blocks: list[tuple[str, str, dict[str, object]]]) -> tuple[Path, Path, dict[str, object]]:
+    ownership_manifest = build_engine_ownership_manifest(module, blocks)
+    ownership_audit = audit_engine_ownership_manifest(ownership_manifest)
+    manifest_path = out_dir / "ownership_manifest.json"
+    audit_path = out_dir / "ownership_audit.json"
+    manifest_path.write_text(json.dumps(ownership_manifest, indent=2) + "\n", encoding="ascii")
+    audit_path.write_text(json.dumps(ownership_audit, indent=2) + "\n", encoding="ascii")
+    if ownership_audit.get("passed") is not True:
+        raise RuntimeError(f"ownership audit failed: {ownership_audit['errors']}")
+    return manifest_path, audit_path, ownership_audit
+
+
 TB_FRAC_BITS = 10
 TB_Q_ONE = 1 << TB_FRAC_BITS
 TB_Q_MAX = (1 << 13) - 1
@@ -8769,6 +8982,14 @@ def main() -> int:
                 env = os.environ.copy()
                 env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
                 run_verilator( rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), rel(local_core_module_role_sv), env=env)
+    ownership_manifest_path, ownership_audit_path, ownership_audit = write_engine_ownership_artifacts(out_dir, module, blocks)
+    print(json.dumps({
+        "ownership_manifest": str(ownership_manifest_path.relative_to(ROOT)),
+        "ownership_audit": str(ownership_audit_path.relative_to(ROOT)),
+        "ownership_passed": ownership_audit["passed"],
+        "ownership_counts": ownership_audit["counts"],
+    }, indent=2))
+
     engine_sv = rtl_dir / f"{module}.sv"
     write_engine_top(engine_sv, module=module, blocks=blocks)
     total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)

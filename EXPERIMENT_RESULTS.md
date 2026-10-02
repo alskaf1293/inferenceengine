@@ -4003,3 +4003,39 @@ NOT:  full Walker RTL, GDS, complete Algorithm 1 hardware learner, or
       hardware-faithful gait acquisition.
 ```
 
+## Neuron/Synapse Ownership Manifest And Local-Core Parity Smoke (2026-10-02)
+
+The main local-engine flow now emits a strict ownership manifest and audit:
+
+```text
+scripts/main_flow.py --skip-verilator --out-dir runs/ownership_manifest_smoke
+```
+
+Smoke audit result:
+
+```text
+schema: neuron_synapse_ownership_audit_v1
+passed: true
+roles: 5
+neurons: 77
+synapses: 281
+local_memories: 77
+```
+
+The full generated smoke RTL/local-core ladder also passed:
+
+```text
+scripts/main_flow.py --emit-local-core-role-rtl --out-dir runs/ownership_manifest_smoke_rtl --ticks 2
+```
+
+Completed boundary:
+
+```text
+PASS: manifest skeleton, neuron/synapse ownership audit, fixed-point forward
+      parity for each role, PC local-update parity for each role, generated
+      local-core role parity, and whole-engine reference-vs-local-core parity
+      on the CartPole five-role smoke artifact.
+NOT:  Walker trajectory/action/update parity, distributed memory wired into the
+      generated real-network local cores, OpenLane, or GDS.
+```
+
