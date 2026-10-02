@@ -3812,3 +3812,154 @@ This is the current software anchor. It establishes that the M3 rule preserves
 the transferred Walker gait for 100,000 live updates. The initial state is
 transferred, and the software update still uses autograd, Adam, and target-G
 weights.
+
+## Neutral Walker M3 Attempt (2026-10-01)
+
+The same M3 software rule was also run from random policy and G parameters from
+the first update, consuming exactly one current transition per update with no
+replay. Two 100,000-update learning-rate settings were evaluated:
+
+```text
+policy/G learning rates   initial mean   final mean   gait threshold   result
+3e-4 / 3e-4                    8.884       249.861            1500       FAIL
+1e-4 / 3e-4                    8.884       277.190            1500       FAIL
+```
+
+The lower policy-rate configuration reached a 30,000-update pilot mean of
+461.151, but did not retain that performance at 100,000 updates. These runs
+demonstrate nontrivial learning from neutral initialization under the live,
+batch-1 data path, but they do not demonstrate successful gait acquisition.
+This remains a software result using autograd, Adam, and target-G weights; it is
+not a hardware-faithful or strict Algorithm 1 result.
+
+Canonical evidence:
+
+```text
+runs/millidge_m3/m3_neutral_live_seed7_lr3e4_100k.json
+runs/millidge_m3/m3_neutral_live_seed7_g3e4_p1e4_100k.json
+```
+
+## Walker Policy/Batch Ablation (2026-10-01)
+
+Starting from the successful replay-based RL-equivalent AIF configuration, the
+SAC pathwise actor objective was replaced by the M3 variational action objective
+while all other canonical acquisition settings were retained. The successful
+configuration used neutral initialization, 500,000 environment steps, a
+1,000,000-transition replay buffer, a 5,000-step warm-up, automatic entropy,
+Adam, and 64 policy samples per replayed state.
+
+```text
+policy objective   replay batch   mean return   full 1000-step evals   result
+variational                 256       2561.339                      3/5   PASS
+variational                  64       2282.997                      3/5   PASS
+variational                  16       2783.921                      5/5   PASS
+variational                   8        764.474                      1/5   FAIL
+variational                   4        526.256                      0/5   FAIL
+variational                   1        234.388                      0/5   FAIL
+```
+
+Reducing the batch-1 fixed learning rate from `3e-4` to `7.5e-5` increased
+mean return from `234.388` to `361.349`, but all five evaluations still
+terminated early and the run failed the `1500` threshold. Fixed learning-rate
+scaling alone therefore did not recover batch-1 gait acquisition.
+
+The actor-objective replacement therefore retains neutral gait acquisition at
+replay batch sizes 256, 64, and 16. Batch sizes 8, 4, and 1 fail even while
+random replay is retained, so replay removal is not the first isolated failure
+in this ladder. The demonstrated breakpoint for this seed and configuration is
+between batch sizes 16 and 8; the
+failed batch-1 result does not prove that every possible batch-1 mechanism or
+hyperparameterization is incapable of acquisition.
+
+These are replay-based, autograd/Adam reference ablations. They are not strict
+Algorithm 1, hardware-faithful, or replay-free acquisition results.
+
+Canonical evidence:
+
+```text
+runs/millidge_m3/policy_ablation_variational_seed7_500k.json
+runs/millidge_m3/policy_ablation_variational_batch64_seed7_500k.json
+runs/millidge_m3/policy_ablation_variational_batch16_seed7_500k.json
+runs/millidge_m3/policy_ablation_variational_batch8_seed7_500k.json
+runs/millidge_m3/policy_ablation_variational_batch4_seed7_500k.json
+runs/millidge_m3/policy_ablation_variational_batch1_replay_seed7_500k.json
+runs/millidge_m3/policy_ablation_variational_batch1_replay_lr7p5e5_seed7_500k.json
+```
+
+
+## Stabilizer Localization Ledger (2026-10-02)
+
+The slim Walker learner in `scripts/inference_engine.py` is now the current
+Millidge-Julia-like software anchor: an Algorithm-1-derived variational-policy
+and bootstrapped-G learner stabilized with replay/minibatches, Adam/autograd,
+target networks, entropy/temperature machinery, and formerly SAC-style warmup.
+It is a reference learner, not a strict Algorithm 1 or hardware-faithful result.
+
+Current status by stabilizer:
+
+```text
+target networks
+-> localizable and implemented
+-> each parameter/synapse owns a slow copy
+-> update equation: w_slow = (1 - tau) * w_slow + tau * w_fast
+-> exact audit vs Polyak update: max error 0.0, PASS
+```
+
+```text
+warmup
+-> removed behaviorally for the passing batch-16 central-replay learner
+-> learning_starts = 16, batch_size = 16, 500k steps
+-> mean return 3646.044, threshold 1500, PASS
+```
+
+```text
+entropy / temperature
+-> mechanism is localizable as fixed or explicitly owned precision/modulatory state
+-> fixed alpha = 0.2 was tested but did not pass
+-> mean return 1007.783, threshold 1500, FAIL
+-> automatic temperature remains behaviorally active for now
+```
+
+```text
+replay / minibatch
+-> physically plausible as neuron-local memory rows plus per-synapse accumulation
+-> behavior not solved
+-> cyclic scheduled replay, batch 16, 500k: mean 118.524, FAIL
+-> deterministic uniform permutation replay, batch 16, 500k: mean 181.183, FAIL
+-> central random replay remains necessary in the current passing acquisition
+```
+
+```text
+Adam
+-> state is localizable if the update signal is local
+-> each synapse can own first/second moment or precision state
+-> behavioral dependence has not yet been measured in the slim learner
+```
+
+```text
+autograd
+-> intended replacement is predictive-coding error transport
+-> ordinary network losses can be matched by local PC updates of the form
+   post_error * pre_activity
+-> full Walker role-by-role replacement remains unproven
+```
+
+The current interpretation is therefore:
+
+```text
+All remaining stabilizers have plausible local forms.
+No component is currently known to fundamentally require a von Neumann runtime
+controller.
+However, localizable does not mean behaviorally demonstrated. Replay/minibatch
+and PC replacement for autograd are the two hardest unresolved pieces.
+```
+
+Recent canonical evidence:
+
+```text
+runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k.json
+runs/millidge_m3/fixed_entropy_alpha0p2_variational_batch16_learningstarts16_seed7_500k.json
+runs/millidge_m3/local_schedule_variational_batch16_seed7_500k.json
+runs/millidge_m3/local_permutation_variational_batch16_seed7_500k.json
+runs/millidge_m3/slim_smoke_local_target_copy.json
+```

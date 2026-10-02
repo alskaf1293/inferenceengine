@@ -17,13 +17,18 @@ Memory is allowed. Centralized memory is never allowed in the accepted
 inference-engine endpoint.
 
 Allowed memory is bounded explicit experience memory distributed among
-neurons or tiles. Each stored field must have one declared local physical
-owner, and storage must sit beside the compute that consumes it. Fixed
-phase/event coordination is allowed when it carries no experience content.
+neurons or physical neuron tiles. In this document, `tile` means the physical
+implementation of one named logical neuron, or an ownership-preserving local
+partition of that neuron's incoming synapses and state. It does not mean a
+role-wide, layer-wide, or network-wide memory owner. Each stored field must
+have one declared local physical owner, and storage must sit beside the neuron
+or synapse-local compute that consumes or emits it. Fixed phase/event
+coordination is allowed when it carries no experience content.
 
-A centralized replay buffer, role-wide experience store, global sampler,
-shared replay-data bus, host-scheduled recall, central training datapath, and
-unbounded memory growth are forbidden.
+A centralized replay buffer, role-wide experience store, layer-wide experience
+store, network-wide experience store, global sampler, shared replay-data bus,
+host-scheduled recall, central training datapath, and unbounded memory growth
+are forbidden.
 
 Explicit distributed memory does not have to be replaced by memory-free
 recurrence or autonomous compression. Compression is an optional optimization,
@@ -122,8 +127,10 @@ Distributed neural reactivation may be driven by bounded local experience
 memory, recurrent neuron/synapse dynamics, or both:
 
 ```text
-stored experience fields are partitioned among their consuming neurons/tiles
-no centralized transition tuple, global replay index, or global sampler
+stored experience fields are partitioned among their consuming or emitting
+physical neurons, neuron tiles, or synapse-local owners
+no role-wide memory owner, centralized transition tuple, global replay index,
+or global sampler
 no CPU/GPU/controller selecting what is reactivated
 fixed local phase/event state selects corresponding distributed local fields
 reactivation uses the same local pre/post/error/modulatory update pathways
@@ -147,7 +154,9 @@ unconstrained matrix-level surrogate.
 ```text
 every recurrent activity has one declared physical-neuron owner
 every recurrent, decoding, and plastic weight has one declared local owner
-every stored experience field has one declared neuron/tile owner
+every stored experience field has one declared physical-neuron,
+physical-neuron-tile, or synapse-local owner
+no stored experience field is owned by an entire role, layer, or network
 all persistent state has a declared fixed-point width and reset value
 all writes use local pre/post/error/modulatory quantities available in hardware
 all reads and communication follow declared physical neural connections
