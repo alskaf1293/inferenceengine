@@ -3004,6 +3004,9 @@ def write_local_core_role_rtl(
     wire_lines: list[str] = []
     inst_lines: list[str] = []
     output_lines: list[str] = []
+    replay_wire_lines: list[str] = []
+    replay_inst_lines: list[str] = []
+    replay_output_lines: list[str] = []
     mu_init_lines: list[str] = []
     pred_lines: list[str] = []
     back_lines: list[str] = []
@@ -3060,6 +3063,44 @@ def write_local_core_role_rtl(
                 dst = (n * layers * max_width + l * max_width + i) * 14
                 final_dst = (n * max_width + i) * 14
                 if i < width:
+                    replay_idx = n * layers * max_width + l * max_width + i
+                    replay_valid_name = sv_ident(f"replay_valid_n{n}_l{l}_i{i}")
+                    replay_data_name = sv_ident(f"replay_data_n{n}_l{l}_i{i}")
+                    replay_write_slot_name = sv_ident(f"replay_write_slot_n{n}_l{l}_i{i}")
+                    replay_count_name = sv_ident(f"replay_count_n{n}_l{l}_i{i}")
+                    replay_wire_lines.extend(
+                        [
+                            f"  logic {replay_valid_name};",
+                            f"  logic [27:0] {replay_data_name};",
+                            f"  logic [3:0] {replay_write_slot_name};",
+                            f"  logic [4:0] {replay_count_name};",
+                        ]
+                    )
+                    replay_inst_lines.extend(
+                        [
+                            "  local_replay_owner #(.DATA_WIDTH(28), .ADDR_WIDTH(4)) "
+                            f"u_replay_n{n}_l{l}_i{i} (",
+                            "    .clk(clk),",
+                            "    .rst_n(replay_rst_n),",
+                            "    .live_write_i(replay_live_write_i),",
+                            f"    .live_data_i({{{x_name}, {eps_state_name}}}),",
+                            "    .recall_valid_i(replay_controller_valid),",
+                            "    .recall_slot_i(replay_slot),",
+                            f"    .recall_valid_o({replay_valid_name}),",
+                            f"    .recall_data_o({replay_data_name}),",
+                            f"    .write_slot_o({replay_write_slot_name}),",
+                            f"    .stored_count_o({replay_count_name})",
+                            "  );",
+                            "",
+                        ]
+                    )
+                    replay_output_lines.extend(
+                        [
+                            f"  assign replay_valid_vec[{replay_idx}] = {replay_valid_name};",
+                            f"  assign replay_x_flat_q_o[{dst} +: 14] = {replay_data_name}[27:14];",
+                            f"  assign replay_eps_flat_q_o[{dst} +: 14] = {replay_data_name}[13:0];",
+                        ]
+                    )
                     neuron_macro = sv_ident(f"{core_module}_act{act_kinds[l]}")
                     inst_lines.extend(
                         [
@@ -3087,6 +3128,13 @@ def write_local_core_role_rtl(
                         pass
                 else:
                     output_lines.append(f"  assign all_x_flat_q_o[{dst} +: 14] = Q_ZERO;")
+                    replay_output_lines.extend(
+                        [
+                            f"  assign replay_valid_vec[{n * layers * max_width + l * max_width + i}] = 1'b1;",
+                            f"  assign replay_x_flat_q_o[{dst} +: 14] = Q_ZERO;",
+                            f"  assign replay_eps_flat_q_o[{dst} +: 14] = Q_ZERO;",
+                        ]
+                    )
                     if l == layers - 1:
                         output_lines.append(f"  assign final_x_flat_q_o[{final_dst} +: 14] = Q_ZERO;")
                 if i < width:
@@ -3248,9 +3296,16 @@ def write_local_core_role_rtl(
         f"    input  logic [{layer_addr_w - 1}:0] load_layer_i,",
         f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
         "    input  logic signed [13:0] load_value_q_i,",
+        "    input  logic replay_live_write_i,",
+        "    input  logic replay_recall_start_i,",
         "    output logic tick_o,",
         f"    output logic signed [{final_flat_bits - 1}:0] final_x_flat_q_o,",
         f"    output logic signed [{all_flat_bits - 1}:0] all_x_flat_q_o,",
+        "    output logic replay_recall_valid_o,",
+        "    output logic replay_recall_done_o,",
+        f"    output logic signed [{all_flat_bits - 1}:0] replay_x_flat_q_o,",
+        f"    output logic signed [{all_flat_bits - 1}:0] replay_eps_flat_q_o,",
+        "    output logic [31:0] replay_local_memories_o,",
         "    output logic [31:0] active_edges_per_network_o,",
         "    output logic [31:0] logical_neurons_total_o",
         ");",
@@ -3259,6 +3314,12 @@ def write_local_core_role_rtl(
         "  st_e st;",
         f"  logic [{latency_w - 1}:0] wait_count;",
         "  logic update_cores;",
+        "  logic replay_rst_n;",
+        "  logic replay_controller_busy;",
+        "  logic replay_controller_valid;",
+        "  logic [3:0] replay_slot;",
+        "  logic [4:0] replay_batch_index;",
+        f"  logic [{networks * layers * max_width - 1}:0] replay_valid_vec;",
         "  q_t x_state_q [NETWORKS][LAYERS][MAX_WIDTH];",
         "  q_t eps_q     [NETWORKS][LAYERS][MAX_WIDTH];",
         "  q_t bias_q    [NETWORKS][LAYERS][MAX_WIDTH];",
@@ -3266,7 +3327,20 @@ def write_local_core_role_rtl(
         *param_lines,
         f"  assign active_edges_per_network_o = 32'd{active_edges};",
         f"  assign logical_neurons_total_o = 32'd{total_neurons};",
+        f"  assign replay_local_memories_o = 32'd{total_neurons};",
+        "  assign replay_rst_n = rst_n && !state_reset_i;",
+        "  assign replay_recall_valid_o = &replay_valid_vec;",
         "  assign update_cores = (st == S_IDLE) && tick_i;",
+        "  local_replay_batch_controller #(.ADDR_WIDTH(4), .BATCH_SIZE(16)) u_replay_controller (",
+        "    .clk(clk),",
+        "    .rst_n(replay_rst_n),",
+        "    .start_i(replay_recall_start_i),",
+        "    .busy_o(replay_controller_busy),",
+        "    .valid_o(replay_controller_valid),",
+        "    .done_o(replay_recall_done_o),",
+        "    .slot_o(replay_slot),",
+        "    .batch_index_o(replay_batch_index)",
+        "  );",
         "  always_comb begin",
         *mu_init_lines,
         "",
@@ -3276,11 +3350,14 @@ def write_local_core_role_rtl(
         "  end",
         "",
         *wire_lines,
+        *replay_wire_lines,
         "",
         *debug_lines,
         "",
         *inst_lines,
+        *replay_inst_lines,
         *output_lines,
+        *replay_output_lines,
         "",
         "  always_ff @(posedge clk) begin",
         "    if (!rst_n || state_reset_i) begin",
@@ -3373,6 +3450,204 @@ what each edge weight is
 what each bias is
 which roles are fixed/plastic
 """
+
+def write_local_core_replay_tb(
+    path: Path,
+    *,
+    module: str,
+    tb_module: str,
+    manifest: dict[str, object],
+    ticks: int,
+) -> None:
+    q_from_float = tb_q_from_float
+
+    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
+    layers = len(widths)
+    networks = int(manifest["networks"])
+    max_width = max(widths)
+    net_addr_w = clog2_width(networks)
+    layer_addr_w = clog2_width(layers)
+    idx_addr_w = clog2_width(max_width)
+    final_bits = networks * max_width * 14
+    all_bits = networks * layers * max_width * 14
+    total_neurons = int(manifest["logical_neurons_total"])
+    default_init = [
+        q_from_float(1.0),
+        q_from_float(-0.5),
+        q_from_float(0.25),
+        q_from_float(0.0),
+        q_from_float(0.75),
+        q_from_float(-1.0),
+        q_from_float(0.125),
+        q_from_float(0.5),
+    ][: widths[0]]
+    lines = [
+        "`timescale 1ns/1ps",
+        "`default_nettype none",
+        "",
+        f"module {tb_module};",
+        "  logic clk = 1'b0;",
+        "  logic rst_n = 1'b0;",
+        "  logic state_reset_i = 1'b0;",
+        "  logic tick_i = 1'b0;",
+        "  logic learn_enable_i = 1'b0;",
+        "  logic replay_live_write_i = 1'b0;",
+        "  logic replay_recall_start_i = 1'b0;",
+        "  logic signed [13:0] alpha_q_i = 14'sd102;",
+        "  logic signed [13:0] gamma_q_i = 14'sd102;",
+        "  logic load_x_i = 1'b0;",
+        f"  logic [{net_addr_w - 1}:0] load_network_i = '0;",
+        f"  logic [{layer_addr_w - 1}:0] load_layer_i = '0;",
+        f"  logic [{idx_addr_w - 1}:0] load_index_i = '0;",
+        "  logic signed [13:0] load_value_q_i = 14'sd0;",
+        "  logic tick_o;",
+        "  logic replay_recall_valid_o;",
+        "  logic replay_recall_done_o;",
+        f"  logic signed [{final_bits - 1}:0] final_x_flat_q_o;",
+        f"  logic signed [{all_bits - 1}:0] all_x_flat_q_o;",
+        f"  logic signed [{all_bits - 1}:0] replay_x_flat_q_o;",
+        f"  logic signed [{all_bits - 1}:0] replay_eps_flat_q_o;",
+        "  logic [31:0] replay_local_memories_o;",
+        "  logic [31:0] active_edges_per_network_o;",
+        "  logic [31:0] logical_neurons_total_o;",
+        "",
+        "  always #5 clk = ~clk;",
+        "",
+        f"  {module} dut (",
+        "    .clk(clk),",
+        "    .rst_n(rst_n),",
+        "    .state_reset_i(state_reset_i),",
+        "    .tick_i(tick_i),",
+        "    .learn_enable_i(learn_enable_i),",
+        "    .alpha_q_i(alpha_q_i),",
+        "    .gamma_q_i(gamma_q_i),",
+        "    .load_x_i(load_x_i),",
+        "    .load_network_i(load_network_i),",
+        "    .load_layer_i(load_layer_i),",
+        "    .load_index_i(load_index_i),",
+        "    .load_value_q_i(load_value_q_i),",
+        "    .replay_live_write_i(replay_live_write_i),",
+        "    .replay_recall_start_i(replay_recall_start_i),",
+        "    .tick_o(tick_o),",
+        "    .final_x_flat_q_o(final_x_flat_q_o),",
+        "    .all_x_flat_q_o(all_x_flat_q_o),",
+        "    .replay_recall_valid_o(replay_recall_valid_o),",
+        "    .replay_recall_done_o(replay_recall_done_o),",
+        "    .replay_x_flat_q_o(replay_x_flat_q_o),",
+        "    .replay_eps_flat_q_o(replay_eps_flat_q_o),",
+        "    .replay_local_memories_o(replay_local_memories_o),",
+        "    .active_edges_per_network_o(active_edges_per_network_o),",
+        "    .logical_neurons_total_o(logical_neurons_total_o)",
+        "  );",
+        "",
+        f"  task automatic load_x(input logic [{layer_addr_w - 1}:0] layer, input logic [{idx_addr_w - 1}:0] idx, input logic signed [13:0] value);",
+        "    begin",
+        "      @(negedge clk);",
+        "      load_network_i = '0;",
+        "      load_layer_i = layer;",
+        "      load_index_i = idx;",
+        "      load_value_q_i = value;",
+        "      load_x_i = 1'b1;",
+        "      @(posedge clk);",
+        "      @(negedge clk);",
+        "      load_x_i = 1'b0;",
+        "    end",
+        "  endtask",
+        "",
+        "  task automatic do_tick(input int tick_no);",
+        "    begin",
+        "      @(negedge clk);",
+        "      tick_i = 1'b1;",
+        "      @(posedge clk);",
+        "      @(negedge clk);",
+        "      tick_i = 1'b0;",
+        "      for (int wait_cycle = 0; wait_cycle < 100000; wait_cycle++) begin",
+        "        @(posedge clk);",
+        "        if (tick_o) begin",
+        "          @(negedge clk);",
+        "          #1;",
+        "          return;",
+        "        end",
+        "      end",
+        "      $fatal(1, \"timeout waiting for tick_o on tick %0d\", tick_no);",
+        "    end",
+        "  endtask",
+        "",
+        "  task automatic write_all_replay_slots;",
+        "    begin",
+        "      repeat (16) begin",
+        "        @(negedge clk);",
+        "        replay_live_write_i = 1'b1;",
+        "        @(posedge clk);",
+        "      end",
+        "      @(negedge clk);",
+        "      replay_live_write_i = 1'b0;",
+        "    end",
+        "  endtask",
+        "",
+        "  task automatic recall_once;",
+        "    begin",
+        "      @(negedge clk);",
+        "      replay_recall_start_i = 1'b1;",
+        "      @(posedge clk);",
+        "      @(negedge clk);",
+        "      replay_recall_start_i = 1'b0;",
+        "      for (int wait_cycle = 0; wait_cycle < 1000; wait_cycle++) begin",
+        "        @(posedge clk);",
+        "        if (replay_recall_valid_o) begin",
+        "          #1;",
+        "          return;",
+        "        end",
+        "      end",
+        "      $fatal(1, \"timeout waiting for replay recall\");",
+        "    end",
+        "  endtask",
+        "",
+        "  initial begin",
+        "    repeat (2) @(posedge clk);",
+        "    rst_n = 1'b1;",
+        "    repeat (1) @(posedge clk);",
+        f"    if (logical_neurons_total_o !== 32'd{total_neurons}) $fatal(1, \"neuron count mismatch\");",
+        f"    if (replay_local_memories_o !== 32'd{total_neurons}) $fatal(1, \"local replay memory count mismatch\");",
+    ]
+    for idx, value in enumerate(default_init):
+        lines.append(f"    load_x({layer_addr_w}'d0, {idx_addr_w}'d{idx}, {sv_q(value)});")
+    for tick_idx in range(max(ticks, 1)):
+        lines.append(f"    do_tick({tick_idx + 1});")
+    lines.extend(
+        [
+            "    write_all_replay_slots();",
+            "    recall_once();",
+            "    if (replay_x_flat_q_o !== all_x_flat_q_o) $fatal(1, \"recalled local x fields mismatch\");",
+        ]
+    )
+    for n in range(networks):
+        for l, width in enumerate(widths):
+            for i in range(max_width):
+                dst = (n * layers * max_width + l * max_width + i) * 14
+                if i < width:
+                    lines.append(
+                        f"    if (replay_eps_flat_q_o[{dst} +: 14] !== dut.eps_q[{n}][{l}][{i}]) "
+                        f"$fatal(1, \"recalled local eps mismatch n{n} l{l} i{i}\");"
+                    )
+                else:
+                    lines.append(
+                        f"    if (replay_eps_flat_q_o[{dst} +: 14] !== 14'sd0) "
+                        f"$fatal(1, \"inactive replay eps nonzero n{n} l{l} i{i}\");"
+                    )
+    lines.extend(
+        [
+            f"    $display(\"PASS {tb_module}\");",
+            "    $finish;",
+            "  end",
+            "endmodule",
+            "",
+            "`default_nettype wire",
+        ]
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
 
 def write_role_compare_tb(
     path: Path,
@@ -8974,14 +9249,28 @@ def main() -> int:
                 if not args.skip_verilator:
                     env = os.environ.copy()
                     env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-                    run_verilator( rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(local_core_module_role_sv), env=env)
+                    run_verilator( rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(ROOT / "rtl" / "local_replay_memory.sv"), rel(local_core_module_role_sv), env=env)
             compare_tb = tb_dir / f"tb_{block_module}_vs_local_core_equiv.sv"
             compare_tb_module = f"tb_{block_module}_vs_local_core_equiv"
             write_role_compare_tb(compare_tb, ref_module=block_module, dut_module=local_core_module_role, tb_module=compare_tb_module, manifest=blocks[-1][2], ticks=args.ticks)
             if not args.skip_verilator:
                 env = os.environ.copy()
                 env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
-                run_verilator( rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), rel(local_core_module_role_sv), env=env)
+                run_verilator( rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(ROOT / "rtl" / "local_replay_memory.sv"), rel(rtl_dir / f"{block_module}.sv"), rel(local_core_module_role_sv), env=env)
+            replay_tb = tb_dir / f"tb_{local_core_module_role}_local_replay.sv"
+            replay_tb_module = f"tb_{local_core_module_role}_local_replay"
+            write_local_core_replay_tb(replay_tb, module=local_core_module_role, tb_module=replay_tb_module, manifest=blocks[-1][2], ticks=args.ticks)
+            if not args.skip_verilator:
+                env = os.environ.copy()
+                env["VERILATOR_MDIR"] = str(out_dir / f"{replay_tb_module}_obj")
+                run_verilator(
+                    rel(replay_tb),
+                    replay_tb_module,
+                    "-I" + rel(rtl_dir),
+                    rel(ROOT / "rtl" / "local_replay_memory.sv"),
+                    rel(local_core_module_role_sv),
+                    env=env,
+                )
     ownership_manifest_path, ownership_audit_path, ownership_audit = write_engine_ownership_artifacts(out_dir, module, blocks)
     print(json.dumps({
         "ownership_manifest": str(ownership_manifest_path.relative_to(ROOT)),
@@ -9015,7 +9304,7 @@ def main() -> int:
             env = os.environ.copy()
             env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
             rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
-            run_verilator( rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(engine_sv), rel(local_core_engine_sv), *[rel(path) for path in rtl_sources], *[rel(path) for path in local_core_sources], env=env)
+            run_verilator( rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(ROOT / "rtl" / "local_replay_memory.sv"), rel(engine_sv), rel(local_core_engine_sv), *[rel(path) for path in rtl_sources], *[rel(path) for path in local_core_sources], env=env)
 
     openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
     openlane_run_tag = args.openlane_run_tag or f"{module}_route"
@@ -9036,7 +9325,7 @@ def main() -> int:
             prep_module, manifest = openlane_lookup[role]
             base_module = prep_module.removesuffix("_local_core")
             block_sv = rtl_dir / f"{prep_module}.sv"
-            support_sv = [rtl_dir / f"{base_module}_pkg.sv"]
+            support_sv = [rtl_dir / f"{base_module}_pkg.sv", ROOT / "rtl" / "local_replay_memory.sv"]
             role_dir = openlane_work_dir / "roles" / prep_module
             prepare_block_openlane(work_dir=role_dir, module=prep_module, block_sv=block_sv, support_sv=support_sv, role_name=role, manifest=manifest, clock_period=100.0, heuristic_diodes=args.openlane_heuristic_diodes, diode_on_ports=args.openlane_diode_on_ports, grt_ant_iters=args.openlane_grt_ant_iters, grt_ant_margin=args.openlane_grt_ant_margin, core_util=args.openlane_core_util, placement_density=args.openlane_density, extra_config={
                 "SYNTH_NO_FLAT": True,

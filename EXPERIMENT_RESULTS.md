@@ -4039,3 +4039,40 @@ NOT:  Walker trajectory/action/update parity, distributed memory wired into the
       generated real-network local cores, OpenLane, or GDS.
 ```
 
+
+
+## Generated Local-Core Distributed Replay Wiring Smoke (2026-10-02)
+
+The generated local-core role RTL now instantiates bounded replay/reactivation
+memory inside each generated logical neuron, using `local_replay_owner` for the
+neuron's own activity/error field and one content-free `local_replay_batch_controller`
+per role for fixed recall phase coordination.
+
+Verification command:
+
+```text
+scripts/main_flow.py --emit-local-core-role-rtl --out-dir runs/local_replay_core_smoke --ticks 1
+```
+
+Observed smoke result:
+
+```text
+ownership_passed: true
+roles: 5
+neurons: 77
+synapses: 281
+local_memories: 77
+PASS: per-role reference RTL parity
+PASS: per-role local-core forward/update parity
+PASS: per-role generated local replay write/recall checks
+PASS: whole-engine reference-vs-local-core parity
+```
+
+Completed boundary:
+
+```text
+PASS: distributed neuron-owned memory/reactivation is wired into the generated
+      real-network local cores and verified for all five CartPole smoke roles.
+NOT:  Walker trajectory/action/update parity, full acquisition, OpenLane route,
+      post-layout parity, or GDS signoff.
+```
