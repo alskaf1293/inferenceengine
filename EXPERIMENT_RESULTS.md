@@ -3954,6 +3954,65 @@ However, localizable does not mean behaviorally demonstrated. Replay/minibatch
 and PC replacement for autograd are the two hardest unresolved pieces.
 ```
 
+## Batch 16 Accumulator Bridge Audit (2026-10-03)
+
+This audit targets one narrow hardware-mapping claim from `ARCHITECTURE_GUARDRAILS.md`:
+
+```text
+software minibatch gradient averaging, batch_size=16
+-> per-synapse gradient accumulator over 16 recalled samples
+```
+
+Command used for the smoke audit:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cpu \
+  --timesteps 32 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 0 \
+  --eval-episodes 1 \
+  --audit-gradient-accumulator runs/millidge_m3/batch16_gradient_accumulator_audit_smoke_audit.json \
+  --output runs/millidge_m3/batch16_gradient_accumulator_audit_smoke_run \
+  --tolerance 1e-5
+```
+
+Result artifact:
+
+```text
+runs/millidge_m3/batch16_gradient_accumulator_audit_smoke_audit.json
+```
+
+Result:
+
+```text
+passed: true
+batch_size: 16
+policy_objective: variational
+policy_samples: 64
+entropy_mode: auto
+critic max_abs_delta: 7.152557373046875e-07
+actor max_abs_delta: 1.6689300537109375e-06
+entropy max_abs_delta: 9.5367431640625e-07
+tolerance: 1e-5
+```
+
+Claim boundary:
+
+```text
+This proves the batch-computation bridge for one live sampled update:
+central batch gradient == sequential per-sample accumulated gradient, within
+float32 tolerance, when weights are held fixed and the update is applied once
+after all 16 samples.
+
+It does not prove local replay sampling, PC replacement for autograd, RTL, GDS,
+or full hardware acquisition. The audited batch still came from the central
+software replay sampler.
+```
+
 Recent canonical evidence:
 
 ```text

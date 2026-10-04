@@ -284,6 +284,27 @@ per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
 target copies, explicitly owned precision-temperature state, and PC/local
 error-gradient computation.
 
+Audit the batch-16 bridge from central minibatch gradient averaging to a
+sequential accumulator over 16 samples:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cpu \
+  --timesteps 32 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 0 \
+  --eval-episodes 1 \
+  --audit-gradient-accumulator runs/millidge_m3/batch16_gradient_accumulator_audit_smoke_audit.json \
+  --output runs/millidge_m3/batch16_gradient_accumulator_audit_smoke_run \
+  --tolerance 1e-5
+```
+
+The audit is a batch-computation proof only. It still uses the central software
+replay sampler to obtain the sampled batch.
+
 Run RTL equivalence:
 
 ```bash

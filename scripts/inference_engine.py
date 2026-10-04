@@ -258,6 +258,205 @@ def compare_update_signatures(
     }
 
 
+def _flat_parameter_grads(parameters: Sequence[torch.nn.Parameter]) -> torch.Tensor:
+    parts: list[torch.Tensor] = []
+    for parameter in parameters:
+        if parameter.grad is None:
+            parts.append(torch.zeros_like(parameter).reshape(-1).detach().cpu())
+        else:
+            parts.append(parameter.grad.detach().reshape(-1).cpu().clone())
+    return torch.cat(parts) if parts else torch.zeros(0)
+
+
+def _tanh_gaussian_from_noise(
+    actor: nn.Module,
+    observations: torch.Tensor,
+    noise: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    mean, log_std, std = actor_statistics(actor, observations)
+    raw_action = mean + std * noise
+    action = torch.tanh(raw_action)
+    log_prob = log_probability(raw_action, action, mean, log_std, std)
+    return raw_action, action, log_prob
+
+
+def _variational_policy_loss_from_raw_actions(
+    actor: nn.Module,
+    critic: nn.Module,
+    observations: torch.Tensor,
+    raw_actions: torch.Tensor,
+    temperature: torch.Tensor,
+    samples: int,
+) -> torch.Tensor:
+    actor_dtype = next(actor.parameters()).dtype
+    repeated = observations.to(dtype=actor_dtype).repeat_interleave(samples, dim=0)
+    mean, log_std, std = actor_statistics(actor, repeated)
+    action = torch.tanh(raw_actions)
+    log_prob = log_probability(raw_actions, action, mean, log_std, std)
+    with torch.no_grad():
+        minimum_q = torch.cat(critic(repeated, action), dim=1).min(dim=1, keepdim=True).values
+        energy = log_prob.detach() - minimum_q / temperature
+        energy = energy.reshape(-1, samples)
+        energy -= energy.mean(dim=1, keepdim=True)
+    return (energy.reshape(-1, 1) * log_prob).mean() * temperature
+
+
+def batch_accumulator_audit(
+    model,
+    batch: LocalBatch,
+    args: argparse.Namespace,
+    ent_coef: torch.Tensor,
+    seed: int,
+) -> dict[str, object]:
+    """Compare batch gradients with sequential per-sample accumulation."""
+    batch_size = int(batch.observations.shape[0])
+    if batch_size < 1:
+        raise ValueError("batch must contain at least one sample")
+    torch.manual_seed(seed)
+    actor_dtype = next(model.actor.parameters()).dtype
+    action_dim = int(batch.actions.shape[1])
+    entropy_noise = torch.randn(batch_size, action_dim, device=batch.observations.device, dtype=actor_dtype)
+    next_noise = torch.randn(batch_size, action_dim, device=batch.observations.device, dtype=actor_dtype)
+    actor_noise = torch.randn(
+        batch_size * args.policy_samples,
+        action_dim,
+        device=batch.observations.device,
+        dtype=actor_dtype,
+    )
+
+    with torch.no_grad():
+        _, next_actions, next_log_prob = _tanh_gaussian_from_noise(model.actor, batch.next_observations, next_noise)
+        next_q = torch.cat(model.critic_target(batch.next_observations, next_actions), dim=1).min(dim=1, keepdim=True).values
+        next_q -= ent_coef * next_log_prob.reshape(-1, 1)
+        target_q = batch.rewards + (1.0 - batch.dones) * args.discount * next_q
+
+    critic_params = list(model.critic.parameters())
+    actor_params = list(model.actor.parameters())
+    entropy_params = [] if model.log_ent_coef is None else [model.log_ent_coef]
+
+    model.critic.optimizer.zero_grad()
+    central_q = model.critic(batch.observations, batch.actions)
+    central_critic_loss = 0.5 * sum(F.mse_loss(q, target_q) for q in central_q)
+    central_critic_loss.backward()
+    central_critic_grad = _flat_parameter_grads(critic_params)
+    model.critic.optimizer.zero_grad()
+
+    model.critic.optimizer.zero_grad()
+    for index in range(batch_size):
+        q_i = model.critic(batch.observations[index:index + 1], batch.actions[index:index + 1])
+        loss_i = 0.5 * sum(F.mse_loss(q, target_q[index:index + 1]) for q in q_i) / batch_size
+        loss_i.backward()
+    accumulated_critic_grad = _flat_parameter_grads(critic_params)
+    model.critic.optimizer.zero_grad()
+
+    repeated_obs = batch.observations.repeat_interleave(args.policy_samples, dim=0)
+    with torch.no_grad():
+        mean, _log_std, std = actor_statistics(model.actor, repeated_obs)
+        raw_actor_actions = mean + std * actor_noise
+    model.actor.optimizer.zero_grad()
+    if args.policy_objective == "sac":
+        _, sampled_action, sampled_log_prob = _tanh_gaussian_from_noise(model.actor, batch.observations, entropy_noise)
+        minimum_q = torch.cat(model.critic(batch.observations, sampled_action), dim=1).min(dim=1, keepdim=True).values
+        central_actor_loss = (ent_coef * sampled_log_prob.reshape(-1, 1) - minimum_q).mean()
+    else:
+        central_actor_loss = _variational_policy_loss_from_raw_actions(
+            model.actor, model.critic, batch.observations, raw_actor_actions, ent_coef, args.policy_samples
+        )
+    central_actor_loss.backward()
+    central_actor_grad = _flat_parameter_grads(actor_params)
+    model.actor.optimizer.zero_grad()
+    model.critic.optimizer.zero_grad()
+
+    model.actor.optimizer.zero_grad()
+    for index in range(batch_size):
+        if args.policy_objective == "sac":
+            _, sampled_action_i, sampled_log_prob_i = _tanh_gaussian_from_noise(
+                model.actor, batch.observations[index:index + 1], entropy_noise[index:index + 1]
+            )
+            minimum_q_i = torch.cat(
+                model.critic(batch.observations[index:index + 1], sampled_action_i), dim=1
+            ).min(dim=1, keepdim=True).values
+            loss_i = (ent_coef * sampled_log_prob_i.reshape(-1, 1) - minimum_q_i).mean() / batch_size
+        else:
+            start = index * args.policy_samples
+            stop = start + args.policy_samples
+            loss_i = _variational_policy_loss_from_raw_actions(
+                model.actor,
+                model.critic,
+                batch.observations[index:index + 1],
+                raw_actor_actions[start:stop],
+                ent_coef,
+                args.policy_samples,
+            ) / batch_size
+        loss_i.backward()
+    accumulated_actor_grad = _flat_parameter_grads(actor_params)
+    model.actor.optimizer.zero_grad()
+    model.critic.optimizer.zero_grad()
+
+    central_entropy_loss = None
+    accumulated_entropy_loss = None
+    central_entropy_grad = torch.zeros(0)
+    accumulated_entropy_grad = torch.zeros(0)
+    if model.ent_coef_optimizer is not None and model.log_ent_coef is not None:
+        _, _, entropy_log_prob = _tanh_gaussian_from_noise(model.actor, batch.observations, entropy_noise)
+        model.ent_coef_optimizer.zero_grad()
+        assert isinstance(model.target_entropy, float)
+        central_entropy_loss = -(model.log_ent_coef * (entropy_log_prob + model.target_entropy).detach()).mean()
+        central_entropy_loss.backward()
+        central_entropy_grad = _flat_parameter_grads(entropy_params)
+        model.ent_coef_optimizer.zero_grad()
+        for index in range(batch_size):
+            loss_i = -(
+                model.log_ent_coef
+                * (entropy_log_prob[index:index + 1] + model.target_entropy).detach()
+            ).mean() / batch_size
+            loss_i.backward()
+        accumulated_entropy_grad = _flat_parameter_grads(entropy_params)
+        accumulated_entropy_loss = central_entropy_loss
+        model.ent_coef_optimizer.zero_grad()
+
+    def grad_report(central: torch.Tensor, accumulated: torch.Tensor) -> dict[str, float | int]:
+        delta = central - accumulated
+        max_abs = float(torch.max(torch.abs(delta))) if delta.numel() else 0.0
+        return {
+            "count": int(central.numel()),
+            "cosine": cosine_similarity(central, accumulated),
+            "l2_delta": float(torch.linalg.vector_norm(delta)),
+            "max_abs_delta": max_abs,
+        }
+
+    critic_report = grad_report(central_critic_grad, accumulated_critic_grad)
+    actor_report = grad_report(central_actor_grad, accumulated_actor_grad)
+    entropy_report = grad_report(central_entropy_grad, accumulated_entropy_grad)
+    tolerance = float(args.tolerance)
+    passed = all(
+        report["max_abs_delta"] <= tolerance
+        for report in (critic_report, actor_report, entropy_report)
+    )
+    return {
+        "format": "batch16_per_synapse_accumulator_audit_v1",
+        "claim_boundary": (
+            "Compares one sampled software minibatch gradient with sequential per-sample "
+            "accumulation while weights remain fixed. This proves the batch-gradient "
+            "reduction for this update, not full hardware acquisition."
+        ),
+        "batch_size": batch_size,
+        "policy_objective": args.policy_objective,
+        "policy_samples": int(args.policy_samples),
+        "entropy_mode": args.entropy_mode,
+        "entropy_coefficient": float(ent_coef.detach()),
+        "critic_loss": float(central_critic_loss.detach()),
+        "actor_loss": float(central_actor_loss.detach()),
+        "entropy_loss": None if central_entropy_loss is None else float(central_entropy_loss.detach()),
+        "critic_gradient": critic_report,
+        "actor_gradient": actor_report,
+        "entropy_gradient": entropy_report,
+        "tolerance": tolerance,
+        "passed": bool(passed),
+        "hardware_claim": False,
+    }
+
+
 def strip_update_signature(signature: dict[str, float | int | torch.Tensor]) -> dict[str, float | int]:
     return {
         key: value
@@ -678,6 +877,55 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                     audit_path.write_text(json.dumps(audit, indent=2) + "\n")
                     print(json.dumps({"replay_update_audit": str(audit_path), "best": best["comparison"]}), flush=True)
                     self._replay_update_audit_done = True
+
+                if (
+                    args.audit_gradient_accumulator
+                    and not getattr(self, "_gradient_accumulator_audit_done", False)
+                    and update_index >= args.audit_update_index
+                ):
+                    replay_size = self.replay_buffer.buffer_size if self.replay_buffer.full else self.replay_buffer.pos
+                    central_batch = local_batch_from_replay_data(replay_data)
+                    audit_seed = args.seed + 2_000_003 + update_index
+                    audit = batch_accumulator_audit(
+                        self, central_batch, args, ent_coef.detach(), audit_seed
+                    )
+                    audit.update({
+                        "claim_boundary": (
+                            audit["claim_boundary"] + " This is the batch-computation bridge only: "
+                            "central replay sampling is still the source of the audited batch."
+                        ),
+                        "update_index": int(update_index),
+                        "replay_size": int(replay_size),
+                        "audit_seed": int(audit_seed),
+                        "software_anchor": {
+                            "command": (
+                                "python3 scripts/inference_engine.py policy-ablation "
+                                "--policy-objective variational --seed 7 --timesteps 500000 "
+                                "--batch-size 16 --learning-starts 16 "
+                                "--output runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k"
+                            ),
+                            "artifact": (
+                                "runs/millidge_m3/"
+                                "warmup_ablation_variational_batch16_learningstarts16_seed7_500k.json"
+                            ),
+                        },
+                        "batch_implementation_claim": (
+                            "A software minibatch gradient equals sequential per-sample accumulation "
+                            "into a per-parameter/per-synapse accumulator when weights are held fixed "
+                            "and the update is applied once after all samples."
+                        ),
+                    })
+                    audit_path = Path(args.audit_gradient_accumulator)
+                    audit_path.parent.mkdir(parents=True, exist_ok=True)
+                    audit_path.write_text(json.dumps(audit, indent=2) + "\n")
+                    print(json.dumps({
+                        "gradient_accumulator_audit": str(audit_path),
+                        "passed": audit["passed"],
+                        "critic_max_abs_delta": audit["critic_gradient"]["max_abs_delta"],
+                        "actor_max_abs_delta": audit["actor_gradient"]["max_abs_delta"],
+                        "entropy_max_abs_delta": audit["entropy_gradient"]["max_abs_delta"],
+                    }), flush=True)
+                    self._gradient_accumulator_audit_done = True
 
                 if (
                     ent_coef_loss is not None
@@ -1184,6 +1432,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audit-memory-size", type=int, default=64)
     parser.add_argument("--audit-epochs", type=int, default=4)
     parser.add_argument("--audit-replay-update", help="Write an actual central-vs-local update audit during central training.")
+    parser.add_argument("--audit-gradient-accumulator", help="Write a central-batch vs sequential per-sample gradient accumulator audit during central training.")
     parser.add_argument("--audit-update-index", type=int, default=0)
     parser.add_argument("--audit-replay-mode", choices=("fixed", "pseudorandom"), default="fixed")
     parser.add_argument("--audit-local-strides", help="Comma-separated fixed local recall strides to audit.")
