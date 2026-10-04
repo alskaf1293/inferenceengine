@@ -3984,6 +3984,7 @@ passed_bridge_items:
   pc_dense_gradient
   pc_mlp_gradient
   walker_critic_local_gradient
+  walker_policy_local_gradient
   target_slow_copy
   temperature_precision
 ```
@@ -3992,7 +3993,7 @@ Remaining invalid for a full engine claim:
 
 ```text
 hardware-faithful replay sample selection
-role-complete local/PC gradients for the actual Walker policy and transition objectives
+role-complete local/PC gradients for the actual Walker transition objective
 integrated local software learner update parity
 neutral Walker acquisition with all localized mechanisms integrated
 reference RTL parity
@@ -4053,6 +4054,54 @@ reproduced by local reverse-error transport and post_error * pre_activity
 accumulation for one synthetic batch-16 bootstrapped target. It does not prove
 policy gradient replacement, transition objective replacement, replay sample
 selection, behavioral acquisition, RTL, or GDS.
+```
+
+## Walker Policy Local Gradient Audit (2026-10-03)
+
+This audit applies local error-gradient transport to the actual Walker software
+anchor policy objective used by the variational learner.
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-walker-policy-local-gradient \
+  --seed 7 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --policy-samples 64 \
+  --output runs/millidge_m3/walker_policy_local_gradient_audit \
+  --tolerance 1e-5
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/walker_policy_local_gradient_audit.json
+```
+
+Result:
+
+```text
+passed: true
+software_anchor: warmup_ablation_variational_batch16_learningstarts16_seed7_500k
+objective: variational policy score-function loss with detached energy weights
+batch_size: 16
+policy_samples: 64
+observation_dim: 17
+action_dim: 6
+sample_count: 1024
+largest parameter max_abs_delta: 2.9802322387695312e-08
+tolerance: 1e-5
+```
+
+Claim boundary:
+
+```text
+This proves the actual Walker variational policy actor gradient for one
+synthetic batch-16, 64-sample score-function objective can be reproduced by
+local reverse-error transport and post_error * pre_activity accumulation. It
+does not prove transition objective replacement, replay sample selection,
+behavioral acquisition, RTL, or GDS.
 ```
 
 ## Local PC MLP Gradient Audit (2026-10-03)

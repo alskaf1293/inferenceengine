@@ -1251,6 +1251,7 @@ def audit_local_integration_manifest(args: argparse.Namespace) -> int:
         "pc_dense_gradient": "local_pc_gradient_audit.json",
         "pc_mlp_gradient": "local_pc_mlp_gradient_audit.json",
         "walker_critic_local_gradient": "walker_critic_local_gradient_audit.json",
+        "walker_policy_local_gradient": "walker_policy_local_gradient_audit.json",
     }
     artifact_dir = output.parent
     bridge_items: dict[str, dict[str, object]] = {}
@@ -1301,7 +1302,7 @@ def audit_local_integration_manifest(args: argparse.Namespace) -> int:
         "passed_bridge_items": sorted(name for name, item in bridge_items.items() if item["passed"]),
         "remaining_invalid_for_full_engine_claim": [
             "hardware-faithful replay sample selection",
-            "role-complete local/PC gradients for the actual Walker policy and transition objectives",
+            "role-complete local/PC gradients for the actual Walker transition objective",
             "integrated local software learner update parity",
             "neutral Walker acquisition with all localized mechanisms integrated",
             "reference RTL parity",
@@ -1430,6 +1431,133 @@ def _local_sequential_mlp_gradients(network: nn.Sequential, inputs: torch.Tensor
             reversed_param_grads.append(weight_grad)
             error = error @ module.weight.detach()
     return list(reversed(reversed_param_grads)), value.detach()
+
+
+def audit_walker_policy_local_gradient(args: argparse.Namespace) -> int:
+    """Audit actual Walker variational actor gradients against local error transport."""
+    from stable_baselines3 import SAC
+
+    torch.manual_seed(int(args.seed))
+    np.random.seed(int(args.seed))
+    env = gym.make("Walker2d-v5")
+    try:
+        model = SAC(
+            "MlpPolicy",
+            env,
+            seed=args.seed,
+            device="cpu",
+            learning_rate=args.learning_rate,
+            learning_starts=args.learning_starts,
+            batch_size=args.batch_size,
+            buffer_size=args.buffer_size,
+            gamma=args.discount,
+            tau=args.target_rate,
+            target_update_interval=args.target_update_period,
+            ent_coef=f"auto_{args.initial_entropy_coefficient}",
+            train_freq=1,
+            gradient_steps=1,
+            verbose=0,
+        )
+        actor = model.actor
+        obs_dim = int(np.prod(env.observation_space.shape))
+        action_dim = int(np.prod(env.action_space.shape))
+        observations = torch.randn(args.batch_size, obs_dim, dtype=torch.float32)
+        repeated = observations.repeat_interleave(args.policy_samples, dim=0)
+        features = actor.extract_features(repeated, actor.features_extractor)
+        latent = actor.latent_pi(features)
+        mean = actor.mu(latent)
+        raw_log_std = actor.log_std(latent)
+        log_std_min = getattr(actor, "LOG_STD_MIN", -20)
+        log_std_max = getattr(actor, "LOG_STD_MAX", 2)
+        log_std = torch.clamp(raw_log_std, log_std_min, log_std_max)
+        std = torch.exp(log_std)
+        with torch.no_grad():
+            noise = torch.randn_like(mean)
+            raw_action = mean + std * noise
+            action = torch.tanh(raw_action)
+        log_prob = log_probability(raw_action, action, mean, log_std, std)
+        with torch.no_grad():
+            minimum_q = torch.cat(model.critic(repeated, action), dim=1).min(dim=1, keepdim=True).values
+            energy = log_prob.detach() - minimum_q / args.initial_entropy_coefficient
+            energy = energy.reshape(-1, args.policy_samples)
+            energy -= energy.mean(dim=1, keepdim=True)
+            energy = energy.reshape(-1, 1)
+        loss = (energy * log_prob).mean() * args.initial_entropy_coefficient
+        actor.zero_grad()
+        loss.backward()
+
+        sample_count = int(repeated.shape[0])
+        coeff = (args.initial_entropy_coefficient * energy.detach()) / sample_count
+        centered = raw_action.detach() - mean.detach()
+        inv_var = torch.exp(-2.0 * log_std.detach())
+        mean_error = coeff * centered * inv_var
+        log_std_error = coeff * (centered.square() * inv_var - 1.0)
+        clamp_mask = ((raw_log_std.detach() >= log_std_min) & (raw_log_std.detach() <= log_std_max)).to(log_std_error.dtype)
+        raw_log_std_error = log_std_error * clamp_mask
+
+        mu_weight_grad = mean_error.T @ latent.detach()
+        mu_bias_grad = mean_error.sum(dim=0)
+        logstd_weight_grad = raw_log_std_error.T @ latent.detach()
+        logstd_bias_grad = raw_log_std_error.sum(dim=0)
+        latent_error = mean_error @ actor.mu.weight.detach() + raw_log_std_error @ actor.log_std.weight.detach()
+        local_trunk_grads, _ = _local_sequential_mlp_gradients(actor.latent_pi, features.detach(), latent_error)
+
+        comparisons: dict[str, dict[str, float | bool]] = {}
+        tolerance = float(args.tolerance)
+
+        def compare(name: str, autograd: torch.Tensor, local: torch.Tensor) -> None:
+            delta = autograd.detach() - local.detach()
+            max_abs = float(torch.max(torch.abs(delta))) if delta.numel() else 0.0
+            comparisons[name] = {
+                "max_abs_delta": max_abs,
+                "l2_delta": float(torch.linalg.vector_norm(delta)),
+                "passed": bool(max_abs <= tolerance),
+            }
+
+        trunk_params = list(actor.latent_pi.parameters())
+        if len(trunk_params) != len(local_trunk_grads):
+            raise RuntimeError("actor trunk local/autograd gradient count mismatch")
+        for index, (parameter, local) in enumerate(zip(trunk_params, local_trunk_grads, strict=True)):
+            assert parameter.grad is not None
+            compare(f"latent_pi_{index}", parameter.grad, local)
+        assert actor.mu.weight.grad is not None and actor.mu.bias.grad is not None
+        assert actor.log_std.weight.grad is not None and actor.log_std.bias.grad is not None
+        compare("mu_weight", actor.mu.weight.grad, mu_weight_grad)
+        compare("mu_bias", actor.mu.bias.grad, mu_bias_grad)
+        compare("log_std_weight", actor.log_std.weight.grad, logstd_weight_grad)
+        compare("log_std_bias", actor.log_std.bias.grad, logstd_bias_grad)
+
+        passed = all(bool(item["passed"]) for item in comparisons.values())
+        result = {
+            "format": "walker_policy_local_gradient_audit_v1",
+            "claim_boundary": (
+                "Audits the actual Walker variational policy actor gradient for one "
+                "synthetic batch-16, 64-sample score-function objective. Autograd "
+                "gradients for the actor trunk, mean head, and log-std head are matched "
+                "by local score errors, reverse-error transport, and post_error * "
+                "pre_activity accumulation. This does not prove transition objective "
+                "replacement, replay sample selection, behavioral acquisition, RTL, or GDS."
+            ),
+            "software_anchor": "warmup_ablation_variational_batch16_learningstarts16_seed7_500k",
+            "objective": "variational policy score-function loss with detached energy weights",
+            "batch_size": int(args.batch_size),
+            "policy_samples": int(args.policy_samples),
+            "observation_dim": obs_dim,
+            "action_dim": action_dim,
+            "sample_count": sample_count,
+            "comparison": comparisons,
+            "tolerance": tolerance,
+            "passed": bool(passed),
+            "hardware_claim": False,
+        }
+    finally:
+        env.close()
+    if args.output:
+        output = Path(args.output).with_suffix(".json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result["passed"] else 1
 
 
 def audit_walker_critic_local_gradient(args: argparse.Namespace) -> int:
@@ -2052,7 +2180,7 @@ def build_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="policy-ablation",
-        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient", "audit-local-pc-mlp-gradient", "audit-local-integration-manifest", "audit-walker-critic-local-gradient"),
+        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient", "audit-local-pc-mlp-gradient", "audit-local-integration-manifest", "audit-walker-critic-local-gradient", "audit-walker-policy-local-gradient"),
         help="Run the slim Millidge-Julia-like Walker learner.",
     )
     parser.add_argument("--policy-objective", choices=("sac", "variational"), default="variational")
@@ -2136,6 +2264,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return audit_local_integration_manifest(args)
     if args.command == "audit-walker-critic-local-gradient":
         return audit_walker_critic_local_gradient(args)
+    if args.command == "audit-walker-policy-local-gradient":
+        return audit_walker_policy_local_gradient(args)
     return train_policy_ablation(args)
 
 

@@ -308,6 +308,20 @@ python3 scripts/inference_engine.py audit-walker-critic-local-gradient \
 
 This is the critic/G objective gradient proof only.
 
+Audit the actual Walker variational policy local gradients against autograd:
+
+```bash
+python3 scripts/inference_engine.py audit-walker-policy-local-gradient \
+  --seed 7 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --policy-samples 64 \
+  --output runs/millidge_m3/walker_policy_local_gradient_audit \
+  --tolerance 1e-5
+```
+
+This is the variational policy score-function gradient proof only.
+
 Audit two-layer local PC/error-gradient transport against autograd:
 
 ```bash
