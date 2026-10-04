@@ -3954,6 +3954,59 @@ However, localizable does not mean behaviorally demonstrated. Replay/minibatch
 and PC replacement for autograd are the two hardest unresolved pieces.
 ```
 
+## Local Inference Bridge Manifest (2026-10-03)
+
+This is the current integrated bridge gate. It is run through `main_flow.py`, as
+the entry point that will own RTL-facing flow integration.
+
+Command:
+
+```bash
+python3 scripts/main_flow.py \
+  --run-local-inference-bridge \
+  --local-inference-bridge-output runs/millidge_m3/local_inference_bridge_manifest.json
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/local_inference_bridge_manifest.json
+```
+
+Result:
+
+```text
+passed: true
+passed_bridge_items:
+  batch16_accumulator
+  distributed_field_memory
+  local_adam
+  pc_dense_gradient
+  pc_mlp_gradient
+  target_slow_copy
+  temperature_precision
+```
+
+Remaining invalid for a full engine claim:
+
+```text
+hardware-faithful replay sample selection
+role-complete local/PC gradients for the actual Walker policy/G/transition objectives
+integrated local software learner update parity
+neutral Walker acquisition with all localized mechanisms integrated
+reference RTL parity
+physical neuron/tile RTL parity
+OpenLane/GDS/post-layout signoff
+```
+
+Claim boundary:
+
+```text
+This manifest integrates the audited bridge primitives only. It does not claim a
+full hardware-faithful Walker learner, replay sample-selection solution,
+role-complete PC replacement, RTL parity, GDS, or behavioral acquisition.
+```
+
 ## Local PC MLP Gradient Audit (2026-10-03)
 
 This audit extends the autograd-replacement bridge from one dense layer to a

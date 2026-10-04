@@ -284,6 +284,17 @@ per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
 target copies, explicitly owned precision-temperature state, and PC/local
 error-gradient computation.
 
+Run the integrated local bridge manifest through the main flow:
+
+```bash
+python3 scripts/main_flow.py \
+  --run-local-inference-bridge \
+  --local-inference-bridge-output runs/millidge_m3/local_inference_bridge_manifest.json
+```
+
+This is the current integration gate for localized bridge primitives. It is not
+a full local Walker learner or RTL claim.
+
 Audit two-layer local PC/error-gradient transport against autograd:
 
 ```bash

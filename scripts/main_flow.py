@@ -8408,12 +8408,51 @@ module tb_{module};localparam integer PARAMETERS={parameters};logic clk=0,rst_n=
 endmodule
 ''',encoding="ascii")
 
+def run_local_inference_bridge(output: Path) -> int:
+    output = output if output.is_absolute() else ROOT / output
+    output.parent.mkdir(parents=True, exist_ok=True)
+    bridge_dir = output.parent
+    python = shutil.which("python3") or "python3"
+    script = ROOT / "scripts" / "inference_engine.py"
+
+    commands = [
+        [python, str(script), "audit-distributed-field-memory", "--batch-size", "16", "--audit-memory-size", "64", "--audit-observation-dim", "17", "--audit-action-dim", "6", "--audit-phase", "5", "--local-recall-stride", "3", "--output", str(bridge_dir / "distributed_field_memory_recall_audit")],
+        [python, str(script), "policy-ablation", "--policy-objective", "variational", "--seed", "7", "--device", "cpu", "--timesteps", "32", "--batch-size", "16", "--learning-starts", "16", "--log-every", "0", "--eval-episodes", "1", "--audit-gradient-accumulator", str(bridge_dir / "batch16_gradient_accumulator_audit_smoke_audit.json"), "--output", str(bridge_dir / "batch16_gradient_accumulator_audit_smoke_run"), "--tolerance", "1e-5"],
+        [python, str(script), "audit-local-adam", "--seed", "7", "--learning-rate", "0.0003", "--audit-adam-steps", "64", "--audit-adam-size", "257", "--output", str(bridge_dir / "local_adam_equivalence_audit"), "--tolerance", "1e-6"],
+        [python, str(script), "audit-local-target-copy", "--seed", "7", "--target-rate", "0.005", "--output", str(bridge_dir / "local_target_copy_audit"), "--tolerance", "1e-12"],
+        [python, str(script), "audit-local-temperature", "--seed", "7", "--batch-size", "16", "--audit-action-dim", "6", "--initial-entropy-coefficient", "1.0", "--learning-rate", "0.0003", "--audit-temperature-steps", "64", "--output", str(bridge_dir / "local_temperature_precision_audit"), "--tolerance", "1e-5"],
+        [python, str(script), "audit-local-pc-gradient", "--seed", "7", "--batch-size", "16", "--audit-pc-input-dim", "17", "--audit-pc-output-dim", "32", "--output", str(bridge_dir / "local_pc_gradient_audit"), "--tolerance", "1e-7"],
+        [python, str(script), "audit-local-pc-mlp-gradient", "--seed", "7", "--batch-size", "16", "--audit-pc-input-dim", "17", "--audit-pc-hidden-dim", "32", "--audit-pc-output-dim", "6", "--output", str(bridge_dir / "local_pc_mlp_gradient_audit"), "--tolerance", "1e-7"],
+    ]
+
+    failures: list[dict[str, object]] = []
+    for command in commands:
+        completed = subprocess.run(command, cwd=ROOT)
+        # The short policy-ablation smoke exits nonzero because it is not a gait
+        # claim. The accumulator audit JSON is the relevant pass/fail artifact.
+        is_batch_smoke = "--audit-gradient-accumulator" in command
+        if completed.returncode != 0 and not is_batch_smoke:
+            failures.append({"command": command, "returncode": completed.returncode})
+
+    manifest_cmd = [python, str(script), "audit-local-integration-manifest", "--output", str(output)]
+    manifest_completed = subprocess.run(manifest_cmd, cwd=ROOT)
+    if manifest_completed.returncode != 0:
+        failures.append({"command": manifest_cmd, "returncode": manifest_completed.returncode})
+    if failures:
+        print(json.dumps({"local_inference_bridge": str(output), "failures": failures}, indent=2))
+        return 1
+    print(json.dumps({"local_inference_bridge": str(output), "status": "PASS"}, indent=2))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate a local-neighbor manifest from a Python artifact, generate RTL, generate equivalence testbenches, and run Verilator.")
     legacy_help = argparse.SUPPRESS
     parser.add_argument("--artifact", type=Path, default=DEFAULT_ARTIFACT)
     parser.add_argument("--run-local-rtl-stack", action="store_true", help="Run the checked-in local replay/synapse/neuron/network RTL smoke stack and exit.")
     parser.add_argument("--run-generated-local-rtl-engine", action="store_true", help="Generate and run a tiny five-role local RTL engine shell from local neuron/network primitives and exit.")
+    parser.add_argument("--run-local-inference-bridge", action="store_true", help="Run the localized inference-engine bridge audit suite and manifest, then exit.")
+    parser.add_argument("--local-inference-bridge-output", type=Path, default=Path("runs/millidge_m3/local_inference_bridge_manifest.json"), help="Output JSON for --run-local-inference-bridge.")
     parser.add_argument("--local-rtl-manifest", type=Path, default=None, help="Optional JSON manifest for --run-generated-local-rtl-engine.")
     parser.add_argument("--local-rtl-out-dir", type=Path, default=None, help="Output directory for --run-generated-local-rtl-engine.")
     parser.add_argument("--audit-artifact-only", action="store_true", help="Validate the deployment artifact and exit before RTL generation.")
@@ -8481,6 +8520,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.run_local_rtl_stack:
         return run_local_rtl_stack()
+    if args.run_local_inference_bridge:
+        return run_local_inference_bridge(args.local_inference_bridge_output)
     if args.run_generated_local_rtl_engine:
         return run_generated_local_rtl_engine(args.local_rtl_manifest, args.local_rtl_out_dir)
     walker_canonical_submode = any((

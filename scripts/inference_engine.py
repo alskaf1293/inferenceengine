@@ -1238,6 +1238,83 @@ def audit_local_pc_gradient(args: argparse.Namespace) -> int:
     return 0 if passed else 1
 
 
+def audit_local_integration_manifest(args: argparse.Namespace) -> int:
+    """Write a manifest for the current localized inference-engine bridge status."""
+    output = Path(args.output).with_suffix(".json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    artifact_names = {
+        "distributed_field_memory": "distributed_field_memory_recall_audit.json",
+        "batch16_accumulator": "batch16_gradient_accumulator_audit_smoke_audit.json",
+        "local_adam": "local_adam_equivalence_audit.json",
+        "target_slow_copy": "local_target_copy_audit.json",
+        "temperature_precision": "local_temperature_precision_audit.json",
+        "pc_dense_gradient": "local_pc_gradient_audit.json",
+        "pc_mlp_gradient": "local_pc_mlp_gradient_audit.json",
+    }
+    artifact_dir = output.parent
+    bridge_items: dict[str, dict[str, object]] = {}
+    for name, filename in artifact_names.items():
+        path = artifact_dir / filename
+        if path.exists():
+            try:
+                data = json.loads(path.read_text())
+            except json.JSONDecodeError:
+                data = {"passed": False, "decode_error": True}
+            bridge_items[name] = {
+                "artifact": str(path),
+                "exists": True,
+                "passed": bool(data.get("passed", False)),
+                "format": data.get("format"),
+                "claim_boundary": data.get("claim_boundary"),
+            }
+        else:
+            bridge_items[name] = {
+                "artifact": str(path),
+                "exists": False,
+                "passed": False,
+                "format": None,
+                "claim_boundary": "missing artifact",
+            }
+    passed = all(item["passed"] for item in bridge_items.values())
+    result = {
+        "format": "local_inference_bridge_manifest_v1",
+        "claim_boundary": (
+            "Integration manifest for audited local bridge primitives only. It does not "
+            "claim a full hardware-faithful Walker learner, replay sample-selection "
+            "solution, role-complete PC replacement, RTL parity, GDS, or behavioral "
+            "acquisition. It records whether the current bridge artifacts are present "
+            "and individually passing."
+        ),
+        "software_anchor": {
+            "command": (
+                "python3 scripts/inference_engine.py policy-ablation --policy-objective "
+                "variational --seed 7 --timesteps 500000 --batch-size 16 "
+                "--learning-starts 16 --output "
+                "runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k"
+            ),
+            "artifact": "runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k.json",
+            "mean_eval_return": 3646.043612349451,
+            "acceptance_threshold": 1500.0,
+        },
+        "bridge_items": bridge_items,
+        "passed_bridge_items": sorted(name for name, item in bridge_items.items() if item["passed"]),
+        "remaining_invalid_for_full_engine_claim": [
+            "hardware-faithful replay sample selection",
+            "role-complete local/PC gradients for the actual Walker policy/G/transition objectives",
+            "integrated local software learner update parity",
+            "neutral Walker acquisition with all localized mechanisms integrated",
+            "reference RTL parity",
+            "physical neuron/tile RTL parity",
+            "OpenLane/GDS/post-layout signoff",
+        ],
+        "passed": bool(passed),
+        "hardware_claim": False,
+    }
+    output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if passed else 1
+
+
 def audit_local_pc_mlp_gradient(args: argparse.Namespace) -> int:
     """Audit two-layer local error transport against autograd."""
     batch_size = int(args.batch_size)
@@ -1846,7 +1923,7 @@ def build_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="policy-ablation",
-        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient", "audit-local-pc-mlp-gradient"),
+        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient", "audit-local-pc-mlp-gradient", "audit-local-integration-manifest"),
         help="Run the slim Millidge-Julia-like Walker learner.",
     )
     parser.add_argument("--policy-objective", choices=("sac", "variational"), default="variational")
@@ -1926,6 +2003,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return audit_local_pc_gradient(args)
     if args.command == "audit-local-pc-mlp-gradient":
         return audit_local_pc_mlp_gradient(args)
+    if args.command == "audit-local-integration-manifest":
+        return audit_local_integration_manifest(args)
     return train_policy_ablation(args)
 
 
