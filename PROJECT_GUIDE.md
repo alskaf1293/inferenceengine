@@ -273,7 +273,7 @@ python3 scripts/inference_engine.py policy-ablation \
   --timesteps 500000 \
   --batch-size 16 \
   --learning-starts 16 \
-  --output runs/millidge_m3/policy_ablation_variational_batch16_seed7_500k
+  --output runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k
 ```
 
 This is the current gait-from-neutral software reference. It uses Millidge-style
