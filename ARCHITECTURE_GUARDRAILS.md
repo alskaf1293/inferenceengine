@@ -43,6 +43,9 @@ software Adam / optimizer state
 software target networks / slow copies
 -> per-synapse slow target weight copy
 
+software entropy / temperature adaptation
+-> explicitly owned precision/temperature state and update arithmetic
+
 autograd gradient transport
 -> predictive-coding / local error-gradient computation for the same objectives
 ```
@@ -95,6 +98,7 @@ practical stabilizers:
   minibatch gradient averaging
   optimizer state such as Adam when used by the working implementation
   target / slow weights when used by the working implementation
+  entropy / temperature adaptation when used by the working implementation
 ```
 
 The working Walker gait result may use these stabilizers. Reports must state
@@ -195,6 +199,31 @@ software Polyak / slow update
 
 The target copy is local adaptive state, not a centralized shadow network.
 
+### Entropy / Temperature Is Explicit Precision State
+
+If the working software learner uses automatic entropy or temperature
+adaptation, the hardware mapping must make that state explicit:
+
+```text
+software entropy coefficient / temperature
+-> declared precision-temperature state
+
+software entropy-temperature optimizer
+-> explicit update arithmetic owned by a declared local or modulatory unit
+```
+
+This state is not usually per-synapse like Adam. It may be a declared global or
+role-level modulatory scalar if it carries no experience content and does not
+compute gradients centrally. It must have an owner, fixed-point format, reset
+value, update equation, and broadcast boundary. It may modulate policy/G updates
+but must not become an external controller, exploration schedule, or hidden RL
+trainer.
+
+Fixed entropy/temperature is allowed as an explicitly labeled ablation. If the
+passing software learner uses automatic entropy, the hardware path must either
+localize that automatic mechanism or demonstrate a fixed/local replacement that
+still acquires the behavior.
+
 ## Predictive-Coding / Local Gradient Requirement
 
 Autograd may be used in the software acquisition/reference bridge, but it is not
@@ -235,6 +264,7 @@ incoming synaptic weights
 per-synapse gradient accumulators
 per-synapse optimizer state when used
 per-synapse slow/target state when used
+explicit precision/temperature state or declared modulation input when used
 eligibility or other accepted temporal synaptic state when used
 local fan-in accumulation and update machinery
 local SRAM fields assigned to that neuron/tile, when used
@@ -307,7 +337,7 @@ Every result must state exactly what passed:
 
 ```text
 Python behavior
-which stabilizers were used: replay, minibatch, Adam, targets
+which stabilizers were used: replay, minibatch, Adam, targets, entropy/temperature
 strict Algorithm 1 vs stabilized Millidge implementation
 central software bridge vs local hardware mapping
 replay ownership: central, distributed SRAM, or none
@@ -315,6 +345,7 @@ batch implementation: central minibatch or per-synapse accumulator
 autograd vs PC/local gradient status by role
 fixed G vs learned G
 fixed policy vs plastic policy
+fixed entropy vs learned/adaptive entropy
 RTL equivalence status
 GDS routing status
 DRC/LVS/antenna/timing status
@@ -373,15 +404,17 @@ The main path is:
    model.
 5. Adam/optimizer state and target weights are represented as per-synapse local
    state when used.
-6. Autograd is replaced role-by-role by PC/local error-gradient computation for
+6. Entropy/temperature is represented as explicitly owned precision-temperature
+   state and update arithmetic, or replaced by a verified fixed/local ablation.
+7. Autograd is replaced role-by-role by PC/local error-gradient computation for
    the same objectives.
-7. The local hardware-faithful model matches the accepted software learner's
+8. The local hardware-faithful model matches the accepted software learner's
    update semantics and behavior.
-8. Reference RTL matches the local model.
-9. Local physical-neuron/tile RTL matches reference RTL.
-10. Five-role engine wrapper passes action, role-state, error, and update parity.
-11. Physical layout preserves logical neuron/synapse identity.
-12. Post-layout trace replay, DRC, LVS, antenna, setup/hold, extracted timing,
+9. Reference RTL matches the local model.
+10. Local physical-neuron/tile RTL matches reference RTL.
+11. Five-role engine wrapper passes action, role-state, error, and update parity.
+12. Physical layout preserves logical neuron/synapse identity.
+13. Post-layout trace replay, DRC, LVS, antenna, setup/hold, extracted timing,
     and hash binding pass.
 ```
 
