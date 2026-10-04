@@ -3984,6 +3984,7 @@ passed_bridge_items:
   pc_dense_gradient
   pc_mlp_gradient
   walker_anchor_role_inventory
+  integrated_local_update_parity
   walker_critic_local_gradient
   walker_policy_local_gradient
   target_slow_copy
@@ -3995,7 +3996,7 @@ Remaining invalid for a full engine claim:
 ```text
 hardware-faithful replay sample selection
 current software anchor has no separate transition/world-model role to localize
-integrated local software learner update parity
+multi-update integrated local learner trajectory parity
 neutral Walker acquisition with all localized mechanisms integrated
 reference RTL parity
 physical neuron/tile RTL parity
@@ -4055,6 +4056,59 @@ This is an inventory audit only. The current anchor exposes actor/policy, twin
 critic/G, slow target critic/G, replay, batch, Adam, and temperature state, but
 no separate transition/world-model module. This does not prove behavioral
 acquisition, replay locality, integrated local updates, RTL, or GDS.
+```
+
+## Integrated Local Update Parity Audit (2026-10-04)
+
+This is the first software-only integrated update gate for the current Walker
+anchor. It compares one central autograd/PyTorch-Adam update against explicit
+localized entropy, critic/G, policy, Adam, and target-copy machinery.
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-integrated-local-update-parity \
+  --seed 7 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --policy-samples 64 \
+  --output runs/millidge_m3/integrated_local_update_parity_audit \
+  --tolerance 1e-5
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/integrated_local_update_parity_audit.json
+```
+
+Result:
+
+```text
+passed: true
+software_anchor: warmup_ablation_variational_batch16_learningstarts16_seed7_500k
+batch_size: 16
+policy_samples: 64
+observation_dim: 17
+action_dim: 6
+max_abs_delta entropy_gradient: 0.0
+max_abs_delta target_q: 0.0
+max_abs_delta critic_gradient: 0.0
+max_abs_delta actor_gradient: 2.9802322387695312e-08
+max_abs_delta temperature_state: 0.0
+max_abs_delta critic_parameters: 0.0
+max_abs_delta actor_parameters: 3.252178430557251e-06
+max_abs_delta target_critic_parameters: 0.0
+tolerance: 1e-5
+```
+
+Claim boundary:
+
+```text
+This proves one synthetic batch-16 update of the current Walker anchor can be
+matched by explicit localized update machinery. It does not prove replay sample
+selection, neutral behavioral acquisition with localized mechanisms, RTL, or
+GDS.
 ```
 
 ## Walker Critic/G Local Gradient Audit (2026-10-03)

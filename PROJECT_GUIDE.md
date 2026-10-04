@@ -308,6 +308,21 @@ python3 scripts/inference_engine.py audit-walker-anchor-role-inventory \
 This records that the active anchor has policy, twin-G/critic, target-G, and
 temperature state, but no separate transition/world-model module.
 
+Audit one complete localized software update against central autograd/Adam:
+
+```bash
+python3 scripts/inference_engine.py audit-integrated-local-update-parity \
+  --seed 7 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --policy-samples 64 \
+  --output runs/millidge_m3/integrated_local_update_parity_audit \
+  --tolerance 1e-5
+```
+
+This is the one-update software parity gate only. It is not a behavioral
+acquisition claim.
+
 Audit the actual Walker twin critic / expected-G local gradients against autograd:
 
 ```bash

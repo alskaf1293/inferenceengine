@@ -8424,6 +8424,7 @@ def run_local_inference_bridge(output: Path) -> int:
         [python, str(script), "audit-local-pc-gradient", "--seed", "7", "--batch-size", "16", "--audit-pc-input-dim", "17", "--audit-pc-output-dim", "32", "--output", str(bridge_dir / "local_pc_gradient_audit"), "--tolerance", "1e-7"],
         [python, str(script), "audit-local-pc-mlp-gradient", "--seed", "7", "--batch-size", "16", "--audit-pc-input-dim", "17", "--audit-pc-hidden-dim", "32", "--audit-pc-output-dim", "6", "--output", str(bridge_dir / "local_pc_mlp_gradient_audit"), "--tolerance", "1e-7"],
         [python, str(script), "audit-walker-anchor-role-inventory", "--seed", "7", "--batch-size", "16", "--learning-starts", "16", "--output", str(bridge_dir / "walker_anchor_role_inventory")],
+        [python, str(script), "audit-integrated-local-update-parity", "--seed", "7", "--batch-size", "16", "--learning-starts", "16", "--policy-samples", "64", "--output", str(bridge_dir / "integrated_local_update_parity_audit"), "--tolerance", "1e-5"],
         [python, str(script), "audit-walker-critic-local-gradient", "--seed", "7", "--batch-size", "16", "--learning-starts", "16", "--output", str(bridge_dir / "walker_critic_local_gradient_audit"), "--tolerance", "1e-6"],
         [python, str(script), "audit-walker-policy-local-gradient", "--seed", "7", "--batch-size", "16", "--learning-starts", "16", "--policy-samples", "64", "--output", str(bridge_dir / "walker_policy_local_gradient_audit"), "--tolerance", "1e-5"],
     ]
