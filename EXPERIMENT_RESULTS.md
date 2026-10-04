@@ -3954,6 +3954,63 @@ However, localizable does not mean behaviorally demonstrated. Replay/minibatch
 and PC replacement for autograd are the two hardest unresolved pieces.
 ```
 
+## Local Temperature Precision Audit (2026-10-03)
+
+This audit targets the automatic entropy/temperature hardware mapping:
+
+```text
+software automatic entropy / temperature adaptation
+-> explicitly owned precision-temperature state and update arithmetic
+```
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-local-temperature \
+  --seed 7 \
+  --batch-size 16 \
+  --audit-action-dim 6 \
+  --initial-entropy-coefficient 1.0 \
+  --learning-rate 0.0003 \
+  --audit-temperature-steps 64 \
+  --output runs/millidge_m3/local_temperature_precision_audit \
+  --tolerance 1e-5
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/local_temperature_precision_audit.json
+```
+
+Result:
+
+```text
+passed: true
+owner: precision_temperature_unit
+state_owned: log_alpha, alpha=exp(log_alpha), first_moment, second_moment
+steps: 64
+batch_size: 16
+action_dim_for_target_entropy: 6
+target_entropy: -6.0
+initial_entropy_coefficient: 1.0
+learning_rate: 0.0003
+log_temperature max_abs_delta: 5.587935447692871e-09
+temperature max_abs_delta: 0.0
+first_moment max_abs_delta: 1.430511474609375e-06
+second_moment max_abs_delta: 0.0
+tolerance: 1e-5
+```
+
+Claim boundary:
+
+```text
+This proves automatic entropy/temperature adaptation can be represented as an
+explicitly owned scalar precision unit with local Adam state and update
+arithmetic. It does not prove policy/G gradients, replay locality, behavioral
+learning, RTL, GDS, or full hardware acquisition.
+```
+
 ## Per-Synapse Target Slow-Copy Audit (2026-10-03)
 
 This audit targets the target-network hardware mapping:

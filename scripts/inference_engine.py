@@ -1175,6 +1175,114 @@ def audit_local_schedule(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 1
 
 
+def audit_local_temperature(args: argparse.Namespace) -> int:
+    """Audit automatic entropy/temperature as explicit scalar precision state."""
+    steps = int(args.audit_temperature_steps)
+    batch_size = int(args.batch_size)
+    if steps < 1:
+        raise SystemExit("--audit-temperature-steps must be positive")
+    if batch_size < 1:
+        raise SystemExit("--batch-size must be positive")
+    initial_alpha = float(args.initial_entropy_coefficient)
+    if initial_alpha <= 0.0:
+        raise SystemExit("--initial-entropy-coefficient must be positive")
+    lr = float(args.entropy_learning_rate if args.entropy_learning_rate is not None else args.learning_rate)
+    beta1 = float(args.audit_adam_beta1)
+    beta2 = float(args.audit_adam_beta2)
+    eps = float(args.audit_adam_eps)
+    target_entropy = -float(args.audit_action_dim)
+    if lr <= 0.0 or eps <= 0.0:
+        raise SystemExit("temperature lr and eps must be positive")
+
+    torch_log_alpha = torch.nn.Parameter(torch.tensor(np.log(initial_alpha), dtype=torch.float32))
+    optimizer = torch.optim.Adam(
+        [torch_log_alpha],
+        lr=lr,
+        betas=(beta1, beta2),
+        eps=eps,
+        weight_decay=0.0,
+        foreach=False,
+        fused=False,
+    )
+
+    local_log_alpha = torch_log_alpha.detach().clone()
+    local_m = torch.zeros_like(local_log_alpha)
+    local_v = torch.zeros_like(local_log_alpha)
+    last_entropy_error = torch.tensor(0.0, dtype=torch.float32)
+
+    for step in range(1, steps + 1):
+        positions = torch.arange(batch_size, dtype=torch.float32)
+        log_prob = -(0.5 + 0.03 * positions + 0.01 * step + 0.02 * torch.sin(positions + step))
+        entropy_error = (log_prob + target_entropy).mean().detach()
+        last_entropy_error = entropy_error.clone()
+
+        optimizer.zero_grad()
+        loss = -(torch_log_alpha * entropy_error)
+        loss.backward()
+        optimizer.step()
+
+        grad = -entropy_error
+        local_m.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+        local_v.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+        bias_correction1 = 1.0 - beta1 ** step
+        bias_correction2 = 1.0 - beta2 ** step
+        denom = local_v.sqrt() / (bias_correction2 ** 0.5)
+        denom.add_(eps)
+        local_log_alpha.addcdiv_(local_m, denom, value=-(lr / bias_correction1))
+
+    state = optimizer.state[torch_log_alpha]
+    torch_m = state["exp_avg"].detach()
+    torch_v = state["exp_avg_sq"].detach()
+    torch_alpha = torch.exp(torch_log_alpha.detach())
+    local_alpha = torch.exp(local_log_alpha.detach())
+
+    def scalar_abs_delta(left: torch.Tensor, right: torch.Tensor) -> float:
+        return float(torch.abs(left - right))
+
+    deltas = {
+        "log_temperature": scalar_abs_delta(torch_log_alpha.detach(), local_log_alpha),
+        "temperature": scalar_abs_delta(torch_alpha, local_alpha),
+        "first_moment": scalar_abs_delta(torch_m, local_m),
+        "second_moment": scalar_abs_delta(torch_v, local_v),
+    }
+    tolerance = float(args.tolerance)
+    passed = all(delta <= tolerance for delta in deltas.values())
+    result = {
+        "format": "local_temperature_precision_audit_v1",
+        "claim_boundary": (
+            "Audits automatic entropy/temperature arithmetic only: the software "
+            "entropy coefficient update is represented as explicitly owned scalar "
+            "precision state (log_alpha, alpha) plus local Adam state and update "
+            "arithmetic. This does not prove policy/G gradients, replay locality, "
+            "behavioral learning, RTL, or GDS."
+        ),
+        "owner": "precision_temperature_unit",
+        "state_owned": ["log_alpha", "alpha=exp(log_alpha)", "first_moment", "second_moment"],
+        "shared_non_experience_state": ["step"],
+        "steps": steps,
+        "batch_size": batch_size,
+        "action_dim_for_target_entropy": int(args.audit_action_dim),
+        "target_entropy": target_entropy,
+        "initial_entropy_coefficient": initial_alpha,
+        "learning_rate": lr,
+        "beta1": beta1,
+        "beta2": beta2,
+        "eps": eps,
+        "last_entropy_error": float(last_entropy_error),
+        "final_temperature": float(torch_alpha),
+        "max_abs_delta": deltas,
+        "tolerance": tolerance,
+        "passed": bool(passed),
+        "hardware_claim": False,
+    }
+    if args.output:
+        output = Path(args.output).with_suffix(".json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if passed else 1
+
+
 def audit_local_adam(args: argparse.Namespace) -> int:
     """Audit PyTorch Adam against explicit per-synapse Adam state."""
     steps = int(args.audit_adam_steps)
@@ -1592,7 +1700,7 @@ def build_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="policy-ablation",
-        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam"),
+        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature"),
         help="Run the slim Millidge-Julia-like Walker learner.",
     )
     parser.add_argument("--policy-objective", choices=("sac", "variational"), default="variational")
@@ -1639,6 +1747,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audit-adam-beta1", type=float, default=0.9)
     parser.add_argument("--audit-adam-beta2", type=float, default=0.999)
     parser.add_argument("--audit-adam-eps", type=float, default=1e-8)
+    parser.add_argument("--audit-temperature-steps", type=int, default=64)
     parser.add_argument("--audit-replay-update", help="Write an actual central-vs-local update audit during central training.")
     parser.add_argument("--audit-gradient-accumulator", help="Write a central-batch vs sequential per-sample gradient accumulator audit during central training.")
     parser.add_argument("--audit-update-index", type=int, default=0)
@@ -1662,6 +1771,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return audit_distributed_field_memory(args)
     if args.command == "audit-local-adam":
         return audit_local_adam(args)
+    if args.command == "audit-local-temperature":
+        return audit_local_temperature(args)
     return train_policy_ablation(args)
 
 

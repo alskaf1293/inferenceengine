@@ -284,6 +284,22 @@ per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
 target copies, explicitly owned precision-temperature state, and PC/local
 error-gradient computation.
 
+Audit automatic entropy/temperature as explicitly owned precision state:
+
+```bash
+python3 scripts/inference_engine.py audit-local-temperature \
+  --seed 7 \
+  --batch-size 16 \
+  --audit-action-dim 6 \
+  --initial-entropy-coefficient 1.0 \
+  --learning-rate 0.0003 \
+  --audit-temperature-steps 64 \
+  --output runs/millidge_m3/local_temperature_precision_audit \
+  --tolerance 1e-5
+```
+
+This is precision-temperature arithmetic only.
+
 Audit target networks as per-synapse slow-copy state and local arithmetic:
 
 ```bash
