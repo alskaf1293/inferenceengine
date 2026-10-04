@@ -754,12 +754,16 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         raise SystemExit("--fixed-entropy-coefficient must be positive")
     if args.local_recall_stride < 1:
         raise SystemExit("--local-recall-stride must be at least 1")
+    if args.eval_every < 0:
+        raise SystemExit("--eval-every must be nonnegative")
     if args.transition_aux_mode != "off" and args.memory_mode != "central":
         raise SystemExit("transition auxiliary ablation currently supports --memory-mode central only")
     if args.transition_precision_scale <= 0.0:
         raise SystemExit("--transition-precision-scale must be positive")
     if args.transition_model_weight < 0.0:
         raise SystemExit("--transition-model-weight must be nonnegative")
+    if not 0.0 <= args.transition_precision_threshold <= 1.0:
+        raise SystemExit("--transition-precision-threshold must be between 0 and 1")
 
     positive_period(args.entropy_update_period, "--entropy-update-period")
     positive_period(args.g_update_period, "--g-update-period")
@@ -966,6 +970,7 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                     self._gradient_accumulator_audit_done = True
 
                 transition_precision = torch.tensor(0.0, device=replay_data.observations.device)
+                transition_coupling = torch.tensor(0.0, device=replay_data.observations.device)
                 transition_loss = None
                 if transition_model is not None and transition_optimizer is not None:
                     predicted_next = transition_model(replay_data.observations, replay_data.actions)
@@ -980,6 +985,11 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                         checked_target = replay_data.next_observations.to(device=checked_next.device, dtype=checked_next.dtype)
                         transition_error = F.mse_loss(checked_next, checked_target)
                         transition_precision = torch.exp(-transition_error / args.transition_precision_scale).clamp(0.0, 1.0)
+                        transition_coupling = torch.where(
+                            transition_precision >= args.transition_precision_threshold,
+                            transition_precision,
+                            torch.zeros_like(transition_precision),
+                        )
                     transition_precisions.append(float(transition_precision.detach()))
 
                 if (
@@ -1013,7 +1023,7 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                 critic_loss = real_critic_loss
                 if model_target_q is not None:
                     model_target_loss = 0.5 * sum(F.mse_loss(q, model_target_q) for q in current_q)
-                    critic_loss = critic_loss + args.transition_model_weight * transition_precision * model_target_loss
+                    critic_loss = critic_loss + args.transition_model_weight * transition_coupling * model_target_loss
                     model_target_losses.append(float(model_target_loss.detach()))
                 critic_losses.append(float(critic_loss.detach()))
                 if update_index % args.g_update_period == 0:
@@ -1065,6 +1075,10 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                 self.logger.record("train/ent_coef_loss", np.mean(ent_coef_losses))
 
     class ProgressCallback(BaseCallback):
+        def __init__(self) -> None:
+            super().__init__()
+            self.interval_evals: list[dict[str, object]] = []
+
         def _on_step(self) -> bool:
             if args.log_every and self.num_timesteps % args.log_every == 0:
                 print(json.dumps({
@@ -1072,6 +1086,17 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                     "updates": self.model._n_updates,
                     "policy_objective": args.policy_objective,
                 }), flush=True)
+            if args.eval_every and self.num_timesteps % args.eval_every == 0:
+                returns, lengths = evaluate_walker(self.model, args.seed + self.num_timesteps, args.eval_episodes)
+                record = {
+                    "step": self.num_timesteps,
+                    "updates": self.model._n_updates,
+                    "returns": returns,
+                    "lengths": lengths,
+                    "mean_return": float(np.mean(returns)),
+                }
+                self.interval_evals.append(record)
+                print(json.dumps({"interval_eval": record}), flush=True)
             return True
 
     np.random.seed(args.seed)
@@ -1080,19 +1105,6 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
     env = gym.make("Walker2d-v5")
     observation_dim = int(np.prod(env.observation_space.shape))
     action_dim = int(np.prod(env.action_space.shape))
-    if args.transition_aux_mode != "off":
-        transition_model = TransitionModel(
-            observation_dim=observation_dim,
-            action_dim=action_dim,
-            hidden_dim=args.transition_hidden_dim,
-        ).to(args.device)
-        transition_optimizer = torch.optim.Adam(
-            transition_model.parameters(),
-            lr=transition_lr,
-            weight_decay=0.0,
-            foreach=False,
-            fused=False,
-        )
     algorithm = VariationalPolicySAC
     model = algorithm(
         "MlpPolicy",
@@ -1115,12 +1127,32 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         gradient_steps=1,
         verbose=0,
     )
+    if args.transition_aux_mode != "off":
+        rng_state = torch.random.get_rng_state()
+        cuda_rng_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        torch.manual_seed(args.seed + 700_000)
+        transition_model = TransitionModel(
+            observation_dim=observation_dim,
+            action_dim=action_dim,
+            hidden_dim=args.transition_hidden_dim,
+        ).to(args.device)
+        transition_optimizer = torch.optim.Adam(
+            transition_model.parameters(),
+            lr=transition_lr,
+            weight_decay=0.0,
+            foreach=False,
+            fused=False,
+        )
+        torch.random.set_rng_state(rng_state)
+        if cuda_rng_states is not None:
+            torch.cuda.set_rng_state_all(cuda_rng_states)
 
     initial_returns, initial_lengths = evaluate_walker(model, args.seed, args.eval_episodes)
     started = time.perf_counter()
     local_tail_losses: dict[str, float | None] | None = None
+    progress_callback = ProgressCallback()
     if args.memory_mode == "central":
-        model.learn(total_timesteps=args.timesteps, callback=ProgressCallback(), log_interval=None)
+        model.learn(total_timesteps=args.timesteps, callback=progress_callback, log_interval=None)
     else:
         device = torch.device(args.device)
         _, local_tail_losses = learn_with_local_schedule(
@@ -1205,10 +1237,11 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         "transition_model": args.transition_aux_mode != "off",
         "transition_model_weight": args.transition_model_weight if args.transition_aux_mode != "off" else 0.0,
         "transition_precision_scale": args.transition_precision_scale if args.transition_aux_mode != "off" else None,
+        "transition_precision_threshold": args.transition_precision_threshold if args.transition_aux_mode != "off" else None,
         "transition_hidden_dim": args.transition_hidden_dim if args.transition_aux_mode != "off" else None,
         "transition_learning_rate": transition_lr if args.transition_aux_mode != "off" else None,
         "transition_precision_rule": (
-            "exp(-MSE(T(s,a),s_next)/transition_precision_scale)"
+            "exp(-MSE(T(s,a),s_next)/transition_precision_scale), zeroed below transition_precision_threshold"
             if args.transition_aux_mode != "off" else None
         ),
         "target_update_form": "per_parameter_local_slow_copy",
@@ -1219,6 +1252,7 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         "initial_eval_returns": initial_returns,
         "initial_eval_lengths": initial_lengths,
         "initial_mean_eval_return": float(np.mean(initial_returns)),
+        "interval_evals": progress_callback.interval_evals,
         "eval_returns": final_returns,
         "eval_lengths": final_lengths,
         "mean_eval_return": mean_return,
@@ -2947,8 +2981,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--transition-hidden-dim", type=int, default=256)
     parser.add_argument("--transition-model-weight", type=float, default=0.05)
     parser.add_argument("--transition-precision-scale", type=float, default=1.0)
+    parser.add_argument("--transition-precision-threshold", type=float, default=0.0)
     parser.add_argument("--policy-samples", type=int, default=64)
     parser.add_argument("--eval-episodes", type=int, default=5)
+    parser.add_argument("--eval-every", type=int, default=0)
     parser.add_argument("--acceptance-threshold", type=float, default=1_500.0)
     parser.add_argument("--log-every", type=int, default=10_000)
     parser.add_argument("--output", default=DEFAULT_OUTPUT)

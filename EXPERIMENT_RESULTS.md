@@ -3874,6 +3874,63 @@ hyperparameterization is incapable of acquisition.
 These are replay-based, autograd/Adam reference ablations. They are not strict
 Algorithm 1, hardware-faithful, or replay-free acquisition results.
 
+## Transition Observer Walker Acquisition (2026-10-04)
+
+The transition/world-model role can be added as a learned auxiliary observer
+without breaking the accepted Walker gait learner, provided its predictions are
+not yet coupled into the G target. This run preserves the active anchor settings
+and trains `T(s,a) -> s_next` in parallel with `transition_model_weight=0.0`.
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cuda \
+  --timesteps 500000 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 100000 \
+  --eval-every 100000 \
+  --eval-episodes 5 \
+  --transition-aux-mode model-target \
+  --transition-model-weight 0.0 \
+  --transition-precision-scale 0.1 \
+  --output runs/millidge_m3/transition_aux_observer_rngfixed_seed7_500k
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/transition_aux_observer_rngfixed_seed7_500k.json
+```
+
+Result:
+
+```text
+passed: true
+timesteps: 500000
+mean_eval_return: 3646.043612349451
+acceptance_threshold: 1500.0
+transition_aux_mode: model-target
+transition_model_weight: 0.0
+transition_loss tail: 0.09442905336618423
+transition_precision tail: 0.407828688621521
+interval mean returns: 1374.61, 943.59, 2773.42, 3468.21, 3050.69
+```
+
+Claim boundary:
+
+```text
+This proves the accepted Walker learner can carry a learned transition/world
+model observer from neutral while preserving gait acquisition. It does not prove
+that model-predicted successor targets can safely replace or augment the real
+observed successor in G; nonzero transition-to-G coupling remains an ablation
+that did not yet pass. This is still central replay/minibatch/Adam/autograd
+software, not hardware-faithful RTL or GDS.
+```
+
 ## Auxiliary Transition/G Co-Training Probe (2026-10-04)
 
 An opt-in transition/world-model ablation was added to the current Walker

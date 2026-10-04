@@ -305,6 +305,30 @@ python3 scripts/inference_engine.py policy-ablation \
 This is an ablation/probe only. It is not the accepted gait anchor unless a
 long run passes the same neutral Walker threshold.
 
+Run the passing transition-observer acquisition result:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cuda \
+  --timesteps 500000 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 100000 \
+  --eval-every 100000 \
+  --eval-episodes 5 \
+  --transition-aux-mode model-target \
+  --transition-model-weight 0.0 \
+  --transition-precision-scale 0.1 \
+  --output runs/millidge_m3/transition_aux_observer_rngfixed_seed7_500k
+```
+
+This keeps the learned transition model as an observer: `T(s,a) -> s_next`
+learns, but model-predicted successors are not yet coupled into G. The recorded
+500k run passed with mean return 3646.043612349451 and transition-loss tail
+0.09442905336618423.
+
 Run the integrated local bridge manifest through the main flow:
 
 ```bash
