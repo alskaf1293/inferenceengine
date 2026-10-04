@@ -284,6 +284,18 @@ per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
 target copies, explicitly owned precision-temperature state, and PC/local
 error-gradient computation.
 
+Audit target networks as per-synapse slow-copy state and local arithmetic:
+
+```bash
+python3 scripts/inference_engine.py audit-local-target-copy \
+  --seed 7 \
+  --target-rate 0.005 \
+  --output runs/millidge_m3/local_target_copy_audit \
+  --tolerance 1e-12
+```
+
+This is target-copy arithmetic only.
+
 Audit Adam as per-synapse optimizer state and arithmetic:
 
 ```bash

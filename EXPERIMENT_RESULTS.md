@@ -3954,6 +3954,50 @@ However, localizable does not mean behaviorally demonstrated. Replay/minibatch
 and PC replacement for autograd are the two hardest unresolved pieces.
 ```
 
+## Per-Synapse Target Slow-Copy Audit (2026-10-03)
+
+This audit targets the target-network hardware mapping:
+
+```text
+software target networks / slow copies
+-> per-synapse slow target weight copy and local slow-copy update
+```
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-local-target-copy \
+  --seed 7 \
+  --target-rate 0.005 \
+  --output runs/millidge_m3/local_target_copy_audit \
+  --tolerance 1e-12
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/local_target_copy_audit.json
+```
+
+Result:
+
+```text
+passed: true
+target_rate: 0.005
+equation: w_slow=(1-tau)*w_slow+tau*w_fast
+parameter_count: 124
+maximum_abs_error_vs_polyak_update: 0.0
+tolerance: 1e-12
+```
+
+Claim boundary:
+
+```text
+This proves the target-network update can be represented as per-synapse slow-copy
+state with local arithmetic. It does not prove replay locality, local gradient
+computation, behavioral learning, RTL, GDS, or full hardware acquisition.
+```
+
 ## Per-Synapse Adam Equivalence Audit (2026-10-03)
 
 This audit targets the optimizer-state hardware mapping:

@@ -1382,12 +1382,24 @@ def audit_local_target_copy(args: argparse.Namespace) -> int:
         max_error = max(max_error, float((reference - local).abs().max()))
     result = {
         "format": "local_target_copy_audit_v1",
+        "claim_boundary": (
+            "Audits target-network arithmetic only: a software Polyak target update "
+            "is matched by per-parameter/per-synapse slow-copy state and local update "
+            "arithmetic. This does not prove replay locality, local gradient computation, "
+            "behavioral learning, RTL, or GDS."
+        ),
         "equation": "w_slow=(1-tau)*w_slow+tau*w_fast",
         "target_rate": args.target_rate,
         "parameter_count": parameter_count,
         "maximum_abs_error_vs_polyak_update": max_error,
+        "tolerance": args.tolerance,
         "passed": bool(max_error <= args.tolerance),
+        "hardware_claim": False,
     }
+    if args.output:
+        output = Path(args.output).with_suffix(".json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
     return 0 if result["passed"] else 1
 
