@@ -3954,6 +3954,62 @@ However, localizable does not mean behaviorally demonstrated. Replay/minibatch
 and PC replacement for autograd are the two hardest unresolved pieces.
 ```
 
+## Local PC MLP Gradient Audit (2026-10-03)
+
+This audit extends the autograd-replacement bridge from one dense layer to a
+two-layer nonlinear network:
+
+```text
+autograd through tanh MLP
+-> local output error, reverse-edge hidden error, tanh derivative, and
+   post_error * pre_activity accumulation
+```
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-local-pc-mlp-gradient \
+  --seed 7 \
+  --batch-size 16 \
+  --audit-pc-input-dim 17 \
+  --audit-pc-hidden-dim 32 \
+  --audit-pc-output-dim 6 \
+  --output runs/millidge_m3/local_pc_mlp_gradient_audit \
+  --tolerance 1e-7
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/local_pc_mlp_gradient_audit.json
+```
+
+Result:
+
+```text
+passed: true
+objective: 0.5 * mean(sum((prediction - target)^2))
+batch_size: 16
+input_dim: 17
+hidden_dim: 32
+output_dim: 6
+synapse_count: 736
+layer0_weight max_abs_delta: 1.4901161193847656e-08
+layer0_bias max_abs_delta: 1.4901161193847656e-08
+layer1_weight max_abs_delta: 0.0
+layer1_bias max_abs_delta: 0.0
+tolerance: 1e-7
+```
+
+Claim boundary:
+
+```text
+This proves a small nonlinear MLP's autograd gradient can be reproduced by local
+error transport and local outer-product accumulation. It does not prove full
+Walker role replacement, variational policy/G objectives, nonlinear PC settling
+dynamics, behavioral learning, RTL, GDS, or full hardware acquisition.
+```
+
 ## Local PC Gradient Audit (2026-10-03)
 
 This audit is the first narrow autograd-replacement bridge:

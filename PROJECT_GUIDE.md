@@ -284,6 +284,21 @@ per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
 target copies, explicitly owned precision-temperature state, and PC/local
 error-gradient computation.
 
+Audit two-layer local PC/error-gradient transport against autograd:
+
+```bash
+python3 scripts/inference_engine.py audit-local-pc-mlp-gradient \
+  --seed 7 \
+  --batch-size 16 \
+  --audit-pc-input-dim 17 \
+  --audit-pc-hidden-dim 32 \
+  --audit-pc-output-dim 6 \
+  --output runs/millidge_m3/local_pc_mlp_gradient_audit \
+  --tolerance 1e-7
+```
+
+This is one small tanh MLP gradient proof only.
+
 Audit one-layer local PC/error-gradient transport against autograd:
 
 ```bash

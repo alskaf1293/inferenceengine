@@ -1238,6 +1238,89 @@ def audit_local_pc_gradient(args: argparse.Namespace) -> int:
     return 0 if passed else 1
 
 
+def audit_local_pc_mlp_gradient(args: argparse.Namespace) -> int:
+    """Audit two-layer local error transport against autograd."""
+    batch_size = int(args.batch_size)
+    in_dim = int(args.audit_pc_input_dim)
+    hidden_dim = int(args.audit_pc_hidden_dim)
+    out_dim = int(args.audit_pc_output_dim)
+    if batch_size < 1 or in_dim < 1 or hidden_dim < 1 or out_dim < 1:
+        raise SystemExit("batch size and PC audit dimensions must be positive")
+    torch.manual_seed(int(args.seed))
+
+    inputs = torch.randn(batch_size, in_dim, dtype=torch.float32)
+    targets = torch.randn(batch_size, out_dim, dtype=torch.float32)
+    model = nn.Sequential(nn.Linear(in_dim, hidden_dim), nn.Tanh(), nn.Linear(hidden_dim, out_dim))
+    first = model[0]
+    second = model[2]
+    assert isinstance(first, nn.Linear) and isinstance(second, nn.Linear)
+
+    hidden_preact = first(inputs)
+    hidden = torch.tanh(hidden_preact)
+    predictions = second(hidden)
+    errors = predictions - targets
+    loss = 0.5 * errors.square().sum(dim=1).mean()
+    model.zero_grad()
+    loss.backward()
+
+    autograd_w1 = first.weight.grad.detach().clone()
+    autograd_b1 = first.bias.grad.detach().clone()
+    autograd_w2 = second.weight.grad.detach().clone()
+    autograd_b2 = second.bias.grad.detach().clone()
+
+    output_error = errors.detach() / batch_size
+    local_w2 = output_error.T @ hidden.detach()
+    local_b2 = output_error.sum(dim=0)
+    hidden_error = (output_error @ second.weight.detach()) * (1.0 - hidden.detach().square())
+    local_w1 = hidden_error.T @ inputs
+    local_b1 = hidden_error.sum(dim=0)
+
+    deltas = {
+        "layer0_weight": autograd_w1 - local_w1,
+        "layer0_bias": autograd_b1 - local_b1,
+        "layer1_weight": autograd_w2 - local_w2,
+        "layer1_bias": autograd_b2 - local_b2,
+    }
+    max_abs = {key: float(torch.max(torch.abs(value))) for key, value in deltas.items()}
+    l2 = {key: float(torch.linalg.vector_norm(value)) for key, value in deltas.items()}
+    tolerance = float(args.tolerance)
+    passed = all(value <= tolerance for value in max_abs.values())
+    result = {
+        "format": "local_pc_mlp_gradient_audit_v1",
+        "claim_boundary": (
+            "Audits a two-layer tanh MLP only: autograd gradients for a squared "
+            "prediction-error objective are matched by local output error, local "
+            "reverse-edge hidden error transport, tanh derivative, and "
+            "post_error * pre_activity accumulation. This does not prove full "
+            "Walker role replacement, variational policy/G objectives, nonlinear "
+            "PC settling dynamics, behavioral learning, RTL, or GDS."
+        ),
+        "objective": "0.5 * mean(sum((prediction - target)^2))",
+        "local_rules": [
+            "output_error=(prediction-target)/batch_size",
+            "dW_out=output_error^T * hidden_activity",
+            "hidden_error=(output_error * W_out) * tanh_derivative(hidden_preact)",
+            "dW_hidden=hidden_error^T * input_activity",
+        ],
+        "batch_size": batch_size,
+        "input_dim": in_dim,
+        "hidden_dim": hidden_dim,
+        "output_dim": out_dim,
+        "synapse_count": int(in_dim * hidden_dim + hidden_dim * out_dim),
+        "max_abs_delta": max_abs,
+        "l2_delta": l2,
+        "tolerance": tolerance,
+        "passed": bool(passed),
+        "hardware_claim": False,
+    }
+    if args.output:
+        output = Path(args.output).with_suffix(".json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if passed else 1
+
+
 def audit_local_temperature(args: argparse.Namespace) -> int:
     """Audit automatic entropy/temperature as explicit scalar precision state."""
     steps = int(args.audit_temperature_steps)
@@ -1763,7 +1846,7 @@ def build_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="policy-ablation",
-        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient"),
+        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient", "audit-local-pc-mlp-gradient"),
         help="Run the slim Millidge-Julia-like Walker learner.",
     )
     parser.add_argument("--policy-objective", choices=("sac", "variational"), default="variational")
@@ -1813,6 +1896,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audit-temperature-steps", type=int, default=64)
     parser.add_argument("--audit-pc-input-dim", type=int, default=17)
     parser.add_argument("--audit-pc-output-dim", type=int, default=32)
+    parser.add_argument("--audit-pc-hidden-dim", type=int, default=32)
     parser.add_argument("--audit-replay-update", help="Write an actual central-vs-local update audit during central training.")
     parser.add_argument("--audit-gradient-accumulator", help="Write a central-batch vs sequential per-sample gradient accumulator audit during central training.")
     parser.add_argument("--audit-update-index", type=int, default=0)
@@ -1840,6 +1924,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return audit_local_temperature(args)
     if args.command == "audit-local-pc-gradient":
         return audit_local_pc_gradient(args)
+    if args.command == "audit-local-pc-mlp-gradient":
+        return audit_local_pc_mlp_gradient(args)
     return train_policy_ablation(args)
 
 
