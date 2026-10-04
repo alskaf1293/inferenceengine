@@ -281,7 +281,8 @@ objectives with practical stabilizers: central replay, minibatch gradient
 averaging, Adam/autograd, target networks, and automatic entropy. The active
 hardware path is to replace those stabilizers with distributed local SRAM,
 per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
-target copies, and PC/local error-gradient computation.
+target copies, explicitly owned precision-temperature state, and PC/local
+error-gradient computation.
 
 Run RTL equivalence:
 

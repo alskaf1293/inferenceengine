@@ -13,38 +13,78 @@ If a proposed change violates this file, stop.
 
 ## Active Architecture Revision (2026-10-03)
 
-The active project path is now the stabilized Millidge-to-local-hardware
-inference engine:
+The active project path is the exact neutral-to-gait Walker software learner
+mapped into local hardware.
+
+The software anchor is:
 
 ```text
-Millidge Algorithm 1 objectives
-+ the practical stabilizers used by the working implementation
--> explicit neuron/synapse/tile-local hardware equivalents
--> RTL parity
--> GDS signoff
+command:
+  python3 scripts/inference_engine.py policy-ablation \
+    --policy-objective variational \
+    --seed 7 \
+    --timesteps 500000 \
+    --batch-size 16 \
+    --learning-starts 16 \
+    --output runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k
+
+artifact:
+  runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k.json
+
+result:
+  neutral_initialization: true
+  mean_eval_return: 3646.043612349451
+  acceptance_threshold: 1500.0
+  passed: true
 ```
 
-The target is not bare pseudocode Algorithm 1. The target is the learning
-procedure that actually acquires Walker gait in software, mapped into local
-hardware without a von Neumann training intermediary.
+This exact learner is the source object. The hardware story must map this
+learner's active mechanisms into local hardware. Do not silently switch to a
+different learner, different result file, different objective, different batch
+size, different entropy mode, different replay mode, or different acceptance
+criterion and claim continuity with this contract.
 
-The core mapping is:
+The exact active software mechanisms are:
 
 ```text
-software replay buffer
+policy_objective: variational
+replay: central random replay in the software reference
+buffer_size: 1000000
+batch_size: 16
+learning_starts: 16, the minimum replay-fill boundary for batch 16
+timesteps: 500000
+optimizer: Adam
+learning_rate: 0.0003 for policy, G, and entropy
+autograd_backward: true
+target_network: true
+target_rate: 0.005
+target_update_equation: w_slow=(1-tau)*w_slow+tau*w_fast
+entropy_coefficient: automatic
+initial_entropy_coefficient: 1.0
+policy_samples: 64
+discount: 0.99
+```
+
+The required hardware mapping is:
+
+```text
+central software replay
 -> bounded distributed local SRAM experience fields
 
-software minibatch gradient averaging
--> per-synapse gradient accumulator
+software random replay/minibatch selection
+-> hardware-faithful local recall mechanism with no central replay-data bus
+
+software minibatch gradient averaging, batch_size=16
+-> per-synapse gradient accumulator over 16 recalled samples
 
 software Adam / optimizer state
 -> per-synapse optimizer state and arithmetic
 
 software target networks / slow copies
--> per-synapse slow target weight copy
+-> per-synapse slow target weight copy and local slow-copy update
 
-software entropy / temperature adaptation
--> explicitly owned precision/temperature state and update arithmetic
+software automatic entropy / temperature adaptation
+-> explicitly owned precision-temperature state and update arithmetic
 
 autograd gradient transport
 -> predictive-coding / local error-gradient computation for the same objectives
@@ -52,9 +92,9 @@ autograd gradient transport
 
 The accepted engine may be called a stabilized active-inference / predictive-
 coding inference engine. It must not be called a strict bare Algorithm 1 result
-unless replay, minibatches, target networks, Adam, and other practical
-stabilizers are removed and the published pseudocode loop alone is shown to
-acquire the behavior.
+unless replay, minibatches, target networks, Adam, entropy adaptation, and other
+practical stabilizers are removed and the published pseudocode loop alone is
+shown to acquire the behavior.
 
 ## Core Goal
 
@@ -77,39 +117,53 @@ the simplest Python -> artifact -> RTL -> verification -> GDS path.
 
 ## Required Software Learning Object
 
-The software learning object is:
+The software learning object is the exact passing Walker reference above. It is
+an Algorithm-1-derived, Millidge-style learner with these roles and objectives:
 
 ```text
-five-role active-inference / predictive-coding learner:
-  encoder
-  decoder
+roles:
+  encoder / observation-state representation where present in the implementation
+  decoder / observation model where present in the implementation
   transition/world model
   policy Q(a|s)
   expected-free-energy / G model
 
-Millidge-style objectives:
-  observation/state inference objective
+objectives:
+  observation/state inference objective where present
   transition objective
   variational policy objective
   bootstrapped expected-free-energy / G objective
-
-practical stabilizers:
-  replay
-  minibatch gradient averaging
-  optimizer state such as Adam when used by the working implementation
-  target / slow weights when used by the working implementation
-  entropy / temperature adaptation when used by the working implementation
 ```
 
-The working Walker gait result may use these stabilizers. Reports must state
-which stabilizers are active. Removing a stabilizer is an ablation, not the
-main path, unless it still learns reliably.
+The active implementation may not yet expose every role in its final PC/RTL
+form. That is exactly why the acceptance ladder includes role-by-role
+replacement. The software anchor remains the passing neutral Walker artifact;
+the hardware path is the disciplined localization of that learner, not a new
+algorithm.
+
+Required active stabilizers for continuity with the passing artifact:
+
+```text
+central replay in the software reference
+batch_size=16 minibatch gradient averaging
+Adam optimizer
+central autograd in the software reference
+target network / slow copy with tau=0.005
+automatic entropy / temperature with initial coefficient 1.0
+64 policy samples for the variational policy objective
+```
+
+Removing or changing any of these is an ablation. An ablation may replace the
+anchor only if it also learns Walker from neutral under the same acceptance
+criterion and is explicitly promoted into this file by a later architecture
+revision.
 
 ## Local Hardware Mapping
 
 ### Replay Is Local SRAM
 
-Replay is permitted only as bounded, explicit, distributed local SRAM. Each
+The software anchor uses central random replay. The hardware endpoint must
+replace it with bounded, explicit, distributed local SRAM. Each
 stored field must have one declared owner:
 
 ```text
@@ -142,20 +196,21 @@ Fixed phase/event coordination is allowed only when it carries no experience
 content. A phase index may make all local owners recall the corresponding local
 field; it must not become a global replay-data bus or host-selected sampler.
 
-### Batch Is A Per-Synapse Gradient Accumulator
+### Batch 16 Is A Per-Synapse Gradient Accumulator
 
-The hardware equivalent of minibatch computation is not a central batch tensor.
-It is a per-synapse accumulator:
+The software anchor uses batch_size=16. The hardware equivalent of this
+minibatch computation is not a central batch tensor. It is a per-synapse
+accumulator over 16 recalled samples:
 
 ```text
-for sample k in 0..B-1:
+for sample k in 0..15:
     local SRAM recalls one experience field per owner
     the normal five-role / PC graph computes local activity and error signals
     each synapse computes its own local gradient contribution g_k
     each synapse updates grad_acc <- grad_acc + g_k
 
-after B recalled samples:
-    each synapse computes grad_mean <- grad_acc / B
+after 16 recalled samples:
+    each synapse computes grad_mean <- grad_acc / 16
     each synapse applies its optimizer update
     each synapse clears grad_acc
 ```
@@ -402,19 +457,21 @@ The main path is:
    software model.
 4. Minibatch averaging is replaced by per-synapse gradient accumulation in that
    model.
-5. Adam/optimizer state and target weights are represented as per-synapse local
-   state when used.
-6. Entropy/temperature is represented as explicitly owned precision-temperature
-   state and update arithmetic, or replaced by a verified fixed/local ablation.
-7. Autograd is replaced role-by-role by PC/local error-gradient computation for
+5. Adam state is represented as per-synapse local optimizer state and arithmetic.
+6. Target weights are represented as per-synapse slow copies with the same
+   slow-copy equation and target_rate=0.005.
+7. Automatic entropy/temperature is represented as explicitly owned
+   precision-temperature state and update arithmetic, or replaced by a verified
+   fixed/local ablation that still learns from neutral.
+8. Autograd is replaced role-by-role by PC/local error-gradient computation for
    the same objectives.
-8. The local hardware-faithful model matches the accepted software learner's
+9. The local hardware-faithful model matches the accepted software learner's
    update semantics and behavior.
-9. Reference RTL matches the local model.
-10. Local physical-neuron/tile RTL matches reference RTL.
-11. Five-role engine wrapper passes action, role-state, error, and update parity.
-12. Physical layout preserves logical neuron/synapse identity.
-13. Post-layout trace replay, DRC, LVS, antenna, setup/hold, extracted timing,
+10. Reference RTL matches the local model.
+11. Local physical-neuron/tile RTL matches reference RTL.
+12. Five-role engine wrapper passes action, role-state, error, and update parity.
+13. Physical layout preserves logical neuron/synapse identity.
+14. Post-layout trace replay, DRC, LVS, antenna, setup/hold, extracted timing,
     and hash binding pass.
 ```
 
