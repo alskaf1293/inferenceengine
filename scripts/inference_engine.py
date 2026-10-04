@@ -1175,6 +1175,106 @@ def audit_local_schedule(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 1
 
 
+def audit_local_adam(args: argparse.Namespace) -> int:
+    """Audit PyTorch Adam against explicit per-synapse Adam state."""
+    steps = int(args.audit_adam_steps)
+    size = int(args.audit_adam_size)
+    if steps < 1:
+        raise SystemExit("--audit-adam-steps must be positive")
+    if size < 1:
+        raise SystemExit("--audit-adam-size must be positive")
+    lr = float(args.learning_rate)
+    beta1 = float(args.audit_adam_beta1)
+    beta2 = float(args.audit_adam_beta2)
+    eps = float(args.audit_adam_eps)
+    if not (0.0 <= beta1 < 1.0 and 0.0 <= beta2 < 1.0):
+        raise SystemExit("Adam betas must be in [0, 1)")
+    if lr <= 0.0 or eps <= 0.0:
+        raise SystemExit("Adam lr and eps must be positive")
+
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(int(args.seed))
+    initial = torch.linspace(-0.5, 0.5, size, dtype=torch.float32)
+    torch_param = torch.nn.Parameter(initial.clone())
+    optimizer = torch.optim.Adam(
+        [torch_param],
+        lr=lr,
+        betas=(beta1, beta2),
+        eps=eps,
+        weight_decay=0.0,
+        foreach=False,
+        fused=False,
+    )
+
+    local_weight = initial.clone()
+    local_m = torch.zeros_like(local_weight)
+    local_v = torch.zeros_like(local_weight)
+    last_grad = torch.zeros_like(local_weight)
+
+    for step in range(1, steps + 1):
+        # Deterministic nontrivial gradient stream; each element is independent,
+        # matching one synapse owning its own gradient and optimizer state.
+        noise = torch.randn(size, generator=generator, dtype=torch.float32) * 0.001
+        index = torch.arange(size, dtype=torch.float32)
+        grad = torch.sin(index * 0.013 + step * 0.17) + 0.1 * torch.cos(index * 0.031 - step * 0.07) + noise
+        last_grad = grad.clone()
+
+        optimizer.zero_grad()
+        torch_param.grad = grad.clone()
+        optimizer.step()
+
+        local_m.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+        local_v.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+        bias_correction1 = 1.0 - beta1 ** step
+        bias_correction2 = 1.0 - beta2 ** step
+        denom = local_v.sqrt() / (bias_correction2 ** 0.5)
+        denom.add_(eps)
+        local_weight.addcdiv_(local_m, denom, value=-(lr / bias_correction1))
+
+    state = optimizer.state[torch_param]
+    torch_m = state["exp_avg"].detach()
+    torch_v = state["exp_avg_sq"].detach()
+
+    def max_abs_delta(left: torch.Tensor, right: torch.Tensor) -> float:
+        return float(torch.max(torch.abs(left - right))) if left.numel() else 0.0
+
+    deltas = {
+        "weight": max_abs_delta(torch_param.detach(), local_weight),
+        "first_moment": max_abs_delta(torch_m, local_m),
+        "second_moment": max_abs_delta(torch_v, local_v),
+    }
+    tolerance = float(args.tolerance)
+    passed = all(delta <= tolerance for delta in deltas.values())
+    result = {
+        "format": "per_synapse_adam_equivalence_audit_v1",
+        "claim_boundary": (
+            "Audits optimizer arithmetic only: PyTorch Adam with no weight decay is "
+            "matched by per-synapse state (w, first moment, second moment, step) and "
+            "local arithmetic. This does not prove local gradient computation, replay "
+            "locality, behavioral learning, RTL, or GDS."
+        ),
+        "steps": steps,
+        "synapse_count": size,
+        "learning_rate": lr,
+        "beta1": beta1,
+        "beta2": beta2,
+        "eps": eps,
+        "state_owned_per_synapse": ["weight", "first_moment", "second_moment"],
+        "shared_non_experience_state": ["step"],
+        "last_gradient_preview": last_grad[: min(8, size)].tolist(),
+        "max_abs_delta": deltas,
+        "tolerance": tolerance,
+        "passed": bool(passed),
+        "hardware_claim": False,
+    }
+    if args.output:
+        output = Path(args.output).with_suffix(".json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if passed else 1
+
+
 def audit_distributed_field_memory(args: argparse.Namespace) -> int:
     """Audit replay tuple decomposition into per-component field owners."""
     capacity = int(args.audit_memory_size)
@@ -1480,7 +1580,7 @@ def build_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="policy-ablation",
-        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory"),
+        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam"),
         help="Run the slim Millidge-Julia-like Walker learner.",
     )
     parser.add_argument("--policy-objective", choices=("sac", "variational"), default="variational")
@@ -1522,6 +1622,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audit-observation-dim", type=int, default=17)
     parser.add_argument("--audit-action-dim", type=int, default=6)
     parser.add_argument("--audit-phase", type=int, default=3)
+    parser.add_argument("--audit-adam-steps", type=int, default=64)
+    parser.add_argument("--audit-adam-size", type=int, default=257)
+    parser.add_argument("--audit-adam-beta1", type=float, default=0.9)
+    parser.add_argument("--audit-adam-beta2", type=float, default=0.999)
+    parser.add_argument("--audit-adam-eps", type=float, default=1e-8)
     parser.add_argument("--audit-replay-update", help="Write an actual central-vs-local update audit during central training.")
     parser.add_argument("--audit-gradient-accumulator", help="Write a central-batch vs sequential per-sample gradient accumulator audit during central training.")
     parser.add_argument("--audit-update-index", type=int, default=0)
@@ -1543,6 +1648,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return audit_local_target_copy(args)
     if args.command == "audit-distributed-field-memory":
         return audit_distributed_field_memory(args)
+    if args.command == "audit-local-adam":
+        return audit_local_adam(args)
     return train_policy_ablation(args)
 
 

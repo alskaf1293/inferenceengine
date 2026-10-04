@@ -284,6 +284,21 @@ per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
 target copies, explicitly owned precision-temperature state, and PC/local
 error-gradient computation.
 
+Audit Adam as per-synapse optimizer state and arithmetic:
+
+```bash
+python3 scripts/inference_engine.py audit-local-adam \
+  --seed 7 \
+  --learning-rate 0.0003 \
+  --audit-adam-steps 64 \
+  --audit-adam-size 257 \
+  --output runs/millidge_m3/local_adam_equivalence_audit \
+  --tolerance 1e-6
+```
+
+This is an optimizer-arithmetic proof only. It does not prove local gradient
+computation.
+
 Audit distributed field replay storage: each observation/action/successor
 component, reward, and done field is recalled from its own owner-local memory
 under the same content-free slot indices:

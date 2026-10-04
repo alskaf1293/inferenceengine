@@ -3954,6 +3954,58 @@ However, localizable does not mean behaviorally demonstrated. Replay/minibatch
 and PC replacement for autograd are the two hardest unresolved pieces.
 ```
 
+## Per-Synapse Adam Equivalence Audit (2026-10-03)
+
+This audit targets the optimizer-state hardware mapping:
+
+```text
+software Adam / optimizer state
+-> per-synapse optimizer state and arithmetic
+```
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-local-adam \
+  --seed 7 \
+  --learning-rate 0.0003 \
+  --audit-adam-steps 64 \
+  --audit-adam-size 257 \
+  --output runs/millidge_m3/local_adam_equivalence_audit \
+  --tolerance 1e-6
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/local_adam_equivalence_audit.json
+```
+
+Result:
+
+```text
+passed: true
+steps: 64
+synapse_count: 257
+learning_rate: 0.0003
+beta1: 0.9
+beta2: 0.999
+eps: 1e-08
+weight max_abs_delta: 2.9802322387695312e-08
+first_moment max_abs_delta: 1.4901161193847656e-07
+second_moment max_abs_delta: 0.0
+tolerance: 1e-6
+```
+
+Claim boundary:
+
+```text
+This proves the Adam optimizer arithmetic can be represented as per-synapse
+state: weight, first moment, second moment, plus a step counter. It does not
+prove local gradient computation, replay locality, behavioral learning, RTL,
+GDS, or full hardware acquisition.
+```
+
 ## Distributed Field Memory Recall Audit (2026-10-03)
 
 This audit targets the storage half of the replay hardware mapping:
