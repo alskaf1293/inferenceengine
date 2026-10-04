@@ -3954,6 +3954,57 @@ However, localizable does not mean behaviorally demonstrated. Replay/minibatch
 and PC replacement for autograd are the two hardest unresolved pieces.
 ```
 
+## Local PC Gradient Audit (2026-10-03)
+
+This audit is the first narrow autograd-replacement bridge:
+
+```text
+autograd gradient transport
+-> local post_error * pre_activity error-gradient computation
+```
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-local-pc-gradient \
+  --seed 7 \
+  --batch-size 16 \
+  --audit-pc-input-dim 17 \
+  --audit-pc-output-dim 32 \
+  --output runs/millidge_m3/local_pc_gradient_audit \
+  --tolerance 1e-7
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/local_pc_gradient_audit.json
+```
+
+Result:
+
+```text
+passed: true
+objective: 0.5 * mean(sum((prediction - target)^2))
+local_rule: dW_ij=sum_batch(post_error_i * pre_activity_j); db_i=sum_batch(post_error_i)
+batch_size: 16
+input_dim: 17
+output_dim: 32
+synapse_count: 544
+weight_max_abs_delta: 0.0
+bias_max_abs_delta: 0.0
+tolerance: 1e-7
+```
+
+Claim boundary:
+
+```text
+This proves one fixed-prediction dense layer's autograd gradient can be replaced
+by local error-gradient accumulation. It does not prove full Walker role
+replacement, nonlinear PC settling, variational policy/G objectives, behavioral
+learning, RTL, GDS, or full hardware acquisition.
+```
+
 ## Local Temperature Precision Audit (2026-10-03)
 
 This audit targets the automatic entropy/temperature hardware mapping:

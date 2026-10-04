@@ -1175,6 +1175,69 @@ def audit_local_schedule(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 1
 
 
+def audit_local_pc_gradient(args: argparse.Namespace) -> int:
+    """Audit one-layer local error-gradient transport against autograd."""
+    batch_size = int(args.batch_size)
+    in_dim = int(args.audit_pc_input_dim)
+    out_dim = int(args.audit_pc_output_dim)
+    if batch_size < 1 or in_dim < 1 or out_dim < 1:
+        raise SystemExit("batch size and PC audit dimensions must be positive")
+    torch.manual_seed(int(args.seed))
+
+    inputs = torch.randn(batch_size, in_dim, dtype=torch.float32)
+    targets = torch.randn(batch_size, out_dim, dtype=torch.float32)
+    layer = nn.Linear(in_dim, out_dim)
+
+    predictions = layer(inputs)
+    errors = predictions - targets
+    loss = 0.5 * errors.square().sum(dim=1).mean()
+    layer.zero_grad()
+    loss.backward()
+    autograd_weight = layer.weight.grad.detach().clone()
+    autograd_bias = layer.bias.grad.detach().clone()
+
+    post_error = errors.detach() / batch_size
+    local_weight = post_error.T @ inputs
+    local_bias = post_error.sum(dim=0)
+
+    weight_delta = autograd_weight - local_weight
+    bias_delta = autograd_bias - local_bias
+    tolerance = float(args.tolerance)
+    weight_max = float(torch.max(torch.abs(weight_delta)))
+    bias_max = float(torch.max(torch.abs(bias_delta)))
+    passed = weight_max <= tolerance and bias_max <= tolerance
+    result = {
+        "format": "local_pc_gradient_audit_v1",
+        "claim_boundary": (
+            "Audits one fixed-prediction dense layer only: autograd weight and bias "
+            "gradients for a squared prediction-error objective are matched by local "
+            "post_error * pre_activity accumulation. This does not prove full "
+            "Walker role replacement, nonlinear PC settling, policy/G objectives, "
+            "behavioral learning, RTL, or GDS."
+        ),
+        "objective": "0.5 * mean(sum((prediction - target)^2))",
+        "local_rule": "dW_ij=sum_batch(post_error_i * pre_activity_j); db_i=sum_batch(post_error_i)",
+        "batch_size": batch_size,
+        "input_dim": in_dim,
+        "output_dim": out_dim,
+        "synapse_count": int(in_dim * out_dim),
+        "neuron_count": out_dim,
+        "weight_max_abs_delta": weight_max,
+        "bias_max_abs_delta": bias_max,
+        "weight_l2_delta": float(torch.linalg.vector_norm(weight_delta)),
+        "bias_l2_delta": float(torch.linalg.vector_norm(bias_delta)),
+        "tolerance": tolerance,
+        "passed": bool(passed),
+        "hardware_claim": False,
+    }
+    if args.output:
+        output = Path(args.output).with_suffix(".json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if passed else 1
+
+
 def audit_local_temperature(args: argparse.Namespace) -> int:
     """Audit automatic entropy/temperature as explicit scalar precision state."""
     steps = int(args.audit_temperature_steps)
@@ -1700,7 +1763,7 @@ def build_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="policy-ablation",
-        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature"),
+        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient"),
         help="Run the slim Millidge-Julia-like Walker learner.",
     )
     parser.add_argument("--policy-objective", choices=("sac", "variational"), default="variational")
@@ -1748,6 +1811,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audit-adam-beta2", type=float, default=0.999)
     parser.add_argument("--audit-adam-eps", type=float, default=1e-8)
     parser.add_argument("--audit-temperature-steps", type=int, default=64)
+    parser.add_argument("--audit-pc-input-dim", type=int, default=17)
+    parser.add_argument("--audit-pc-output-dim", type=int, default=32)
     parser.add_argument("--audit-replay-update", help="Write an actual central-vs-local update audit during central training.")
     parser.add_argument("--audit-gradient-accumulator", help="Write a central-batch vs sequential per-sample gradient accumulator audit during central training.")
     parser.add_argument("--audit-update-index", type=int, default=0)
@@ -1773,6 +1838,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return audit_local_adam(args)
     if args.command == "audit-local-temperature":
         return audit_local_temperature(args)
+    if args.command == "audit-local-pc-gradient":
+        return audit_local_pc_gradient(args)
     return train_policy_ablation(args)
 
 

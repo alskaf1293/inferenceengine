@@ -284,6 +284,20 @@ per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
 target copies, explicitly owned precision-temperature state, and PC/local
 error-gradient computation.
 
+Audit one-layer local PC/error-gradient transport against autograd:
+
+```bash
+python3 scripts/inference_engine.py audit-local-pc-gradient \
+  --seed 7 \
+  --batch-size 16 \
+  --audit-pc-input-dim 17 \
+  --audit-pc-output-dim 32 \
+  --output runs/millidge_m3/local_pc_gradient_audit \
+  --tolerance 1e-7
+```
+
+This is one fixed-prediction dense-layer gradient proof only.
+
 Audit automatic entropy/temperature as explicitly owned precision state:
 
 ```bash
