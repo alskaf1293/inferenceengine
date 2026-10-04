@@ -29,6 +29,33 @@ import torch.nn.functional as F
 DEFAULT_OUTPUT = "runs/millidge_m3/policy_objective_ablation_seed7_500k"
 
 
+
+
+class ObservationAutoencoder(nn.Module):
+    """Auxiliary encoder/decoder observer: o -> z -> reconstructed o."""
+
+    def __init__(self, observation_dim: int, latent_dim: int = 17, hidden_dim: int = 128) -> None:
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(observation_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, latent_dim),
+        )
+        self.decoder = nn.Sequential(
+            nn.Linear(latent_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, observation_dim),
+        )
+
+    def forward(self, observations: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        dtype = next(self.parameters()).dtype
+        device = next(self.parameters()).device
+        observations = observations.to(device=device, dtype=dtype)
+        latent = self.encoder(observations)
+        reconstruction = self.decoder(latent)
+        return latent, reconstruction
+
+
 class TransitionModel(nn.Module):
     """Auxiliary Walker transition model: predicts successor observation from (s, a)."""
 
@@ -758,6 +785,10 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         raise SystemExit("--eval-every must be nonnegative")
     if args.transition_aux_mode != "off" and args.memory_mode != "central":
         raise SystemExit("transition auxiliary ablation currently supports --memory-mode central only")
+    if args.encoder_decoder_mode != "off" and args.memory_mode != "central":
+        raise SystemExit("encoder/decoder auxiliary ablation currently supports --memory-mode central only")
+    if args.encoder_decoder_latent_dim < 1:
+        raise SystemExit("--encoder-decoder-latent-dim must be positive")
     if args.transition_precision_scale <= 0.0:
         raise SystemExit("--transition-precision-scale must be positive")
     if args.transition_model_weight < 0.0:
@@ -778,8 +809,13 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
     g_lr = args.learning_rate if args.g_learning_rate is None else args.g_learning_rate
     entropy_lr = args.learning_rate if args.entropy_learning_rate is None else args.entropy_learning_rate
     transition_lr = args.learning_rate if args.transition_learning_rate is None else args.transition_learning_rate
+    encoder_decoder_lr = (
+        args.learning_rate if args.encoder_decoder_learning_rate is None else args.encoder_decoder_learning_rate
+    )
     transition_model: TransitionModel | None = None
     transition_optimizer: torch.optim.Optimizer | None = None
+    encoder_decoder: ObservationAutoencoder | None = None
+    encoder_decoder_optimizer: torch.optim.Optimizer | None = None
 
     class VariationalPolicySAC(SAC):
         def train(self, gradient_steps: int, batch_size: int = 64) -> None:
@@ -799,8 +835,13 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
             if transition_optimizer is not None:
                 for group in transition_optimizer.param_groups:
                     group["lr"] = transition_lr
+            if encoder_decoder_optimizer is not None:
+                for group in encoder_decoder_optimizer.param_groups:
+                    group["lr"] = encoder_decoder_lr
             if transition_model is not None:
                 transition_model.train()
+            if encoder_decoder is not None:
+                encoder_decoder.train()
 
             ent_coef_losses: list[float] = []
             ent_coefs: list[float] = []
@@ -810,6 +851,7 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
             transition_precisions: list[float] = []
             model_target_losses: list[float] = []
             transition_couplings: list[float] = []
+            encoder_decoder_losses: list[float] = []
             if transition_model is not None and not hasattr(self, "_transition_error_ema"):
                 self._transition_error_ema = None
 
@@ -976,6 +1018,22 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                     }), flush=True)
                     self._gradient_accumulator_audit_done = True
 
+                if encoder_decoder is not None and encoder_decoder_optimizer is not None:
+                    observations_for_reconstruction = torch.cat((
+                        replay_data.observations,
+                        replay_data.next_observations,
+                    ), dim=0)
+                    _, reconstructed_observations = encoder_decoder(observations_for_reconstruction)
+                    reconstruction_target = observations_for_reconstruction.to(
+                        device=reconstructed_observations.device,
+                        dtype=reconstructed_observations.dtype,
+                    )
+                    encoder_decoder_loss = F.mse_loss(reconstructed_observations, reconstruction_target)
+                    encoder_decoder_optimizer.zero_grad()
+                    encoder_decoder_loss.backward()
+                    encoder_decoder_optimizer.step()
+                    encoder_decoder_losses.append(float(encoder_decoder_loss.detach()))
+
                 transition_precision = torch.tensor(0.0, device=replay_data.observations.device)
                 transition_coupling = torch.tensor(0.0, device=replay_data.observations.device)
                 transition_loss = None
@@ -1100,11 +1158,18 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                 self.logger.record("train/model_target_loss", np.mean(model_target_losses))
             if transition_couplings:
                 self.logger.record("train/transition_coupling", np.mean(transition_couplings))
+            if encoder_decoder_losses:
+                self.logger.record("train/encoder_decoder_loss", np.mean(encoder_decoder_losses))
             self._transition_aux_tail = {
                 "transition_loss": float(np.mean(transition_losses[-1000:])) if transition_losses else None,
                 "transition_precision": float(np.mean(transition_precisions[-1000:])) if transition_precisions else None,
                 "transition_coupling": float(np.mean(transition_couplings[-1000:])) if transition_couplings else None,
                 "model_target_loss": float(np.mean(model_target_losses[-1000:])) if model_target_losses else None,
+            }
+            self._encoder_decoder_tail = {
+                "encoder_decoder_loss": (
+                    float(np.mean(encoder_decoder_losses[-1000:])) if encoder_decoder_losses else None
+                ),
             }
             if ent_coef_losses:
                 self.logger.record("train/ent_coef_loss", np.mean(ent_coef_losses))
@@ -1181,6 +1246,25 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         torch.random.set_rng_state(rng_state)
         if cuda_rng_states is not None:
             torch.cuda.set_rng_state_all(cuda_rng_states)
+    if args.encoder_decoder_mode != "off":
+        rng_state = torch.random.get_rng_state()
+        cuda_rng_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        torch.manual_seed(args.seed + 800_000)
+        encoder_decoder = ObservationAutoencoder(
+            observation_dim=observation_dim,
+            latent_dim=args.encoder_decoder_latent_dim,
+            hidden_dim=args.encoder_decoder_hidden_dim,
+        ).to(args.device)
+        encoder_decoder_optimizer = torch.optim.Adam(
+            encoder_decoder.parameters(),
+            lr=encoder_decoder_lr,
+            weight_decay=0.0,
+            foreach=False,
+            fused=False,
+        )
+        torch.random.set_rng_state(rng_state)
+        if cuda_rng_states is not None:
+            torch.cuda.set_rng_state_all(cuda_rng_states)
 
     initial_returns, initial_lengths = evaluate_walker(model, args.seed, args.eval_episodes)
     started = time.perf_counter()
@@ -1202,6 +1286,8 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
     model.save(output)
     if transition_model is not None:
         torch.save(transition_model.state_dict(), output.with_suffix(".transition.pt"))
+    if encoder_decoder is not None:
+        torch.save(encoder_decoder.state_dict(), output.with_suffix(".encoder_decoder.pt"))
 
     mean_return = float(np.mean(final_returns))
     changed = [] if args.policy_objective == "sac" else ["actor_objective"]
@@ -1226,6 +1312,8 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         changed.append("target_rate")
     if args.transition_aux_mode != "off":
         changed.append("auxiliary_transition_model")
+    if args.encoder_decoder_mode != "off":
+        changed.append("auxiliary_encoder_decoder")
 
     result = {
         "method": "millidge_julia_like_walker_reference",
@@ -1282,6 +1370,21 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
             "exp(-MSE(T(s,a),s_next)/transition_precision_scale), zeroed below transition_precision_threshold"
             if args.transition_aux_mode != "off" else None
         ),
+        "encoder_decoder_mode": args.encoder_decoder_mode,
+        "encoder_decoder_model": args.encoder_decoder_mode != "off",
+        "encoder_decoder_latent_dim": (
+            args.encoder_decoder_latent_dim if args.encoder_decoder_mode != "off" else None
+        ),
+        "encoder_decoder_hidden_dim": (
+            args.encoder_decoder_hidden_dim if args.encoder_decoder_mode != "off" else None
+        ),
+        "encoder_decoder_learning_rate": (
+            encoder_decoder_lr if args.encoder_decoder_mode != "off" else None
+        ),
+        "encoder_decoder_objective": (
+            "MSE(decoder(encoder(o)), o) over observations and successor observations"
+            if args.encoder_decoder_mode != "off" else None
+        ),
         "target_update_form": "per_parameter_local_slow_copy",
         "target_update_equation": "w_slow=(1-tau)*w_slow+tau*w_fast",
         "optimizer": "adam",
@@ -1299,6 +1402,7 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         "elapsed_seconds": elapsed,
         "tail_losses": local_tail_losses,
         "transition_aux_tail": getattr(model, "_transition_aux_tail", None),
+        "encoder_decoder_tail": getattr(model, "_encoder_decoder_tail", None),
         "strict_algorithm1_claim": False,
         "hardware_claim": False,
         "reference_ablation": True,
@@ -3023,6 +3127,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--transition-precision-scale", type=float, default=1.0)
     parser.add_argument("--transition-precision-ema-rate", type=float, default=0.0)
     parser.add_argument("--transition-precision-threshold", type=float, default=0.0)
+    parser.add_argument("--encoder-decoder-mode", choices=("off", "autoencoder"), default="off")
+    parser.add_argument("--encoder-decoder-learning-rate", type=float)
+    parser.add_argument("--encoder-decoder-latent-dim", type=int, default=17)
+    parser.add_argument("--encoder-decoder-hidden-dim", type=int, default=128)
     parser.add_argument("--policy-samples", type=int, default=64)
     parser.add_argument("--eval-episodes", type=int, default=5)
     parser.add_argument("--eval-every", type=int, default=0)

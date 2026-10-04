@@ -3874,6 +3874,69 @@ hyperparameterization is incapable of acquisition.
 These are replay-based, autograd/Adam reference ablations. They are not strict
 Algorithm 1, hardware-faithful, or replay-free acquisition results.
 
+## Five-Role Observer/Coupled Walker Acquisition (2026-10-04)
+
+A learned encoder/decoder observer was added to the passing precision-weighted
+transition/G coupling run. The encoder/decoder learns `o -> z -> o_hat` from
+replayed observations and successor observations. It is present as a learned
+auxiliary role and does not yet replace the observation vector used by the
+policy, G, or transition model.
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cuda \
+  --timesteps 300000 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 100000 \
+  --eval-every 100000 \
+  --eval-episodes 5 \
+  --transition-aux-mode model-target \
+  --transition-model-weight 1.0 \
+  --transition-coupling-form blend \
+  --transition-max-coupling 0.05 \
+  --transition-precision-scale 0.1 \
+  --transition-precision-ema-rate 0.99 \
+  --transition-precision-threshold 0.01 \
+  --encoder-decoder-mode autoencoder \
+  --encoder-decoder-latent-dim 17 \
+  --output runs/millidge_m3/five_role_observer_transition_blend_seed7_300k
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/five_role_observer_transition_blend_seed7_300k.json
+```
+
+Result:
+
+```text
+passed: true
+timesteps: 300000
+mean_eval_return: 2209.1587101333357
+acceptance_threshold: 1500.0
+transition_loss tail: 0.09220951795578003
+transition_precision tail: 0.25094497203826904
+transition_coupling tail: 0.012547248974442482
+encoder_decoder_loss tail: 0.00024701477377675474
+interval mean returns: 1179.25, 1533.97, 2618.51
+```
+
+Claim boundary:
+
+```text
+This is a central replay/minibatch/Adam/autograd software ablation in which
+policy, G, transition/world model, and encoder/decoder observer are all learned
+from neutral and Walker gait acquisition passes. The encoder/decoder does not
+yet provide the active latent state consumed by policy/G/T. This is not yet
+hardware-faithful locality, RTL, GDS, or a final full-engine claim.
+```
+
 ## Continuous Precision-Weighted Transition/G Coupling (2026-10-04)
 
 A continuous precision-weighted T-to-G coupling rule was added and tested. This

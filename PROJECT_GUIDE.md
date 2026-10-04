@@ -357,6 +357,36 @@ model-predicted successors contribute nonzero precision-weighted influence to
 the G target. The recorded 300k run passed with mean return 2209.1587101333357
 and transition-coupling tail 0.012547248974442482.
 
+Run the passing five-role observer/coupled result:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cuda \
+  --timesteps 300000 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 100000 \
+  --eval-every 100000 \
+  --eval-episodes 5 \
+  --transition-aux-mode model-target \
+  --transition-model-weight 1.0 \
+  --transition-coupling-form blend \
+  --transition-max-coupling 0.05 \
+  --transition-precision-scale 0.1 \
+  --transition-precision-ema-rate 0.99 \
+  --transition-precision-threshold 0.01 \
+  --encoder-decoder-mode autoencoder \
+  --encoder-decoder-latent-dim 17 \
+  --output runs/millidge_m3/five_role_observer_transition_blend_seed7_300k
+```
+
+This adds the learned encoder/decoder observer role. The recorded 300k run
+passed with mean return 2209.1587101333357 and encoder-decoder loss tail
+0.00024701477377675474. The encoder/decoder is learned but not yet the active
+latent state used by policy/G/T.
+
 Run the integrated local bridge manifest through the main flow:
 
 ```bash
