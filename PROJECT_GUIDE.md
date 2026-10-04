@@ -284,6 +284,23 @@ per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
 target copies, explicitly owned precision-temperature state, and PC/local
 error-gradient computation.
 
+Audit distributed field replay storage: each observation/action/successor
+component, reward, and done field is recalled from its own owner-local memory
+under the same content-free slot indices:
+
+```bash
+python3 scripts/inference_engine.py audit-distributed-field-memory \
+  --batch-size 16 \
+  --audit-memory-size 64 \
+  --audit-observation-dim 17 \
+  --audit-action-dim 6 \
+  --audit-phase 5 \
+  --local-recall-stride 3 \
+  --output runs/millidge_m3/distributed_field_memory_recall_audit
+```
+
+This is a replay-storage proof only. It does not solve replay sample selection.
+
 Audit the batch-16 bridge from central minibatch gradient averaging to a
 sequential accumulator over 16 samples:
 

@@ -1175,6 +1175,94 @@ def audit_local_schedule(args: argparse.Namespace) -> int:
     return 0 if result["passed"] else 1
 
 
+def audit_distributed_field_memory(args: argparse.Namespace) -> int:
+    """Audit replay tuple decomposition into per-component field owners."""
+    capacity = int(args.audit_memory_size)
+    observation_dim = int(args.audit_observation_dim)
+    action_dim = int(args.audit_action_dim)
+    if capacity < 1:
+        raise SystemExit("--audit-memory-size must be positive")
+    if observation_dim < 1:
+        raise SystemExit("--audit-observation-dim must be positive")
+    if action_dim < 1:
+        raise SystemExit("--audit-action-dim must be positive")
+    if args.batch_size < 1:
+        raise SystemExit("--batch-size must be positive")
+    if args.batch_size > capacity:
+        raise SystemExit("--batch-size must be <= --audit-memory-size for this audit")
+
+    slots = np.arange(capacity, dtype=np.float32).reshape(-1, 1)
+    obs_offsets = np.arange(observation_dim, dtype=np.float32).reshape(1, -1) / 100.0
+    act_offsets = np.arange(action_dim, dtype=np.float32).reshape(1, -1) / 1000.0
+    central_observations = slots + obs_offsets
+    central_actions = -slots - act_offsets
+    central_rewards = (0.5 * slots + 1.25).astype(np.float32)
+    central_next_observations = central_observations + 0.25
+    central_dones = ((np.arange(capacity) % 7) == 0).astype(np.float32).reshape(-1, 1)
+
+    observation_owners = [central_observations[:, component].copy() for component in range(observation_dim)]
+    action_owners = [central_actions[:, component].copy() for component in range(action_dim)]
+    successor_owners = [central_next_observations[:, component].copy() for component in range(observation_dim)]
+    reward_owner = central_rewards[:, 0].copy()
+    done_owner = central_dones[:, 0].copy()
+
+    phase = int(args.audit_phase) % capacity
+    indices = local_candidate_indices(capacity, args.batch_size, phase, args.local_recall_stride)
+
+    recalled_observations = np.stack([owner[indices] for owner in observation_owners], axis=1)
+    recalled_actions = np.stack([owner[indices] for owner in action_owners], axis=1)
+    recalled_rewards = reward_owner[indices].reshape(-1, 1)
+    recalled_next_observations = np.stack([owner[indices] for owner in successor_owners], axis=1)
+    recalled_dones = done_owner[indices].reshape(-1, 1)
+
+    expected_observations = central_observations[indices]
+    expected_actions = central_actions[indices]
+    expected_rewards = central_rewards[indices]
+    expected_next_observations = central_next_observations[indices]
+    expected_dones = central_dones[indices]
+
+    def max_abs_delta(left: np.ndarray, right: np.ndarray) -> float:
+        return float(np.max(np.abs(left - right))) if left.size else 0.0
+
+    deltas = {
+        "observations": max_abs_delta(recalled_observations, expected_observations),
+        "actions": max_abs_delta(recalled_actions, expected_actions),
+        "rewards": max_abs_delta(recalled_rewards, expected_rewards),
+        "next_observations": max_abs_delta(recalled_next_observations, expected_next_observations),
+        "dones": max_abs_delta(recalled_dones, expected_dones),
+    }
+    passed = all(delta == 0.0 for delta in deltas.values())
+    result = {
+        "format": "distributed_field_memory_recall_audit_v1",
+        "claim_boundary": (
+            "Audits replay storage representation only: a transition batch is decomposed "
+            "into per-component owner-local fields, and owners recall their own field at "
+            "the same content-free slot indices. This does not solve random replay selection, "
+            "behavioral learning with local recall, PC/autograd replacement, RTL, or GDS."
+        ),
+        "memory_size": capacity,
+        "batch_size": int(args.batch_size),
+        "observation_dim": observation_dim,
+        "action_dim": action_dim,
+        "owner_count": int(observation_dim + action_dim + observation_dim + 2),
+        "owner_granularity": "one scalar field per logical neuron/component owner",
+        "indices": indices.astype(int).tolist(),
+        "phase": phase,
+        "recall_stride": int(args.local_recall_stride),
+        "coordination_signal": "content-free slot index shared across field owners",
+        "forbidden_mechanisms_used": [],
+        "max_abs_delta": deltas,
+        "passed": bool(passed),
+        "hardware_claim": False,
+    }
+    if args.output:
+        output = Path(args.output).with_suffix(".json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if passed else 1
+
+
 def audit_local_target_copy(args: argparse.Namespace) -> int:
     from stable_baselines3.common.utils import polyak_update
 
@@ -1392,7 +1480,7 @@ def build_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="policy-ablation",
-        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy"),
+        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory"),
         help="Run the slim Millidge-Julia-like Walker learner.",
     )
     parser.add_argument("--policy-objective", choices=("sac", "variational"), default="variational")
@@ -1431,6 +1519,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
     parser.add_argument("--audit-memory-size", type=int, default=64)
     parser.add_argument("--audit-epochs", type=int, default=4)
+    parser.add_argument("--audit-observation-dim", type=int, default=17)
+    parser.add_argument("--audit-action-dim", type=int, default=6)
+    parser.add_argument("--audit-phase", type=int, default=3)
     parser.add_argument("--audit-replay-update", help="Write an actual central-vs-local update audit during central training.")
     parser.add_argument("--audit-gradient-accumulator", help="Write a central-batch vs sequential per-sample gradient accumulator audit during central training.")
     parser.add_argument("--audit-update-index", type=int, default=0)
@@ -1450,6 +1541,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return audit_local_schedule(args)
     if args.command == "audit-local-target-copy":
         return audit_local_target_copy(args)
+    if args.command == "audit-distributed-field-memory":
+        return audit_distributed_field_memory(args)
     return train_policy_ablation(args)
 
 

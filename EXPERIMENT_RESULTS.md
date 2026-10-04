@@ -3954,6 +3954,56 @@ However, localizable does not mean behaviorally demonstrated. Replay/minibatch
 and PC replacement for autograd are the two hardest unresolved pieces.
 ```
 
+## Distributed Field Memory Recall Audit (2026-10-03)
+
+This audit targets the storage half of the replay hardware mapping:
+
+```text
+central software replay fields
+-> bounded distributed local SRAM fields owned by neuron/component owners
+```
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-distributed-field-memory \
+  --batch-size 16 \
+  --audit-memory-size 64 \
+  --audit-observation-dim 17 \
+  --audit-action-dim 6 \
+  --audit-phase 5 \
+  --local-recall-stride 3 \
+  --output runs/millidge_m3/distributed_field_memory_recall_audit
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/distributed_field_memory_recall_audit.json
+```
+
+Result:
+
+```text
+passed: true
+owner_count: 42
+owner_granularity: one scalar field per logical neuron/component owner
+observation_dim: 17
+action_dim: 6
+batch_size: 16
+max_abs_delta observations/actions/rewards/next_observations/dones: 0.0
+```
+
+Claim boundary:
+
+```text
+This proves the replay data representation can be decomposed into owner-local
+fields and recalled exactly when all owners receive the same content-free slot
+indices. It does not prove local random replay selection, behavioral learning
+with local replay, PC/autograd replacement, RTL, GDS, or full hardware
+acquisition.
+```
+
 ## Batch 16 Accumulator Bridge Audit (2026-10-03)
 
 This audit targets one narrow hardware-mapping claim from `ARCHITECTURE_GUARDRAILS.md`:
