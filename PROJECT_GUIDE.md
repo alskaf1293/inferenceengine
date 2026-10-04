@@ -329,6 +329,34 @@ learns, but model-predicted successors are not yet coupled into G. The recorded
 500k run passed with mean return 3646.043612349451 and transition-loss tail
 0.09442905336618423.
 
+Run the passing continuous precision-weighted T-to-G coupling result:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cuda \
+  --timesteps 300000 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 100000 \
+  --eval-every 100000 \
+  --eval-episodes 5 \
+  --transition-aux-mode model-target \
+  --transition-model-weight 1.0 \
+  --transition-coupling-form blend \
+  --transition-max-coupling 0.05 \
+  --transition-precision-scale 0.1 \
+  --transition-precision-ema-rate 0.99 \
+  --transition-precision-threshold 0.01 \
+  --output runs/millidge_m3/transition_blend_precision_lowcap_seed7_300k
+```
+
+This is the stronger software ablation: T learns from neutral and
+model-predicted successors contribute nonzero precision-weighted influence to
+the G target. The recorded 300k run passed with mean return 2209.1587101333357
+and transition-coupling tail 0.012547248974442482.
+
 Run the integrated local bridge manifest through the main flow:
 
 ```bash

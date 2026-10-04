@@ -764,6 +764,10 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         raise SystemExit("--transition-model-weight must be nonnegative")
     if not 0.0 <= args.transition_precision_threshold <= 1.0:
         raise SystemExit("--transition-precision-threshold must be between 0 and 1")
+    if not 0.0 <= args.transition_precision_ema_rate < 1.0:
+        raise SystemExit("--transition-precision-ema-rate must be in [0, 1)")
+    if not 0.0 <= args.transition_max_coupling <= 1.0:
+        raise SystemExit("--transition-max-coupling must be between 0 and 1")
 
     positive_period(args.entropy_update_period, "--entropy-update-period")
     positive_period(args.g_update_period, "--g-update-period")
@@ -805,6 +809,9 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
             transition_losses: list[float] = []
             transition_precisions: list[float] = []
             model_target_losses: list[float] = []
+            transition_couplings: list[float] = []
+            if transition_model is not None and not hasattr(self, "_transition_error_ema"):
+                self._transition_error_ema = None
 
             for gradient_step in range(gradient_steps):
                 update_index = self._n_updates + gradient_step
@@ -984,13 +991,28 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                         checked_next = transition_model(replay_data.observations, replay_data.actions)
                         checked_target = replay_data.next_observations.to(device=checked_next.device, dtype=checked_next.dtype)
                         transition_error = F.mse_loss(checked_next, checked_target)
-                        transition_precision = torch.exp(-transition_error / args.transition_precision_scale).clamp(0.0, 1.0)
+                        if args.transition_precision_ema_rate > 0.0:
+                            previous_error = getattr(self, "_transition_error_ema", None)
+                            if previous_error is None:
+                                transition_error_for_precision = transition_error
+                            else:
+                                transition_error_for_precision = (
+                                    args.transition_precision_ema_rate * previous_error
+                                    + (1.0 - args.transition_precision_ema_rate) * transition_error
+                                )
+                            self._transition_error_ema = transition_error_for_precision.detach()
+                        else:
+                            transition_error_for_precision = transition_error
+                        transition_precision = torch.exp(
+                            -transition_error_for_precision / args.transition_precision_scale
+                        ).clamp(0.0, 1.0)
                         transition_coupling = torch.where(
                             transition_precision >= args.transition_precision_threshold,
-                            transition_precision,
+                            args.transition_max_coupling * transition_precision,
                             torch.zeros_like(transition_precision),
-                        )
+                        ).clamp(0.0, 1.0)
                     transition_precisions.append(float(transition_precision.detach()))
+                    transition_couplings.append(float(transition_coupling.detach()))
 
                 if (
                     ent_coef_loss is not None
@@ -1011,7 +1033,13 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                     target_q = replay_data.rewards + (1.0 - replay_data.dones) * discounts * next_q
                     if transition_model is not None and args.transition_model_weight > 0.0:
                         predicted_next_for_g = transition_model(replay_data.observations, replay_data.actions)
+                        rng_state = torch.random.get_rng_state()
+                        cuda_rng_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+                        torch.manual_seed(args.seed + 900_000 + int(update_index))
                         model_next_actions, model_next_log_prob = self.actor.action_log_prob(predicted_next_for_g)
+                        torch.random.set_rng_state(rng_state)
+                        if cuda_rng_states is not None:
+                            torch.cuda.set_rng_state_all(cuda_rng_states)
                         model_next_q = torch.cat(
                             self.critic_target(predicted_next_for_g, model_next_actions), dim=1
                         ).min(dim=1, keepdim=True).values
@@ -1023,7 +1051,11 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                 critic_loss = real_critic_loss
                 if model_target_q is not None:
                     model_target_loss = 0.5 * sum(F.mse_loss(q, model_target_q) for q in current_q)
-                    critic_loss = critic_loss + args.transition_model_weight * transition_coupling * model_target_loss
+                    if args.transition_coupling_form == "blend":
+                        mixed_target_q = (1.0 - transition_coupling) * target_q + transition_coupling * model_target_q
+                        critic_loss = 0.5 * sum(F.mse_loss(q, mixed_target_q) for q in current_q)
+                    else:
+                        critic_loss = critic_loss + args.transition_model_weight * transition_coupling * model_target_loss
                     model_target_losses.append(float(model_target_loss.detach()))
                 critic_losses.append(float(critic_loss.detach()))
                 if update_index % args.g_update_period == 0:
@@ -1066,9 +1098,12 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                 self.logger.record("train/transition_precision", np.mean(transition_precisions))
             if model_target_losses:
                 self.logger.record("train/model_target_loss", np.mean(model_target_losses))
+            if transition_couplings:
+                self.logger.record("train/transition_coupling", np.mean(transition_couplings))
             self._transition_aux_tail = {
                 "transition_loss": float(np.mean(transition_losses[-1000:])) if transition_losses else None,
                 "transition_precision": float(np.mean(transition_precisions[-1000:])) if transition_precisions else None,
+                "transition_coupling": float(np.mean(transition_couplings[-1000:])) if transition_couplings else None,
                 "model_target_loss": float(np.mean(model_target_losses[-1000:])) if model_target_losses else None,
             }
             if ent_coef_losses:
@@ -1236,7 +1271,10 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         "transition_aux_mode": args.transition_aux_mode,
         "transition_model": args.transition_aux_mode != "off",
         "transition_model_weight": args.transition_model_weight if args.transition_aux_mode != "off" else 0.0,
+        "transition_coupling_form": args.transition_coupling_form if args.transition_aux_mode != "off" else None,
+        "transition_max_coupling": args.transition_max_coupling if args.transition_aux_mode != "off" else None,
         "transition_precision_scale": args.transition_precision_scale if args.transition_aux_mode != "off" else None,
+        "transition_precision_ema_rate": args.transition_precision_ema_rate if args.transition_aux_mode != "off" else None,
         "transition_precision_threshold": args.transition_precision_threshold if args.transition_aux_mode != "off" else None,
         "transition_hidden_dim": args.transition_hidden_dim if args.transition_aux_mode != "off" else None,
         "transition_learning_rate": transition_lr if args.transition_aux_mode != "off" else None,
@@ -2980,7 +3018,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--transition-learning-rate", type=float)
     parser.add_argument("--transition-hidden-dim", type=int, default=256)
     parser.add_argument("--transition-model-weight", type=float, default=0.05)
+    parser.add_argument("--transition-coupling-form", choices=("additive", "blend"), default="additive")
+    parser.add_argument("--transition-max-coupling", type=float, default=1.0)
     parser.add_argument("--transition-precision-scale", type=float, default=1.0)
+    parser.add_argument("--transition-precision-ema-rate", type=float, default=0.0)
     parser.add_argument("--transition-precision-threshold", type=float, default=0.0)
     parser.add_argument("--policy-samples", type=int, default=64)
     parser.add_argument("--eval-episodes", type=int, default=5)

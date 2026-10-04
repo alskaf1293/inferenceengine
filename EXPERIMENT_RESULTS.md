@@ -3874,6 +3874,71 @@ hyperparameterization is incapable of acquisition.
 These are replay-based, autograd/Adam reference ablations. They are not strict
 Algorithm 1, hardware-faithful, or replay-free acquisition results.
 
+## Continuous Precision-Weighted Transition/G Coupling (2026-10-04)
+
+A continuous precision-weighted T-to-G coupling rule was added and tested. This
+is not a time schedule: every update computes transition prediction error,
+converts that error into precision, applies a small confidence dead-zone, and
+blends the real-successor G target with the model-successor G target. The model
+target stochastic samples use an isolated auxiliary RNG stream so evaluating the
+model target does not perturb the main learner's stochastic stream.
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cuda \
+  --timesteps 300000 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 100000 \
+  --eval-every 100000 \
+  --eval-episodes 5 \
+  --transition-aux-mode model-target \
+  --transition-model-weight 1.0 \
+  --transition-coupling-form blend \
+  --transition-max-coupling 0.05 \
+  --transition-precision-scale 0.1 \
+  --transition-precision-ema-rate 0.99 \
+  --transition-precision-threshold 0.01 \
+  --output runs/millidge_m3/transition_blend_precision_lowcap_seed7_300k
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/transition_blend_precision_lowcap_seed7_300k.json
+```
+
+Result:
+
+```text
+passed: true
+timesteps: 300000
+mean_eval_return: 2209.1587101333357
+acceptance_threshold: 1500.0
+transition_coupling_form: blend
+transition_max_coupling: 0.05
+transition_precision_threshold: 0.01
+transition_loss tail: 0.09220951795578003
+transition_precision tail: 0.25094497203826904
+transition_coupling tail: 0.012547248974442482
+model_target_loss tail: 47.16950988769531
+interval mean returns: 1179.25, 1533.97, 2618.51
+```
+
+Claim boundary:
+
+```text
+This is the first passing neutral Walker software result in which T learns from
+neutral and model-predicted successors contribute nonzero weight to the G target
+through a continuous precision rule. It is still a central replay/minibatch/Adam/
+autograd software ablation, not hardware-faithful locality, RTL, or GDS. The
+coupling is small and precision-gated; stronger coupling remains unproven.
+```
+
 ## Transition Observer Walker Acquisition (2026-10-04)
 
 The transition/world-model role can be added as a learned auxiliary observer
