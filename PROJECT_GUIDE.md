@@ -295,6 +295,19 @@ python3 scripts/main_flow.py \
 This is the current integration gate for localized bridge primitives. It is not
 a full local Walker learner or RTL claim.
 
+Audit the actual Walker twin critic / expected-G local gradients against autograd:
+
+```bash
+python3 scripts/inference_engine.py audit-walker-critic-local-gradient \
+  --seed 7 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --output runs/millidge_m3/walker_critic_local_gradient_audit \
+  --tolerance 1e-6
+```
+
+This is the critic/G objective gradient proof only.
+
 Audit two-layer local PC/error-gradient transport against autograd:
 
 ```bash

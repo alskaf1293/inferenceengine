@@ -3983,6 +3983,7 @@ passed_bridge_items:
   local_adam
   pc_dense_gradient
   pc_mlp_gradient
+  walker_critic_local_gradient
   target_slow_copy
   temperature_precision
 ```
@@ -3991,7 +3992,7 @@ Remaining invalid for a full engine claim:
 
 ```text
 hardware-faithful replay sample selection
-role-complete local/PC gradients for the actual Walker policy/G/transition objectives
+role-complete local/PC gradients for the actual Walker policy and transition objectives
 integrated local software learner update parity
 neutral Walker acquisition with all localized mechanisms integrated
 reference RTL parity
@@ -4005,6 +4006,53 @@ Claim boundary:
 This manifest integrates the audited bridge primitives only. It does not claim a
 full hardware-faithful Walker learner, replay sample-selection solution,
 role-complete PC replacement, RTL parity, GDS, or behavioral acquisition.
+```
+
+## Walker Critic/G Local Gradient Audit (2026-10-03)
+
+This audit applies local error-gradient transport to an actual Walker software
+anchor role objective: the twin critic / expected-G MLP update.
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-walker-critic-local-gradient \
+  --seed 7 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --output runs/millidge_m3/walker_critic_local_gradient_audit \
+  --tolerance 1e-6
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/walker_critic_local_gradient_audit.json
+```
+
+Result:
+
+```text
+passed: true
+software_anchor: warmup_ablation_variational_batch16_learningstarts16_seed7_500k
+objective: 0.5 * sum(MSE(q_i(observation, action), target_q)) over twin critics
+batch_size: 16
+observation_dim: 17
+action_dim: 6
+critic_input_dim: 23
+q_network_count: 2
+all parameter max_abs_delta values: 0.0
+tolerance: 1e-6
+```
+
+Claim boundary:
+
+```text
+This proves the actual Walker twin critic / expected-G MLP gradients can be
+reproduced by local reverse-error transport and post_error * pre_activity
+accumulation for one synthetic batch-16 bootstrapped target. It does not prove
+policy gradient replacement, transition objective replacement, replay sample
+selection, behavioral acquisition, RTL, or GDS.
 ```
 
 ## Local PC MLP Gradient Audit (2026-10-03)
