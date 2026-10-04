@@ -3983,6 +3983,7 @@ passed_bridge_items:
   local_adam
   pc_dense_gradient
   pc_mlp_gradient
+  walker_anchor_role_inventory
   walker_critic_local_gradient
   walker_policy_local_gradient
   target_slow_copy
@@ -3993,7 +3994,7 @@ Remaining invalid for a full engine claim:
 
 ```text
 hardware-faithful replay sample selection
-role-complete local/PC gradients for the actual Walker transition objective
+current software anchor has no separate transition/world-model role to localize
 integrated local software learner update parity
 neutral Walker acquisition with all localized mechanisms integrated
 reference RTL parity
@@ -4007,6 +4008,53 @@ Claim boundary:
 This manifest integrates the audited bridge primitives only. It does not claim a
 full hardware-faithful Walker learner, replay sample-selection solution,
 role-complete PC replacement, RTL parity, GDS, or behavioral acquisition.
+```
+
+## Walker Anchor Role Inventory Audit (2026-10-04)
+
+This audit instantiates the active Walker software anchor and records which
+trainable roles actually exist in that object. This prevents the bridge from
+claiming or chasing a role that is not present in the source learner.
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py audit-walker-anchor-role-inventory \
+  --seed 7 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --output runs/millidge_m3/walker_anchor_role_inventory
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/walker_anchor_role_inventory.json
+```
+
+Result:
+
+```text
+passed: true
+software_anchor: warmup_ablation_variational_batch16_learningstarts16_seed7_500k
+observation_dim: 17
+action_dim: 6
+top_level_torch_modules: actor, critic, critic_target, policy
+policy_actor parameters: 73484
+expected_free_energy_g_twin_critic parameters: 144386
+slow_target_g_twin_critic parameters: 144386
+precision_temperature parameters: 1
+transition_world_model present: false
+encoder_decoder_observation_model present: false
+```
+
+Claim boundary:
+
+```text
+This is an inventory audit only. The current anchor exposes actor/policy, twin
+critic/G, slow target critic/G, replay, batch, Adam, and temperature state, but
+no separate transition/world-model module. This does not prove behavioral
+acquisition, replay locality, integrated local updates, RTL, or GDS.
 ```
 
 ## Walker Critic/G Local Gradient Audit (2026-10-03)

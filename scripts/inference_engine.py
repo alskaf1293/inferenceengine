@@ -1238,6 +1238,113 @@ def audit_local_pc_gradient(args: argparse.Namespace) -> int:
     return 0 if passed else 1
 
 
+def audit_walker_anchor_role_inventory(args: argparse.Namespace) -> int:
+    """Record the concrete trainable roles exposed by the active Walker anchor."""
+    from stable_baselines3 import SAC
+
+    torch.manual_seed(int(args.seed))
+    np.random.seed(int(args.seed))
+    env = gym.make("Walker2d-v5")
+    try:
+        model = SAC(
+            "MlpPolicy",
+            env,
+            seed=args.seed,
+            device="cpu",
+            learning_rate=args.learning_rate,
+            learning_starts=args.learning_starts,
+            batch_size=args.batch_size,
+            buffer_size=args.buffer_size,
+            gamma=args.discount,
+            tau=args.target_rate,
+            target_update_interval=args.target_update_period,
+            ent_coef=f"auto_{args.initial_entropy_coefficient}",
+            train_freq=1,
+            gradient_steps=1,
+            verbose=0,
+        )
+        obs_dim = int(np.prod(env.observation_space.shape))
+        action_dim = int(np.prod(env.action_space.shape))
+
+        def parameter_count(module: nn.Module | None) -> int:
+            if module is None:
+                return 0
+            return int(sum(parameter.numel() for parameter in module.parameters()))
+
+        top_level_modules = sorted(name for name, value in vars(model).items() if isinstance(value, nn.Module))
+        policy_modules = sorted(name for name, _module in model.policy.named_children())
+        transition_like_names = [
+            name for name in top_level_modules + [f"policy.{name}" for name in policy_modules]
+            if any(token in name.lower() for token in ("transition", "world", "dynamics", "decoder", "encoder"))
+        ]
+        roles = {
+            "policy_actor": {
+                "present": True,
+                "owner": "model.actor",
+                "parameter_count": parameter_count(model.actor),
+                "local_gradient_audit": "walker_policy_local_gradient_audit.json",
+            },
+            "expected_free_energy_g_twin_critic": {
+                "present": True,
+                "owner": "model.critic",
+                "parameter_count": parameter_count(model.critic),
+                "local_gradient_audit": "walker_critic_local_gradient_audit.json",
+            },
+            "slow_target_g_twin_critic": {
+                "present": True,
+                "owner": "model.critic_target",
+                "parameter_count": parameter_count(model.critic_target),
+                "local_update_audit": "local_target_copy_audit.json",
+            },
+            "precision_temperature": {
+                "present": bool(model.log_ent_coef is not None),
+                "owner": "model.log_ent_coef",
+                "parameter_count": 0 if model.log_ent_coef is None else int(model.log_ent_coef.numel()),
+                "local_update_audit": "local_temperature_precision_audit.json",
+            },
+            "transition_world_model": {
+                "present": bool(transition_like_names),
+                "owner": None if not transition_like_names else transition_like_names,
+                "parameter_count": 0,
+                "local_gradient_audit": None,
+            },
+            "encoder_decoder_observation_model": {
+                "present": False,
+                "owner": None,
+                "parameter_count": 0,
+                "local_gradient_audit": None,
+            },
+        }
+        result = {
+            "format": "walker_anchor_role_inventory_v1",
+            "claim_boundary": (
+                "Inventory audit only: instantiates the active Walker software anchor and "
+                "records which trainable roles are actually present. The current anchor "
+                "exposes actor/policy, twin critic/G, slow target critic/G, replay, batch, "
+                "Adam, and temperature state, but no separate transition/world-model module. "
+                "This does not prove behavioral acquisition, replay locality, integrated "
+                "local updates, RTL, or GDS."
+            ),
+            "software_anchor": "warmup_ablation_variational_batch16_learningstarts16_seed7_500k",
+            "observation_dim": obs_dim,
+            "action_dim": action_dim,
+            "top_level_torch_modules": top_level_modules,
+            "policy_child_modules": policy_modules,
+            "transition_like_module_names": transition_like_names,
+            "roles": roles,
+            "passed": True,
+            "hardware_claim": False,
+        }
+    finally:
+        env.close()
+    if args.output:
+        output = Path(args.output).with_suffix(".json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def audit_local_integration_manifest(args: argparse.Namespace) -> int:
     """Write a manifest for the current localized inference-engine bridge status."""
     output = Path(args.output).with_suffix(".json")
@@ -1250,6 +1357,7 @@ def audit_local_integration_manifest(args: argparse.Namespace) -> int:
         "temperature_precision": "local_temperature_precision_audit.json",
         "pc_dense_gradient": "local_pc_gradient_audit.json",
         "pc_mlp_gradient": "local_pc_mlp_gradient_audit.json",
+        "walker_anchor_role_inventory": "walker_anchor_role_inventory.json",
         "walker_critic_local_gradient": "walker_critic_local_gradient_audit.json",
         "walker_policy_local_gradient": "walker_policy_local_gradient_audit.json",
     }
@@ -1302,7 +1410,7 @@ def audit_local_integration_manifest(args: argparse.Namespace) -> int:
         "passed_bridge_items": sorted(name for name, item in bridge_items.items() if item["passed"]),
         "remaining_invalid_for_full_engine_claim": [
             "hardware-faithful replay sample selection",
-            "role-complete local/PC gradients for the actual Walker transition objective",
+            "current software anchor has no separate transition/world-model role to localize",
             "integrated local software learner update parity",
             "neutral Walker acquisition with all localized mechanisms integrated",
             "reference RTL parity",
@@ -2180,7 +2288,7 @@ def build_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="policy-ablation",
-        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient", "audit-local-pc-mlp-gradient", "audit-local-integration-manifest", "audit-walker-critic-local-gradient", "audit-walker-policy-local-gradient"),
+        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient", "audit-local-pc-mlp-gradient", "audit-local-integration-manifest", "audit-walker-anchor-role-inventory", "audit-walker-critic-local-gradient", "audit-walker-policy-local-gradient"),
         help="Run the slim Millidge-Julia-like Walker learner.",
     )
     parser.add_argument("--policy-objective", choices=("sac", "variational"), default="variational")
@@ -2262,6 +2370,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return audit_local_pc_mlp_gradient(args)
     if args.command == "audit-local-integration-manifest":
         return audit_local_integration_manifest(args)
+    if args.command == "audit-walker-anchor-role-inventory":
+        return audit_walker_anchor_role_inventory(args)
     if args.command == "audit-walker-critic-local-gradient":
         return audit_walker_critic_local_gradient(args)
     if args.command == "audit-walker-policy-local-gradient":

@@ -295,6 +295,19 @@ python3 scripts/main_flow.py \
 This is the current integration gate for localized bridge primitives. It is not
 a full local Walker learner or RTL claim.
 
+Audit the active Walker anchor role inventory:
+
+```bash
+python3 scripts/inference_engine.py audit-walker-anchor-role-inventory \
+  --seed 7 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --output runs/millidge_m3/walker_anchor_role_inventory
+```
+
+This records that the active anchor has policy, twin-G/critic, target-G, and
+temperature state, but no separate transition/world-model module.
+
 Audit the actual Walker twin critic / expected-G local gradients against autograd:
 
 ```bash
