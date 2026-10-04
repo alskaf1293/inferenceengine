@@ -263,23 +263,25 @@ Humanoid:
 
 ## Commands
 
-Acquire Walker behavior from neutral parameters with the canonical local engine:
+Acquire Walker behavior from neutral parameters with the current stabilized
+Millidge-style software anchor:
 
 ```bash
-python3 scripts/inference_engine.py --train-local-walker \
-  --pc-transition --pc-g --pc-policy \
-  --output runs/local_walker/acquisition
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --timesteps 500000 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --output runs/millidge_m3/policy_ablation_variational_batch16_seed7_500k
 ```
 
-Continue from the learned local parameters by adding
-`--load-checkpoint runs/local_walker/acquisition.local.pt`. Export those exact
-parameters with:
-
-```bash
-python3 scripts/inference_engine.py --export-hardware-artifact \
-  --checkpoint runs/local_walker/acquisition.local.pt \
-  --output runs/local_walker/acquisition.npz
-```
+This is the current gait-from-neutral software reference. It uses Millidge-style
+objectives with practical stabilizers: central replay, minibatch gradient
+averaging, Adam/autograd, target networks, and automatic entropy. The active
+hardware path is to replace those stabilizers with distributed local SRAM,
+per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
+target copies, and PC/local error-gradient computation.
 
 Run RTL equivalence:
 
