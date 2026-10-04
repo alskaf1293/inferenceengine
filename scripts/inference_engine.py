@@ -29,6 +29,27 @@ import torch.nn.functional as F
 DEFAULT_OUTPUT = "runs/millidge_m3/policy_objective_ablation_seed7_500k"
 
 
+class TransitionModel(nn.Module):
+    """Auxiliary Walker transition model: predicts successor observation from (s, a)."""
+
+    def __init__(self, observation_dim: int, action_dim: int, hidden_dim: int = 256) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(observation_dim + action_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, observation_dim),
+        )
+
+    def forward(self, observations: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        dtype = next(self.parameters()).dtype
+        device = next(self.parameters()).device
+        observations = observations.to(device=device, dtype=dtype)
+        actions = actions.to(device=device, dtype=dtype)
+        return self.net(torch.cat([observations, actions], dim=1))
+
+
 def actor_statistics(actor: nn.Module, state: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """Return mean/log_std/std from the SB3 SAC actor distribution."""
     features = actor.extract_features(state, actor.features_extractor)
@@ -733,6 +754,12 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         raise SystemExit("--fixed-entropy-coefficient must be positive")
     if args.local_recall_stride < 1:
         raise SystemExit("--local-recall-stride must be at least 1")
+    if args.transition_aux_mode != "off" and args.memory_mode != "central":
+        raise SystemExit("transition auxiliary ablation currently supports --memory-mode central only")
+    if args.transition_precision_scale <= 0.0:
+        raise SystemExit("--transition-precision-scale must be positive")
+    if args.transition_model_weight < 0.0:
+        raise SystemExit("--transition-model-weight must be nonnegative")
 
     positive_period(args.entropy_update_period, "--entropy-update-period")
     positive_period(args.g_update_period, "--g-update-period")
@@ -742,6 +769,9 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
     policy_lr = args.learning_rate if args.policy_learning_rate is None else args.policy_learning_rate
     g_lr = args.learning_rate if args.g_learning_rate is None else args.g_learning_rate
     entropy_lr = args.learning_rate if args.entropy_learning_rate is None else args.entropy_learning_rate
+    transition_lr = args.learning_rate if args.transition_learning_rate is None else args.transition_learning_rate
+    transition_model: TransitionModel | None = None
+    transition_optimizer: torch.optim.Optimizer | None = None
 
     class VariationalPolicySAC(SAC):
         def train(self, gradient_steps: int, batch_size: int = 64) -> None:
@@ -758,11 +788,19 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
             if self.ent_coef_optimizer is not None:
                 for group in self.ent_coef_optimizer.param_groups:
                     group["lr"] = entropy_lr
+            if transition_optimizer is not None:
+                for group in transition_optimizer.param_groups:
+                    group["lr"] = transition_lr
+            if transition_model is not None:
+                transition_model.train()
 
             ent_coef_losses: list[float] = []
             ent_coefs: list[float] = []
             actor_losses: list[float] = []
             critic_losses: list[float] = []
+            transition_losses: list[float] = []
+            transition_precisions: list[float] = []
+            model_target_losses: list[float] = []
 
             for gradient_step in range(gradient_steps):
                 update_index = self._n_updates + gradient_step
@@ -927,6 +965,23 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                     }), flush=True)
                     self._gradient_accumulator_audit_done = True
 
+                transition_precision = torch.tensor(0.0, device=replay_data.observations.device)
+                transition_loss = None
+                if transition_model is not None and transition_optimizer is not None:
+                    predicted_next = transition_model(replay_data.observations, replay_data.actions)
+                    transition_target = replay_data.next_observations.to(device=predicted_next.device, dtype=predicted_next.dtype)
+                    transition_loss = F.mse_loss(predicted_next, transition_target)
+                    transition_optimizer.zero_grad()
+                    transition_loss.backward()
+                    transition_optimizer.step()
+                    transition_losses.append(float(transition_loss.detach()))
+                    with torch.no_grad():
+                        checked_next = transition_model(replay_data.observations, replay_data.actions)
+                        checked_target = replay_data.next_observations.to(device=checked_next.device, dtype=checked_next.dtype)
+                        transition_error = F.mse_loss(checked_next, checked_target)
+                        transition_precision = torch.exp(-transition_error / args.transition_precision_scale).clamp(0.0, 1.0)
+                    transition_precisions.append(float(transition_precision.detach()))
+
                 if (
                     ent_coef_loss is not None
                     and self.ent_coef_optimizer is not None
@@ -936,6 +991,7 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                     ent_coef_loss.backward()
                     self.ent_coef_optimizer.step()
 
+                model_target_q = None
                 with torch.no_grad():
                     next_actions, next_log_prob = self.actor.action_log_prob(replay_data.next_observations)
                     next_q = torch.cat(
@@ -943,9 +999,22 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                     ).min(dim=1, keepdim=True).values
                     next_q -= ent_coef * next_log_prob.reshape(-1, 1)
                     target_q = replay_data.rewards + (1.0 - replay_data.dones) * discounts * next_q
+                    if transition_model is not None and args.transition_model_weight > 0.0:
+                        predicted_next_for_g = transition_model(replay_data.observations, replay_data.actions)
+                        model_next_actions, model_next_log_prob = self.actor.action_log_prob(predicted_next_for_g)
+                        model_next_q = torch.cat(
+                            self.critic_target(predicted_next_for_g, model_next_actions), dim=1
+                        ).min(dim=1, keepdim=True).values
+                        model_next_q -= ent_coef * model_next_log_prob.reshape(-1, 1)
+                        model_target_q = replay_data.rewards + (1.0 - replay_data.dones) * discounts * model_next_q
 
                 current_q = self.critic(replay_data.observations, replay_data.actions)
-                critic_loss = 0.5 * sum(F.mse_loss(q, target_q) for q in current_q)
+                real_critic_loss = 0.5 * sum(F.mse_loss(q, target_q) for q in current_q)
+                critic_loss = real_critic_loss
+                if model_target_q is not None:
+                    model_target_loss = 0.5 * sum(F.mse_loss(q, model_target_q) for q in current_q)
+                    critic_loss = critic_loss + args.transition_model_weight * transition_precision * model_target_loss
+                    model_target_losses.append(float(model_target_loss.detach()))
                 critic_losses.append(float(critic_loss.detach()))
                 if update_index % args.g_update_period == 0:
                     self.critic.optimizer.zero_grad()
@@ -981,6 +1050,17 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
             self.logger.record("train/ent_coef", np.mean(ent_coefs))
             self.logger.record("train/actor_loss", np.mean(actor_losses))
             self.logger.record("train/critic_loss", np.mean(critic_losses))
+            if transition_losses:
+                self.logger.record("train/transition_loss", np.mean(transition_losses))
+            if transition_precisions:
+                self.logger.record("train/transition_precision", np.mean(transition_precisions))
+            if model_target_losses:
+                self.logger.record("train/model_target_loss", np.mean(model_target_losses))
+            self._transition_aux_tail = {
+                "transition_loss": float(np.mean(transition_losses[-1000:])) if transition_losses else None,
+                "transition_precision": float(np.mean(transition_precisions[-1000:])) if transition_precisions else None,
+                "model_target_loss": float(np.mean(model_target_losses[-1000:])) if model_target_losses else None,
+            }
             if ent_coef_losses:
                 self.logger.record("train/ent_coef_loss", np.mean(ent_coef_losses))
 
@@ -998,6 +1078,21 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
     torch.manual_seed(args.seed)
 
     env = gym.make("Walker2d-v5")
+    observation_dim = int(np.prod(env.observation_space.shape))
+    action_dim = int(np.prod(env.action_space.shape))
+    if args.transition_aux_mode != "off":
+        transition_model = TransitionModel(
+            observation_dim=observation_dim,
+            action_dim=action_dim,
+            hidden_dim=args.transition_hidden_dim,
+        ).to(args.device)
+        transition_optimizer = torch.optim.Adam(
+            transition_model.parameters(),
+            lr=transition_lr,
+            weight_decay=0.0,
+            foreach=False,
+            fused=False,
+        )
     algorithm = VariationalPolicySAC
     model = algorithm(
         "MlpPolicy",
@@ -1038,6 +1133,8 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     model.save(output)
+    if transition_model is not None:
+        torch.save(transition_model.state_dict(), output.with_suffix(".transition.pt"))
 
     mean_return = float(np.mean(final_returns))
     changed = [] if args.policy_objective == "sac" else ["actor_objective"]
@@ -1060,6 +1157,8 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         changed.append("diagnostic_update_periods")
     if args.target_rate != 0.005:
         changed.append("target_rate")
+    if args.transition_aux_mode != "off":
+        changed.append("auxiliary_transition_model")
 
     result = {
         "method": "millidge_julia_like_walker_reference",
@@ -1102,6 +1201,16 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         "discount": args.discount,
         "target_rate": args.target_rate,
         "target_network": True,
+        "transition_aux_mode": args.transition_aux_mode,
+        "transition_model": args.transition_aux_mode != "off",
+        "transition_model_weight": args.transition_model_weight if args.transition_aux_mode != "off" else 0.0,
+        "transition_precision_scale": args.transition_precision_scale if args.transition_aux_mode != "off" else None,
+        "transition_hidden_dim": args.transition_hidden_dim if args.transition_aux_mode != "off" else None,
+        "transition_learning_rate": transition_lr if args.transition_aux_mode != "off" else None,
+        "transition_precision_rule": (
+            "exp(-MSE(T(s,a),s_next)/transition_precision_scale)"
+            if args.transition_aux_mode != "off" else None
+        ),
         "target_update_form": "per_parameter_local_slow_copy",
         "target_update_equation": "w_slow=(1-tau)*w_slow+tau*w_fast",
         "optimizer": "adam",
@@ -1117,6 +1226,7 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         "passed": bool(mean_return >= args.acceptance_threshold),
         "elapsed_seconds": elapsed,
         "tail_losses": local_tail_losses,
+        "transition_aux_tail": getattr(model, "_transition_aux_tail", None),
         "strict_algorithm1_claim": False,
         "hardware_claim": False,
         "reference_ablation": True,
@@ -1124,7 +1234,9 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
             "Algorithm-1-derived deep active inference reference. Central mode uses "
             "global replay/minibatches; local-schedule mode replaces those with "
             "bounded field-partitioned memory and fixed phase recall. Adam, warmup, "
-            "target networks, entropy machinery, and autograd remain. Not pure Algorithm 1."
+            "target networks, entropy machinery, and autograd remain. Optional transition "
+            "auxiliary mode is an ablation, not the accepted anchor unless it separately "
+            "learns Walker from neutral. Not pure Algorithm 1."
         ),
     }
     output.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
@@ -2830,6 +2942,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--g-update-period", type=int, default=1)
     parser.add_argument("--policy-update-period", type=int, default=1)
     parser.add_argument("--target-update-period", type=int, default=1)
+    parser.add_argument("--transition-aux-mode", choices=("off", "model-target"), default="off")
+    parser.add_argument("--transition-learning-rate", type=float)
+    parser.add_argument("--transition-hidden-dim", type=int, default=256)
+    parser.add_argument("--transition-model-weight", type=float, default=0.05)
+    parser.add_argument("--transition-precision-scale", type=float, default=1.0)
     parser.add_argument("--policy-samples", type=int, default=64)
     parser.add_argument("--eval-episodes", type=int, default=5)
     parser.add_argument("--acceptance-threshold", type=float, default=1_500.0)

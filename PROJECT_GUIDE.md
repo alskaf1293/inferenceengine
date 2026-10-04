@@ -284,6 +284,27 @@ per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
 target copies, explicitly owned precision-temperature state, and PC/local
 error-gradient computation.
 
+Run the auxiliary transition/G co-training ablation probe:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cpu \
+  --timesteps 5000 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 0 \
+  --eval-episodes 1 \
+  --transition-aux-mode model-target \
+  --transition-model-weight 0.05 \
+  --transition-precision-scale 1.0 \
+  --output runs/millidge_m3/transition_aux_model_target_seed7_5k_probe
+```
+
+This is an ablation/probe only. It is not the accepted gait anchor unless a
+long run passes the same neutral Walker threshold.
+
 Run the integrated local bridge manifest through the main flow:
 
 ```bash

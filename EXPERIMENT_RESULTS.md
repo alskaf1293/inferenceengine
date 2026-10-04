@@ -3874,6 +3874,63 @@ hyperparameterization is incapable of acquisition.
 These are replay-based, autograd/Adam reference ablations. They are not strict
 Algorithm 1, hardware-faithful, or replay-free acquisition results.
 
+## Auxiliary Transition/G Co-Training Probe (2026-10-04)
+
+An opt-in transition/world-model ablation was added to the current Walker
+software anchor. The default anchor remains unchanged unless
+`--transition-aux-mode model-target` is passed. In the ablation, every replay
+update trains an auxiliary transition model `T(s,a) -> s_next`, computes a
+precision scalar from transition prediction error, and adds a precision-weighted
+model-successor target to the critic/G loss.
+
+Command:
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational \
+  --seed 7 \
+  --device cpu \
+  --timesteps 5000 \
+  --batch-size 16 \
+  --learning-starts 16 \
+  --log-every 0 \
+  --eval-episodes 1 \
+  --transition-aux-mode model-target \
+  --transition-model-weight 0.05 \
+  --transition-precision-scale 1.0 \
+  --output runs/millidge_m3/transition_aux_model_target_seed7_5k_probe
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/transition_aux_model_target_seed7_5k_probe.json
+```
+
+Result:
+
+```text
+passed: false
+timesteps: 5000
+mean_eval_return: 118.38626598267355
+acceptance_threshold: 1500.0
+transition_aux_mode: model-target
+transition_loss tail: 2.3782711029052734
+transition_precision tail: 0.09678246080875397
+model_target_loss tail: 30.264739990234375
+```
+
+Claim boundary:
+
+```text
+This is a short software probe only. It shows the auxiliary transition model
+path runs and that the precision gate starts low while transition prediction
+error is high. It does not prove gait acquisition, a superior learner,
+hardware-faithful locality, RTL, or GDS. The accepted software anchor remains
+the passing batch-16 variational run unless this ablation later learns Walker
+from neutral under the same threshold.
+```
+
 Canonical evidence:
 
 ```text
