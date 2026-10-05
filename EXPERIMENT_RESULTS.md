@@ -1,8 +1,312 @@
 # Experiment Results Ledger
 
+## Millidge Transition-Error Walker Probe (2026-10-04)
+
+The continuous Walker learner was tested with Millidge's transition coupling:
+
+```text
+epistemic_bonus = sum((s_next - T(s, a))^2)
+G_target = reward + epistemic_bonus
+           + (1-done) * discount * target_G(s_next, policy(s_next))
+```
+
+Everything else remained the stabilized continuous-action configuration:
+neutral initialization, central replay, batch 16, variational policy, twin G,
+Adam, Polyak targets, and automatic entropy. No encoder or decoder was active.
+
+```bash
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational --seed 7 --device cuda \
+  --timesteps 100000 --batch-size 16 --learning-starts 16 \
+  --eval-every 25000 --eval-episodes 3 \
+  --transition-aux-mode model-target \
+  --transition-model-weight 1.0 \
+  --transition-coupling-form epistemic-bonus \
+  --output runs/millidge_m3/transition_epistemic_bonus_seed7_100k
+```
+
+Result:
+
+```text
+25k interval mean:   -46.0637
+50k interval mean:   -30.2494
+75k interval mean:   -28.6139
+100k interval mean:  -26.8982
+final mean:          -20.0757
+gait threshold:      1500
+transition MSE tail: 1.3550
+bonus tail:          23.0353
+status:              FAIL
+```
+
+The literal summed transition-error bonus remained much larger than ordinary
+per-step Walker reward and prevented gait acquisition over 100k steps. This
+rejects the unnormalized unit-weight transfer of the Julia rule to Walker; it
+does not reject a predeclared normalized or scaled transition-surprise term.
+
+### Dimension-normalized transition-surprise follow-up
+
+Two follow-ups replaced the dimension-dependent sum with mean squared
+transition error while preserving neutral initialization and the same stabilized
+Walker learner.
+
+| Bonus weight | Steps | Best interval mean | Final mean | Tail MSE | Status |
+|---:|---:|---:|---:|---:|---|
+| 1.0 | 100,000 | 905.7018 at 25k | 16.1504 | 0.8822 | FAIL |
+| 0.1 | 300,000 | 1083.3234 at 200k | 1021.8275 | 0.1461 | FAIL |
+
+The unit-weight normalized run initially produced three full-horizon episodes
+but later collapsed. Scaling the normalized bonus to 0.1 prevented that
+catastrophic collapse and acquired meaningful locomotion, but did not exceed
+the 1500 gait threshold. Its effective tail contribution to the G target was
+approximately 0.0146 per transition.
+
+Dimension normalization therefore repairs the raw scale mismatch but does not
+by itself reproduce the passing precision-weighted successor-coupling result.
+Neither normalized run is accepted as gait acquisition.
+
+### Precision-gated transition-surprise acquisition
+
+The same normalized Millidge surprise term was gated by the transition
+precision mechanism used in the passing successor-blend experiment:
+
+```text
+precision = exp(-EMA(MSE(T(s,a),s_next)) / 0.1)
+coupling = 0.05 * precision, zeroed when precision < 0.01
+bonus = coupling * mean((s_next-T(s,a))^2)
+G_target = reward + bonus + discounted target_G
+```
+
+Three neutral runs used the same configuration for 300,000 steps:
+
+```text
+seed    final mean    full horizons    transition MSE    coupling    status
+1       3141.2503     4/5              0.054059          0.014734    PASS
+7       3026.9189     5/5              0.114496          0.009984    PASS
+42       853.8462     0/5              0.211324          0.005559    FAIL
+
+gait threshold:                    1500
+passing seeds:                     2/3
+mean of seed means:                2340.6718
+```
+
+Seed 1 was non-monotonic: its interval means were 1871.0376, 919.9119, and
+3054.7098 at 100k, 200k, and 300k. Seed 42 improved from its 200k interval but
+did not cross the gait threshold. All final evaluations and failures are
+retained.
+
+Artifacts:
+
+```text
+runs/millidge_m3/transition_precision_epistemic_seed1_300k.json
+runs/millidge_m3/transition_precision_epistemic_seed7_300k.json
+runs/millidge_m3/transition_precision_epistemic_seed42_300k.json
+```
+
+This establishes Python gait acquisition in two of three tested seeds for a
+neutral transition/G/policy learner using a precision-gated,
+dimension-normalized Millidge transition-surprise term. It does not establish
+seed robustness: seed 42 failed. It is not the literal unnormalized Julia rule,
+a hardware-faithful learner, RTL parity, or GDS evidence.
+
+### Seed-42 longer-training and uncoupled control
+
+Seed 42 was rerun from neutral initialization to 500k both with and without the
+transition-surprise pathway. The coupled rerun exactly reproduced its earlier
+100k, 200k, and 300k interval evaluations before continuing. The uncoupled
+control used every shared setting unchanged.
+
+```text
+checkpoint       coupled interval mean    uncoupled interval mean
+100k                  884.9413                   431.9216
+200k                  611.5080                  1207.6056
+300k                 1117.4499                   837.6278
+400k                 1019.2095                  2532.1825
+500k                  926.7174                  1492.9281
+final five-episode   1747.3332                  1647.8158
+```
+
+Because the five-episode evaluations varied strongly with evaluation reset
+seeds, the retained 300k coupled, 500k coupled, and 500k uncoupled models were
+also evaluated over the same 20 deterministic episodes:
+
+```text
+model              mean       median      full horizons    mean length
+coupled 300k       912.3296    903.8570       0/20            392.0
+coupled 500k      1510.9046   1019.5862      15/20            911.5
+uncoupled 500k    1666.8667   1666.4046       7/20            621.5
+```
+
+Artifact:
+
+```text
+runs/millidge_m3/seed42_more_training_common20.json
+```
+
+Additional training therefore rescues the coupled seed under the declared
+mean-return threshold and greatly improves survival. The uncoupled learner is
+also unstable on seed 42 and fails at 300k before acquiring later, so the 300k
+failure is not uniquely caused by transition coupling. Coupling materially
+changes the trajectory and appears to delay high-return acquisition relative
+to the uncoupled 400k checkpoint, but this pair alone does not identify a
+single causal mechanism. Fixed-budget seed robustness and checkpoint retention
+remain open.
+
+### Seed-42 stabilizer ablation and policy-period-2 generalization
+
+Three single-change coupled seed-42 runs tested the existing update timescales:
+policy commit every second batch, policy learning rate reduced to 0.0001, and
+target rate reduced to 0.001. All other settings remained unchanged. On the
+same 20 deterministic evaluation episodes at 500k:
+
+```text
+variant               mean       median      std         full horizons
+baseline             1510.9046   1019.5862   866.1327       15/20
+policy period 2      3463.4350   3588.9716   306.0922       16/20
+policy LR 0.0001     2630.9996   2933.6970   602.9836       14/20
+target rate 0.001    2187.1928   2158.9542   553.3558        4/20
+```
+
+The policy-period-2 seed-42 run also retained performance across late
+checkpoint evaluations: 2628.6603 at 300k, 3210.3738 at 400k, and 3522.0988 at
+500k. This supports the hypothesis that the policy was reacting too frequently
+to a moving G estimate on seed 42. Merely reducing policy step size or slowing
+the target did not produce the same retention.
+
+The candidate did not generalize across all three training seeds. The same
+500k policy-period-2 rule was trained from neutral for seeds 1, 7, and 42 and
+evaluated on the shared 20-episode set:
+
+```text
+seed      mean       median       std         full horizons    status
+1        2849.0599   3465.5278   1243.4674       16/20         PASS
+7         844.7613    797.2129    191.1531        0/20         FAIL
+42       3463.4350   3588.9716    306.0922       16/20         PASS
+```
+
+Artifacts:
+
+```text
+runs/millidge_m3/seed42_stabilizer_ablation_common20.json
+runs/millidge_m3/policy_period2_multiseed_common20.json
+```
+
+Policy-period-2 is therefore a strong mechanistic ablation, not an accepted
+general stability fix. It requires only a content-free local phase counter in
+hardware, but the failed seed-7 result prevents promotion into the active
+software-to-hardware contract.
+
+### Coupled-instability diagnosis and lower-policy-rate result
+
+Two behavior-neutral diagnostic reruns reproduced the original seed-7 and
+seed-42 final scores exactly while evaluating the same five deterministic
+episodes every 10k steps. The reruns recorded replay-batch TD error, both G
+heads, gradient norms, entropy, action saturation, transition loss, and the
+difference between initial G and realized discounted return.
+
+Catastrophic one-checkpoint failures were not preceded by exploding replay TD
+error, gradients, entropy, or transition loss. Instead, G remained accurate on
+replay while overvaluing the behavior induced by the changing policy. For
+example:
+
+```text
+seed 42 checkpoint     fixed mean return    initial-G bias
+120k                         820.5569             -5.5749
+130k                          77.1925            100.5466
+140k                         721.6991              0.7411
+
+seed 7 checkpoint      fixed mean return    initial-G bias
+120k                         593.4254             81.8303
+130k                        2459.9925            -13.7362
+```
+
+This supports a replay-support/timescale diagnosis: the policy can exploit a
+shared G extrapolation error before real experience corrects it. The two G
+heads can agree because they share replay support. Replay then incorporates
+the failed behavior, corrects G, and permits recovery. Transition coupling is
+near zero during the initial seed separation and is not the origin of this
+failure mode.
+
+Reducing only the policy learning rate from 0.0003 to 0.0001 was then tested
+at 500k for seeds 1, 7, and 42. Every other coupled-learner setting remained
+unchanged. On the common 20-episode evaluation set:
+
+```text
+seed      mean       median       std       full horizons    status
+1        1902.3913   1983.9876   855.1229       5/20         PASS
+7        3596.6311   3618.5024    66.6204      20/20         PASS
+42       2630.9996   2933.6970   602.9836      14/20         PASS
+```
+
+This is the first tested coupled configuration to pass the declared final
+mean-return threshold for all three training seeds. It establishes tested
+three-seed final robustness, not elimination of training transients: the
+diagnostic seed-1 and seed-7 runs still exhibited temporary G-overvaluation.
+The result is a behavioral stabilizer, not a proof of convergence or a strict
+Algorithm-1/hardware result.
+
+Artifacts:
+
+```text
+runs/millidge_m3/coupled_seed1_500k_policylr1e-4_diagnostic.json
+runs/millidge_m3/coupled_seed7_500k_policylr1e-4_diagnostic.json
+runs/millidge_m3/coupled_seed42_500k_policylr1e-4.json
+runs/millidge_m3/policy_lr1e-4_multiseed_common20.json
+```
+
+### G-uncertainty observer test
+
+A five-head bootstrap ensemble was trained beside G as a behavior-neutral
+observer for the known seed-7 and seed-42 collapse windows through 150k steps.
+The observer did not feed the policy or G, and both runs exactly reproduced
+the previously recorded base behavior.
+
+Mean ensemble disagreement increased at both known overvaluation events. At
+seed 7, 120k, it was 2.4019 while initial-G bias was +81.8303. At seed 42,
+130k, it was 3.0958 while initial-G bias was +100.5466, compared with
+disagreement 1.1132 at 120k and 1.1416 at 140k.
+
+However, disagreement failed the predeclared action-level detection test. At
+the seed-42 collapse its correlation with absolute G error was only 0.0655,
+barely above the shuffled control at 0.0520; high- and low-uncertainty quartile
+errors were 95.2353 and 92.4734. Across checkpoints, correlations were
+inconsistent and were sometimes worse than the shuffled control. The current
+ensemble therefore detects some global regime changes but does not reliably
+identify which policy-induced state-actions have erroneous G values.
+
+No policy gate was run. This specific uncertainty estimator is rejected as a
+corrective mechanism unless a later detector first passes the observer-only
+ranking test. The result does not weaken the established three-seed final
+result above; it leaves transient off-support G overvaluation unresolved.
+
+Artifacts:
+
+```text
+runs/millidge_m3/coupled_seed7_150k_g_uncertainty_observer.json
+runs/millidge_m3/coupled_seed42_150k_g_uncertainty_observer.json
+runs/millidge_m3/g_uncertainty_observer_detection_150k.json
+```
+
+
+
+
 This file is the memory for what worked, what failed, and what to preserve.
 Raw OpenLane directories, temporary Verilator outputs, videos, and failed
 sweeps are not source of truth.
+
+## Active Evidence Boundary (2026-10-04)
+
+The active source object is the neutral batch-16 Walker learner recorded in
+`runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k`,
+with mean evaluation return `3646.0436`. The active hardware path is the
+declared localization of its replay fields, batch accumulator, optimizer,
+targets, temperature state, and gradients.
+
+Everything below remains a chronological record. Earlier transferred-policy,
+batch-1, recurrence/reactivation, candidate-search, and recovery branches are
+historical unless the active sections of `ARCHITECTURE_GUARDRAILS.md` or
+`PROJECT_GUIDE.md` explicitly cite them. Historical PASS
+labels do not make those branches part of the current inference-engine claim.
 
 ## Current Walker2d Checkpoint
 
@@ -437,7 +741,7 @@ learning-rate, or assembly-count sweep was performed.
 
 #### Replay-to-reactivation equivalence proof audit
 
-`PROOFS.md` states and proves the exact equivalence theorem.
+The historical analysis stated the following exact-equivalence conditions.
 For reference transition distribution \(\mu\), neural code \(E\), recurrent
 stationary distribution \(\nu\), reference update \(u_\theta\), and local
 reactivation update \(\tilde u_\theta\), expected updates are identical when:
@@ -3560,8 +3864,8 @@ latent MSE to `1.49e-4` after 65,664 transitions, but free-running and
 interleaved recurrence still fail statewise update equivalence. It is not an
 accepted recurrence and is not connected to RTL.
 
-`PROOFS.md` now states the missing capacity lower bound explicitly: exact
-state-for-state regeneration of \(N\) pairwise update-distinct experiences
+The historical capacity lower bound was: exact state-for-state regeneration
+of \(N\) pairwise update-distinct experiences
 requires at least \(N\) distinguishable recurrent states. The current
 guardrails simultaneously forbid one state/slot per transition and require
 exact state-for-state equivalence. Those requirements are jointly satisfiable
@@ -5094,4 +5398,3 @@ NOT:  full 3000-tick physical trajectory parity, internal role-state/error/updat
       parity, from-neutral hardware-faithful acquisition, post-layout replay,
       DRC/LVS, extracted timing, or GDS signoff.
 ```
-

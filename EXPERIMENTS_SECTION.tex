@@ -1,221 +1,183 @@
-\section{Experiments, Efficiency, and Results}
+\section{Experiments and Current Evidence}
 \label{sec:experiments}
 
-The experiments address four questions. First, can the locality-constrained
-engine acquire an embodied skill from neutral parameters? Second, can the
-deployed engine recover behavior after a physical perturbation without replay,
-autograd, an external RL controller, or action remapping? Third, does online
-adaptation improve behavior under a held-out sensorimotor distribution?
-Finally, can the local update path complete inside the environment's control
-period at a conservative hardware clock?
+The experiments follow one transformation path: first establish Walker2d gait
+acquisition from neutral parameters in the source learner, then replace each
+central software mechanism with an explicitly owned local mechanism while
+checking numerical parity, and finally map that localized learner to RTL and
+physical design. Results from older transferred-policy and alternative-memory
+branches are retained only in the chronological project ledger.
 
-\subsection{Evaluation protocol}
+\subsection{Neutral Walker source result}
 
-Walker2d-v5 is the principal behavioral benchmark. A gait evaluation passes
-only if its return exceeds 1500 and the agent remains alive for the complete
-1000-step horizon. Perturbation experiments use one uninterrupted trajectory:
-the environment is reset once before the run, the perturbation is applied at a
-recorded control step, and neither the environment nor the engine state is
-reset afterward. A recovery is counted only after a declared failure condition
-followed by sustained return to the gait criterion. Output-side action
-remapping, actuator compensation, checkpoint replacement, and an external
-recovery controller are excluded.
+The source experiment uses the variational-policy, twin expected-free-energy
+learner with batch size 16 and learning beginning after 16 transitions. Policy,
+expected-free-energy, target, and temperature parameters all begin from neutral
+initialization. The implementation uses central replay, autograd, Adam, target
+networks, and automatic entropy adjustment.
 
-The local engine contains transition/world-model, policy, and twin expected-
-free-energy ($G$) networks in the audited RL--AIF-equivalent update path. Past
-activity is reinstated by an autonomous phase-coded neural-reactivation
-circuit. Reactivated samples are passed through the current weights, and the
-transition, $G$, and policy updates are recomputed using fixed-prediction
-predictive-coding gradients. There is no addressable replay record, replay
-index, sampler, minibatch scheduler, autograd call, or deployed RL controller.
-Parallel reactivation lanes represent concurrent local neural activity rather
-than a software-selected replay minibatch.
+\begin{verbatim}
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational --seed 7 --timesteps 500000 \
+  --batch-size 16 --learning-starts 16 \
+  --output runs/millidge_m3/\
+warmup_ablation_variational_batch16_learningstarts16_seed7_500k
+\end{verbatim}
 
-\subsection{Gait acquisition from neutral parameters}
+Five deterministic evaluation episodes produced mean return 3646.0436, above
+the declared Walker gait threshold of 1500. This establishes neutral gait
+acquisition for the stabilized software learner. It does not establish a local
+hardware learner.
 
-The local engine was initialized without a policy or learning checkpoint and
-trained for 100,000 Walker2d environment steps. The engine performed 99,001
-local update ticks. Environment episodes restarted after terminal physical
-states, as in standard gait acquisition, but the network weights, optimizer
-state, and neural-reactivation state remained continuous across episode
-boundaries. Five deterministic evaluations used held-out reset seeds.
+\subsection{Five-role observer result}
 
-\begin{table}[H]
-\centering
-\begin{tabular}{lr}
-\hline
-Measure & Result \\
-\hline
-Environment steps & 100,000 \\
-Local update ticks & 99,001 \\
-Evaluation returns & 2166.39, 2174.34, 2171.41, 2191.93, 2176.52 \\
-Mean evaluation return & 2176.12 \\
-Full-horizon evaluations & 5/5 \\
-Acceptance threshold & 1500 \\
-\hline
-\end{tabular}
-\caption{From-neutral Walker2d gait acquisition in the local engine.}
-\label{tab:neutral-acquisition}
-\end{table}
+A second run jointly learned a transition model and an autoencoder observer
+while preserving the successful policy and expected-free-energy update. At
+300,000 steps it produced mean return 2209.1587 and an encoder--decoder loss
+tail of 0.0002470. The encoder and decoder were learned from neutral
+parameters, but their latent code was not the active state consumed by the
+policy, transition, and expected-free-energy networks. This is therefore
+five-role co-training evidence, not active-latent gait acquisition.
 
-The mean return exceeds the preregistered threshold and every evaluation
-survives all 1000 steps. A second instrumented run saved read-only policy
-snapshots every 10,000 steps and reproduced the complete learning curve and all
-five final returns exactly. The resulting behavior is a sustained but crouched
-gait. This experiment establishes acquisition and retention of locomotion, not
-human-like gait quality, seed robustness, or a Humanoid result.
+\subsection{Precision-gated transition-surprise acquisition}
 
-\subsection{Behavioral recovery under perturbation}
+A transition, twin expected-free-energy, and policy system was also trained
+from neutral parameters using a dimension-normalized Millidge transition-
+surprise term. The surprise term was admitted to the expected-free-energy
+target only through the same bounded precision gate used by the stable
+transition-coupling experiment. At 300,000 steps, seeds 1 and 7 passed the
+declared 1500-return threshold with final means 3141.2503 and 3026.9189,
+respectively. Seed 42 failed with final mean 853.8462. The corresponding
+full-horizon counts were 4/5, 5/5, and 0/5, giving a two-of-three seed pass
+rate and mean of seed means 2340.6718.
 
-The transferred five-role Walker engine first passed five clean 1000-step
-evaluations with mean return 5372.45. In the hardware-shaped continuous
-recovery experiment, actuator 0 was weakened to 50\% at step 500 and a $-200$
-torso push was applied for 50 steps beginning at step 2500. The same engine ran
-for 6000 steps without reset or checkpoint replacement. Its rolling behavior
-crossed the failure criterion at step 2576 and returned to the sustained
-recovery criterion at step 2693, an interval of 117 control steps. At the
-Walker control period of 8 ms, this corresponds to 0.936 s of physical control
-time. The tail reward was 4.9378 per control step.
+This establishes multi-seed software evidence that learned transition,
+expected-free-energy, and policy networks can acquire Walker gait, but it does
+not establish seed robustness because one of three seeds failed. It also does
+not establish the literal unnormalized Julia rule, local hardware learning, or
+RTL equivalence.
 
-The complete recovery was also reproduced in a mixed fixed-point simulator
-using Q7.16 policy arithmetic, Q11.20 transition/$G$ arithmetic, Q19.20
-error/eligibility state, and 48-bit update residues. No replay, autograd,
-action remap, or external controller was active during deployment.
+A controlled seed-42 extension tested whether this failure was specific to the
+transition pathway or merely required more training. At 500,000 steps, the
+coupled and uncoupled learners achieved final five-episode means of 1747.3332
+and 1647.8158. On a shared 20-episode evaluation set, the retained coupled 300k,
+coupled 500k, and uncoupled 500k models obtained means of 912.3296, 1510.9046,
+and 1666.8667, respectively. Coupled full-horizon survival improved from 0/20
+at 300k to 15/20 at 500k. Thus more training rescued the coupled seed, while
+the uncoupled control showed that seed 42 was also unstable in the base
+learner. This supports eventual acquisition in all three tested coupled seeds,
+but not fixed-budget seed robustness or stable checkpoint retention.
 
-Fall-to-gait behavior was evaluated from six withheld fallen poses. The local
-online engine recovered all six, whereas the matched frozen engine recovered
-five. For the pose with initial height 0.60 m and torso angle $+1.00$ rad, the
-frozen engine failed while the online engine recovered at step 523 and reached
-5.057 m/s tail velocity. This pose is the direct causal online-over-frozen
-result; the remaining five demonstrate retained recovery competence but do not
-individually prove that plasticity was necessary.
+Three single-change seed-42 stabilizer ablations then tested policy update
+period 2, policy learning rate 0.0001, and target rate 0.001. On the same
+20-episode evaluation set, their means were 3463.4350, 2630.9996, and
+2187.1928, compared with baseline 1510.9046. Policy period 2 also reduced the
+episode-return standard deviation from 866.1327 to 306.0922 and retained
+checkpoint means of 2628.6603, 3210.3738, and 3522.0988 at 300k, 400k, and
+500k. This supports excessive policy reaction frequency as the seed-42
+instability mechanism.
 
-\begin{table}[H]
-\centering
-\begin{tabular}{lrrr}
-\hline
-Initial height / angle & Frozen & Online & Online tail velocity \\
-\hline
-0.52 / $-1.20$ & 53 & 195 & 5.143 m/s \\
-0.52 / $+1.20$ & 703 & 320 & 5.141 m/s \\
-0.60 / $-1.00$ & 73 & 235 & 5.051 m/s \\
-0.60 / $+1.00$ & failed & 523 & 5.057 m/s \\
-0.70 / $-0.85$ & 158 & 148 & 5.069 m/s \\
-0.70 / $+0.85$ & 341 & 521 & 5.043 m/s \\
-\hline
-\end{tabular}
-\caption{Control steps to recover from six withheld Walker2d fallen poses.}
-\label{tab:fall-recovery}
-\end{table}
+However, policy period 2 did not generalize. At 500k on the common 20-episode
+set, seeds 1, 7, and 42 produced means 2849.0599, 844.7613, and 3463.4350;
+seed 7 failed with zero full-horizon episodes. The update-period change is
+therefore retained as a mechanistic ablation rather than promoted as a robust
+learner or hardware source object.
 
-\subsection{Distribution recovery}
+Behavior-neutral diagnostic reruns then evaluated the same five episodes every
+10k steps while recording replay TD error, G-head disagreement, gradient
+norms, entropy, action saturation, transition error, and initial-G calibration
+against realized discounted return. Catastrophic drops coincided with G
+overvaluing the behavior induced by the changing policy while replay-batch
+losses remained smooth. In seed 42, fixed-episode return changed from 820.5569
+at 120k to 77.1925 at 130k as initial-G bias changed from -5.5749 to 100.5466;
+at 140k, return recovered to 721.6991 and bias to 0.7411. This supports a
+replay-support mismatch: policy optimization can exploit a shared G
+extrapolation error before new experience corrects it.
 
-Distribution recovery asks whether the deployed engine re-centers its internal
-predictive model after the sensorimotor distribution changes. Reconstruction
-and transition losses are therefore reported separately from task return. The
-three values in each entry denote the early, intermediate, and late windows of
-the shifted-distribution run.
+Reducing only policy learning rate from 0.0003 to 0.0001 was tested for all
+three seeds. On the common 20-episode final evaluation, seeds 1, 7, and 42
+scored 1902.3913, 3596.6311, and 2630.9996, respectively; all exceed the
+declared 1500 threshold. This is the first tested coupled configuration to
+pass the final criterion across all three seeds. The diagnostic runs still
+contain transient G-overvaluation, so the result establishes tested final
+retention rather than monotonic learning or a convergence guarantee.
 
-\begin{table}[H]
-\centering
-\begin{tabular}{lcc}
-\hline
-Task & Reconstruction loss & Transition loss \\
-\hline
-Walker2d & $0.50 \rightarrow 0.32 \rightarrow 0.31$ & $0.13 \rightarrow 0.09 \rightarrow 0.12$ \\
-HalfCheetah & $0.33 \rightarrow 0.16 \rightarrow 0.14$ & $0.60 \rightarrow 0.36 \rightarrow 0.29$ \\
-Humanoid & $0.10 \rightarrow 0.05 \rightarrow 0.04$ & $0.04 \rightarrow 0.01 \rightarrow 0.01$ \\
-Reacher & $0.174 \rightarrow 0.149 \rightarrow 0.085$ & $0.0037 \rightarrow 0.0111 \rightarrow 0.0087$ \\
-Pendulum & $0.0275 \rightarrow 0.0070 \rightarrow 0.0024$ & $0.00076 \rightarrow 0.00039 \rightarrow 0.00015$ \\
-\hline
-\end{tabular}
-\caption{Streaming predictive-model adaptation after distribution shift.}
-\label{tab:distribution-recovery}
-\end{table}
+A behavior-neutral five-head bootstrap ensemble then tested whether G
+uncertainty could identify the known seed-7 and seed-42 overvaluation events
+through 150k steps. Mean disagreement rose at both events, reaching 2.4019
+for seed 7 at 120k and 3.0958 for seed 42 at 130k. It did not reliably rank
+action-level prediction error, however. At the seed-42 collapse, uncertainty
+and absolute G error had correlation 0.0655, compared with 0.0520 for a
+shuffled control, and the high- and low-uncertainty quartile errors were
+95.2353 and 92.4734. Correlations were inconsistent across checkpoints and
+were sometimes worse than shuffled. We therefore did not apply an uncertainty
+gate: this estimator can signal a global regime change but is not established
+as a corrective policy mechanism.
 
-The losses generally decrease as new sensorimotor samples arrive, showing that
-the encoder/decoder/transition path continues to identify the changed
-distribution online. These measurements establish internal model adaptation;
-they do not by themselves establish behavioral recovery.
 
-To test behavioral out-of-distribution adaptation, the Walker was evaluated on
-a held-out rough track at four times the base terrain amplitude. Distributed
-current-weight reactivation traversed the track in 3/3 seeds and satisfied the
-stricter uninterrupted-stability criterion in 2/3. The frozen engine also
-traversed in 3/3 seeds but satisfied strict stability in only 1/3. Seed 27 was
-severely destabilized, reaching 0.260 m minimum torso height and $-0.484$
-minimum 200-step rolling reward, but resumed locomotion and exited the track at
-step 2756. This is a bounded OOD stability advantage, not a universal terrain-
-adaptation claim. On the combined three-times terrain plus forced-fall
-protocol, only one of three seeds recovered.
+\subsection{Localization audits}
 
-\subsection{Hardware tick latency and efficiency}
-
-The latency model counts active local edges and role-level update cycles in the
-exported hardware-shaped artifacts. Results use a conservative 10 MHz clock
-(100 ns period), substantially below the 101 MHz suggested timing of the
-current synthesized neuron-tile run. The five roles are spatial blocks and may
-operate concurrently; the reported tick is therefore determined by the
-critical role rather than by serially executing every network on one processor.
+The active hardware mapping replaces central mechanisms one at a time:
 
 \begin{table}[H]
 \centering
-\begin{tabular}{lrrr}
+\begin{tabular}{ll}
 \hline
-Task/artifact & Active edges & Update at 10 MHz & Control period \\
+Central mechanism & Local replacement tested \\
 \hline
-Pendulum h64 & 3,382 & 0.206 ms & 50.0 ms \\
-Reacher h64 & 3,830 & 0.221 ms & 20.0 ms \\
-Walker2d recovered d8 & 4,604 & 0.349 ms & 8.0 ms \\
-HalfCheetah recovered d64 & 18,456 & 2.543 ms & 50.0 ms \\
-Humanoid recovered d64 & 60,513 & 9.113 ms & 15.0 ms \\
+Replay record & owner-local observation/action/successor/reward/done fields \\
+Batch-16 mean & per-synapse sequential gradient accumulator \\
+Adam & per-synapse first moment, second moment, and step state \\
+Target network & per-synapse slow target copy \\
+Entropy tuning & explicitly owned precision/temperature state \\
+Autograd & local dense-network error-gradient transport \\
 \hline
 \end{tabular}
-\caption{Software-verified hardware update latency at a conservative 10 MHz.}
-\label{tab:tick-latency}
+\caption{Declared software-to-local-hardware transformations.}
+\label{tab:local-transformations}
 \end{table}
 
-Every listed update fits inside its environment control period. For the Walker
-recovery, 117 local updates correspond to approximately 40.8 ms of projected
-on-chip update time, while the body requires 936 ms to supply the 117 physical
-transitions. The behavioral recovery is therefore limited by interaction with
-the environment rather than by the projected local update datapath.
+The distributed-field audit exactly reconstructed all tested fields under a
+shared content-free slot schedule. The accumulator audit matched the batch-16
+mean. Optimizer, target-copy, and temperature audits matched their software
+references within their declared tolerances. One- and two-layer local gradient
+audits matched autograd, as did the Walker critic/expected-free-energy and
+variational-policy gradient audits.
 
-The efficiency claim is structural rather than a claim that fewer environment
-samples are guaranteed for every problem. A conventional online deep-RL update
-moves activations, replay samples, gradients, weights, and optimizer state
-through a memory hierarchy. The inference engine stores predictive state,
-errors, eligibility, and weights beside the neuron that uses them and replaces
-addressable replay with autonomous distributed reactivation. With bounded
-local degree, the critical tick scales as
-\begin{equation}
-T_{\mathrm{tick}} = O(d_{\mathrm{in}} + d_{\mathrm{out}}),
-\end{equation}
-and becomes independent of total network size when local degree is fixed and
-additional neurons are instantiated spatially. Network growth therefore trades
-area for parallel update throughput instead of necessarily increasing
-sequential tick latency.
+The localized mechanisms were then composed. One complete local update and an
+eight-update local trajectory matched the central reference within tolerance.
+These are finite parity tests. They do not yet show complete Walker acquisition
+through the integrated local path.
 
-The RTL evidence presently includes bit-exact Q7.16 Walker policy commands,
-bit-exact Q11.20 transition and twin-$G$ outputs, exact captured local updates
-for all 5,888 synapses in the first $G_0$ layer, and a synthesized neuron tile
-that owns its synaptic weight, slow-target, and eligibility state. The complete
-from-neutral acquisition run has been demonstrated in the locality-constrained
-software engine, not yet in an integrated physical ASIC. Consequently, the
-results support control-rate local learning and removal of the online von
-Neumann training path; they do not yet establish measured silicon energy,
-complete-chip area, or a universal convergence-speed advantage over PPO, SAC,
-or TD3.
+\subsection{RTL status}
 
-\subsection{Summary of claims}
+The checked-in RTL stack contains owner-local bounded memory, a local adaptive
+synapse, a local predictive-coding neuron, and a network slice. Their Verilator
+tests exercise storage, recall, forward activity, error transport, and local
+state updates. The main flow can also generate and verify a small five-role
+local RTL shell.
 
-The experiments establish four bounded results: (i) a local neural-
-reactivation engine acquires a sustained Walker gait from neutral parameters;
-(ii) the deployed engine performs continuous mixed-fixed-point perturbation
-recovery in 117 control steps; (iii) online learning supplies a direct 6/6
-versus 5/6 fall-recovery improvement and a 2/3 versus 1/3 strict-stability
-advantage on held-out four-times terrain; and (iv) software-verified hardware
-ticks fit inside the physical control period for all reported task artifacts.
-The remaining boundaries are seed robustness, higher-quality gait acquisition,
-Humanoid acquisition, integrated adaptive RTL, and post-layout silicon power,
-area, and timing.
+The artifact flow emits role manifests, reference RTL, local-core RTL,
+role-level and engine-level equivalence tests, and OpenLane inputs for role
+macros and the parent engine. The source learner has not yet been exported as
+the final integrated fixed-point artifact, so existing RTL and physical results
+are structural and parity evidence rather than behavioral Walker equivalence.
+
+\subsection{Open gates}
+
+The next behavioral gate is to run the complete neutral Walker acquisition
+through one integrated localized software engine using owner-local recalled
+fields, sequential batch-16 accumulation, local gradients, local optimizer
+state, local targets, and explicit temperature state. That implementation must
+then be frozen as the sole artifact source for fixed-point and RTL parity.
+
+The final Moravec-regime experiment requires one continuous embodied run with
+the same engine state before and after a recorded perturbation. Performance
+must meaningfully fail and subsequently recover without an environment reset,
+engine reset, checkpoint reload, episode stitching, external controller, or
+action remapping. A matched frozen control must establish a predeclared
+positive adaptation advantage.
+
+No claim of complete inference-engine learning, post-layout behavioral
+equivalence, silicon efficiency, or general convergence is made before these
+gates pass.

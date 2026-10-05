@@ -1,270 +1,24 @@
 # Project Guide
 
-This is the repository map, execution guide, and final acceptance checklist.
-The project has one destination:
+This repository has one active path:
 
 ```text
-demonstrated online behavior
--> versioned five-role deployment artifact
--> bit-exact fixed-point engine
--> cycle-accurate RTL
+neutral Walker software learner
+-> localized software update with exact parity
+-> versioned five-role artifact
+-> local fixed-point RTL
 -> synthesis and place-and-route
--> post-layout behavioral replay
--> GDS with measured latency, area, power, and traffic
-```
-
-The final claim requires the same implementation to preserve bounded OOD
-adaptation and perturbation recovery. A software result, isolated RTL test, or
-GDS file is not sufficient by itself.
-
-The formal RL-to-AIF-to-local-engine equivalence argument and its evidence
-boundary are maintained in `PROOFS.md`.
-
-Before changing hardware architecture, read
-[ARCHITECTURE_GUARDRAILS.md](ARCHITECTURE_GUARDRAILS.md).
-That file is permanent project law. Do not modify it.
-
-Read this first. The repo has one current story:
-
-```text
-software behavior
--> five-role .npz artifact
--> local-neighbor manifest
--> generated Q4.10 RTL
--> Verilator equivalence
--> role-macro / parent OpenLane flow
+-> post-layout parity
 -> GDS
 ```
 
-## Read In This Order
+Read `ARCHITECTURE_GUARDRAILS.md` first. It is the authoritative contract.
+A result is invalid for the inference-engine claim if any applicable guardrail
+is unmet or unsupported.
 
-1. `PROJECT_GUIDE.md` - repository map, active flow, and acceptance gates.
-2. `ARCHITECTURE_GUARDRAILS.md` - permanent architecture constraints.
-3. `PROOFS.md` - RL/AIF/local-engine and adaptation bounds.
-4. `EXPERIMENT_RESULTS.md` - chronological accepted, failed, and superseded evidence.
-5. `runs/README.md` - retained artifacts and regeneration commands.
+## Active Software Anchor
 
-`AGENTS.md` is coding-agent infrastructure, not project evidence.
-
-## Canonical Handoff
-
-```text
-runs/millidge_m3/m3_from_start_live_batch1_seed7_100k.json
-runs/millidge_m3/m3_from_start_live_batch1_seed7_100k.pt
-```
-
-This is the current software anchor. It loads the transferred M0 Walker state,
-uses the M3 variational-policy and bootstrapped-G rule on every subsequent live
-transition, performs 100,000 updates without replay, and retains five complete
-1,000-step evaluation episodes at a mean return of `2178.787`.
-
-The current software-to-RTL handoff artifact remains:
-
-```text
-runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz
-```
-
-It contains all five forward roles
-and adaptive transition, twin-G, target-G, eligibility, accumulator, and policy
-state. Its embedded seed-37 comparison recovers a withheld fallen pose at step
-`375` online versus `1510` frozen, a `4.03x` recovery-time advantage. The
-independent artifact audit passes schema, numeric-range, locality, deployment,
-behavioral-recovery, and provenance gates. Full trajectory-equivalent RTL and
-post-layout replay remain open.
-
-The older Q4.10 fixed-policy/fixed-G artifact is a predictive-model and physical
-flow regression input, not the complete adaptive endpoint.
-
-## Current Task Ladder
-
-Active ladder:
-
-```text
-CartPole
-Pendulum
-Reacher
-HalfCheetah
-Walker2d
-Humanoid
-```
-
-Do not optimize around old MountainCarContinuous, Acrobot, or
-LunarLanderContinuous work. They were removed from the active ladder.
-
-Current hardware-facing claim:
-
-```text
-transferred M0 Walker state
--> M3 rule on every live transition
--> 100,000 updates without replay
--> retained Walker gait
-```
-
-The hardware task is to preserve this exact update while replacing autograd,
-Adam, floating-point tensor execution, and host scheduling with explicit
-neuron/synapse-owned state and RTL timing.
-
-Do not claim strict reward-only live G learning for every task. That path was
-tested and was brittle. The current story is fixed/prelearned G plus online
-world/sensor adaptation, with policy adaptation only where it passes.
-
-Software status:
-
-```text
-CartPole:
-  compact artifact anchor for the flow.
-
-Pendulum:
-  fixed-G h64 artifact exists.
-  frozen-policy robustness passes.
-
-Reacher:
-  fixed-G h64 artifact exists.
-  source policy needs to stay strong; seed stability is weaker than Walker2d.
-
-HalfCheetah:
-  fixed-G h128 artifact exists.
-  policy-preserved actuator perturbation passes.
-  strict one-reset PC/AIF recovery passes for persistent asymmetric actuator
-  damage in the 20,000-tick seed-21 run.
-  clean/immediate/recovered velocity: 0.560 / 0.262 / 0.308 m/s.
-  longer-horizon retention is not locked: the same engine later destabilizes.
-
-Walker2d:
-  strongest adaptive result.
-  fixed G + learned policy + online encoder/decoder/transition.
-  transition-through-G policy update passes 3 seeds for 0.8 actuator scale.
-  transient push recovery is shown in one continuous rollout.
-  strict persistent asymmetric-damage recovery is not solved.
-
-Humanoid:
-  fixed-G h256 artifact exists.
-  policy-preserved actuator perturbation passes 3 seeds.
-  policy-adaptive recovery is not seed-stable yet.
-```
-
-Done criteria for a task to be fully locked:
-
-```text
-1. Software behavior is recorded.
-2. One compact .npz artifact exists.
-3. Artifact metadata names role widths, fixed/plastic flags, Q4.10, locality.
-4. main_flow.py emits manifest/RTL/testbench from that artifact.
-5. Verilator equivalence passes.
-6. Role macros harden.
-7. Parent engine GDS is produced.
-8. Caveats are recorded exactly.
-```
-
-## Files To Study
-
-```text
-scripts/inference_engine.py      PC equations, streaming engine, RL/AIF
-                                 equivalence, Walker protocols, and export
-
-scripts/main_flow.py             artifact audit, manifest/testbench generation,
-                                 Verilator, RTL, OpenLane, and GDS driver
-```
-
-## Software Story
-
-Current strongest software claim:
-
-```text
-transferred M0 Walker state
-M3 variational-policy and bootstrapped-G update from the first live transition
-100,000 current-transition updates without replay
-five of five 1,000-step evaluations
-2178.787 mean return
-```
-
-The software still uses transferred initialization, autograd, Adam, and
-target-G weights. Those are the remaining software-to-hardware transformations.
-
-## Hardware Story
-
-The artifact contains:
-
-```text
-role widths
-weights/biases
-fixed/plastic role flags
-local topology degree
-Q4.10 metadata
-verification operations
-```
-
-`main_flow.py` turns that into:
-
-```text
-manifest JSON
-reference role RTL
-local-core role RTL
-engine wrapper RTL
-role testbenches
-engine equivalence testbench
-optional OpenLane configs/runs
-```
-
-Architecture boundary:
-
-```text
-reference RTL = simple equivalence target
-local-core RTL = intended physical architecture direction
-```
-
-## Locked Hardware Anchors
-
-```text
-CartPole:     artifact + Verilator + small role-macro GDS anchor
-Pendulum h64: artifact + Verilator + role-macro parent GDS
-Reacher h64:  artifact + Verilator + role-macro parent GDS
-HalfCheetah:  artifact + role macros + parent GDS
-Walker2d h64: artifact + Verilator + role macros + parent GDS
-Humanoid h256: software artifact + role macros + parent GDS, antenna remains
-```
-
-Exact metrics and caveats live in `EXPERIMENT_RESULTS.md`.
-
-## Good Local Artifacts
-
-These are the compact files to preserve. Bulky OpenLane directories can be
-regenerated from them.
-
-```text
-CartPole:
-  runs/smoke_test_cartpole/cartpole_five_role_smoke.npz
-
-Pendulum:
-  runs/pendulum_fixed_g_h64_online_ops/pendulum_fixed_g_h64_online_ops.npz
-  runs/pendulum_fixed_g_h64/pendulum_fixed_g.pt
-  runs/pendulum_fixed_g_h64/pendulum_source_policy.pt
-
-Reacher:
-  runs/reacher_fixed_g_h64_online_ops/reacher_fixed_g_h64_online_ops.npz
-  runs/reacher_fixed_g_h64/reacher_fixed_g.pt
-  runs/reacher_fixed_g_h64/reacher_source_policy.pt
-
-HalfCheetah:
-  runs/halfcheetah_fixed_g_h128_online_ops/halfcheetah_fixed_g_h128_online_ops.npz
-  runs/halfcheetah_fixed_g_source.pt
-  runs/halfcheetah_fixed_g_policy_from_g.pt
-
-Walker2d:
-  runs/walker2d_fixed_g_h64_online_ops/walker2d_fixed_g_h64_online_ops.npz
-  runs/walker2d_behavior_source/walker2d_fixed_g.pt
-  runs/walker2d_behavior_source/walker2d_source_policy.pt
-
-Humanoid:
-  runs/humanoid_fixed_g_h256_online_ops/humanoid_fixed_g_h256_online_ops.npz
-  runs/humanoid_fixed_g_h256_g.pt
-  runs/humanoid_fixed_g_h256_policy_from_g.pt
-```
-
-## Commands
-
-Acquire Walker behavior from neutral parameters with the current stabilized
-Millidge-style software anchor:
+The source object is the neutral Walker2d learner:
 
 ```bash
 python3 scripts/inference_engine.py policy-ablation \
@@ -276,425 +30,193 @@ python3 scripts/inference_engine.py policy-ablation \
   --output runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k
 ```
 
-This is the current gait-from-neutral software reference. It uses Millidge-style
-objectives with practical stabilizers: central replay, minibatch gradient
-averaging, Adam/autograd, target networks, and automatic entropy. The active
-hardware path is to replace those stabilizers with distributed local SRAM,
-per-synapse gradient accumulators, per-synapse optimizer state, per-synapse slow
-target copies, explicitly owned precision-temperature state, and PC/local
-error-gradient computation.
+The recorded run achieved mean return `3646.0436`, above the declared
+`1500` gait threshold. It starts from neutral network parameters. Its
+stabilizers are central replay, random batch-16 sampling, autograd, Adam,
+target networks, and automatic entropy adjustment.
 
-Run the auxiliary transition/G co-training ablation probe:
+That is the only behavioral source object being transformed. Historical
+transferred-policy, recurrence, batch-1, and recovery branches are not part of
+the active implementation.
 
-```bash
-python3 scripts/inference_engine.py policy-ablation \
-  --policy-objective variational \
-  --seed 7 \
-  --device cpu \
-  --timesteps 5000 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --log-every 0 \
-  --eval-episodes 1 \
-  --transition-aux-mode model-target \
-  --transition-model-weight 0.05 \
-  --transition-precision-scale 1.0 \
-  --output runs/millidge_m3/transition_aux_model_target_seed7_5k_probe
+## Software-to-Hardware Contract
+
+The modified inference engine preserves the complete stabilized software
+learning procedure. Replay, batch 16, Adam, slow targets, entropy adaptation,
+and stochastic policy sampling are engine mechanisms, not temporary software
+machinery that must be removed before hardware implementation.
+
+Each software operation has one declared hardware correspondence:
+
+| Software mechanism | Required inference-engine implementation |
+|---|---|
+| Central replay arrays | Bounded component-local SRAM histories beside their owning neurons/tiles |
+| Random replay index | Synchronized local address generation with no central sampler or replay-data bus |
+| Batch tensor of 16 transitions | Sixteen sequential local recall and PC-settling cycles with weights held fixed |
+| Batch gradient mean | Per-synapse gradient accumulator divided by 16 before one committed update |
+| Autograd gradient | PC activity, prediction-error transport, and local pre-activity times post-error products for the same objective |
+| Adam | Weight, first moment, second moment, and step state plus update arithmetic owned by each synapse |
+| Target networks | Slow target weight owned beside each corresponding fast synaptic weight |
+| Automatic entropy | Explicitly owned precision/temperature state and update arithmetic |
+| Sixty-four policy samples | Sequential local stochastic-policy sampling slots driven by declared random state |
+| Software training loop | Fixed hardware phases for live action, experience write, recall, settling, accumulation, and update commit |
+
+The batch implementation is sequential in time but algebraically identical to
+the software minibatch: all 16 recalled samples use the same weights, every
+synapse accumulates its own 16 contributions, and Adam runs once after the
+mean gradient is available. No centralized batch tensor is required.
+
+Replay is likewise distributed rather than removed. Each owner stores only its
+own observation, action, reward/preference, successor, or status field. Local
+address generators remain synchronized so those fields refer to the same
+experience slot. Coordination may carry phase and address information, but it
+may not carry experience content or perform a host-selected update.
+
+Neural recurrence is not required by this architecture. Hidden activities and
+errors are recomputed from each recalled experience using the current fixed
+weights. No centralized transition object or host-computed learning update is
+allowed in the final engine.
+
+## Current Evidence
+
+Established:
+
+- The neutral batch-16 Walker source learner passes the gait threshold.
+- The neutral transition/G/policy learner with precision-gated,
+  dimension-normalized Millidge transition surprise passes at 300k steps for
+  seeds 1 and 7, with final means 3141.2503 and 3026.9189. Seed 42 fails with
+  final mean 853.8462, so the recorded pass rate is two of three seeds.
+- Extending coupled seed 42 from scratch to 500k produces final mean 1747.3332.
+  On a shared 20-episode evaluation set, its mean improves from 912.3296 at
+  300k to 1510.9046 at 500k, with full-horizon survival improving from 0/20 to
+  15/20. All three tested coupled seeds therefore acquire by 500k or earlier.
+- A matching uncoupled seed-42 control also fails at 300k and later acquires,
+  showing that the difficult trajectory is not unique to transition coupling.
+- Updating the policy every second batch strongly stabilizes seed 42: its
+  shared 20-episode mean rises from baseline 1510.9046 to 3463.4350 and its
+  return standard deviation falls from 866.1327 to 306.0922. This candidate
+  does not generalize: seed 7 scores 844.7613 with zero full horizons, while
+  seeds 1 and 42 pass. It is an ablation, not the active rule.
+- Reducing only policy learning rate to 0.0001 passes the common 20-episode
+  final evaluation for all three tested coupled seeds: 1902.3913 for seed 1,
+  3596.6311 for seed 7, and 2630.9996 for seed 42. This is tested final-policy
+  robustness, not monotonic training or elimination of transient failures.
+- Behavior-neutral diagnostics identify the transient failure mode: G can be
+  accurate on replay yet overvalue behavior induced by the changing policy.
+  Real failed experience then enters replay, corrects G, and permits recovery.
+- A five-head bootstrap G ensemble shows elevated mean disagreement at the
+  known seed-7 and seed-42 overvaluation events, but its per-state/action error
+  ranking is inconsistent and sometimes worse than a shuffled control. It is
+  an observer-only negative result; no uncertainty policy gate is accepted.
+- Distributed field memories reproduce selected observation, action,
+  successor, reward, and terminal fields from owner-local storage.
+- Sequential accumulation reproduces the batch-16 gradient mean.
+- Per-synapse Adam arithmetic matches the software reference.
+- Per-synapse slow target copies match the software reference.
+- Explicit temperature/precision updates match the software reference.
+- Local dense and two-layer error-gradient calculations match autograd.
+- Walker critic/G and variational-policy local gradients match autograd.
+- One integrated local update and an eight-update local trajectory match the
+  central reference within their declared tolerances.
+- The checked-in local memory, synapse, neuron, and network-slice RTL tests pass.
+- A generated five-role local RTL shell can be elaborated and verified.
+
+Not established:
+
+- Fixed-budget seed robustness and checkpoint retention are not established;
+  one of three coupled runs fails at 300k and seed-42 evaluations remain
+  highly variable across checkpoints and evaluation resets.
+- Policy learning rate 0.0001 is the first tested update-timescale change to
+  pass the final common-20 mean threshold across all three coupled seeds.
+- Training remains nonmonotonic; temporary off-support G overvaluation still
+  occurs and no convergence guarantee has been established.
+- No tested uncertainty signal yet identifies off-support G error accurately
+  enough to control policy updates.
+- The complete 500k Walker acquisition has not run through one integrated
+  localized software engine.
+- A five-role active latent encoder/decoder path has not acquired the gait.
+  The passing encoder/decoder result is an auxiliary observer.
+- The active local learner has not yet been quantized and exported as the final
+  versioned hardware artifact.
+- Full behavioral RTL parity, post-layout parity, and final GDS metrics remain
+  open.
+- The primary continuous perturbation-and-recovery guardrail has not yet been
+  passed by that same final implementation.
+
+## Files
+
+```text
+scripts/inference_engine.py  active learner and localization/parity audits
+scripts/main_flow.py         local bridge, artifact, RTL, and physical flow
+scripts/openlane_flow.py     OpenLane preparation and execution
+rtl/                         checked-in local hardware primitives
+tb/                          primitive RTL tests
+EXPERIMENT_RESULTS.md        chronological ledger, including retired work
+EXPERIMENTS_SECTION.tex      current paper-ready experimental summary
 ```
 
-This is an ablation/probe only. It is not the accepted gait anchor unless a
-long run passes the same neutral Walker threshold.
+## Active Commands
 
-Run the passing transition-observer acquisition result:
-
-```bash
-python3 scripts/inference_engine.py policy-ablation \
-  --policy-objective variational \
-  --seed 7 \
-  --device cuda \
-  --timesteps 500000 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --log-every 100000 \
-  --eval-every 100000 \
-  --eval-episodes 5 \
-  --transition-aux-mode model-target \
-  --transition-model-weight 0.0 \
-  --transition-precision-scale 0.1 \
-  --output runs/millidge_m3/transition_aux_observer_rngfixed_seed7_500k
-```
-
-This keeps the learned transition model as an observer: `T(s,a) -> s_next`
-learns, but model-predicted successors are not yet coupled into G. The recorded
-500k run passed with mean return 3646.043612349451 and transition-loss tail
-0.09442905336618423.
-
-Run the passing continuous precision-weighted T-to-G coupling result:
-
-```bash
-python3 scripts/inference_engine.py policy-ablation \
-  --policy-objective variational \
-  --seed 7 \
-  --device cuda \
-  --timesteps 300000 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --log-every 100000 \
-  --eval-every 100000 \
-  --eval-episodes 5 \
-  --transition-aux-mode model-target \
-  --transition-model-weight 1.0 \
-  --transition-coupling-form blend \
-  --transition-max-coupling 0.05 \
-  --transition-precision-scale 0.1 \
-  --transition-precision-ema-rate 0.99 \
-  --transition-precision-threshold 0.01 \
-  --output runs/millidge_m3/transition_blend_precision_lowcap_seed7_300k
-```
-
-This is the stronger software ablation: T learns from neutral and
-model-predicted successors contribute nonzero precision-weighted influence to
-the G target. The recorded 300k run passed with mean return 2209.1587101333357
-and transition-coupling tail 0.012547248974442482.
-
-Run the passing five-role observer/coupled result:
-
-```bash
-python3 scripts/inference_engine.py policy-ablation \
-  --policy-objective variational \
-  --seed 7 \
-  --device cuda \
-  --timesteps 300000 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --log-every 100000 \
-  --eval-every 100000 \
-  --eval-episodes 5 \
-  --transition-aux-mode model-target \
-  --transition-model-weight 1.0 \
-  --transition-coupling-form blend \
-  --transition-max-coupling 0.05 \
-  --transition-precision-scale 0.1 \
-  --transition-precision-ema-rate 0.99 \
-  --transition-precision-threshold 0.01 \
-  --encoder-decoder-mode autoencoder \
-  --encoder-decoder-latent-dim 17 \
-  --output runs/millidge_m3/five_role_observer_transition_blend_seed7_300k
-```
-
-This adds the learned encoder/decoder observer role. The recorded 300k run
-passed with mean return 2209.1587101333357 and encoder-decoder loss tail
-0.00024701477377675474. The encoder/decoder is learned but not yet the active
-latent state used by policy/G/T.
-
-Run the integrated local bridge manifest through the main flow:
+Run all software localization audits and write the integration manifest:
 
 ```bash
 python3 scripts/main_flow.py \
   --run-local-inference-bridge \
-  --local-inference-bridge-output runs/millidge_m3/local_inference_bridge_manifest.json
+  --local-inference-bridge-output \
+  runs/millidge_m3/local_inference_bridge_manifest.json
 ```
 
-This is the current integration gate for localized bridge primitives. It is not
-a full local Walker learner or RTL claim.
-
-Audit the active Walker anchor role inventory:
+Run the checked-in local RTL stack:
 
 ```bash
-python3 scripts/inference_engine.py audit-walker-anchor-role-inventory \
-  --seed 7 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --output runs/millidge_m3/walker_anchor_role_inventory
+python3 scripts/main_flow.py --run-local-rtl-stack
 ```
 
-This records that the active anchor has policy, twin-G/critic, target-G, and
-temperature state, but no separate transition/world-model module.
-
-Audit one complete localized software update against central autograd/Adam:
+Generate and verify the small five-role local RTL shell:
 
 ```bash
-python3 scripts/inference_engine.py audit-integrated-local-update-parity \
-  --seed 7 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --policy-samples 64 \
-  --output runs/millidge_m3/integrated_local_update_parity_audit \
-  --tolerance 1e-5
+python3 scripts/main_flow.py --run-generated-local-rtl-engine
 ```
 
-This is the one-update software parity gate only. It is not a behavioral
-acquisition claim.
-
-Audit a short localized software update trajectory against central autograd/Adam:
-
-```bash
-python3 scripts/inference_engine.py audit-integrated-local-trajectory-parity \
-  --seed 7 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --policy-samples 64 \
-  --audit-trajectory-steps 8 \
-  --output runs/millidge_m3/integrated_local_trajectory_parity_audit \
-  --tolerance 1e-5
-```
-
-This is the multi-update software parity gate only. It is not a behavioral
-acquisition claim.
-
-Audit the actual Walker twin critic / expected-G local gradients against autograd:
-
-```bash
-python3 scripts/inference_engine.py audit-walker-critic-local-gradient \
-  --seed 7 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --output runs/millidge_m3/walker_critic_local_gradient_audit \
-  --tolerance 1e-6
-```
-
-This is the critic/G objective gradient proof only.
-
-Audit the actual Walker variational policy local gradients against autograd:
-
-```bash
-python3 scripts/inference_engine.py audit-walker-policy-local-gradient \
-  --seed 7 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --policy-samples 64 \
-  --output runs/millidge_m3/walker_policy_local_gradient_audit \
-  --tolerance 1e-5
-```
-
-This is the variational policy score-function gradient proof only.
-
-Audit two-layer local PC/error-gradient transport against autograd:
-
-```bash
-python3 scripts/inference_engine.py audit-local-pc-mlp-gradient \
-  --seed 7 \
-  --batch-size 16 \
-  --audit-pc-input-dim 17 \
-  --audit-pc-hidden-dim 32 \
-  --audit-pc-output-dim 6 \
-  --output runs/millidge_m3/local_pc_mlp_gradient_audit \
-  --tolerance 1e-7
-```
-
-This is one small tanh MLP gradient proof only.
-
-Audit one-layer local PC/error-gradient transport against autograd:
-
-```bash
-python3 scripts/inference_engine.py audit-local-pc-gradient \
-  --seed 7 \
-  --batch-size 16 \
-  --audit-pc-input-dim 17 \
-  --audit-pc-output-dim 32 \
-  --output runs/millidge_m3/local_pc_gradient_audit \
-  --tolerance 1e-7
-```
-
-This is one fixed-prediction dense-layer gradient proof only.
-
-Audit automatic entropy/temperature as explicitly owned precision state:
-
-```bash
-python3 scripts/inference_engine.py audit-local-temperature \
-  --seed 7 \
-  --batch-size 16 \
-  --audit-action-dim 6 \
-  --initial-entropy-coefficient 1.0 \
-  --learning-rate 0.0003 \
-  --audit-temperature-steps 64 \
-  --output runs/millidge_m3/local_temperature_precision_audit \
-  --tolerance 1e-5
-```
-
-This is precision-temperature arithmetic only.
-
-Audit target networks as per-synapse slow-copy state and local arithmetic:
-
-```bash
-python3 scripts/inference_engine.py audit-local-target-copy \
-  --seed 7 \
-  --target-rate 0.005 \
-  --output runs/millidge_m3/local_target_copy_audit \
-  --tolerance 1e-12
-```
-
-This is target-copy arithmetic only.
-
-Audit Adam as per-synapse optimizer state and arithmetic:
-
-```bash
-python3 scripts/inference_engine.py audit-local-adam \
-  --seed 7 \
-  --learning-rate 0.0003 \
-  --audit-adam-steps 64 \
-  --audit-adam-size 257 \
-  --output runs/millidge_m3/local_adam_equivalence_audit \
-  --tolerance 1e-6
-```
-
-This is an optimizer-arithmetic proof only. It does not prove local gradient
-computation.
-
-Audit distributed field replay storage: each observation/action/successor
-component, reward, and done field is recalled from its own owner-local memory
-under the same content-free slot indices:
-
-```bash
-python3 scripts/inference_engine.py audit-distributed-field-memory \
-  --batch-size 16 \
-  --audit-memory-size 64 \
-  --audit-observation-dim 17 \
-  --audit-action-dim 6 \
-  --audit-phase 5 \
-  --local-recall-stride 3 \
-  --output runs/millidge_m3/distributed_field_memory_recall_audit
-```
-
-This is a replay-storage proof only. It does not solve replay sample selection.
-
-Audit the batch-16 bridge from central minibatch gradient averaging to a
-sequential accumulator over 16 samples:
-
-```bash
-python3 scripts/inference_engine.py policy-ablation \
-  --policy-objective variational \
-  --seed 7 \
-  --device cpu \
-  --timesteps 32 \
-  --batch-size 16 \
-  --learning-starts 16 \
-  --log-every 0 \
-  --eval-episodes 1 \
-  --audit-gradient-accumulator runs/millidge_m3/batch16_gradient_accumulator_audit_smoke_audit.json \
-  --output runs/millidge_m3/batch16_gradient_accumulator_audit_smoke_run \
-  --tolerance 1e-5
-```
-
-The audit is a batch-computation proof only. It still uses the central software
-replay sampler to obtain the sampled batch.
-
-Run RTL equivalence:
+Audit an exported artifact:
 
 ```bash
 python3 scripts/main_flow.py \
-  --artifact runs/smoke_test_cartpole/cartpole_five_role_smoke.npz
+  --artifact runs/<artifact>.npz \
+  --audit-artifact-only
 ```
 
-The retained historical all-role recovery artifact is:
-
-```text
-runs/golden_walker_integration/walker2d_complete_adaptive_engine.npz
-```
-
-It contains the transition, twin-G, target-G, eligibility, accumulator, and
-policy state from the former transferred-recovery path, plus matched
-online/frozen fall-recovery evidence. It remains historical evidence; it is not
-the active acquisition implementation. New hardware artifacts are exported
-directly from the canonical local learner's `.local.pt` checkpoint.
-
-Run physical flow:
+Generate reference and local-core role RTL and run equivalence:
 
 ```bash
 python3 scripts/main_flow.py \
-  --artifact runs/<task>_online_ops/<task>_online_ops.npz \
-  --prepare-openlane --run-openlane --prepare-role-parent --run-role-parent
+  --artifact runs/<artifact>.npz \
+  --emit-local-core-role-rtl
 ```
 
-## Final Acceptance Gates
+Prepare or run the role-macro physical flow only after the artifact and RTL
+parity gates pass:
 
-The GDS may be claimed to implement the demonstrated Moravec-regime behavior
-only when one versioned artifact passes this chain:
-
-```text
-bit-exact software oracle
-== local-core RTL
-== synthesized netlist
-== post-layout representative trace replay
+```bash
+python3 scripts/main_flow.py \
+  --artifact runs/<artifact>.npz \
+  --emit-local-core-role-rtl \
+  --prepare-openlane --run-openlane \
+  --prepare-role-parent --run-role-parent
 ```
 
-The representative traces must include clean behavior, perturbation,
-adaptation, and recovered behavior. LVS must connect the streamed GDS to the
-verified netlist.
+## Acceptance Order
 
-For selected control ticks compare:
+1. Reproduce the neutral Walker source result.
+2. Run the same learner through one integrated localized software update path.
+3. Reproduce gait acquisition with that localized path.
+4. Export one versioned artifact containing all required owned state.
+5. Establish bit-exact software-to-RTL parity for forward and learning ticks.
+6. Establish synthesis and post-layout trace parity.
+7. Run one continuous embodied perturbation experiment with the same engine:
+   recorded perturbation, meaningful failure, and sustained recovery without a
+   reset, checkpoint reload, external controller, or action remapping.
+8. Report area, timing, power, on-chip state, traffic, and control-tick latency
+   from that finalized implementation.
 
-```text
-quantized observation and preference/reward input
-action output and all five role outputs
-neuron activities and prediction errors
-every changed weight and bias
-eligibility, target-weight, recurrent, and per-synapse optimizer state
-```
-
-The continuous behavioral gate requires one uninterrupted environment and
-engine state, a recorded perturbation, measurable degradation, subsequent
-sustained recovery, and a matched frozen control showing either failure or a
-predeclared positive recovery advantage. No reset, action remap, external
-controller, or hidden checkpoint reload may occur after perturbation.
-
-Report efficiency from that same finalized implementation:
-
-```text
-logical neurons and active synapses
-physical area and maximum clock frequency
-cycles and latency per environment step
-energy per inference and learning tick
-on-chip persistent state and off-chip traffic
-environment steps and wall-clock time to sustained recovery
-```
-
-Any baseline comparison must match task, behavioral threshold, numeric
-precision, process, voltage, and power assumptions.
-
-## Removed Paths
-
-These were deleted to keep the repo centered on the current flow:
-
-```text
-single-role main_flow.py mode: old debug path for one role at a time
-flat OpenLane mode: old whole-engine-at-once physical path
-PCNet3Layer: unused 3-layer Python reference
-isolated Q7.16 control/MAC/policy/learning modes: superseded by complete local-core tests
-isolated Q11.20 mixed-synapse/role flow: superseded by adaptive-PC captured-update tests
-PPO-to-G fitting/extraction modes: superseded by the audited RL/AIF equivalence path
-teacher recovery and phase-remap modes: prohibited/superseded recovery paths
-HalfCheetah hand-tuned PC/AIF CLI: superseded gait-search path retained in Git history
-```
-
-The preserved path is:
-
-```text
-.npz artifact
--> five role manifests
--> role RTL + Verilator
--> reference role RTL
--> local-core role RTL + equivalence
--> local-core five-role engine RTL + equivalence
--> local-core role-macro OpenLane
--> local-core five-role parent GDS
-```
-
-## Preserve
-
-Preserve these ideas when slimming:
-
-```text
-five roles: encoder, transition, decoder, policy, value/G
-local-neighbor connectivity
-Q4.10 fixed-point arithmetic
-fixed/plastic role metadata
-Verilator equivalence before GDS
-local neuron/tile compute as the intended hardware architecture
-reference RTL only as the equivalence target, not the physical architecture
-local-core RTL as the physical hardware path
-local-core neuron state, weights, and biases are local mutable state for plastic roles
-role-macro parent flow for larger designs
-```
-
-Avoid adding side flows unless they directly support this chain.
+No later gate can substitute for an earlier one.
