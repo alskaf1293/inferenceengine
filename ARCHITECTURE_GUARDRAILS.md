@@ -11,7 +11,7 @@ file to make a shortcut look valid.
 
 If a proposed change violates this file, stop.
 
-## Active Architecture Revision (2026-10-03)
+## Active Architecture Revision (2026-10-05)
 
 The active project path is the exact neutral-to-gait Walker software learner
 mapped into local hardware.
@@ -22,27 +22,45 @@ The software anchor is:
 command:
   python3 scripts/inference_engine.py policy-ablation \
     --policy-objective variational \
-    --seed 7 \
-    --timesteps 500000 \
-    --batch-size 16 \
-    --learning-starts 16 \
-    --output runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k
+    --seed {1,7,42} \
+    --device cuda \
+    --timesteps 300000 \
+    --buffer-size 1000000 \
+    --batch-size 64 \
+    --learning-starts 5000 \
+    --policy-samples 64 \
+    --transition-aux-mode model-target \
+    --transition-model-weight 1.0 \
+    --transition-coupling-form precision-epistemic \
+    --transition-max-coupling 0.05 \
+    --transition-precision-scale 0.1 \
+    --transition-precision-ema-rate 0.99 \
+    --transition-precision-threshold 0.01 \
+    --eval-every 100000 \
+    --eval-episodes 5 \
+    --log-every 100000 \
+    --output runs/millidge_m3/transition_precision_epistemic_seed{seed}_batch64_warmup5000_300k
 
 artifact:
-  runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k.json
+  runs/millidge_m3/transition_precision_epistemic_seed1_batch64_warmup5000_300k.json
+  runs/millidge_m3/transition_precision_epistemic_seed7_batch64_warmup5000_300k.json
+  runs/millidge_m3/transition_precision_epistemic_seed42_batch64_warmup5000_300k.json
 
 result:
   neutral_initialization: true
-  mean_eval_return: 3646.043612349451
+  seed1_mean_eval_return: 3185.127822071093
+  seed7_mean_eval_return: 2548.5888243638606
+  seed42_mean_eval_return: 2571.9322060438053
   acceptance_threshold: 1500.0
-  passed: true
+  all_seeds_passed: true
 ```
 
 This exact learner is the source object. The hardware story must map this
 learner's active mechanisms into local hardware. Do not silently switch to a
-different learner, different result file, different objective, different batch
-size, different entropy mode, different replay mode, or different acceptance
-criterion and claim continuity with this contract.
+different learner, different result files, different objective, different batch
+size, different transition-coupling mode, different entropy mode, different
+replay mode, or different acceptance criterion and claim continuity with this
+contract.
 
 The exact active software mechanisms are:
 
@@ -50,9 +68,9 @@ The exact active software mechanisms are:
 policy_objective: variational
 replay: central random replay in the software reference
 buffer_size: 1000000
-batch_size: 16
-learning_starts: 16, the minimum replay-fill boundary for batch 16
-timesteps: 500000
+batch_size: 64
+learning_starts: 5000
+timesteps: 300000
 optimizer: Adam
 learning_rate: 0.0003 for policy, G, and entropy
 autograd_backward: true
@@ -63,6 +81,14 @@ entropy_coefficient: automatic
 initial_entropy_coefficient: 1.0
 policy_samples: 64
 discount: 0.99
+transition_model: true
+transition_aux_mode: model-target
+transition_model_weight: 1.0
+transition_coupling_form: precision-epistemic
+transition_max_coupling: 0.05
+transition_precision_scale: 0.1
+transition_precision_ema_rate: 0.99
+transition_precision_threshold: 0.01
 ```
 
 The required hardware mapping is:
@@ -74,8 +100,8 @@ central software replay
 software random replay/minibatch selection
 -> hardware-faithful local recall mechanism with no central replay-data bus
 
-software minibatch gradient averaging, batch_size=16
--> per-synapse gradient accumulator over 16 recalled samples
+software minibatch gradient averaging, batch_size=64
+-> per-synapse gradient accumulator over 64 recalled samples
 
 software Adam / optimizer state
 -> per-synapse optimizer state and arithmetic
@@ -145,12 +171,13 @@ Required active stabilizers for continuity with the passing artifact:
 
 ```text
 central replay in the software reference
-batch_size=16 minibatch gradient averaging
+batch_size=64 minibatch gradient averaging
 Adam optimizer
 central autograd in the software reference
 target network / slow copy with tau=0.005
 automatic entropy / temperature with initial coefficient 1.0
 64 policy samples for the variational policy objective
+precision-epistemic transition coupling
 ```
 
 Removing or changing any of these is an ablation. An ablation may replace the
@@ -196,21 +223,21 @@ Fixed phase/event coordination is allowed only when it carries no experience
 content. A phase index may make all local owners recall the corresponding local
 field; it must not become a global replay-data bus or host-selected sampler.
 
-### Batch 16 Is A Per-Synapse Gradient Accumulator
+### Batch 64 Is A Per-Synapse Gradient Accumulator
 
-The software anchor uses batch_size=16. The hardware equivalent of this
+The software anchor uses batch_size=64. The hardware equivalent of this
 minibatch computation is not a central batch tensor. It is a per-synapse
-accumulator over 16 recalled samples:
+accumulator over 64 recalled samples:
 
 ```text
-for sample k in 0..15:
+for sample k in 0..63:
     local SRAM recalls one experience field per owner
     the normal five-role / PC graph computes local activity and error signals
     each synapse computes its own local gradient contribution g_k
     each synapse updates grad_acc <- grad_acc + g_k
 
-after 16 recalled samples:
-    each synapse computes grad_mean <- grad_acc / 16
+after 64 recalled samples:
+    each synapse computes grad_mean <- grad_acc / 64
     each synapse applies its optimizer update
     each synapse clears grad_acc
 ```
