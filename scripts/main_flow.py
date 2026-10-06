@@ -17,6 +17,7 @@ import numpy as np
 from openlane_flow import (
     export_role_lefs,
     prepare_block_openlane,
+    prepare_plain_openlane,
     prepare_role_macro_parent_openlane,
     run_openlane_docker,
     run_orfs_direct_droute_parent,
@@ -1300,6 +1301,197 @@ def run_local_rtl_stack() -> int:
         print(f"local RTL stack stage PASS: {name}", flush=True)
     print("local RTL stack PASS")
     return 0
+
+
+LOCAL_TILE_MODULE = "local_pc_neuron_tile"
+LOCAL_TILE_FANIN = 4
+LOCAL_TILE_DATA_WIDTH = 16
+LOCAL_TILE_FRAC_BITS = 8
+LOCAL_TILE_ADDR_WIDTH = 6
+
+
+def write_local_pc_neuron_tile_wrapper(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f"""`default_nettype none
+
+module {LOCAL_TILE_MODULE} (
+  input  logic clk,
+  input  logic rst_n,
+  input  logic load_i,
+  input  logic [1:0] load_synapse_i,
+  input  logic signed [15:0] load_weight_i,
+  input  logic signed [15:0] load_eligibility_i,
+  input  logic live_write_i,
+  input  logic signed [15:0] live_activity_i,
+  input  logic signed [15:0] live_error_i,
+  input  logic recall_valid_i,
+  input  logic [5:0] recall_slot_i,
+  input  logic update_i,
+  input  logic signed [63:0] pre_activity_i,
+  input  logic signed [15:0] decay_i,
+  input  logic signed [15:0] learning_rate_i,
+  output logic recall_valid_o,
+  output logic signed [15:0] recall_activity_o,
+  output logic signed [15:0] recall_error_o,
+  output logic signed [15:0] activation_sum_o,
+  output logic signed [63:0] weight_o,
+  output logic signed [63:0] eligibility_o
+);
+  local_pc_neuron #(
+    .FANIN({LOCAL_TILE_FANIN}),
+    .DATA_WIDTH({LOCAL_TILE_DATA_WIDTH}),
+    .FRAC_BITS({LOCAL_TILE_FRAC_BITS}),
+    .ADDR_WIDTH({LOCAL_TILE_ADDR_WIDTH})
+  ) u_tile (
+    .clk(clk),
+    .rst_n(rst_n),
+    .load_i(load_i),
+    .load_synapse_i(load_synapse_i),
+    .load_weight_i(load_weight_i),
+    .load_eligibility_i(load_eligibility_i),
+    .live_write_i(live_write_i),
+    .live_activity_i(live_activity_i),
+    .live_error_i(live_error_i),
+    .recall_valid_i(recall_valid_i),
+    .recall_slot_i(recall_slot_i),
+    .update_i(update_i),
+    .pre_activity_i(pre_activity_i),
+    .decay_i(decay_i),
+    .learning_rate_i(learning_rate_i),
+    .recall_valid_o(recall_valid_o),
+    .recall_activity_o(recall_activity_o),
+    .recall_error_o(recall_error_o),
+    .activation_sum_o(activation_sum_o),
+    .weight_o(weight_o),
+    .eligibility_o(eligibility_o)
+  );
+endmodule
+
+`default_nettype wire
+""",
+        encoding="ascii",
+    )
+
+
+def local_tile_pin_order_lines() -> list[str]:
+    return [
+        "#S",
+        "@min_distance=2.0",
+        "clk",
+        "rst_n",
+        "load_i",
+        "load_synapse_i.*",
+        "load_weight_i.*",
+        "load_eligibility_i.*",
+        "live_write_i",
+        "live_activity_i.*",
+        "live_error_i.*",
+        "",
+        "#W",
+        "@min_distance=2.0",
+        "recall_valid_i",
+        "recall_slot_i.*",
+        "update_i",
+        "pre_activity_i.*",
+        "decay_i.*",
+        "learning_rate_i.*",
+        "",
+        "#E",
+        "@min_distance=2.0",
+        "recall_valid_o",
+        "recall_activity_o.*",
+        "recall_error_o.*",
+        "activation_sum_o.*",
+        "",
+        "#N",
+        "@min_distance=2.0",
+        "weight_o.*",
+        "eligibility_o.*",
+        "",
+    ]
+
+
+def write_local_tile_manifest(work_dir: Path, *, run_tag: str | None, openlane_ran: bool) -> dict[str, object]:
+    run_dir = work_dir / "runs" / run_tag if run_tag else None
+    gds = run_dir / "results" / "signoff" / f"{LOCAL_TILE_MODULE}.klayout.gds" if run_dir else None
+    final_def = run_dir / "results" / "final" / "def" / f"{LOCAL_TILE_MODULE}.def" if run_dir else None
+    gate_netlist = run_dir / "results" / "final" / "verilog" / "gl" / f"{LOCAL_TILE_MODULE}.v" if run_dir else None
+    manifest = {
+        "kind": "gds1_local_pc_neuron_tile_batch64_accumulator",
+        "hardware_claim": "local_tile_gds_only",
+        "walker_full_engine": False,
+        "anchor": "transition_precision_epistemic_batch64_warmup5000_three_seed",
+        "top_module": LOCAL_TILE_MODULE,
+        "fanin": LOCAL_TILE_FANIN,
+        "data_width": LOCAL_TILE_DATA_WIDTH,
+        "frac_bits": LOCAL_TILE_FRAC_BITS,
+        "addr_width": LOCAL_TILE_ADDR_WIDTH,
+        "replay_slots": 1 << LOCAL_TILE_ADDR_WIDTH,
+        "batch64_capacity": True,
+        "local_replay_owner": True,
+        "synapse_owned_weight": True,
+        "synapse_owned_eligibility": True,
+        "batch64_grad_accumulator": True,
+        "adam_state": False,
+        "target_state": False,
+        "entropy_precision_state": False,
+        "transition_coupling_path": False,
+        "openlane_ran": openlane_ran,
+        "run_tag": run_tag,
+        "gds": str(gds) if gds and gds.exists() else None,
+        "def": str(final_def) if final_def and final_def.exists() else None,
+        "gate_netlist": str(gate_netlist) if gate_netlist and gate_netlist.exists() else None,
+        "status": "gds1_complete" if gds and gds.exists() else "prepared",
+        "next_steps": [
+            "add per-synapse Adam m/v state",
+            "add per-synapse target slow copy",
+            "add explicit entropy/precision state interface",
+            "add transition-coupling signal path",
+        ],
+    }
+    (work_dir / "gds1_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
+    return manifest
+
+
+def prepare_local_tile_gds(work_dir: Path) -> dict[str, object]:
+    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
+    wrapper = work_dir / "src" / f"{LOCAL_TILE_MODULE}.sv"
+    write_local_pc_neuron_tile_wrapper(wrapper)
+    sources = [
+        ROOT / "rtl" / "local_replay_memory.sv",
+        ROOT / "rtl" / "local_replay_neuron.sv",
+        ROOT / "rtl" / "local_pc_synapse.sv",
+        ROOT / "rtl" / "local_pc_neuron.sv",
+        wrapper,
+    ]
+    prepare_plain_openlane(
+        work_dir=work_dir,
+        module=LOCAL_TILE_MODULE,
+        sources=sources,
+        pin_order_lines=local_tile_pin_order_lines(),
+        clock_period=100.0,
+        die_area="0 0 1000 1000",
+        core_area="30 30 970 970",
+        density=0.55,
+        core_util=35,
+        heuristic_diodes=False,
+        diode_on_ports="none",
+        run_signoff=False,
+        extra_config={
+            "DESIGN_IS_CORE": False,
+            "FP_PDN_MULTILAYER": False,
+            "SYNTH_ELABORATE_ONLY": False,
+        },
+    )
+    return write_local_tile_manifest(work_dir, run_tag=None, openlane_ran=False)
+
+
+def run_local_tile_gds(work_dir: Path, *, run_tag: str, cpus: int, memory: str, timeout_min: int | None) -> dict[str, object]:
+    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
+    prepare_local_tile_gds(work_dir)
+    run_openlane_docker(work_dir=work_dir, run_tag=run_tag, cpus=cpus, memory=memory, timeout_min=timeout_min)
+    return write_local_tile_manifest(work_dir, run_tag=run_tag, openlane_ran=True)
 
 
 def default_local_rtl_engine_manifest() -> dict:
@@ -3864,6 +4056,14 @@ def main() -> int:
     parser.add_argument("--ticks", type=int, default=3)
     parser.add_argument("--skip-learn", action="store_true")
     parser.add_argument("--skip-verilator", action="store_true")
+    parser.add_argument("--prepare-local-tile-gds", action="store_true")
+    parser.add_argument("--run-local-tile-gds", action="store_true")
+    parser.add_argument(
+        "--local-tile-work-dir",
+        type=Path,
+        default=Path("runs/gds1_local_pc_neuron_tile_batch64_accumulator"),
+    )
+    parser.add_argument("--local-tile-run-tag", default="gds1_local_pc_neuron_tile_batch64_accumulator")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
     parser.add_argument("--openlane-roles", default="all")
@@ -3897,6 +4097,24 @@ def main() -> int:
         return run_generated_local_rtl_engine(
             args.local_rtl_manifest, args.local_rtl_out_dir
         )
+    if args.prepare_local_tile_gds:
+        work_dir = args.local_tile_work_dir
+        work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
+        manifest = prepare_local_tile_gds(work_dir)
+        print(json.dumps(manifest, indent=2))
+        return 0
+    if args.run_local_tile_gds:
+        work_dir = args.local_tile_work_dir
+        work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
+        manifest = run_local_tile_gds(
+            work_dir,
+            run_tag=args.local_tile_run_tag,
+            cpus=args.openlane_cpus,
+            memory=args.openlane_memory,
+            timeout_min=args.openlane_timeout_min,
+        )
+        print(json.dumps(manifest, indent=2))
+        return 0
     if args.audit_artifact_only:
         artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
         result = audit(artifact)

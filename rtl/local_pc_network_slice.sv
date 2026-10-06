@@ -6,8 +6,8 @@
 module local_pc_network_slice #(
   parameter integer DATA_WIDTH = 16,
   parameter integer FRAC_BITS = 8,
-  parameter integer ADDR_WIDTH = 4,
-  parameter integer BATCH_SIZE = 16
+  parameter integer ADDR_WIDTH = 6,
+  parameter integer BATCH_SIZE = 64
 )(
   input  logic clk,
   input  logic rst_n,
@@ -73,7 +73,8 @@ module local_pc_network_slice #(
     .FANIN(1),
     .DATA_WIDTH(DATA_WIDTH),
     .FRAC_BITS(FRAC_BITS),
-    .ADDR_WIDTH(ADDR_WIDTH)
+    .ADDR_WIDTH(ADDR_WIDTH),
+    .BATCH_SIZE(BATCH_SIZE)
   ) neuron0 (
     .clk(clk),
     .rst_n(rst_n),
@@ -102,7 +103,8 @@ module local_pc_network_slice #(
     .FANIN(1),
     .DATA_WIDTH(DATA_WIDTH),
     .FRAC_BITS(FRAC_BITS),
-    .ADDR_WIDTH(ADDR_WIDTH)
+    .ADDR_WIDTH(ADDR_WIDTH),
+    .BATCH_SIZE(BATCH_SIZE)
   ) neuron1 (
     .clk(clk),
     .rst_n(rst_n),

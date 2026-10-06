@@ -4,8 +4,8 @@ module tb_local_pc_neuron;
   localparam integer FANIN = 2;
   localparam integer DATA_WIDTH = 16;
   localparam integer FRAC_BITS = 8;
-  localparam integer ADDR_WIDTH = 4;
-  localparam integer BATCH_SIZE = 16;
+  localparam integer ADDR_WIDTH = 6;
+  localparam integer BATCH_SIZE = 64;
 
   logic clk;
   logic rst_n;
@@ -139,7 +139,7 @@ module tb_local_pc_neuron;
     load_syn(1'b0, 16'sd512);  // 2.0
     load_syn(1'b1, -16'sd256); // -1.0
 
-    for (i = 0; i < 16; i = i + 1) begin
+    for (i = 0; i < BATCH_SIZE; i = i + 1) begin
       @(negedge clk);
       live_write = 1'b1;
       live_activity = 16'h1000 + i[15:0];
@@ -166,7 +166,7 @@ module tb_local_pc_neuron;
         saw_done = 1'b1;
       end
       if (valid) begin
-        if ({27'd0, batch_index} >= BATCH_SIZE) begin
+        if (batch_index >= $bits(batch_index)'(BATCH_SIZE)) begin
           $fatal(1, "batch index out of range");
         end
         if (slot !== expected_slots[batch_index[ADDR_WIDTH-1:0]]) begin
@@ -174,7 +174,7 @@ module tb_local_pc_neuron;
         end
       end
       if (recall_valid) begin
-        expected_recall_activity = 32'h1000 + {28'd0, expected_slots[0]};
+        expected_recall_activity = 32'sh1000 + {{26{1'b0}}, expected_slots[0]};
         expected_recall_error = (expected_slots[0] == '0) ? -128 : 64;
         if (recall_activity !== expected_recall_activity[15:0]) begin
           $fatal(1, "recalled activity mismatch got %0d expected %0d", recall_activity, expected_recall_activity);
@@ -208,6 +208,19 @@ module tb_local_pc_neuron;
     expected_delta1 = qmul(26, expected_gradient1);
     expected_weight0 = 512 + expected_delta0;
     expected_weight1 = -256 + expected_delta1;
+
+    for (i = 0; i < BATCH_SIZE - 1; i = i + 1) begin
+      update = 1'b1;
+      @(posedge clk);
+      @(negedge clk);
+      update = 1'b0;
+      if ($signed(weights[0*DATA_WIDTH +: DATA_WIDTH]) !== 16'sd512) begin
+        $fatal(1, "synapse0 weight changed before batch boundary");
+      end
+      if ($signed(weights[1*DATA_WIDTH +: DATA_WIDTH]) !== -16'sd256) begin
+        $fatal(1, "synapse1 weight changed before batch boundary");
+      end
+    end
 
     update = 1'b1;
     @(posedge clk);

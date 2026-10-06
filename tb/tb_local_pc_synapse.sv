@@ -3,6 +3,7 @@
 module tb_local_pc_synapse;
   localparam integer DATA_WIDTH = 16;
   localparam integer FRAC_BITS = 8;
+  localparam integer BATCH_SIZE = 64;
 
   logic clk;
   logic rst_n;
@@ -18,7 +19,9 @@ module tb_local_pc_synapse;
   logic signed [DATA_WIDTH-1:0] eligibility;
   logic signed [DATA_WIDTH-1:0] contribution;
 
+  integer i;
   integer expected_gradient;
+  integer expected_mean;
   integer expected_decayed;
   integer expected_eligibility;
   integer expected_delta;
@@ -29,7 +32,8 @@ module tb_local_pc_synapse;
 
   local_pc_synapse #(
     .DATA_WIDTH(DATA_WIDTH),
-    .FRAC_BITS(FRAC_BITS)
+    .FRAC_BITS(FRAC_BITS),
+    .BATCH_SIZE(BATCH_SIZE)
   ) synapse (
     .clk(clk),
     .rst_n(rst_n),
@@ -51,6 +55,16 @@ module tb_local_pc_synapse;
       qmul = (left * right) >>> FRAC_BITS;
     end
   endfunction
+
+  task pulse_update;
+    begin
+      @(negedge clk);
+      update = 1'b1;
+      @(posedge clk);
+      @(negedge clk);
+      update = 1'b0;
+    end
+  endtask
 
   initial begin
     clk = 1'b0;
@@ -85,15 +99,24 @@ module tb_local_pc_synapse;
     end
 
     expected_gradient = qmul(-128, 384);
+
+    for (i = 0; i < BATCH_SIZE - 1; i = i + 1) begin
+      pulse_update();
+      if (weight !== 16'sd512) begin
+        $fatal(1, "weight changed before batch boundary at sample %0d: got %0d", i + 1, weight);
+      end
+      if (eligibility !== 16'sd0) begin
+        $fatal(1, "eligibility changed before batch boundary at sample %0d: got %0d", i + 1, eligibility);
+      end
+    end
+
+    expected_mean = expected_gradient;
     expected_decayed = qmul(0, 230);
-    expected_eligibility = expected_decayed + expected_gradient;
+    expected_eligibility = expected_decayed + expected_mean;
     expected_delta = qmul(26, expected_eligibility);
     expected_weight = 512 + expected_delta;
 
-    update = 1'b1;
-    @(posedge clk);
-    @(negedge clk);
-    update = 1'b0;
+    pulse_update();
 
     if (eligibility !== expected_eligibility[15:0]) begin
       $fatal(1, "eligibility mismatch got %0d expected %0d", eligibility, expected_eligibility);
@@ -107,7 +130,12 @@ module tb_local_pc_synapse;
       $fatal(1, "updated contribution mismatch got %0d expected %0d", contribution, expected_contribution);
     end
 
-    $display("local PC synapse RTL PASS: weight=%0d eligibility=%0d contribution=%0d", weight, eligibility, contribution);
+    pulse_update();
+    if (weight !== expected_weight[15:0]) begin
+      $fatal(1, "weight changed immediately after accumulator clear: got %0d expected %0d", weight, expected_weight);
+    end
+
+    $display("local PC synapse RTL PASS: batch64 weight=%0d eligibility=%0d contribution=%0d", weight, eligibility, contribution);
     $finish;
   end
 endmodule

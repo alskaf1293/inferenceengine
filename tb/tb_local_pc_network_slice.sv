@@ -3,6 +3,7 @@
 module tb_local_pc_network_slice;
   localparam integer DATA_WIDTH = 16;
   localparam integer FRAC_BITS = 8;
+  localparam integer BATCH_SIZE = 64;
 
   logic clk;
   logic rst_n;
@@ -89,7 +90,7 @@ module tb_local_pc_network_slice;
     load_weight_for(1'b0, 16'sd256); // neuron0 reads neuron1 with gain 1.0
     load_weight_for(1'b1, 16'sd512); // neuron1 reads neuron0 with gain 2.0
 
-    for (i = 0; i < 16; i = i + 1) begin
+    for (i = 0; i < BATCH_SIZE; i = i + 1) begin
       @(negedge clk);
       live_write = 1'b1;
       n0_activity = 16'sd256 + i[15:0];

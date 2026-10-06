@@ -7,6 +7,7 @@ module local_pc_neuron #(
   parameter integer DATA_WIDTH = 16,
   parameter integer FRAC_BITS = 8,
   parameter integer ADDR_WIDTH = 4,
+  parameter integer BATCH_SIZE = 64,
   parameter integer SYNAPSE_INDEX_WIDTH = (FANIN <= 1) ? 1 : $clog2(FANIN)
 )(
   input  logic clk,
@@ -69,7 +70,8 @@ module local_pc_neuron #(
     for (idx = 0; idx < FANIN; idx = idx + 1) begin : GEN_SYNAPSE
       local_pc_synapse #(
         .DATA_WIDTH(DATA_WIDTH),
-        .FRAC_BITS(FRAC_BITS)
+        .FRAC_BITS(FRAC_BITS),
+        .BATCH_SIZE(BATCH_SIZE)
       ) synapse (
         .clk(clk),
         .rst_n(rst_n),
