@@ -1603,19 +1603,45 @@ def hierarchy_manifest(work_dir: Path, *, kind: str, module: str, run_tag: str |
 
 def prepare_hierarchy_gds(work_dir: Path, *, kind: str) -> dict[str, object]:
     work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
-    run_signoff = kind in {"gds8_role_block_signoff", "gds9_five_role_signoff"}
-    if kind in {"gds6_role_block", "gds8_role_block_signoff"}:
+    run_signoff = kind in {"gds8_role_block_signoff", "gds9_five_role_signoff", "gds10_role_block_clean", "gds10_five_role_clean"}
+    clean_physical = kind in {"gds10_role_block_clean", "gds10_five_role_clean"}
+    if kind in {"gds6_role_block", "gds8_role_block_signoff", "gds10_role_block_clean"}:
         module = "local_pc_role_block"
         sources = [*HIERARCHY_SUPPORT_SV, ROOT / "rtl" / "local_pc_role_block.sv"]
-        die_area, core_area, density, util = "0 0 2200 2200", "50 50 2150 2150", 0.42, 25
+        if clean_physical:
+            die_area, core_area, density, util = "0 0 2800 2800", "100 100 2700 2700", 0.28, 14
+        else:
+            die_area, core_area, density, util = "0 0 2200 2200", "50 50 2150 2150", 0.42, 25
         pins = hierarchy_pin_order_lines("role_block")
-    elif kind in {"gds7_five_role_skeleton", "gds9_five_role_signoff"}:
+    elif kind in {"gds7_five_role_skeleton", "gds9_five_role_signoff", "gds10_five_role_clean"}:
         module = "local_pc_five_role_skeleton"
         sources = [*HIERARCHY_SUPPORT_SV, ROOT / "rtl" / "local_pc_role_block.sv", ROOT / "rtl" / "local_pc_five_role_skeleton.sv"]
-        die_area, core_area, density, util = "0 0 3600 3600", "80 80 3520 3520", 0.35, 20
+        if clean_physical:
+            die_area, core_area, density, util = "0 0 5000 5000", "140 140 4860 4860", 0.24, 12
+        else:
+            die_area, core_area, density, util = "0 0 3600 3600", "80 80 3520 3520", 0.35, 20
         pins = hierarchy_pin_order_lines("five_role")
     else:
         raise ValueError(f"unknown hierarchy kind: {kind}")
+    extra_config = {"DESIGN_IS_CORE": False, "FP_PDN_MULTILAYER": False}
+    if clean_physical:
+        extra_config.update({
+            "RUN_HEURISTIC_DIODE_INSERTION": True,
+            "DIODE_ON_PORTS": "both",
+            "HEURISTIC_ANTENNA_THRESHOLD": 75,
+            "HEURISTIC_ANTENNA_INSERTION_MODE": "balanced",
+            "GRT_REPAIR_ANTENNAS": True,
+            "GRT_ANT_ITERS": 64,
+            "GRT_MAX_DIODE_INS_ITERS": 64,
+            "GRT_ANT_MARGIN": 25,
+            "MAX_FANOUT_CONSTRAINT": 64,
+            "PL_RESIZER_MAX_SLEW_MARGIN": 35,
+            "PL_RESIZER_MAX_CAP_MARGIN": 20,
+            "GLB_RESIZER_MAX_SLEW_MARGIN": 25,
+            "GLB_RESIZER_MAX_CAP_MARGIN": 15,
+            "GRT_ADJUSTMENT": 0.18,
+            "DRT_OPT_ITERS": 40,
+        })
     prepare_plain_openlane(
         work_dir=work_dir,
         module=module,
@@ -1626,10 +1652,10 @@ def prepare_hierarchy_gds(work_dir: Path, *, kind: str) -> dict[str, object]:
         core_area=core_area,
         density=density,
         core_util=util,
-        heuristic_diodes=False,
-        diode_on_ports="none",
+        heuristic_diodes=clean_physical,
+        diode_on_ports="both" if clean_physical else "none",
         run_signoff=run_signoff,
-        extra_config={"DESIGN_IS_CORE": False, "FP_PDN_MULTILAYER": False},
+        extra_config=extra_config,
     )
     return hierarchy_manifest(work_dir, kind=kind, module=module, run_tag=None, openlane_ran=False)
 
@@ -4235,6 +4261,14 @@ def main() -> int:
     parser.add_argument("--run-gds9-five-role-signoff", action="store_true")
     parser.add_argument("--gds9-work-dir", type=Path, default=Path("runs/gds9_local_pc_five_role_signoff"))
     parser.add_argument("--gds9-run-tag", default="gds9_local_pc_five_role_signoff")
+    parser.add_argument("--prepare-gds10-role-block-clean", action="store_true")
+    parser.add_argument("--run-gds10-role-block-clean", action="store_true")
+    parser.add_argument("--gds10-role-work-dir", type=Path, default=Path("runs/gds10_local_pc_role_block_clean"))
+    parser.add_argument("--gds10-role-run-tag", default="gds10_local_pc_role_block_clean")
+    parser.add_argument("--prepare-gds10-five-role-clean", action="store_true")
+    parser.add_argument("--run-gds10-five-role-clean", action="store_true")
+    parser.add_argument("--gds10-five-work-dir", type=Path, default=Path("runs/gds10_local_pc_five_role_clean"))
+    parser.add_argument("--gds10-five-run-tag", default="gds10_local_pc_five_role_clean")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
     parser.add_argument("--openlane-roles", default="all")
@@ -4320,6 +4354,24 @@ def main() -> int:
     if args.run_gds9_five_role_signoff:
         work_dir = args.gds9_work_dir if args.gds9_work_dir.is_absolute() else ROOT / args.gds9_work_dir
         manifest = run_hierarchy_gds(work_dir, kind="gds9_five_role_signoff", run_tag=args.gds9_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
+        print(json.dumps(manifest, indent=2))
+        return 0
+    if args.prepare_gds10_role_block_clean:
+        work_dir = args.gds10_role_work_dir if args.gds10_role_work_dir.is_absolute() else ROOT / args.gds10_role_work_dir
+        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds10_role_block_clean"), indent=2))
+        return 0
+    if args.run_gds10_role_block_clean:
+        work_dir = args.gds10_role_work_dir if args.gds10_role_work_dir.is_absolute() else ROOT / args.gds10_role_work_dir
+        manifest = run_hierarchy_gds(work_dir, kind="gds10_role_block_clean", run_tag=args.gds10_role_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
+        print(json.dumps(manifest, indent=2))
+        return 0
+    if args.prepare_gds10_five_role_clean:
+        work_dir = args.gds10_five_work_dir if args.gds10_five_work_dir.is_absolute() else ROOT / args.gds10_five_work_dir
+        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds10_five_role_clean"), indent=2))
+        return 0
+    if args.run_gds10_five_role_clean:
+        work_dir = args.gds10_five_work_dir if args.gds10_five_work_dir.is_absolute() else ROOT / args.gds10_five_work_dir
+        manifest = run_hierarchy_gds(work_dir, kind="gds10_five_role_clean", run_tag=args.gds10_five_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
         print(json.dumps(manifest, indent=2))
         return 0
     if args.audit_artifact_only:
