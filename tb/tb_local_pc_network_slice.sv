@@ -18,6 +18,9 @@ module tb_local_pc_network_slice;
   logic update;
   logic signed [DATA_WIDTH-1:0] decay;
   logic signed [DATA_WIDTH-1:0] learning_rate;
+  logic signed [DATA_WIDTH-1:0] precision;
+  logic signed [DATA_WIDTH-1:0] target_rate;
+  logic signed [DATA_WIDTH-1:0] transition_coupling;
   logic recall_valid;
   logic recall_done;
   logic signed [DATA_WIDTH-1:0] n0_sum, n1_sum;
@@ -45,6 +48,9 @@ module tb_local_pc_network_slice;
     .update_i(update),
     .decay_i(decay),
     .learning_rate_i(learning_rate),
+    .precision_i(precision),
+    .target_rate_i(target_rate),
+    .transition_coupling_i(transition_coupling),
     .recall_valid_o(recall_valid),
     .recall_done_o(recall_done),
     .neuron0_sum_o(n0_sum),
@@ -82,6 +88,9 @@ module tb_local_pc_network_slice;
     update = 1'b0;
     decay = '0;
     learning_rate = 16'sd26;
+    precision = 16'sd256;
+    target_rate = 16'sd13;
+    transition_coupling = 16'sd0;
     recalled = 0;
 
     repeat (3) @(posedge clk);

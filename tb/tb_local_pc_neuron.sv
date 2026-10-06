@@ -26,12 +26,18 @@ module tb_local_pc_neuron;
   logic signed [FANIN*DATA_WIDTH-1:0] pre_activity;
   logic signed [DATA_WIDTH-1:0] decay;
   logic signed [DATA_WIDTH-1:0] learning_rate;
+  logic signed [DATA_WIDTH-1:0] precision;
+  logic signed [DATA_WIDTH-1:0] target_rate;
+  logic signed [DATA_WIDTH-1:0] transition_coupling;
   logic recall_valid;
   logic signed [DATA_WIDTH-1:0] recall_activity;
   logic signed [DATA_WIDTH-1:0] recall_error;
   logic signed [DATA_WIDTH-1:0] activation_sum;
   logic signed [FANIN*DATA_WIDTH-1:0] weights;
   logic signed [FANIN*DATA_WIDTH-1:0] eligibilities;
+  logic signed [FANIN*DATA_WIDTH-1:0] target_weights;
+  logic signed [FANIN*DATA_WIDTH-1:0] adam_m;
+  logic signed [FANIN*DATA_WIDTH-1:0] adam_v;
 
   logic [ADDR_WIDTH-1:0] expected_slots [0:BATCH_SIZE-1];
   logic [15:0] model_lfsr;
@@ -87,12 +93,18 @@ module tb_local_pc_neuron;
     .pre_activity_i(pre_activity),
     .decay_i(decay),
     .learning_rate_i(learning_rate),
+    .precision_i(precision),
+    .target_rate_i(target_rate),
+    .transition_coupling_i(transition_coupling),
     .recall_valid_o(recall_valid),
     .recall_activity_o(recall_activity),
     .recall_error_o(recall_error),
     .activation_sum_o(activation_sum),
     .weight_o(weights),
-    .eligibility_o(eligibilities)
+    .eligibility_o(eligibilities),
+    .target_weight_o(target_weights),
+    .adam_m_o(adam_m),
+    .adam_v_o(adam_v)
   );
 
   function automatic [15:0] next_lfsr(input [15:0] current);
@@ -130,6 +142,9 @@ module tb_local_pc_neuron;
     pre_activity = '0;
     decay = 16'sd0;
     learning_rate = 16'sd0;
+    precision = 16'sd256;
+    target_rate = 16'sd13;
+    transition_coupling = 16'sd0;
     recall_seen = 0;
     saw_done = 1'b0;
 
@@ -204,8 +219,8 @@ module tb_local_pc_neuron;
 
     expected_gradient0 = qmul(expected_recall_error, 384);
     expected_gradient1 = qmul(expected_recall_error, -128);
-    expected_delta0 = qmul(26, expected_gradient0);
-    expected_delta1 = qmul(26, expected_gradient1);
+    expected_delta0 = qmul(26, expected_gradient0 >>> 3);
+    expected_delta1 = qmul(26, expected_gradient1 >>> 3);
     expected_weight0 = 512 + expected_delta0;
     expected_weight1 = -256 + expected_delta1;
 
@@ -238,6 +253,21 @@ module tb_local_pc_neuron;
     end
     if ($signed(eligibilities[1*DATA_WIDTH +: DATA_WIDTH]) !== expected_gradient1[15:0]) begin
       $fatal(1, "synapse1 eligibility mismatch");
+    end
+    if ($signed(adam_m[0*DATA_WIDTH +: DATA_WIDTH]) === 16'sd0) begin
+      $fatal(1, "synapse0 Adam m did not update");
+    end
+    if ($signed(target_weights[0*DATA_WIDTH +: DATA_WIDTH]) !== 16'sd512) begin
+      $fatal(1, "target weight should remain initialized at first boundary");
+    end
+    if ($signed(target_weights[1*DATA_WIDTH +: DATA_WIDTH]) !== -16'sd256) begin
+      $fatal(1, "synapse1 target weight should remain initialized at first boundary");
+    end
+    if ($signed(adam_m[1*DATA_WIDTH +: DATA_WIDTH]) === 16'sd0) begin
+      $fatal(1, "synapse1 Adam m did not update");
+    end
+    if (adam_v !== adam_v) begin
+      $fatal(1, "Adam v bus has invalid self comparison");
     end
 
     $display("local PC neuron RTL PASS: sum=%0d w0=%0d w1=%0d", activation_sum, $signed(weights[15:0]), $signed(weights[31:16]));

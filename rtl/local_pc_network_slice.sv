@@ -24,6 +24,9 @@ module local_pc_network_slice #(
   input  logic update_i,
   input  logic signed [DATA_WIDTH-1:0] decay_i,
   input  logic signed [DATA_WIDTH-1:0] learning_rate_i,
+  input  logic signed [DATA_WIDTH-1:0] precision_i,
+  input  logic signed [DATA_WIDTH-1:0] target_rate_i,
+  input  logic signed [DATA_WIDTH-1:0] transition_coupling_i,
   output logic recall_valid_o,
   output logic recall_done_o,
   output logic signed [DATA_WIDTH-1:0] neuron0_sum_o,
@@ -42,6 +45,12 @@ module local_pc_network_slice #(
   logic signed [DATA_WIDTH-1:0] neuron1_weight;
   logic signed [DATA_WIDTH-1:0] neuron0_eligibility;
   logic signed [DATA_WIDTH-1:0] neuron1_eligibility;
+  logic signed [DATA_WIDTH-1:0] neuron0_target_weight;
+  logic signed [DATA_WIDTH-1:0] neuron1_target_weight;
+  logic signed [DATA_WIDTH-1:0] neuron0_adam_m;
+  logic signed [DATA_WIDTH-1:0] neuron1_adam_m;
+  logic signed [DATA_WIDTH-1:0] neuron0_adam_v;
+  logic signed [DATA_WIDTH-1:0] neuron1_adam_v;
   /* verilator lint_on UNUSEDSIGNAL */
   logic neuron0_valid;
   logic neuron1_valid;
@@ -91,12 +100,18 @@ module local_pc_network_slice #(
     .pre_activity_i(n0_pre_activity[0]),
     .decay_i(decay_i),
     .learning_rate_i(learning_rate_i),
+    .precision_i(precision_i),
+    .target_rate_i(target_rate_i),
+    .transition_coupling_i(transition_coupling_i),
     .recall_valid_o(neuron0_valid),
     .recall_activity_o(neuron0_recall_activity_o),
     .recall_error_o(neuron0_recall_error),
     .activation_sum_o(neuron0_sum_o),
     .weight_o(neuron0_weight),
-    .eligibility_o(neuron0_eligibility)
+    .eligibility_o(neuron0_eligibility),
+    .target_weight_o(neuron0_target_weight),
+    .adam_m_o(neuron0_adam_m),
+    .adam_v_o(neuron0_adam_v)
   );
 
   local_pc_neuron #(
@@ -121,12 +136,18 @@ module local_pc_network_slice #(
     .pre_activity_i(n1_pre_activity[0]),
     .decay_i(decay_i),
     .learning_rate_i(learning_rate_i),
+    .precision_i(precision_i),
+    .target_rate_i(target_rate_i),
+    .transition_coupling_i(transition_coupling_i),
     .recall_valid_o(neuron1_valid),
     .recall_activity_o(neuron1_recall_activity_o),
     .recall_error_o(neuron1_recall_error),
     .activation_sum_o(neuron1_sum_o),
     .weight_o(neuron1_weight),
-    .eligibility_o(neuron1_eligibility)
+    .eligibility_o(neuron1_eligibility),
+    .target_weight_o(neuron1_target_weight),
+    .adam_m_o(neuron1_adam_m),
+    .adam_v_o(neuron1_adam_v)
   );
 endmodule
 

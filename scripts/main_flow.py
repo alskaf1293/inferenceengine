@@ -1331,12 +1331,18 @@ module {LOCAL_TILE_MODULE} (
   input  logic signed [63:0] pre_activity_i,
   input  logic signed [15:0] decay_i,
   input  logic signed [15:0] learning_rate_i,
+  input  logic signed [15:0] precision_i,
+  input  logic signed [15:0] target_rate_i,
+  input  logic signed [15:0] transition_coupling_i,
   output logic recall_valid_o,
   output logic signed [15:0] recall_activity_o,
   output logic signed [15:0] recall_error_o,
   output logic signed [15:0] activation_sum_o,
   output logic signed [63:0] weight_o,
-  output logic signed [63:0] eligibility_o
+  output logic signed [63:0] eligibility_o,
+  output logic signed [63:0] target_weight_o,
+  output logic signed [63:0] adam_m_o,
+  output logic signed [63:0] adam_v_o
 );
   local_pc_neuron #(
     .FANIN({LOCAL_TILE_FANIN}),
@@ -1359,12 +1365,18 @@ module {LOCAL_TILE_MODULE} (
     .pre_activity_i(pre_activity_i),
     .decay_i(decay_i),
     .learning_rate_i(learning_rate_i),
+    .precision_i(precision_i),
+    .target_rate_i(target_rate_i),
+    .transition_coupling_i(transition_coupling_i),
     .recall_valid_o(recall_valid_o),
     .recall_activity_o(recall_activity_o),
     .recall_error_o(recall_error_o),
     .activation_sum_o(activation_sum_o),
     .weight_o(weight_o),
-    .eligibility_o(eligibility_o)
+    .eligibility_o(eligibility_o),
+    .target_weight_o(target_weight_o),
+    .adam_m_o(adam_m_o),
+    .adam_v_o(adam_v_o)
   );
 endmodule
 
@@ -1396,6 +1408,9 @@ def local_tile_pin_order_lines() -> list[str]:
         "pre_activity_i.*",
         "decay_i.*",
         "learning_rate_i.*",
+        "precision_i.*",
+        "target_rate_i.*",
+        "transition_coupling_i.*",
         "",
         "#E",
         "@min_distance=2.0",
@@ -1408,6 +1423,9 @@ def local_tile_pin_order_lines() -> list[str]:
         "@min_distance=2.0",
         "weight_o.*",
         "eligibility_o.*",
+        "target_weight_o.*",
+        "adam_m_o.*",
+        "adam_v_o.*",
         "",
     ]
 
@@ -1418,7 +1436,7 @@ def write_local_tile_manifest(work_dir: Path, *, run_tag: str | None, openlane_r
     final_def = run_dir / "results" / "final" / "def" / f"{LOCAL_TILE_MODULE}.def" if run_dir else None
     gate_netlist = run_dir / "results" / "final" / "verilog" / "gl" / f"{LOCAL_TILE_MODULE}.v" if run_dir else None
     manifest = {
-        "kind": "gds1_local_pc_neuron_tile_batch64_accumulator",
+        "kind": "gds5_local_pc_neuron_tile_optimizer_target_precision_transition",
         "hardware_claim": "local_tile_gds_only",
         "walker_full_engine": False,
         "anchor": "transition_precision_epistemic_batch64_warmup5000_three_seed",
@@ -1433,24 +1451,30 @@ def write_local_tile_manifest(work_dir: Path, *, run_tag: str | None, openlane_r
         "synapse_owned_weight": True,
         "synapse_owned_eligibility": True,
         "batch64_grad_accumulator": True,
-        "adam_state": False,
-        "target_state": False,
-        "entropy_precision_state": False,
-        "transition_coupling_path": False,
+        "adam_state": True,
+        "target_state": True,
+        "entropy_precision_state": True,
+        "transition_coupling_path": True,
         "openlane_ran": openlane_ran,
         "run_tag": run_tag,
         "gds": str(gds) if gds and gds.exists() else None,
         "def": str(final_def) if final_def and final_def.exists() else None,
         "gate_netlist": str(gate_netlist) if gate_netlist and gate_netlist.exists() else None,
-        "status": "gds1_complete" if gds and gds.exists() else "prepared",
+        "status": "gds5_complete" if gds and gds.exists() else "prepared",
+        "implemented_steps": [
+            "per-synapse batch64 gradient accumulator",
+            "per-synapse Adam-equivalent m/v optimizer state",
+            "per-synapse target slow copy",
+            "explicit precision/temperature modulation input",
+            "transition-coupling gradient input path",
+        ],
         "next_steps": [
-            "add per-synapse Adam m/v state",
-            "add per-synapse target slow copy",
-            "add explicit entropy/precision state interface",
-            "add transition-coupling signal path",
+            "replace autograd role updates with PC/local gradient role-by-role",
+            "compose multiple tiles into a role block",
+            "route a five-role skeleton",
         ],
     }
-    (work_dir / "gds1_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
+    (work_dir / "gds5_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
     return manifest
 
 
@@ -1471,10 +1495,10 @@ def prepare_local_tile_gds(work_dir: Path) -> dict[str, object]:
         sources=sources,
         pin_order_lines=local_tile_pin_order_lines(),
         clock_period=100.0,
-        die_area="0 0 1000 1000",
-        core_area="30 30 970 970",
-        density=0.55,
-        core_util=35,
+        die_area="0 0 1600 1600",
+        core_area="40 40 1560 1560",
+        density=0.45,
+        core_util=25,
         heuristic_diodes=False,
         diode_on_ports="none",
         run_signoff=False,
@@ -4061,9 +4085,9 @@ def main() -> int:
     parser.add_argument(
         "--local-tile-work-dir",
         type=Path,
-        default=Path("runs/gds1_local_pc_neuron_tile_batch64_accumulator"),
+        default=Path("runs/gds5_local_pc_neuron_tile_optimizer_target_precision_transition"),
     )
-    parser.add_argument("--local-tile-run-tag", default="gds1_local_pc_neuron_tile_batch64_accumulator")
+    parser.add_argument("--local-tile-run-tag", default="gds5_local_pc_neuron_tile_optimizer_target_precision_transition")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
     parser.add_argument("--openlane-roles", default="all")

@@ -25,18 +25,30 @@ module local_pc_neuron #(
   input  logic signed [FANIN*DATA_WIDTH-1:0] pre_activity_i,
   input  logic signed [DATA_WIDTH-1:0] decay_i,
   input  logic signed [DATA_WIDTH-1:0] learning_rate_i,
+  input  logic signed [DATA_WIDTH-1:0] precision_i,
+  input  logic signed [DATA_WIDTH-1:0] target_rate_i,
+  input  logic signed [DATA_WIDTH-1:0] transition_coupling_i,
   output logic recall_valid_o,
   output logic signed [DATA_WIDTH-1:0] recall_activity_o,
   output logic signed [DATA_WIDTH-1:0] recall_error_o,
   output logic signed [DATA_WIDTH-1:0] activation_sum_o,
   output logic signed [FANIN*DATA_WIDTH-1:0] weight_o,
-  output logic signed [FANIN*DATA_WIDTH-1:0] eligibility_o
+  output logic signed [FANIN*DATA_WIDTH-1:0] eligibility_o,
+  output logic signed [FANIN*DATA_WIDTH-1:0] target_weight_o,
+  output logic signed [FANIN*DATA_WIDTH-1:0] adam_m_o,
+  output logic signed [FANIN*DATA_WIDTH-1:0] adam_v_o
 );
   localparam integer SUM_WIDTH = DATA_WIDTH + $clog2(FANIN + 1) + 1;
 
   logic signed [DATA_WIDTH-1:0] synapse_contribution [0:FANIN-1];
   logic signed [DATA_WIDTH-1:0] synapse_weight [0:FANIN-1];
   logic signed [DATA_WIDTH-1:0] synapse_eligibility [0:FANIN-1];
+  logic signed [DATA_WIDTH-1:0] synapse_target_weight [0:FANIN-1];
+  logic signed [DATA_WIDTH-1:0] synapse_adam_m [0:FANIN-1];
+  logic signed [DATA_WIDTH-1:0] synapse_adam_v [0:FANIN-1];
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic signed [DATA_WIDTH-1:0] synapse_target_contribution [0:FANIN-1];
+  /* verilator lint_on UNUSEDSIGNAL */
   logic signed [SUM_WIDTH-1:0] sum_comb;
   /* verilator lint_off UNUSEDSIGNAL */
   logic [ADDR_WIDTH-1:0] replay_write_slot;
@@ -83,12 +95,22 @@ module local_pc_neuron #(
         .post_error_i(recall_error_o),
         .decay_i(decay_i),
         .learning_rate_i(learning_rate_i),
+        .precision_i(precision_i),
+        .target_rate_i(target_rate_i),
+        .transition_coupling_i(transition_coupling_i),
         .weight_o(synapse_weight[idx]),
         .eligibility_o(synapse_eligibility[idx]),
-        .contribution_o(synapse_contribution[idx])
+        .target_weight_o(synapse_target_weight[idx]),
+        .adam_m_o(synapse_adam_m[idx]),
+        .adam_v_o(synapse_adam_v[idx]),
+        .contribution_o(synapse_contribution[idx]),
+        .target_contribution_o(synapse_target_contribution[idx])
       );
       assign weight_o[idx*DATA_WIDTH +: DATA_WIDTH] = synapse_weight[idx];
       assign eligibility_o[idx*DATA_WIDTH +: DATA_WIDTH] = synapse_eligibility[idx];
+      assign target_weight_o[idx*DATA_WIDTH +: DATA_WIDTH] = synapse_target_weight[idx];
+      assign adam_m_o[idx*DATA_WIDTH +: DATA_WIDTH] = synapse_adam_m[idx];
+      assign adam_v_o[idx*DATA_WIDTH +: DATA_WIDTH] = synapse_adam_v[idx];
     end
   endgenerate
 
