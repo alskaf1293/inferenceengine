@@ -70,6 +70,31 @@ LOCAL_RTL_STACK_TESTS = (
         ),
         "tb_local_pc_network_slice",
     ),
+    (
+        "local_pc_role_block",
+        (
+            "rtl/local_replay_memory.sv",
+            "rtl/local_replay_neuron.sv",
+            "rtl/local_pc_synapse.sv",
+            "rtl/local_pc_neuron.sv",
+            "rtl/local_pc_role_block.sv",
+            "tb/tb_local_pc_role_block.sv",
+        ),
+        "tb_local_pc_role_block",
+    ),
+    (
+        "local_pc_five_role_skeleton",
+        (
+            "rtl/local_replay_memory.sv",
+            "rtl/local_replay_neuron.sv",
+            "rtl/local_pc_synapse.sv",
+            "rtl/local_pc_neuron.sv",
+            "rtl/local_pc_role_block.sv",
+            "rtl/local_pc_five_role_skeleton.sv",
+            "tb/tb_local_pc_five_role_skeleton.sv",
+        ),
+        "tb_local_pc_five_role_skeleton",
+    ),
 )
 
 ROLES = ("encoder", "decoder", "transition", "policy", "value")
@@ -1295,7 +1320,7 @@ def run_local_rtl_stack() -> int:
         print("+ " + " ".join(run_cmd), flush=True)
         subprocess.run(run_cmd, cwd=ROOT, check=True)
 
-        lint_cmd = ["verilator", "--lint-only", "--timing", "--Wall", *sources]
+        lint_cmd = ["verilator", "--lint-only", "--timing", "--Wall", "--top-module", top, *sources]
         print("+ " + " ".join(lint_cmd), flush=True)
         subprocess.run(lint_cmd, cwd=ROOT, check=True)
         print(f"local RTL stack stage PASS: {name}", flush=True)
@@ -1518,6 +1543,105 @@ def run_local_tile_gds(work_dir: Path, *, run_tag: str, cpus: int, memory: str, 
     return write_local_tile_manifest(work_dir, run_tag=run_tag, openlane_ran=True)
 
 
+HIERARCHY_SUPPORT_SV = [
+    ROOT / "rtl" / "local_replay_memory.sv",
+    ROOT / "rtl" / "local_replay_neuron.sv",
+    ROOT / "rtl" / "local_pc_synapse.sv",
+    ROOT / "rtl" / "local_pc_neuron.sv",
+]
+
+
+def hierarchy_pin_order_lines(kind: str) -> list[str]:
+    common_west = [
+        "load_i", "load_neuron_i", "load_weight_i.*", "load_eligibility_i.*",
+        "live_write_i", "live_activity_i.*", "live_error_i.*", "recall_valid_i",
+        "recall_slot_i.*", "update_i", "decay_i.*", "learning_rate_i.*",
+        "precision_i.*", "target_rate_i.*", "transition_coupling_i.*",
+    ]
+    if kind == "five_role":
+        common_west.insert(1, "load_role_i.*")
+        east = ["recall_valid_o", "policy_activity_o.*", "value_activity_o.*"]
+        north: list[str] = []
+    else:
+        east = ["recall_valid_o", "recall_activity_o.*", "recall_error_o.*", "activation_sum_o.*"]
+        north = ["weight_o.*", "target_weight_o.*", "adam_m_o.*", "adam_v_o.*"]
+    return [
+        "#S", "@min_distance=2.0", "clk", "rst_n", "",
+        "#W", "@min_distance=2.0", *common_west, "",
+        "#E", "@min_distance=2.0", *east, "",
+        "#N", "@min_distance=2.0", *north, "",
+    ]
+
+
+def hierarchy_manifest(work_dir: Path, *, kind: str, module: str, run_tag: str | None, openlane_ran: bool) -> dict[str, object]:
+    run_dir = work_dir / "runs" / run_tag if run_tag else None
+    gds = run_dir / "results" / "signoff" / f"{module}.klayout.gds" if run_dir else None
+    final_def = run_dir / "results" / "final" / "def" / f"{module}.def" if run_dir else None
+    gate_netlist = run_dir / "results" / "final" / "verilog" / "gl" / f"{module}.v" if run_dir else None
+    manifest = {
+        "kind": kind,
+        "hardware_claim": "hierarchical_gds_skeleton_only",
+        "walker_full_engine": False,
+        "module": module,
+        "openlane_ran": openlane_ran,
+        "run_tag": run_tag,
+        "gds": str(gds) if gds and gds.exists() else None,
+        "def": str(final_def) if final_def and final_def.exists() else None,
+        "gate_netlist": str(gate_netlist) if gate_netlist and gate_netlist.exists() else None,
+        "status": "complete" if gds and gds.exists() else "prepared",
+        "preserves": [
+            "local tile-owned replay memory",
+            "per-synapse batch64 accumulator",
+            "per-synapse optimizer state",
+            "per-synapse target copy",
+            "explicit precision and transition-coupling inputs",
+        ],
+    }
+    (work_dir / f"{kind}_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
+    return manifest
+
+
+def prepare_hierarchy_gds(work_dir: Path, *, kind: str) -> dict[str, object]:
+    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
+    run_signoff = kind in {"gds8_role_block_signoff", "gds9_five_role_signoff"}
+    if kind in {"gds6_role_block", "gds8_role_block_signoff"}:
+        module = "local_pc_role_block"
+        sources = [*HIERARCHY_SUPPORT_SV, ROOT / "rtl" / "local_pc_role_block.sv"]
+        die_area, core_area, density, util = "0 0 2200 2200", "50 50 2150 2150", 0.42, 25
+        pins = hierarchy_pin_order_lines("role_block")
+    elif kind in {"gds7_five_role_skeleton", "gds9_five_role_signoff"}:
+        module = "local_pc_five_role_skeleton"
+        sources = [*HIERARCHY_SUPPORT_SV, ROOT / "rtl" / "local_pc_role_block.sv", ROOT / "rtl" / "local_pc_five_role_skeleton.sv"]
+        die_area, core_area, density, util = "0 0 3600 3600", "80 80 3520 3520", 0.35, 20
+        pins = hierarchy_pin_order_lines("five_role")
+    else:
+        raise ValueError(f"unknown hierarchy kind: {kind}")
+    prepare_plain_openlane(
+        work_dir=work_dir,
+        module=module,
+        sources=sources,
+        pin_order_lines=pins,
+        clock_period=100.0,
+        die_area=die_area,
+        core_area=core_area,
+        density=density,
+        core_util=util,
+        heuristic_diodes=False,
+        diode_on_ports="none",
+        run_signoff=run_signoff,
+        extra_config={"DESIGN_IS_CORE": False, "FP_PDN_MULTILAYER": False},
+    )
+    return hierarchy_manifest(work_dir, kind=kind, module=module, run_tag=None, openlane_ran=False)
+
+
+def run_hierarchy_gds(work_dir: Path, *, kind: str, run_tag: str, cpus: int, memory: str, timeout_min: int | None) -> dict[str, object]:
+    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
+    prepared = prepare_hierarchy_gds(work_dir, kind=kind)
+    module = str(prepared["module"])
+    run_openlane_docker(work_dir=work_dir, run_tag=run_tag, cpus=cpus, memory=memory, timeout_min=timeout_min)
+    return hierarchy_manifest(work_dir, kind=kind, module=module, run_tag=run_tag, openlane_ran=True)
+
+
 def default_local_rtl_engine_manifest() -> dict:
     return {
         "module": "local_rtl_engine_stub",
@@ -1612,6 +1736,9 @@ def write_generated_local_rtl_engine(out_dir: Path, manifest: dict) -> tuple[Pat
         "  logic [ROLE_COUNT-1:0] role_done;",
         "  assign recall_valid_o = &role_valid;",
         "  assign recall_done_o = &role_done;",
+        "  logic signed [DATA_WIDTH-1:0] precision_const = 16'sd256;",
+        "  logic signed [DATA_WIDTH-1:0] target_rate_const = 16'sd13;",
+        "  logic signed [DATA_WIDTH-1:0] transition_coupling_const = '0;",
         "",
     ])
 
@@ -1644,6 +1771,9 @@ def write_generated_local_rtl_engine(out_dir: Path, manifest: dict) -> tuple[Pat
             "    .update_i(update_i),",
             "    .decay_i(decay_i),",
             "    .learning_rate_i(learning_rate_i),",
+            "    .precision_i(precision_const),",
+            "    .target_rate_i(target_rate_const),",
+            "    .transition_coupling_i(transition_coupling_const),",
             f"    .recall_valid_o(role_valid[{role_pos}]),",
             f"    .recall_done_o(role_done[{role_pos}]),",
             f"    .neuron0_sum_o({ident}_sum_o),",
@@ -1851,14 +1981,15 @@ def run_generated_local_rtl_engine(manifest_path: Path | None, out_dir: Path | N
         str(engine_path.relative_to(ROOT)),
         str(tb_path.relative_to(ROOT)),
     ]
-    output = build_dir / f"tb_{sv_ident(str(manifest.get('module', 'local_rtl_engine_stub')))}.vvp"
+    tb_top = f"tb_{sv_ident(str(manifest.get('module', 'local_rtl_engine_stub')))}"
+    output = build_dir / f"{tb_top}.vvp"
     compile_cmd = ["iverilog", "-g2012", "-Wall", "-o", str(output), *sources]
     print("+ " + " ".join(compile_cmd), flush=True)
     subprocess.run(compile_cmd, cwd=ROOT, check=True)
     run_cmd = ["vvp", str(output)]
     print("+ " + " ".join(run_cmd), flush=True)
     subprocess.run(run_cmd, cwd=ROOT, check=True)
-    lint_cmd = ["verilator", "--lint-only", "--timing", "--Wall", *sources]
+    lint_cmd = ["verilator", "--lint-only", "--timing", "--Wall", "--top-module", tb_top, *sources]
     print("+ " + " ".join(lint_cmd), flush=True)
     subprocess.run(lint_cmd, cwd=ROOT, check=True)
     print(json.dumps({"generated_local_rtl_engine_stub": "PASS", "manifest": str(written_manifest.relative_to(ROOT))}, indent=2))
@@ -4088,6 +4219,22 @@ def main() -> int:
         default=Path("runs/gds5_local_pc_neuron_tile_optimizer_target_precision_transition"),
     )
     parser.add_argument("--local-tile-run-tag", default="gds5_local_pc_neuron_tile_optimizer_target_precision_transition")
+    parser.add_argument("--prepare-gds6-role-block", action="store_true")
+    parser.add_argument("--run-gds6-role-block", action="store_true")
+    parser.add_argument("--gds6-work-dir", type=Path, default=Path("runs/gds6_local_pc_role_block"))
+    parser.add_argument("--gds6-run-tag", default="gds6_local_pc_role_block")
+    parser.add_argument("--prepare-gds7-five-role", action="store_true")
+    parser.add_argument("--run-gds7-five-role", action="store_true")
+    parser.add_argument("--gds7-work-dir", type=Path, default=Path("runs/gds7_local_pc_five_role_skeleton"))
+    parser.add_argument("--gds7-run-tag", default="gds7_local_pc_five_role_skeleton")
+    parser.add_argument("--prepare-gds8-role-block-signoff", action="store_true")
+    parser.add_argument("--run-gds8-role-block-signoff", action="store_true")
+    parser.add_argument("--gds8-work-dir", type=Path, default=Path("runs/gds8_local_pc_role_block_signoff"))
+    parser.add_argument("--gds8-run-tag", default="gds8_local_pc_role_block_signoff")
+    parser.add_argument("--prepare-gds9-five-role-signoff", action="store_true")
+    parser.add_argument("--run-gds9-five-role-signoff", action="store_true")
+    parser.add_argument("--gds9-work-dir", type=Path, default=Path("runs/gds9_local_pc_five_role_signoff"))
+    parser.add_argument("--gds9-run-tag", default="gds9_local_pc_five_role_signoff")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
     parser.add_argument("--openlane-roles", default="all")
@@ -4137,6 +4284,42 @@ def main() -> int:
             memory=args.openlane_memory,
             timeout_min=args.openlane_timeout_min,
         )
+        print(json.dumps(manifest, indent=2))
+        return 0
+    if args.prepare_gds6_role_block:
+        work_dir = args.gds6_work_dir if args.gds6_work_dir.is_absolute() else ROOT / args.gds6_work_dir
+        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds6_role_block"), indent=2))
+        return 0
+    if args.run_gds6_role_block:
+        work_dir = args.gds6_work_dir if args.gds6_work_dir.is_absolute() else ROOT / args.gds6_work_dir
+        manifest = run_hierarchy_gds(work_dir, kind="gds6_role_block", run_tag=args.gds6_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
+        print(json.dumps(manifest, indent=2))
+        return 0
+    if args.prepare_gds7_five_role:
+        work_dir = args.gds7_work_dir if args.gds7_work_dir.is_absolute() else ROOT / args.gds7_work_dir
+        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds7_five_role_skeleton"), indent=2))
+        return 0
+    if args.run_gds7_five_role:
+        work_dir = args.gds7_work_dir if args.gds7_work_dir.is_absolute() else ROOT / args.gds7_work_dir
+        manifest = run_hierarchy_gds(work_dir, kind="gds7_five_role_skeleton", run_tag=args.gds7_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
+        print(json.dumps(manifest, indent=2))
+        return 0
+    if args.prepare_gds8_role_block_signoff:
+        work_dir = args.gds8_work_dir if args.gds8_work_dir.is_absolute() else ROOT / args.gds8_work_dir
+        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds8_role_block_signoff"), indent=2))
+        return 0
+    if args.run_gds8_role_block_signoff:
+        work_dir = args.gds8_work_dir if args.gds8_work_dir.is_absolute() else ROOT / args.gds8_work_dir
+        manifest = run_hierarchy_gds(work_dir, kind="gds8_role_block_signoff", run_tag=args.gds8_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
+        print(json.dumps(manifest, indent=2))
+        return 0
+    if args.prepare_gds9_five_role_signoff:
+        work_dir = args.gds9_work_dir if args.gds9_work_dir.is_absolute() else ROOT / args.gds9_work_dir
+        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds9_five_role_signoff"), indent=2))
+        return 0
+    if args.run_gds9_five_role_signoff:
+        work_dir = args.gds9_work_dir if args.gds9_work_dir.is_absolute() else ROOT / args.gds9_work_dir
+        manifest = run_hierarchy_gds(work_dir, kind="gds9_five_role_signoff", run_tag=args.gds9_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
         print(json.dumps(manifest, indent=2))
         return 0
     if args.audit_artifact_only:
