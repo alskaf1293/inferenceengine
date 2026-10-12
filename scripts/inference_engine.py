@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Sequence
+from types import SimpleNamespace
 
 import gymnasium as gym
 import numpy as np
@@ -491,6 +492,212 @@ def local_batch_from_replay_slots(model, indices: np.ndarray, device: torch.devi
         dones=torch.as_tensor(dones, dtype=torch.float32, device=device).reshape(-1, 1),
     )
 
+
+
+def _np_from_tensor(value: torch.Tensor) -> np.ndarray:
+    return value.detach().cpu().numpy()
+
+
+def _flatten_state_dict(prefix: str, state: dict[str, object], out: dict[str, np.ndarray]) -> None:
+    for key, value in state.items():
+        safe_key = key.replace('.', '__')
+        full_key = f"{prefix}__{safe_key}"
+        if isinstance(value, torch.Tensor):
+            out[full_key] = _np_from_tensor(value)
+        elif isinstance(value, dict):
+            _flatten_state_dict(full_key, value, out)
+        elif isinstance(value, (int, float, np.number)):
+            out[full_key] = np.asarray(value)
+
+
+def _optimizer_state_arrays(prefix: str, optimizer: torch.optim.Optimizer | None, out: dict[str, np.ndarray]) -> dict[str, object] | None:
+    if optimizer is None:
+        return None
+    state = optimizer.state_dict()
+    summary = {
+        "param_groups": [
+            {key: value for key, value in group.items() if key != "params"}
+            for group in state.get("param_groups", [])
+        ],
+        "param_group_param_counts": [len(group.get("params", [])) for group in state.get("param_groups", [])],
+        "state_keys": [int(key) for key in state.get("state", {}).keys()],
+    }
+    for param_key, param_state in state.get("state", {}).items():
+        if isinstance(param_state, dict):
+            for state_key, value in param_state.items():
+                if isinstance(value, torch.Tensor):
+                    out[f"{prefix}__state_{int(param_key)}__{state_key}"] = _np_from_tensor(value)
+                elif isinstance(value, (int, float, np.number)):
+                    out[f"{prefix}__state_{int(param_key)}__{state_key}"] = np.asarray(value)
+    return summary
+
+
+def _module_state_arrays(prefix: str, module: nn.Module | None, out: dict[str, np.ndarray]) -> list[str]:
+    if module is None:
+        return []
+    keys = []
+    for key, value in module.state_dict().items():
+        safe_key = key.replace('.', '__')
+        out[f"{prefix}__{safe_key}"] = _np_from_tensor(value)
+        keys.append(key)
+    return keys
+
+
+def _batch_arrays(prefix: str, replay_data, out: dict[str, np.ndarray]) -> dict[str, object]:
+    fields = {
+        "observations": replay_data.observations,
+        "actions": replay_data.actions,
+        "rewards": replay_data.rewards,
+        "next_observations": replay_data.next_observations,
+        "dones": replay_data.dones,
+    }
+    discounts = replay_data.discounts if replay_data.discounts is not None else None
+    if discounts is not None:
+        fields["discounts"] = discounts
+    summary: dict[str, object] = {}
+    for name, value in fields.items():
+        array = _np_from_tensor(value)
+        out[f"{prefix}__{name}"] = array
+        summary[name] = {"shape": list(array.shape), "dtype": str(array.dtype)}
+    return summary
+
+
+def _state_hash(arrays: dict[str, np.ndarray], prefix: str) -> str:
+    import hashlib
+    digest = hashlib.sha256()
+    for key in sorted(k for k in arrays if k.startswith(prefix)):
+        value = np.ascontiguousarray(arrays[key])
+        digest.update(key.encode("utf-8"))
+        digest.update(str(value.dtype).encode("ascii"))
+        digest.update(np.asarray(value.shape, dtype=np.int64).tobytes())
+        digest.update(value.tobytes())
+    return digest.hexdigest()
+
+
+def export_forced_packet_npz(
+    *,
+    path: Path,
+    args: argparse.Namespace,
+    model,
+    transition_model: nn.Module | None,
+    transition_optimizer: torch.optim.Optimizer | None,
+    replay_data,
+    update_index: int,
+    ent_coef: torch.Tensor,
+    transition_precision,
+    transition_coupling,
+    entropy_log_prob: torch.Tensor | None = None,
+    when: str,
+) -> dict[str, object]:
+    arrays: dict[str, np.ndarray] = {}
+    arrays["torch_rng_state_before_update"] = torch.random.get_rng_state().cpu().numpy()
+    if torch.cuda.is_available():
+        for idx, state in enumerate(torch.cuda.get_rng_state_all()):
+            arrays[f"cuda_rng_state_before_update_{idx}"] = state.cpu().numpy()
+    batch_summary = _batch_arrays("replay_batch", replay_data, arrays)
+    before_keys = {
+        "actor": _module_state_arrays("before__actor", model.actor, arrays),
+        "critic": _module_state_arrays("before__critic", model.critic, arrays),
+        "critic_target": _module_state_arrays("before__critic_target", model.critic_target, arrays),
+        "transition": _module_state_arrays("before__transition", transition_model, arrays),
+    }
+    opt_before = {
+        "actor": _optimizer_state_arrays("before__actor_optimizer", model.actor.optimizer, arrays),
+        "critic": _optimizer_state_arrays("before__critic_optimizer", model.critic.optimizer, arrays),
+        "entropy": _optimizer_state_arrays("before__entropy_optimizer", model.ent_coef_optimizer, arrays),
+        "transition": _optimizer_state_arrays("before__transition_optimizer", transition_optimizer, arrays),
+    }
+    if model.log_ent_coef is not None:
+        arrays["before__log_ent_coef"] = _np_from_tensor(model.log_ent_coef)
+    arrays["before__ent_coef_detached"] = _np_from_tensor(ent_coef.detach())
+    if entropy_log_prob is not None:
+        arrays["cached__entropy_log_prob"] = _np_from_tensor(entropy_log_prob.detach())
+    previous_ema = getattr(model, "_transition_error_ema", None)
+    if isinstance(previous_ema, torch.Tensor):
+        arrays["before__transition_error_ema"] = _np_from_tensor(previous_ema)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    npz_path = path.with_suffix(".npz")
+    meta = {
+        "format": "forced_packet_actual_walker_update_v1",
+        "claim_boundary": "One real update packet from the accepted Walker learner path. This is not a retuned learner and not a GDS claim.",
+        "when": when,
+        "update_index": int(update_index),
+        "seed": int(args.seed),
+        "policy_objective": args.policy_objective,
+        "batch_size": int(args.batch_size),
+        "policy_samples": int(args.policy_samples),
+        "transition_aux_mode": args.transition_aux_mode,
+        "transition_model_weight": float(args.transition_model_weight),
+        "transition_coupling_form": args.transition_coupling_form,
+        "transition_max_coupling": float(args.transition_max_coupling),
+        "transition_precision_scale": float(args.transition_precision_scale),
+        "transition_precision_ema_rate": float(args.transition_precision_ema_rate),
+        "transition_precision_threshold": float(args.transition_precision_threshold),
+        "entropy_mode": args.entropy_mode,
+        "target_rate": float(args.target_rate),
+        "discount": float(args.discount),
+        "learning_starts": int(args.learning_starts),
+        "buffer_size": int(args.buffer_size),
+        "timesteps_requested": int(args.timesteps),
+        "replay_batch": batch_summary,
+        "state_keys": before_keys,
+        "optimizer_summaries_before": opt_before,
+        "ent_coef_before": float(ent_coef.detach()),
+        "transition_precision_before": float(transition_precision.detach()) if isinstance(transition_precision, torch.Tensor) else float(transition_precision),
+        "transition_coupling_before": float(transition_coupling.detach()) if isinstance(transition_coupling, torch.Tensor) else float(transition_coupling),
+        "npz": str(npz_path),
+        "hardware_claim": False,
+        "passed": True,
+    }
+    arrays["meta_json"] = np.asarray(json.dumps(meta, sort_keys=True))
+    np.savez_compressed(npz_path, **arrays)
+    meta["before_hash"] = _state_hash(arrays, "before__")
+    path.write_text(json.dumps(meta, indent=2) + "\n", encoding="ascii")
+    return meta
+
+
+def finalize_forced_packet_npz(
+    *,
+    path: Path,
+    model,
+    transition_model: nn.Module | None,
+    transition_optimizer: torch.optim.Optimizer | None,
+) -> dict[str, object]:
+    npz_path = path.with_suffix(".npz")
+    with np.load(npz_path, allow_pickle=False) as source:
+        arrays = {key: np.asarray(source[key]) for key in source.files if key != "meta_json"}
+        meta = json.loads(str(source["meta_json"].item()))
+    after_keys = {
+        "actor": _module_state_arrays("after__actor", model.actor, arrays),
+        "critic": _module_state_arrays("after__critic", model.critic, arrays),
+        "critic_target": _module_state_arrays("after__critic_target", model.critic_target, arrays),
+        "transition": _module_state_arrays("after__transition", transition_model, arrays),
+    }
+    opt_after = {
+        "actor": _optimizer_state_arrays("after__actor_optimizer", model.actor.optimizer, arrays),
+        "critic": _optimizer_state_arrays("after__critic_optimizer", model.critic.optimizer, arrays),
+        "entropy": _optimizer_state_arrays("after__entropy_optimizer", model.ent_coef_optimizer, arrays),
+        "transition": _optimizer_state_arrays("after__transition_optimizer", transition_optimizer, arrays),
+    }
+    if model.log_ent_coef is not None:
+        arrays["after__log_ent_coef"] = _np_from_tensor(model.log_ent_coef)
+    previous_ema = getattr(model, "_transition_error_ema", None)
+    if isinstance(previous_ema, torch.Tensor):
+        arrays["after__transition_error_ema"] = _np_from_tensor(previous_ema)
+    arrays["torch_rng_state_after_update"] = torch.random.get_rng_state().cpu().numpy()
+    if torch.cuda.is_available():
+        for idx, state in enumerate(torch.cuda.get_rng_state_all()):
+            arrays[f"cuda_rng_state_after_update_{idx}"] = state.cpu().numpy()
+    meta["state_keys_after"] = after_keys
+    meta["optimizer_summaries_after"] = opt_after
+    meta["before_hash"] = _state_hash(arrays, "before__")
+    meta["after_hash"] = _state_hash(arrays, "after__")
+    meta["packet_complete"] = True
+    arrays["meta_json"] = np.asarray(json.dumps(meta, sort_keys=True))
+    np.savez_compressed(npz_path, **arrays)
+    path.write_text(json.dumps(meta, indent=2) + "\n", encoding="ascii")
+    return meta
 
 def flattened_gradients(parameters: Sequence[torch.nn.Parameter]) -> torch.Tensor:
     parts: list[torch.Tensor] = []
@@ -1185,6 +1392,34 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                 ent_coefs.append(float(ent_coef.detach()))
 
                 if (
+                    args.forced_packet_out
+                    and not getattr(self, "_forced_packet_export_started", False)
+                    and update_index >= args.audit_update_index
+                ):
+                    zero_transition_scalar = torch.tensor(0.0, device=replay_data.observations.device)
+                    forced_packet_path = Path(args.forced_packet_out)
+                    if args.forced_packet_count > 1:
+                        forced_packet_path = forced_packet_path.with_name(
+                            f"{forced_packet_path.stem}_update{update_index:06d}{forced_packet_path.suffix}"
+                        )
+                    self._forced_packet_export_path = forced_packet_path
+                    export_forced_packet_npz(
+                        path=forced_packet_path,
+                        args=args,
+                        model=self,
+                        transition_model=transition_model,
+                        transition_optimizer=transition_optimizer,
+                        replay_data=replay_data,
+                        update_index=update_index,
+                        ent_coef=ent_coef.detach(),
+                        transition_precision=zero_transition_scalar,
+                        transition_coupling=zero_transition_scalar,
+                        entropy_log_prob=log_prob.detach(),
+                        when="before_update",
+                    )
+                    self._forced_packet_export_started = True
+
+                if (
                     args.audit_replay_update
                     and not getattr(self, "_replay_update_audit_done", False)
                     and update_index >= args.audit_update_index
@@ -1616,6 +1851,27 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                 if update_index % args.target_update_period == 0:
                     local_slow_copy_update(self.critic, self.critic_target, self.tau)
                     local_stat_copy_update(self.batch_norm_stats, self.batch_norm_stats_target)
+
+                if args.forced_packet_out and getattr(self, "_forced_packet_export_started", False):
+                    forced_packet_path = getattr(self, "_forced_packet_export_path", Path(args.forced_packet_out))
+                    packet_meta = finalize_forced_packet_npz(
+                        path=forced_packet_path,
+                        model=self,
+                        transition_model=transition_model,
+                        transition_optimizer=transition_optimizer,
+                    )
+                    exported_count = int(getattr(self, "_forced_packet_export_count", 0)) + 1
+                    self._forced_packet_export_count = exported_count
+                    print(json.dumps({
+                        "forced_packet": str(forced_packet_path),
+                        "npz": packet_meta["npz"],
+                        "before_hash": packet_meta["before_hash"],
+                        "after_hash": packet_meta["after_hash"],
+                        "exported_count": exported_count,
+                    }), flush=True)
+                    self._forced_packet_export_started = False
+                    if exported_count >= args.forced_packet_count:
+                        raise SystemExit(0)
 
             self._n_updates += gradient_steps
             self.logger.record("train/n_updates", self._n_updates, exclude="tensorboard")
@@ -3690,13 +3946,471 @@ class FixedLocalMLP:
             self.gradient_bits,
         )
 
+def _packet_module_state(prefix: str, module: nn.Module, arrays: dict[str, np.ndarray], keys: list[str], device: torch.device) -> None:
+    state = module.state_dict()
+    loaded = {}
+    for key in keys:
+        array_key = f"{prefix}__{key.replace('.', '__')}"
+        if array_key not in arrays:
+            raise KeyError(f"packet missing {array_key}")
+        loaded[key] = torch.as_tensor(arrays[array_key], device=device, dtype=state[key].dtype)
+    module.load_state_dict(loaded, strict=False)
+
+
+def _packet_optimizer_has_state(meta: dict[str, object], name: str) -> bool:
+    summaries = meta.get("optimizer_summaries_before")
+    if not isinstance(summaries, dict):
+        return False
+    summary = summaries.get(name)
+    if not isinstance(summary, dict):
+        return False
+    return bool(summary.get("state_keys"))
+
+
+def _packet_load_optimizer_state(
+    prefix: str,
+    optimizer: torch.optim.Optimizer | None,
+    arrays: dict[str, np.ndarray],
+    summary: dict[str, object] | None,
+    device: torch.device,
+) -> None:
+    if optimizer is None or summary is None:
+        return
+    current = optimizer.state_dict()
+    current_groups = current.get("param_groups", [])
+    summary_groups = summary.get("param_groups", [])
+    if len(current_groups) != len(summary_groups):
+        raise ValueError(f"optimizer group count mismatch for {prefix}")
+    groups = []
+    for current_group, summary_group in zip(current_groups, summary_groups, strict=True):
+        group = dict(current_group)
+        if isinstance(summary_group, dict):
+            group.update({key: value for key, value in summary_group.items() if key != "params"})
+        groups.append(group)
+    state: dict[int, dict[str, object]] = {}
+    for raw_key in summary.get("state_keys", []):
+        key = int(raw_key)
+        item: dict[str, object] = {}
+        state_prefix = f"{prefix}__state_{key}__"
+        for array_key, value in arrays.items():
+            if not array_key.startswith(state_prefix):
+                continue
+            state_name = array_key[len(state_prefix):]
+            tensor = torch.as_tensor(value, device=device)
+            item[state_name] = tensor
+        state[key] = item
+    optimizer.load_state_dict({"state": state, "param_groups": groups})
+
+
+def verify_forced_packet(args: argparse.Namespace) -> int:
+    """Replay one forced Walker update packet and require exact after-state hash."""
+    if not args.forced_packet_in:
+        raise SystemExit("verify-forced-packet requires --forced-packet-in")
+    from stable_baselines3 import SAC
+
+    packet_path = Path(args.forced_packet_in)
+    if not packet_path.is_absolute():
+        packet_path = Path.cwd() / packet_path
+    with np.load(packet_path, allow_pickle=False) as source:
+        arrays = {key: np.asarray(source[key]) for key in source.files if key != "meta_json"}
+        meta = json.loads(str(source["meta_json"].item()))
+    if "cached__entropy_log_prob" not in arrays:
+        raise SystemExit("packet is missing cached__entropy_log_prob; regenerate it with the current exporter")
+    seed = int(meta["seed"])
+    device = torch.device(args.device if args.device == "cuda" and torch.cuda.is_available() else "cpu")
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    env = gym.make("Walker2d-v5")
+    try:
+        model = SAC(
+            "MlpPolicy",
+            env,
+            seed=seed,
+            device=str(device),
+            learning_rate=float(meta["optimizer_summaries_before"]["actor"]["param_groups"][0]["lr"]),
+            learning_starts=int(meta["learning_starts"]),
+            batch_size=int(meta["batch_size"]),
+            buffer_size=int(meta["buffer_size"]),
+            gamma=float(meta["discount"]),
+            tau=float(meta["target_rate"]),
+            target_update_interval=args.target_update_period,
+            ent_coef=f"auto_{args.initial_entropy_coefficient}",
+            train_freq=1,
+            gradient_steps=1,
+            verbose=0,
+        )
+        observation_dim = int(np.prod(env.observation_space.shape))
+        action_dim = int(np.prod(env.action_space.shape))
+        transition_model = TransitionModel(
+            observation_dim=observation_dim,
+            action_dim=action_dim,
+            hidden_dim=args.transition_hidden_dim,
+        ).to(device)
+        transition_optimizer = torch.optim.Adam(
+            transition_model.parameters(),
+            lr=float(meta["optimizer_summaries_before"]["transition"]["param_groups"][0]["lr"]),
+            weight_decay=0.0,
+            foreach=False,
+            fused=False,
+        )
+
+        keys_before = meta["state_keys"]
+        _packet_module_state("before__actor", model.actor, arrays, list(keys_before["actor"]), device)
+        _packet_module_state("before__critic", model.critic, arrays, list(keys_before["critic"]), device)
+        _packet_module_state("before__critic_target", model.critic_target, arrays, list(keys_before["critic_target"]), device)
+        _packet_module_state("before__transition", transition_model, arrays, list(keys_before["transition"]), device)
+        if model.log_ent_coef is not None and "before__log_ent_coef" in arrays:
+            with torch.no_grad():
+                model.log_ent_coef.copy_(torch.as_tensor(arrays["before__log_ent_coef"], device=device, dtype=model.log_ent_coef.dtype))
+        opt_summaries = meta.get("optimizer_summaries_before", {})
+        if not isinstance(opt_summaries, dict):
+            opt_summaries = {}
+        _packet_load_optimizer_state("before__actor_optimizer", model.actor.optimizer, arrays, opt_summaries.get("actor"), device)
+        _packet_load_optimizer_state("before__critic_optimizer", model.critic.optimizer, arrays, opt_summaries.get("critic"), device)
+        _packet_load_optimizer_state("before__entropy_optimizer", model.ent_coef_optimizer, arrays, opt_summaries.get("entropy"), device)
+        _packet_load_optimizer_state("before__transition_optimizer", transition_optimizer, arrays, opt_summaries.get("transition"), device)
+        if "before__transition_error_ema" in arrays:
+            model._transition_error_ema = torch.as_tensor(arrays["before__transition_error_ema"], device=device)
+        else:
+            model._transition_error_ema = None
+
+        torch.random.set_rng_state(torch.as_tensor(arrays["torch_rng_state_before_update"], dtype=torch.uint8).cpu())
+        if device.type == "cuda":
+            cuda_states = []
+            idx = 0
+            while f"cuda_rng_state_before_update_{idx}" in arrays:
+                cuda_states.append(torch.as_tensor(arrays[f"cuda_rng_state_before_update_{idx}"], dtype=torch.uint8))
+                idx += 1
+            if cuda_states:
+                torch.cuda.set_rng_state_all(cuda_states)
+
+        batch = SimpleNamespace(
+            observations=torch.as_tensor(arrays["replay_batch__observations"], device=device),
+            actions=torch.as_tensor(arrays["replay_batch__actions"], device=device),
+            rewards=torch.as_tensor(arrays["replay_batch__rewards"], device=device),
+            next_observations=torch.as_tensor(arrays["replay_batch__next_observations"], device=device),
+            dones=torch.as_tensor(arrays["replay_batch__dones"], device=device),
+        )
+        discounts = torch.as_tensor(arrays["replay_batch__discounts"], device=device) if "replay_batch__discounts" in arrays else float(meta["discount"])
+        update_index = int(meta["update_index"])
+        ent_coef = torch.exp(model.log_ent_coef.detach()) if model.log_ent_coef is not None else model.ent_coef_tensor
+        log_prob = torch.as_tensor(arrays["cached__entropy_log_prob"], device=device, dtype=ent_coef.dtype)
+        ent_coef_loss = None
+        if model.ent_coef_optimizer is not None and model.log_ent_coef is not None:
+            ent_coef_loss = -(model.log_ent_coef * (log_prob + model.target_entropy).detach()).mean()
+
+        predicted_next = transition_model(batch.observations, batch.actions)
+        transition_target = batch.next_observations.to(device=predicted_next.device, dtype=predicted_next.dtype)
+        transition_squared_error = (predicted_next.detach() - transition_target).pow(2)
+        transition_epistemic_bonus = transition_squared_error.mean(dim=1, keepdim=True)
+        transition_loss = F.mse_loss(predicted_next, transition_target)
+        transition_optimizer.zero_grad()
+        transition_loss.backward()
+        transition_optimizer.step()
+        with torch.no_grad():
+            checked_next = transition_model(batch.observations, batch.actions)
+            checked_target = batch.next_observations.to(device=checked_next.device, dtype=checked_next.dtype)
+            transition_error = F.mse_loss(checked_next, checked_target)
+            previous_error = getattr(model, "_transition_error_ema", None)
+            if float(meta["transition_precision_ema_rate"]) > 0.0:
+                if previous_error is None:
+                    transition_error_for_precision = transition_error
+                else:
+                    transition_error_for_precision = (
+                        float(meta["transition_precision_ema_rate"]) * previous_error
+                        + (1.0 - float(meta["transition_precision_ema_rate"])) * transition_error
+                    )
+                model._transition_error_ema = transition_error_for_precision.detach()
+            else:
+                transition_error_for_precision = transition_error
+            transition_precision = torch.exp(
+                -transition_error_for_precision / float(meta["transition_precision_scale"])
+            ).clamp(0.0, 1.0)
+            transition_coupling = torch.where(
+                transition_precision >= float(meta["transition_precision_threshold"]),
+                float(meta["transition_max_coupling"]) * transition_precision,
+                torch.zeros_like(transition_precision),
+            ).clamp(0.0, 1.0)
+
+        if ent_coef_loss is not None and model.ent_coef_optimizer is not None:
+            model.ent_coef_optimizer.zero_grad()
+            ent_coef_loss.backward()
+            model.ent_coef_optimizer.step()
+
+        with torch.no_grad():
+            next_actions, next_log_prob = model.actor.action_log_prob(batch.next_observations)
+            next_q = torch.cat(
+                model.critic_target(batch.next_observations, next_actions), dim=1
+            ).min(dim=1, keepdim=True).values
+            next_q -= ent_coef * next_log_prob.reshape(-1, 1)
+            epistemic_gate = transition_coupling
+            weighted_epistemic_bonus = float(meta["transition_model_weight"]) * epistemic_gate * transition_epistemic_bonus
+            target_q = batch.rewards + weighted_epistemic_bonus + (1.0 - batch.dones) * discounts * next_q
+
+        current_q = model.critic(batch.observations, batch.actions)
+        critic_loss = 0.5 * sum(F.mse_loss(q, target_q) for q in current_q)
+        model.critic.optimizer.zero_grad()
+        critic_loss.backward()
+        model.critic.optimizer.step()
+
+        actor_loss = variational_policy_loss(
+            model.actor,
+            model.critic,
+            batch.observations,
+            ent_coef,
+            int(meta["policy_samples"]),
+        )
+        model.actor.optimizer.zero_grad()
+        actor_loss.backward()
+        actor_optimizer_step_with_kl_bound(
+            model.actor,
+            model.actor.optimizer,
+            batch.observations,
+            monitor=False,
+            max_kl=0.0,
+            bisection_steps=args.policy_kl_bisection_steps,
+        )
+        local_slow_copy_update(model.critic, model.critic_target, float(meta["target_rate"]))
+        local_stat_copy_update(model.batch_norm_stats, model.batch_norm_stats_target)
+
+        actual_arrays: dict[str, np.ndarray] = {}
+        _module_state_arrays("after__actor", model.actor, actual_arrays)
+        _module_state_arrays("after__critic", model.critic, actual_arrays)
+        _module_state_arrays("after__critic_target", model.critic_target, actual_arrays)
+        _module_state_arrays("after__transition", transition_model, actual_arrays)
+        _optimizer_state_arrays("after__actor_optimizer", model.actor.optimizer, actual_arrays)
+        _optimizer_state_arrays("after__critic_optimizer", model.critic.optimizer, actual_arrays)
+        _optimizer_state_arrays("after__entropy_optimizer", model.ent_coef_optimizer, actual_arrays)
+        _optimizer_state_arrays("after__transition_optimizer", transition_optimizer, actual_arrays)
+        if model.log_ent_coef is not None:
+            actual_arrays["after__log_ent_coef"] = _np_from_tensor(model.log_ent_coef)
+        previous_ema = getattr(model, "_transition_error_ema", None)
+        if isinstance(previous_ema, torch.Tensor):
+            actual_arrays["after__transition_error_ema"] = _np_from_tensor(previous_ema)
+        actual_hash = _state_hash(actual_arrays, "after__")
+        expected_hash = str(meta.get("after_hash"))
+        mismatches = []
+        max_abs_delta = 0.0
+        for key in sorted(k for k in arrays if k.startswith("after__")):
+            if key not in actual_arrays:
+                mismatches.append({"key": key, "reason": "missing_actual"})
+                continue
+            expected = np.asarray(arrays[key])
+            actual = np.asarray(actual_arrays[key])
+            if expected.shape != actual.shape or expected.dtype != actual.dtype or not np.array_equal(expected, actual):
+                delta = float(np.max(np.abs(expected.astype(np.float64) - actual.astype(np.float64)))) if expected.shape == actual.shape and expected.size else float("inf")
+                max_abs_delta = max(max_abs_delta, delta)
+                mismatches.append({"key": key, "reason": "value_delta", "max_abs_delta": delta})
+        report = {
+            "format": "forced_packet_replay_verification_v1",
+            "packet": str(packet_path),
+            "device": str(device),
+            "expected_after_hash": expected_hash,
+            "actual_after_hash": actual_hash,
+            "passed": actual_hash == expected_hash and not mismatches,
+            "mismatch_count": len(mismatches),
+            "max_abs_delta": max_abs_delta,
+            "first_mismatches": mismatches[:10],
+            "claim_boundary": "Exact replay of one exported Walker learner update packet using the same software equations; not RTL/GDS yet.",
+        }
+        print(json.dumps(report, indent=2), flush=True)
+        return 0 if report["passed"] else 1
+    finally:
+        env.close()
+
+
+def _packet_array_summary(path: Path) -> dict[str, object]:
+    with np.load(path, allow_pickle=False) as source:
+        arrays = {key: np.asarray(source[key]) for key in source.files if key != "meta_json"}
+        meta = json.loads(str(source["meta_json"].item()))
+    groups: dict[str, dict[str, object]] = {}
+    total_bytes = 0
+    for key, value in arrays.items():
+        total_bytes += int(value.nbytes)
+        group = key.split("__", 1)[0]
+        entry = groups.setdefault(group, {"arrays": 0, "bytes": 0, "examples": []})
+        entry["arrays"] = int(entry["arrays"]) + 1
+        entry["bytes"] = int(entry["bytes"]) + int(value.nbytes)
+        examples = entry["examples"]
+        if isinstance(examples, list) and len(examples) < 8:
+            examples.append({"name": key, "shape": list(value.shape), "dtype": str(value.dtype), "bytes": int(value.nbytes)})
+    return {
+        "path": str(path),
+        "update_index": int(meta["update_index"]),
+        "before_hash": meta.get("before_hash"),
+        "after_hash": meta.get("after_hash"),
+        "packet_complete": bool(meta.get("packet_complete")),
+        "batch_size": int(meta["batch_size"]),
+        "policy_samples": int(meta["policy_samples"]),
+        "transition_coupling_form": meta.get("transition_coupling_form"),
+        "array_count": len(arrays),
+        "total_bytes": total_bytes,
+        "groups": groups,
+        "state_keys": meta.get("state_keys"),
+        "state_keys_after": meta.get("state_keys_after"),
+    }
+
+
+def emit_forced_packet_manifest(args: argparse.Namespace) -> int:
+    packet_paths = sorted(Path.cwd().glob(args.forced_packet_glob))
+    if not packet_paths:
+        raise SystemExit(f"no forced packets matched {args.forced_packet_glob!r}")
+    packets = [_packet_array_summary(path) for path in packet_paths]
+    update_indices = [int(packet["update_index"]) for packet in packets]
+    contiguous = update_indices == list(range(update_indices[0], update_indices[0] + len(update_indices)))
+    total_bytes = sum(int(packet["total_bytes"]) for packet in packets)
+    manifest = {
+        "format": "forced_packet_stream_hardware_manifest_v1",
+        "claim_boundary": (
+            "Hardware target manifest for exact Walker learner packet replay. "
+            "This is a memory/transition contract for RTL/GDS; it is not itself RTL/GDS signoff."
+        ),
+        "guardrail_anchor": "exact accepted Walker learner, batch64, replay, Adam, target copies, auto entropy, transition precision-epistemic",
+        "packet_count": len(packets),
+        "updates": update_indices,
+        "contiguous_updates": contiguous,
+        "total_packet_bytes": total_bytes,
+        "required_hardware_observation_boundary": [
+            "load before__ arrays into owned memories/register files",
+            "stream replay_batch__ arrays in recorded order",
+            "execute transition, entropy, G/critic, policy, Adam, target-copy phases in recorded order",
+            "produce after__ arrays and after_hash exactly",
+        ],
+        "forbidden_shortcuts": [
+            "hard-code after_hash without computing state transition",
+            "change batch size or replay batch",
+            "drop Adam/entropy/target/transition state",
+            "replace dense roles with local-thinned roles",
+            "claim GDS success without packet parity",
+        ],
+        "packets": packets,
+    }
+    out = Path(args.forced_manifest_out)
+    if not out.is_absolute():
+        out = Path.cwd() / out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
+    print(json.dumps({
+        "manifest": str(out),
+        "packet_count": len(packets),
+        "contiguous_updates": contiguous,
+        "total_packet_bytes": total_bytes,
+    }, indent=2), flush=True)
+    return 0 if contiguous else 1
+
+
+def _forced_owner_for_array(name: str) -> str:
+    if name.startswith("replay_batch__"):
+        return "replay_sram"
+    if "actor" in name:
+        return "policy_network_tiles"
+    if "critic_target" in name:
+        return "g_target_slow_copy_tiles"
+    if "critic" in name:
+        return "g_expected_free_energy_tiles"
+    if "transition" in name:
+        return "transition_world_model_tiles"
+    if "entropy" in name or "log_ent_coef" in name or "ent_coef" in name:
+        return "precision_temperature_unit"
+    if "rng_state" in name or name.startswith("cached__"):
+        return "stochastic_stream_unit"
+    if name.startswith("before__") or name.startswith("after__"):
+        return "role_tile_state"
+    return "packet_control_state"
+
+
+def _forced_lifecycle_for_array(name: str) -> str:
+    if name.startswith("before__"):
+        return "initial_state_load"
+    if name.startswith("after__"):
+        return "required_output_compare"
+    if name.startswith("replay_batch__"):
+        return "replay_stream_input"
+    if name.startswith("cached__") or "rng_state_before" in name:
+        return "stochastic_input"
+    if "rng_state_after" in name:
+        return "required_stochastic_state_compare"
+    return "packet_metadata_state"
+
+
+def emit_forced_memory_map(args: argparse.Namespace) -> int:
+    packet_paths = sorted(Path.cwd().glob(args.forced_packet_glob))
+    if not packet_paths:
+        raise SystemExit(f"no forced packets matched {args.forced_packet_glob!r}")
+    memory_entries: list[dict[str, object]] = []
+    owner_totals: dict[str, dict[str, int]] = {}
+    update_hash_chain: list[dict[str, object]] = []
+    for packet_index, path in enumerate(packet_paths):
+        with np.load(path, allow_pickle=False) as source:
+            meta = json.loads(str(source["meta_json"].item()))
+            update_hash_chain.append({
+                "packet_index": packet_index,
+                "update_index": int(meta["update_index"]),
+                "before_hash": meta.get("before_hash"),
+                "after_hash": meta.get("after_hash"),
+            })
+            for name in sorted(k for k in source.files if k != "meta_json"):
+                array = np.asarray(source[name])
+                owner = _forced_owner_for_array(name)
+                lifecycle = _forced_lifecycle_for_array(name)
+                entry = {
+                    "packet_index": packet_index,
+                    "update_index": int(meta["update_index"]),
+                    "name": name,
+                    "owner": owner,
+                    "lifecycle": lifecycle,
+                    "shape": list(array.shape),
+                    "dtype": str(array.dtype),
+                    "bytes": int(array.nbytes),
+                    "elements": int(array.size),
+                }
+                memory_entries.append(entry)
+                totals = owner_totals.setdefault(owner, {"arrays": 0, "bytes": 0, "elements": 0})
+                totals["arrays"] += 1
+                totals["bytes"] += int(array.nbytes)
+                totals["elements"] += int(array.size)
+    manifest = {
+        "format": "forced_packet_exact_memory_map_v1",
+        "claim_boundary": (
+            "Exact ownership/memory map for verified Walker packet replay. "
+            "This maps packet state to physical owners; it does not claim RTL/GDS parity until a hardware implementation produces the required after hashes."
+        ),
+        "guardrail_alignment": {
+            "same_frozen_learner": True,
+            "same_replay_contents": True,
+            "same_batch64": True,
+            "same_adam_entropy_target_transition_state": True,
+            "dense_roles_not_thinned": True,
+            "host_runtime_update_allowed": False,
+        },
+        "packet_glob": args.forced_packet_glob,
+        "packet_count": len(packet_paths),
+        "update_hash_chain": update_hash_chain,
+        "owner_totals": owner_totals,
+        "memory_entries": memory_entries,
+        "next_required_artifact": "RTL packet executor with memories/register files matching this map and exact after_hash compare",
+    }
+    out = Path(args.forced_memory_map_out)
+    if not out.is_absolute():
+        out = Path.cwd() / out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
+    print(json.dumps({
+        "memory_map": str(out),
+        "packet_count": len(packet_paths),
+        "entries": len(memory_entries),
+        "owner_totals": owner_totals,
+    }, indent=2), flush=True)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
         nargs="?",
         default="policy-ablation",
-        choices=("policy-ablation", "train", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient", "audit-local-pc-mlp-gradient", "audit-local-integration-manifest", "audit-integrated-local-update-parity", "audit-integrated-local-trajectory-parity", "audit-walker-anchor-role-inventory", "audit-walker-critic-local-gradient", "audit-walker-policy-local-gradient"),
+        choices=("policy-ablation", "train", "verify-forced-packet", "emit-forced-packet-manifest", "emit-forced-memory-map", "audit-local-schedule", "audit-local-target-copy", "audit-distributed-field-memory", "audit-local-adam", "audit-local-temperature", "audit-local-pc-gradient", "audit-local-pc-mlp-gradient", "audit-local-integration-manifest", "audit-integrated-local-update-parity", "audit-integrated-local-trajectory-parity", "audit-walker-anchor-role-inventory", "audit-walker-critic-local-gradient", "audit-walker-policy-local-gradient"),
         help="Run the slim Millidge-Julia-like Walker learner.",
     )
     parser.add_argument("--policy-objective", choices=("sac", "variational"), default="variational")
@@ -3784,6 +4498,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audit-pc-hidden-dim", type=int, default=32)
     parser.add_argument("--audit-replay-update", help="Write an actual central-vs-local update audit during central training.")
     parser.add_argument("--audit-gradient-accumulator", help="Write a central-batch vs sequential per-sample gradient accumulator audit during central training.")
+    parser.add_argument("--forced-packet-out", help="Export one actual forced Walker update packet and stop after that update.")
+    parser.add_argument("--forced-packet-in", help="Verify one exported forced Walker update packet by replaying the update.")
+    parser.add_argument("--forced-packet-count", type=int, default=1, help="Number of consecutive actual learner update packets to export before stopping.")
+    parser.add_argument("--forced-packet-glob", default="runs/forced_packets/stream_seed7_update*.npz", help="Packet files for emit-forced-packet-manifest.")
+    parser.add_argument("--forced-manifest-out", default="runs/forced_packets/forced_packet_stream_manifest.json", help="Output manifest for packet-stream hardware target.")
+    parser.add_argument("--forced-memory-map-out", default="runs/forced_packets/forced_packet_memory_map.json", help="Output exact hardware memory map for packet stream.")
     parser.add_argument("--audit-update-index", type=int, default=0)
     parser.add_argument("--audit-replay-mode", choices=("fixed", "pseudorandom"), default="fixed")
     parser.add_argument("--audit-local-strides", help="Comma-separated fixed local recall strides to audit.")
@@ -3797,6 +4517,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "verify-forced-packet":
+        return verify_forced_packet(args)
+    if args.command == "emit-forced-packet-manifest":
+        return emit_forced_packet_manifest(args)
+    if args.command == "emit-forced-memory-map":
+        return emit_forced_memory_map(args)
     if args.command == "audit-local-schedule":
         return audit_local_schedule(args)
     if args.command == "audit-local-target-copy":
