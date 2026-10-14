@@ -294,12 +294,21 @@ def replay_supported_variational_policy_loss(
 
 def evaluate_walker(model, seed: int, episodes: int) -> tuple[list[float], list[int]]:
     """Deterministic Walker2d evaluation used by the result ledger."""
+    return evaluate_walker_under_gravity(model, seed, episodes, gravity_scale=1.0)
+
+
+def evaluate_walker_under_gravity(
+    model, seed: int, episodes: int, gravity_scale: float
+) -> tuple[list[float], list[int]]:
+    """Deterministic Walker2d evaluation with a persistent gravity multiplier."""
     eval_env = gym.make("Walker2d-v5")
+    base_gravity = np.asarray(eval_env.unwrapped.model.opt.gravity, dtype=np.float64).copy()
     returns: list[float] = []
     lengths: list[int] = []
     try:
         for episode in range(episodes):
             observation, _ = eval_env.reset(seed=seed + 100_000 + episode)
+            eval_env.unwrapped.model.opt.gravity[:] = base_gravity * gravity_scale
             total = 0.0
             for step in range(1000):
                 action, _ = model.predict(observation, deterministic=True)
@@ -428,6 +437,81 @@ def evaluate_walker_with_value_diagnostics(
             "uncertainty_samples": int(uncertainty.size),
         })
     return returns, lengths, diagnostics
+
+
+class WalkerPerturbationWrapper(gym.Wrapper):
+    """Apply a persistent Walker physics perturbation at a chosen control step."""
+
+    def __init__(self, env: gym.Env, perturbation_step: int, gravity_scale: float) -> None:
+        super().__init__(env)
+        self.perturbation_step = int(perturbation_step)
+        self.gravity_scale = float(gravity_scale)
+        self.total_steps = 0
+        self.reset_count = 0
+        self.done_steps: list[int] = []
+        self.episode_returns: list[float] = []
+        self.episode_lengths: list[int] = []
+        self._episode_return = 0.0
+        self._episode_length = 0
+        self._perturbation_applied = False
+        self._perturbation_applied_step: int | None = None
+        self._base_gravity = np.asarray(self.unwrapped.model.opt.gravity, dtype=np.float64).copy()
+
+    def _maybe_apply_perturbation(self) -> None:
+        if self.perturbation_step < 0 or self._perturbation_applied:
+            return
+        if self.total_steps >= self.perturbation_step:
+            self.unwrapped.model.opt.gravity[:] = self._base_gravity * self.gravity_scale
+            self._perturbation_applied = True
+            self._perturbation_applied_step = self.total_steps
+
+    def reset(self, **kwargs):
+        self.reset_count += 1
+        observation, info = self.env.reset(**kwargs)
+        self._episode_return = 0.0
+        self._episode_length = 0
+        self._maybe_apply_perturbation()
+        return observation, info
+
+    def step(self, action):
+        self._maybe_apply_perturbation()
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        self.total_steps += 1
+        self._episode_return += float(reward)
+        self._episode_length += 1
+        done = bool(terminated or truncated)
+        if done:
+            self.done_steps.append(self.total_steps)
+            self.episode_returns.append(float(self._episode_return))
+            self.episode_lengths.append(int(self._episode_length))
+        return observation, reward, terminated, truncated, info
+
+    def diagnostics(self) -> dict[str, object]:
+        return {
+            "perturbation_step": self.perturbation_step,
+            "gravity_scale": self.gravity_scale,
+            "perturbation_applied": self._perturbation_applied,
+            "perturbation_applied_step": self._perturbation_applied_step,
+            "total_steps_seen": self.total_steps,
+            "reset_count": self.reset_count,
+            "done_steps": self.done_steps,
+            "episode_returns": self.episode_returns,
+            "episode_lengths": self.episode_lengths,
+            "current_episode_return": float(self._episode_return),
+            "current_episode_length": int(self._episode_length),
+            "continuous_no_reset_valid": bool(len(self.done_steps) == 0 and self.reset_count <= 1),
+        }
+
+
+def make_walker_training_env(args: argparse.Namespace) -> gym.Env:
+    env = gym.make("Walker2d-v5")
+    if args.software_perturbation_step >= 0:
+        env = WalkerPerturbationWrapper(
+            env,
+            perturbation_step=args.software_perturbation_step,
+            gravity_scale=args.software_perturbation_gravity_scale,
+        )
+    return env
 
 
 def positive_period(value: int, flag: str) -> int:
@@ -663,6 +747,7 @@ def finalize_forced_packet_npz(
     model,
     transition_model: nn.Module | None,
     transition_optimizer: torch.optim.Optimizer | None,
+    extra_arrays: dict[str, torch.Tensor] | None = None,
 ) -> dict[str, object]:
     npz_path = path.with_suffix(".npz")
     with np.load(npz_path, allow_pickle=False) as source:
@@ -682,6 +767,9 @@ def finalize_forced_packet_npz(
     }
     if model.log_ent_coef is not None:
         arrays["after__log_ent_coef"] = _np_from_tensor(model.log_ent_coef)
+    if extra_arrays:
+        for key, value in extra_arrays.items():
+            arrays[key] = _np_from_tensor(value.detach())
     previous_ema = getattr(model, "_transition_error_ema", None)
     if isinstance(previous_ema, torch.Tensor):
         arrays["after__transition_error_ema"] = _np_from_tensor(previous_ema)
@@ -1403,6 +1491,7 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                             f"{forced_packet_path.stem}_update{update_index:06d}{forced_packet_path.suffix}"
                         )
                     self._forced_packet_export_path = forced_packet_path
+                    self._forced_packet_extra_arrays = {}
                     export_forced_packet_npz(
                         path=forced_packet_path,
                         args=args,
@@ -1656,6 +1745,12 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                     ).min(dim=1, keepdim=True).values
                     next_q -= ent_coef * next_log_prob.reshape(-1, 1)
                     target_q = replay_data.rewards + (1.0 - replay_data.dones) * discounts * next_q
+                    if args.forced_packet_out and getattr(self, "_forced_packet_export_started", False):
+                        cache = getattr(self, "_forced_packet_extra_arrays", {})
+                        cache["cached__target_next_actions"] = next_actions.detach()
+                        cache["cached__target_next_log_prob"] = next_log_prob.reshape(-1, 1).detach()
+                        cache["cached__target_q_real_successor"] = target_q.detach()
+                        self._forced_packet_extra_arrays = cache
                     if transition_model is not None and args.transition_model_weight > 0.0:
                         if args.transition_coupling_form in (
                             "epistemic-bonus",
@@ -1769,13 +1864,35 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                         )
                         policy_support_records.append(support_record)
                     else:
-                        actor_loss = variational_policy_loss(
-                            self.actor,
-                            self.critic,
-                            replay_data.observations,
-                            ent_coef,
-                            args.policy_samples,
-                        )
+                        if args.forced_packet_out and getattr(self, "_forced_packet_export_started", False):
+                            actor_dtype = next(self.actor.parameters()).dtype
+                            repeated_observations = replay_data.observations.to(dtype=actor_dtype).repeat_interleave(
+                                args.policy_samples, dim=0
+                            )
+                            mean, _log_std, std = actor_statistics(self.actor, repeated_observations)
+                            with torch.no_grad():
+                                sampled_raw_actions = mean + std * torch.randn_like(mean)
+                            actor_loss = _variational_policy_loss_from_raw_actions(
+                                self.actor,
+                                self.critic,
+                                replay_data.observations,
+                                sampled_raw_actions,
+                                ent_coef,
+                                args.policy_samples,
+                            )
+                            cache = getattr(self, "_forced_packet_extra_arrays", {})
+                            cache["cached__variational_policy_raw_actions"] = sampled_raw_actions.detach()
+                            cache["cached__variational_policy_actions"] = torch.tanh(sampled_raw_actions).detach()
+                            cache["cached__variational_policy_loss"] = actor_loss.detach().reshape(1)
+                            self._forced_packet_extra_arrays = cache
+                        else:
+                            actor_loss = variational_policy_loss(
+                                self.actor,
+                                self.critic,
+                                replay_data.observations,
+                                ent_coef,
+                                args.policy_samples,
+                            )
                 actor_losses.append(float(actor_loss.detach()))
                 if update_index % args.policy_update_period == 0:
                     self.actor.optimizer.zero_grad()
@@ -1859,7 +1976,9 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
                         model=self,
                         transition_model=transition_model,
                         transition_optimizer=transition_optimizer,
+                        extra_arrays=getattr(self, "_forced_packet_extra_arrays", {}),
                     )
+                    self._forced_packet_extra_arrays = {}
                     exported_count = int(getattr(self, "_forced_packet_export_count", 0)) + 1
                     self._forced_packet_export_count = exported_count
                     print(json.dumps({
@@ -1999,31 +2118,40 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
-    env = gym.make("Walker2d-v5")
+    env = make_walker_training_env(args)
     observation_dim = int(np.prod(env.observation_space.shape))
     action_dim = int(np.prod(env.action_space.shape))
     algorithm = VariationalPolicySAC
-    model = algorithm(
-        "MlpPolicy",
-        env,
-        seed=args.seed,
-        device=args.device,
-        learning_rate=args.learning_rate,
-        learning_starts=args.learning_starts,
-        batch_size=args.batch_size,
-        buffer_size=args.buffer_size,
-        gamma=args.discount,
-        tau=args.target_rate,
-        target_update_interval=args.target_update_period,
-        ent_coef=(
-            f"auto_{args.initial_entropy_coefficient}"
-            if args.entropy_mode == "auto"
-            else str(args.fixed_entropy_coefficient)
-        ),
-        train_freq=1,
-        gradient_steps=1,
-        verbose=0,
-    )
+    if args.load_model:
+        model = algorithm.load(args.load_model, env=env, device=args.device)
+        model.learning_starts = args.learning_starts
+        model.batch_size = args.batch_size
+        model.buffer_size = args.buffer_size
+        model.gamma = args.discount
+        model.tau = args.target_rate
+        model.target_update_interval = args.target_update_period
+    else:
+        model = algorithm(
+            "MlpPolicy",
+            env,
+            seed=args.seed,
+            device=args.device,
+            learning_rate=args.learning_rate,
+            learning_starts=args.learning_starts,
+            batch_size=args.batch_size,
+            buffer_size=args.buffer_size,
+            gamma=args.discount,
+            tau=args.target_rate,
+            target_update_interval=args.target_update_period,
+            ent_coef=(
+                f"auto_{args.initial_entropy_coefficient}"
+                if args.entropy_mode == "auto"
+                else str(args.fixed_entropy_coefficient)
+            ),
+            train_freq=1,
+            gradient_steps=1,
+            verbose=0,
+        )
     if args.g_uncertainty_observer:
         rng_state = torch.random.get_rng_state()
         cuda_rng_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
@@ -2063,6 +2191,9 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         torch.random.set_rng_state(rng_state)
         if cuda_rng_states is not None:
             torch.cuda.set_rng_state_all(cuda_rng_states)
+        if args.load_transition_model:
+            transition_state = torch.load(args.load_transition_model, map_location=args.device)
+            transition_model.load_state_dict(transition_state)
     if args.encoder_decoder_mode != "off":
         rng_state = torch.random.get_rng_state()
         cuda_rng_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
@@ -2084,6 +2215,15 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
             torch.cuda.set_rng_state_all(cuda_rng_states)
 
     initial_returns, initial_lengths = evaluate_walker(model, args.seed, args.eval_episodes)
+    initial_perturbed_returns = None
+    initial_perturbed_lengths = None
+    if args.software_perturbation_step >= 0:
+        initial_perturbed_returns, initial_perturbed_lengths = evaluate_walker_under_gravity(
+            model,
+            args.seed + 300_000,
+            args.eval_episodes,
+            args.software_perturbation_gravity_scale,
+        )
     started = time.perf_counter()
     local_tail_losses: dict[str, float | None] | None = None
     progress_callback = ProgressCallback()
@@ -2096,6 +2236,15 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         )
     elapsed = time.perf_counter() - started
     final_returns, final_lengths = evaluate_walker(model, args.seed, args.eval_episodes)
+    final_perturbed_returns = None
+    final_perturbed_lengths = None
+    if args.software_perturbation_step >= 0:
+        final_perturbed_returns, final_perturbed_lengths = evaluate_walker_under_gravity(
+            model,
+            args.seed + 300_000,
+            args.eval_episodes,
+            args.software_perturbation_gravity_scale,
+        )
     env.close()
 
     output = Path(args.output)
@@ -2146,7 +2295,8 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         "method": "millidge_julia_like_walker_reference",
         "policy_objective": args.policy_objective,
         "changed_from_canonical_sac": changed,
-        "neutral_initialization": True,
+        "neutral_initialization": args.load_model is None,
+        "loaded_anchor_continuation": args.load_model is not None,
         "timesteps": args.timesteps,
         "learning_starts": args.learning_starts,
         "batch_size": args.batch_size,
@@ -2259,14 +2409,35 @@ def train_policy_ablation(args: argparse.Namespace) -> int:
         "initial_eval_returns": initial_returns,
         "initial_eval_lengths": initial_lengths,
         "initial_mean_eval_return": float(np.mean(initial_returns)),
+        "initial_perturbed_eval_returns": initial_perturbed_returns,
+        "initial_perturbed_eval_lengths": initial_perturbed_lengths,
+        "initial_perturbed_mean_eval_return": (
+            float(np.mean(initial_perturbed_returns))
+            if initial_perturbed_returns is not None else None
+        ),
         "interval_evals": progress_callback.interval_evals,
         "eval_returns": final_returns,
         "eval_lengths": final_lengths,
         "mean_eval_return": mean_return,
+        "perturbed_eval_returns": final_perturbed_returns,
+        "perturbed_eval_lengths": final_perturbed_lengths,
+        "perturbed_mean_eval_return": (
+            float(np.mean(final_perturbed_returns))
+            if final_perturbed_returns is not None else None
+        ),
         "acceptance_threshold": args.acceptance_threshold,
         "passed": bool(mean_return >= args.acceptance_threshold),
+        "perturbed_passed": (
+            bool(float(np.mean(final_perturbed_returns)) >= args.acceptance_threshold)
+            if final_perturbed_returns is not None else None
+        ),
         "elapsed_seconds": elapsed,
         "tail_losses": local_tail_losses,
+        "loaded_model": args.load_model,
+        "loaded_transition_model": args.load_transition_model,
+        "software_perturbation": (
+            env.diagnostics() if isinstance(env, WalkerPerturbationWrapper) else None
+        ),
         "transition_aux_tail": getattr(model, "_transition_aux_tail", None),
         "encoder_decoder_tail": getattr(model, "_encoder_decoder_tail", None),
         "strict_algorithm1_claim": False,
@@ -4481,6 +4652,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--acceptance-threshold", type=float, default=1_500.0)
     parser.add_argument("--log-every", type=int, default=10_000)
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
+    parser.add_argument("--load-model", help="Continue from a saved Walker learner .zip instead of neutral initialization.")
+    parser.add_argument("--load-transition-model", help="Load the auxiliary transition model state for continuation.")
+    parser.add_argument("--software-perturbation-step", type=int, default=-1, help="Training env step at which to apply persistent Walker physics perturbation; negative disables it.")
+    parser.add_argument("--software-perturbation-gravity-scale", type=float, default=1.0, help="Multiplier for MuJoCo gravity after --software-perturbation-step.")
     parser.add_argument("--audit-memory-size", type=int, default=64)
     parser.add_argument("--audit-epochs", type=int, default=4)
     parser.add_argument("--audit-observation-dim", type=int, default=17)

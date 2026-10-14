@@ -680,6 +680,45 @@ A valid engine result must report final continuous-run behavior after the full
 declared training/adaptation interval. If a run reaches gait and later collapses,
 the result is unstable, not solved.
 
+### One Continual Update Rule
+
+The engine must use one continual update rule from reset through acquisition,
+deployment, perturbation, and recovery. Do not introduce separate algorithmic
+regimes such as:
+
+```text
+train/acquisition schedule
+perturbation/recovery schedule
+post-gait safety schedule
+manual recovery mode
+```
+
+A proposal that says "learn with one rule, then recover with another rule" is
+not an accepted engine mechanism. It is an ablation or diagnostic unless the
+same rule is applied from reset and shown to acquire and retain the behavior.
+
+Allowed: continuous reliability modulation inside the same update equation, for
+example an actor/plasticity gain computed every update from declared learner
+state such as transition precision, G/critic agreement, replay support, entropy,
+or other local/owned uncertainty signals. The modulation equation must run at
+all times, including from neutral initialization, and must not depend on a
+host-declared phase such as "now perturbation recovery begins."
+
+Forbidden as engine-success evidence:
+
+```text
+normal actor/G schedule during acquisition but delayed actor schedule only after perturbation
+freezing policy only after gait acquisition
+manual mode switch when a perturbation is detected
+changing learning rates, update periods, entropy behavior, or objectives only for recovery
+using a recovery controller/schedule that was not active from reset
+```
+
+If delayed actor updates, reliability-gated actor updates, KL limits, support
+gates, transition-precision gates, or other stabilizers are proposed as the
+engine rule, they must be part of the single rule used from the beginning and
+validated for both neutral gait acquisition and perturbation/recovery.
+
 ## Main Forbidden Shortcuts
 
 The accepted path forbids:
