@@ -1,0 +1,183 @@
+\section{Experiments and Current Evidence}
+\label{sec:experiments}
+
+The experiments follow one transformation path: first establish Walker2d gait
+acquisition from neutral parameters in the source learner, then replace each
+central software mechanism with an explicitly owned local mechanism while
+checking numerical parity, and finally map that localized learner to RTL and
+physical design. Results from older transferred-policy and alternative-memory
+branches are retained only in the chronological project ledger.
+
+\subsection{Neutral Walker source result}
+
+The source experiment uses the variational-policy, twin expected-free-energy
+learner with batch size 16 and learning beginning after 16 transitions. Policy,
+expected-free-energy, target, and temperature parameters all begin from neutral
+initialization. The implementation uses central replay, autograd, Adam, target
+networks, and automatic entropy adjustment.
+
+\begin{verbatim}
+python3 scripts/inference_engine.py policy-ablation \
+  --policy-objective variational --seed 7 --timesteps 500000 \
+  --batch-size 16 --learning-starts 16 \
+  --output runs/millidge_m3/\
+warmup_ablation_variational_batch16_learningstarts16_seed7_500k
+\end{verbatim}
+
+Five deterministic evaluation episodes produced mean return 3646.0436, above
+the declared Walker gait threshold of 1500. This establishes neutral gait
+acquisition for the stabilized software learner. It does not establish a local
+hardware learner.
+
+\subsection{Five-role observer result}
+
+A second run jointly learned a transition model and an autoencoder observer
+while preserving the successful policy and expected-free-energy update. At
+300,000 steps it produced mean return 2209.1587 and an encoder--decoder loss
+tail of 0.0002470. The encoder and decoder were learned from neutral
+parameters, but their latent code was not the active state consumed by the
+policy, transition, and expected-free-energy networks. This is therefore
+five-role co-training evidence, not active-latent gait acquisition.
+
+\subsection{Precision-gated transition-surprise acquisition}
+
+A transition, twin expected-free-energy, and policy system was also trained
+from neutral parameters using a dimension-normalized Millidge transition-
+surprise term. The surprise term was admitted to the expected-free-energy
+target only through the same bounded precision gate used by the stable
+transition-coupling experiment. At 300,000 steps, seeds 1 and 7 passed the
+declared 1500-return threshold with final means 3141.2503 and 3026.9189,
+respectively. Seed 42 failed with final mean 853.8462. The corresponding
+full-horizon counts were 4/5, 5/5, and 0/5, giving a two-of-three seed pass
+rate and mean of seed means 2340.6718.
+
+This establishes multi-seed software evidence that learned transition,
+expected-free-energy, and policy networks can acquire Walker gait, but it does
+not establish seed robustness because one of three seeds failed. It also does
+not establish the literal unnormalized Julia rule, local hardware learning, or
+RTL equivalence.
+
+A controlled seed-42 extension tested whether this failure was specific to the
+transition pathway or merely required more training. At 500,000 steps, the
+coupled and uncoupled learners achieved final five-episode means of 1747.3332
+and 1647.8158. On a shared 20-episode evaluation set, the retained coupled 300k,
+coupled 500k, and uncoupled 500k models obtained means of 912.3296, 1510.9046,
+and 1666.8667, respectively. Coupled full-horizon survival improved from 0/20
+at 300k to 15/20 at 500k. Thus more training rescued the coupled seed, while
+the uncoupled control showed that seed 42 was also unstable in the base
+learner. This supports eventual acquisition in all three tested coupled seeds,
+but not fixed-budget seed robustness or stable checkpoint retention.
+
+Three single-change seed-42 stabilizer ablations then tested policy update
+period 2, policy learning rate 0.0001, and target rate 0.001. On the same
+20-episode evaluation set, their means were 3463.4350, 2630.9996, and
+2187.1928, compared with baseline 1510.9046. Policy period 2 also reduced the
+episode-return standard deviation from 866.1327 to 306.0922 and retained
+checkpoint means of 2628.6603, 3210.3738, and 3522.0988 at 300k, 400k, and
+500k. This supports excessive policy reaction frequency as the seed-42
+instability mechanism.
+
+However, policy period 2 did not generalize. At 500k on the common 20-episode
+set, seeds 1, 7, and 42 produced means 2849.0599, 844.7613, and 3463.4350;
+seed 7 failed with zero full-horizon episodes. The update-period change is
+therefore retained as a mechanistic ablation rather than promoted as a robust
+learner or hardware source object.
+
+Behavior-neutral diagnostic reruns then evaluated the same five episodes every
+10k steps while recording replay TD error, G-head disagreement, gradient
+norms, entropy, action saturation, transition error, and initial-G calibration
+against realized discounted return. Catastrophic drops coincided with G
+overvaluing the behavior induced by the changing policy while replay-batch
+losses remained smooth. In seed 42, fixed-episode return changed from 820.5569
+at 120k to 77.1925 at 130k as initial-G bias changed from -5.5749 to 100.5466;
+at 140k, return recovered to 721.6991 and bias to 0.7411. This supports a
+replay-support mismatch: policy optimization can exploit a shared G
+extrapolation error before new experience corrects it.
+
+Reducing only policy learning rate from 0.0003 to 0.0001 was tested for all
+three seeds. On the common 20-episode final evaluation, seeds 1, 7, and 42
+scored 1902.3913, 3596.6311, and 2630.9996, respectively; all exceed the
+declared 1500 threshold. This is the first tested coupled configuration to
+pass the final criterion across all three seeds. The diagnostic runs still
+contain transient G-overvaluation, so the result establishes tested final
+retention rather than monotonic learning or a convergence guarantee.
+
+A behavior-neutral five-head bootstrap ensemble then tested whether G
+uncertainty could identify the known seed-7 and seed-42 overvaluation events
+through 150k steps. Mean disagreement rose at both events, reaching 2.4019
+for seed 7 at 120k and 3.0958 for seed 42 at 130k. It did not reliably rank
+action-level prediction error, however. At the seed-42 collapse, uncertainty
+and absolute G error had correlation 0.0655, compared with 0.0520 for a
+shuffled control, and the high- and low-uncertainty quartile errors were
+95.2353 and 92.4734. Correlations were inconsistent across checkpoints and
+were sometimes worse than shuffled. We therefore did not apply an uncertainty
+gate: this estimator can signal a global regime change but is not established
+as a corrective policy mechanism.
+
+
+\subsection{Localization audits}
+
+The active hardware mapping replaces central mechanisms one at a time:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{ll}
+\hline
+Central mechanism & Local replacement tested \\
+\hline
+Replay record & owner-local observation/action/successor/reward/done fields \\
+Batch-16 mean & per-synapse sequential gradient accumulator \\
+Adam & per-synapse first moment, second moment, and step state \\
+Target network & per-synapse slow target copy \\
+Entropy tuning & explicitly owned precision/temperature state \\
+Autograd & local dense-network error-gradient transport \\
+\hline
+\end{tabular}
+\caption{Declared software-to-local-hardware transformations.}
+\label{tab:local-transformations}
+\end{table}
+
+The distributed-field audit exactly reconstructed all tested fields under a
+shared content-free slot schedule. The accumulator audit matched the batch-16
+mean. Optimizer, target-copy, and temperature audits matched their software
+references within their declared tolerances. One- and two-layer local gradient
+audits matched autograd, as did the Walker critic/expected-free-energy and
+variational-policy gradient audits.
+
+The localized mechanisms were then composed. One complete local update and an
+eight-update local trajectory matched the central reference within tolerance.
+These are finite parity tests. They do not yet show complete Walker acquisition
+through the integrated local path.
+
+\subsection{RTL status}
+
+The checked-in RTL stack contains owner-local bounded memory, a local adaptive
+synapse, a local predictive-coding neuron, and a network slice. Their Verilator
+tests exercise storage, recall, forward activity, error transport, and local
+state updates. The main flow can also generate and verify a small five-role
+local RTL shell.
+
+The artifact flow emits role manifests, reference RTL, local-core RTL,
+role-level and engine-level equivalence tests, and OpenLane inputs for role
+macros and the parent engine. The source learner has not yet been exported as
+the final integrated fixed-point artifact, so existing RTL and physical results
+are structural and parity evidence rather than behavioral Walker equivalence.
+
+\subsection{Open gates}
+
+The next behavioral gate is to run the complete neutral Walker acquisition
+through one integrated localized software engine using owner-local recalled
+fields, sequential batch-16 accumulation, local gradients, local optimizer
+state, local targets, and explicit temperature state. That implementation must
+then be frozen as the sole artifact source for fixed-point and RTL parity.
+
+The final Moravec-regime experiment requires one continuous embodied run with
+the same engine state before and after a recorded perturbation. Performance
+must meaningfully fail and subsequently recover without an environment reset,
+engine reset, checkpoint reload, episode stitching, external controller, or
+action remapping. A matched frozen control must establish a predeclared
+positive adaptation advantage.
+
+No claim of complete inference-engine learning, post-layout behavioral
+equivalence, silicon efficiency, or general convergence is made before these
+gates pass.
