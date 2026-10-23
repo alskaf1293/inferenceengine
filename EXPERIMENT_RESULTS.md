@@ -1,5 +1,11 @@
 # Experiment Results Ledger
 
+> Historical note: run artifacts referenced below have been pruned from `runs/`
+> except for `runs/smoke_test_cartpole/cartpole_five_role_smoke.npz`, which is
+> the default input for the restored five-role flow. The recorded results remain
+> as historical documentation; rerunning commands may require regenerating their
+> inputs and outputs.
+
 ## Millidge Transition-Error Walker Probe (2026-10-04)
 
 The continuous Walker learner was tested with Millidge's transition coupling:
@@ -296,17 +302,13 @@ sweeps are not source of truth.
 
 ## Active Evidence Boundary (2026-10-04)
 
-The active source object is the neutral batch-16 Walker learner recorded in
+The prior reference run is the neutral batch-16 Walker learner recorded in
 `runs/millidge_m3/warmup_ablation_variational_batch16_learningstarts16_seed7_500k`,
-with mean evaluation return `3646.0436`. The active hardware path is the
-declared localization of its replay fields, batch accumulator, optimizer,
-targets, temperature state, and gradients.
+with mean evaluation return `3646.0436`. The learner and hardware path described
+below are historical and do not define the current AVG-based direction.
 
-Everything below remains a chronological record. Earlier transferred-policy,
-batch-1, recurrence/reactivation, candidate-search, and recovery branches are
-historical unless the active sections of `ARCHITECTURE_GUARDRAILS.md` or
-`PROJECT_GUIDE.md` explicitly cite them. Historical PASS
-labels do not make those branches part of the current inference-engine claim.
+Everything below remains a chronological record. Historical PASS labels do not
+make those branches evidence for the current inference-engine direction.
 
 ## Current Walker2d Checkpoint
 
@@ -1815,13 +1817,12 @@ Adding fall-risk terms, negative-only eligibility, and base-policy plasticity
 did not solve the failure. The best mild foot-damage result in this family is
 still below the no-plastic baseline and far below clean walking.
 Bootstrapped TD-style online G and direct policy-gradient recovery are now
-retired under `ARCHITECTURE_GUARDRAILS.md`; those rows remain only as negative
-history and must not be used as recovery claims. Fast context-only adaptation drives the damage context
+retired from that recovery approach; those rows remain only as negative
+historical results. Fast context-only adaptation drives the damage context
 strongly but leaves behavior identical to no-plastic, confirming that damage
 detection is not the bottleneck. The remaining bottleneck is online policy
 improvement that avoids the delayed fall.
-TD-error eligibility is also retired and forbidden as an active-inference
-recovery mechanism.
+TD-error eligibility was also retired from that recovery approach.
 ```
 
 Valid continuous transient perturbation result:
@@ -1844,8 +1845,8 @@ Forbidden remap history:
 Known action remapping can recover some damaged Walker policies in direct eval.
 Example: damaged leg remap 1.7 gave 616.29 mean return under half torque.
 Online CEM-style remap inference reached final five-episode mean 645.86.
-These are invalid as recovery claims under ARCHITECTURE_GUARDRAILS.md.
-They remain archived only as pilots that motivated the guardrails.
+These remain archived pilots, not recovery claims.
+They remain archived only as pilots from the earlier recovery experiments.
 ```
 
 ## Distribution Recovery
@@ -2768,7 +2769,6 @@ Keep:
 ```text
 scripts/
 tools/sv2v
-PROJECT_GUIDE.md
 EXPERIMENT_RESULTS.md
 compact .npz artifacts
 small source checkpoints/results JSON
@@ -3036,7 +3036,7 @@ values saturate Q4.10, its masks are dense/undeclared, and its deployment and
 continuous-recovery contracts are incomplete. It accepts the sparse h64
 artifact's five-role arrays, Q4.10 range, and degree-4 masks, but rejects it as
 golden because source provenance and the continuous behavioral contract are
-missing. See the final acceptance gates in `PROJECT_GUIDE.md`.
+missing under the historical acceptance criteria recorded at that time.
 
 The sparse Walker deployment path was subsequently connected and checked using
 `walker2d_recovered_local_d8_online_ops.npz`. Correcting observation preprocessing
@@ -5118,7 +5118,7 @@ acquisition.
 
 ## Batch 16 Accumulator Bridge Audit (2026-10-03)
 
-This audit targets one narrow hardware-mapping claim from `ARCHITECTURE_GUARDRAILS.md`:
+This historical audit targets one narrow hardware-mapping claim:
 
 ```text
 software minibatch gradient averaging, batch_size=16

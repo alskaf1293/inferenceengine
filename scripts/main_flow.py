@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Run the main local-neighbor artifact-to-RTL verification flow."""
+"""Run the five-role Q4.10 artifact-to-RTL verification flow."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,6 @@ import numpy as np
 from openlane_flow import (
     export_role_lefs,
     prepare_block_openlane,
-    prepare_plain_openlane,
     prepare_role_macro_parent_openlane,
     run_openlane_docker,
     run_orfs_direct_droute_parent,
@@ -26,423 +26,29 @@ from openlane_flow import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ARTIFACT = (
-    ROOT / "runs" / "smoke_test_cartpole" / "cartpole_five_role_smoke.npz"
-)
+DEFAULT_ARTIFACT = ROOT / "runs" / "smoke_test_cartpole" / "cartpole_five_role_smoke.npz"
 ENGINE_KERNELS = ["encoder", "transition", "decoder", "policy", "value"]
 
-LOCAL_RTL_STACK_TESTS = (
-    (
-        "local_replay_memory",
-        ("rtl/local_replay_memory.sv", "tb/tb_local_replay_memory.sv"),
-        "tb_local_replay_memory",
-    ),
-    (
-        "local_replay_neuron",
-        ("rtl/local_replay_memory.sv", "rtl/local_replay_neuron.sv", "tb/tb_local_replay_neuron.sv"),
-        "tb_local_replay_neuron",
-    ),
-    (
-        "local_pc_synapse",
-        ("rtl/local_pc_synapse.sv", "tb/tb_local_pc_synapse.sv"),
-        "tb_local_pc_synapse",
-    ),
-    (
-        "local_pc_neuron",
-        (
-            "rtl/local_replay_memory.sv",
-            "rtl/local_replay_neuron.sv",
-            "rtl/local_pc_synapse.sv",
-            "rtl/local_pc_neuron.sv",
-            "tb/tb_local_pc_neuron.sv",
-        ),
-        "tb_local_pc_neuron",
-    ),
-    (
-        "local_pc_network_slice",
-        (
-            "rtl/local_replay_memory.sv",
-            "rtl/local_replay_neuron.sv",
-            "rtl/local_pc_synapse.sv",
-            "rtl/local_pc_neuron.sv",
-            "rtl/local_pc_network_slice.sv",
-            "tb/tb_local_pc_network_slice.sv",
-        ),
-        "tb_local_pc_network_slice",
-    ),
-    (
-        "local_pc_role_block",
-        (
-            "rtl/local_replay_memory.sv",
-            "rtl/local_replay_neuron.sv",
-            "rtl/local_pc_synapse.sv",
-            "rtl/local_pc_neuron.sv",
-            "rtl/local_pc_role_block.sv",
-            "tb/tb_local_pc_role_block.sv",
-        ),
-        "tb_local_pc_role_block",
-    ),
-    (
-        "local_pc_five_role_skeleton",
-        (
-            "rtl/local_replay_memory.sv",
-            "rtl/local_replay_neuron.sv",
-            "rtl/local_pc_synapse.sv",
-            "rtl/local_pc_neuron.sv",
-            "rtl/local_pc_role_block.sv",
-            "rtl/local_pc_five_role_skeleton.sv",
-            "tb/tb_local_pc_five_role_skeleton.sv",
-        ),
-        "tb_local_pc_five_role_skeleton",
-    ),
-)
 
-ROLES = ("encoder", "decoder", "transition", "policy", "value")
-LOCAL_RTL_ENGINE_ROLES = ("encoder", "transition", "decoder", "policy", "value")
-REQUIRED_DEPLOYMENT_FIELDS = (
-    "observation_preprocess",
-    "role_io",
-    "action_postprocess",
-    "online_update",
-    "continuous_experiment",
-)
-REQUIRED_EXPERIMENT_FIELDS = (
-    "clean_gate",
-    "perturbation",
-    "degradation_gate",
-    "recovery_gate",
-    "seeds",
-)
+# Inlined topology-manifest and Python-reference testbench generation.
+Q_BITS = 14
+FRAC_BITS = 10
+Q_MIN = -(1 << (Q_BITS - 1))
+Q_MAX = (1 << (Q_BITS - 1)) - 1
 
 
-def load_artifact(path: Path) -> tuple[dict[str, np.ndarray], dict[str, object]]:
-    with np.load(path, allow_pickle=False) as source:
-        if "meta_json" not in source.files:
-            raise ValueError("artifact has no meta_json")
-        arrays = {name: np.asarray(source[name]) for name in source.files if name != "meta_json"}
-        meta = json.loads(str(source["meta_json"].item()))
-    if not isinstance(meta, dict):
-        raise ValueError("meta_json must decode to an object")
-    return arrays, meta
-
-
-def numeric_format(meta: dict[str, object]) -> tuple[int, int, str]:
-    transfer = meta.get("transfer")
-    raw = transfer.get("numeric", "q4.10") if isinstance(transfer, dict) else "q4.10"
-    if str(raw).startswith("mixed:q7.16_policy,q11.20_roles"):
-        return 32, 20, str(raw)
-    match = re.fullmatch(r"q(\d+)\.(\d+)", str(raw))
-    if match is None:
-        raise ValueError(f"unsupported numeric format: {raw}")
-    integer_bits, fraction_bits = (int(value) for value in match.groups())
-    return 1 + integer_bits + fraction_bits, fraction_bits, str(raw)
-
-
-def add_gate(gates: dict[str, dict[str, object]], name: str, passed: bool, details: object) -> None:
-    gates[name] = {"passed": bool(passed), "details": details}
-
-
-def behavioral_recovery_details(experiment: object) -> tuple[bool, dict[str, object]]:
-    """Require behavior-level recovery, not merely improving model loss."""
-    if not isinstance(experiment, dict):
-        return False, {"errors": ["continuous_experiment is not an object"]}
-    clean = experiment.get("clean_gate")
-    degradation = experiment.get("degradation_gate")
-    recovery = experiment.get("recovery_gate")
-    errors: list[str] = []
-    for name, gate in (("clean_gate", clean), ("degradation_gate", degradation), ("recovery_gate", recovery)):
-        if not isinstance(gate, dict) or gate.get("passed") is not True:
-            errors.append(f"{name}.passed must be true")
-    if not isinstance(recovery, dict) or recovery.get("behavioral") is not True:
-        errors.append("recovery_gate.behavioral must be true")
-    if not isinstance(recovery, dict) or recovery.get("adaptive_passed") is not True:
-        errors.append("recovery_gate.adaptive_passed must be true")
-    if isinstance(recovery, dict):
-        frozen_failed = recovery.get("frozen_passed") is False
-        measured_advantage = (
-            recovery.get("causal_online_advantage") is True
-            and isinstance(recovery.get("online_recovery_speedup"), (int, float))
-            and float(recovery["online_recovery_speedup"]) > 1.0
-        )
-        if not (frozen_failed or measured_advantage):
-            errors.append(
-                "recovery_gate must show either frozen failure or a matched "
-                "online recovery speedup greater than 1"
-            )
-    return not errors, {"errors": errors}
-
-
-def centered_window(length: int, center_num: int, center_den: int, count: int) -> list[int]:
-    if length <= 0 or count <= 0:
-        return []
-    if count >= length:
-        return list(range(length))
-    center = int(round(center_num / max(center_den, 1)))
-    start = max(0, min(center - count // 2, length - count))
-    return list(range(start, start + count))
-
-
-def expected_local_mask(lower_width: int, upper_width: int, degree: int) -> np.ndarray:
-    mask = np.zeros((lower_width, upper_width), dtype=bool)
-    for lower in range(lower_width):
-        for upper in centered_window(
-            upper_width,
-            lower * max(upper_width - 1, 0),
-            max(lower_width - 1, 1),
-            degree,
-        ):
-            mask[lower, upper] = True
-    for upper in range(upper_width):
-        for lower in centered_window(
-            lower_width,
-            upper * max(lower_width - 1, 0),
-            max(upper_width - 1, 1),
-            degree,
-        ):
-            mask[lower, upper] = True
-    return mask
-
-
-def audit(path: Path) -> dict[str, object]:
-    arrays, meta = load_artifact(path)
-    gates: dict[str, dict[str, object]] = {}
-    errors: list[str] = []
-    warnings: list[str] = []
-
-    roles = meta.get("roles")
-    if not isinstance(roles, dict):
-        roles = {}
-        errors.append("meta.roles is missing or not an object")
-    missing_roles = [role for role in ROLES if role not in roles]
-    add_gate(gates, "five_roles", not missing_roles, {"missing": missing_roles})
-
-    role_summary: dict[str, object] = {}
-    total_neurons = 0
-    total_active_edges = 0
-    total_saturated = 0
-    total_parameters = 0
-    observed_masks: list[tuple[str, int, int, np.ndarray]] = []
-    try:
-        q_bits, fraction_bits, numeric = numeric_format(meta)
-    except ValueError as exc:
-        errors.append(str(exc))
-        q_bits, fraction_bits, numeric = 14, 10, "invalid"
-    q_min = -(1 << (q_bits - 1))
-    q_max = (1 << (q_bits - 1)) - 1
-    scale = 1 << fraction_bits
-
-    for role in ROLES:
-        spec = roles.get(role)
-        if not isinstance(spec, dict):
-            continue
-        widths_raw = spec.get("widths")
-        activations_raw = spec.get("act_kinds")
-        if not isinstance(widths_raw, list) or len(widths_raw) < 2:
-            errors.append(f"{role}: invalid widths")
-            continue
-        widths = [int(value) for value in widths_raw]
-        if not isinstance(activations_raw, list) or len(activations_raw) != len(widths):
-            errors.append(f"{role}: act_kinds does not match widths")
-        networks = int(spec.get("networks", 1))
-        total_neurons += sum(widths) * networks
-        role_edges = 0
-        role_parameters = 0
-        role_saturated = 0
-        for layer, (lower, upper) in enumerate(zip(widths[:-1], widths[1:], strict=True)):
-            mask_name = f"{role}_mask{layer}"
-            mask = arrays.get(mask_name)
-            if mask is None or mask.shape != (lower, upper):
-                errors.append(f"{role}: {mask_name} missing or has wrong shape")
-                continue
-            if not np.all((mask == 0) | (mask == 1)):
-                errors.append(f"{role}: {mask_name} is not binary")
-            observed_masks.append((f"{role}.layer{layer}", lower, upper, mask.astype(bool)))
-            role_edges += int(np.count_nonzero(mask)) * networks
-            for network in range(networks):
-                prefix = role if networks == 1 else f"{role}_net{network}"
-                weight_name = f"{prefix}_W{layer}"
-                bias_name = f"{prefix}_b{layer}"
-                weight = arrays.get(weight_name)
-                bias = arrays.get(bias_name)
-                if weight is None or weight.shape != (lower, upper):
-                    errors.append(f"{role}: {weight_name} missing or has wrong shape")
-                    continue
-                if bias is None or bias.shape != (upper,):
-                    errors.append(f"{role}: {bias_name} missing or has wrong shape")
-                    continue
-                if not np.all(np.isfinite(weight)) or not np.all(np.isfinite(bias)):
-                    errors.append(f"{role}: non-finite values in layer {layer}")
-                if np.any(weight[mask == 0] != 0):
-                    errors.append(f"{role}: {weight_name} has nonzero weights outside its mask")
-                quantized_weight = np.rint(weight * scale)
-                quantized_bias = np.rint(bias * scale)
-                role_saturated += int(np.count_nonzero((quantized_weight < q_min) | (quantized_weight > q_max)))
-                role_saturated += int(np.count_nonzero((quantized_bias < q_min) | (quantized_bias > q_max)))
-                role_parameters += int(weight.size + bias.size)
-        total_active_edges += role_edges
-        total_saturated += role_saturated
-        total_parameters += role_parameters
-        role_summary[role] = {
-            "widths": widths,
-            "networks": networks,
-            "logical_neurons": sum(widths) * networks,
-            "active_edges": role_edges,
-            "parameters": role_parameters,
-            "values_outside_numeric_range": role_saturated,
-        }
-
-    add_gate(gates, "array_schema", not errors, {"errors": errors})
-    add_gate(
-        gates,
-        "quantization_range",
-        total_saturated == 0,
-        {"numeric": numeric, "values_outside_range": total_saturated, "values_checked": total_parameters},
-    )
-
-    locality = meta.get("locality")
-    declared_degree = locality.get("degree") if isinstance(locality, dict) else None
-    role_degrees = locality.get("role_degrees", {}) if isinstance(locality, dict) else {}
-    locality_enabled = isinstance(locality, dict) and locality.get("enabled") is True
-    mismatched_masks: list[str] = []
-    valid_degrees = True
-    if locality_enabled:
-        for name, lower, upper, observed in observed_masks:
-            role = name.split(".", 1)[0]
-            layer = int(name.rsplit("layer", 1)[1])
-            role_spec = roles.get(role, {})
-            degree = role_spec.get("local_degree") if isinstance(role_spec, dict) else None
-            pair_degrees = role_spec.get("pair_degrees") if isinstance(role_spec, dict) else None
-            if isinstance(pair_degrees, list) and layer < len(pair_degrees):
-                degree = pair_degrees[layer]
-            if degree is None and isinstance(role_degrees, dict):
-                degree = role_degrees.get(role)
-            if degree is None:
-                degree = declared_degree
-            if not isinstance(degree, int) or degree <= 0:
-                valid_degrees = False
-                mismatched_masks.append(name)
-            elif not np.array_equal(observed, expected_local_mask(lower, upper, degree)):
-                mismatched_masks.append(name)
-    locality_passed = (
-        locality_enabled
-        and valid_degrees
-        and not mismatched_masks
-    )
-    add_gate(
-        gates,
-        "locality_contract",
-        locality_passed,
-        {
-            "enabled": locality_enabled,
-            "declared_degree": declared_degree,
-            "role_degrees": role_degrees,
-            "mask_rule": "bidirectional_centered_window_union",
-            "mismatched_masks": mismatched_masks,
-        },
-    )
-
-    deployment = meta.get("deployment")
-    missing_deployment = [
-        field for field in REQUIRED_DEPLOYMENT_FIELDS
-        if not isinstance(deployment, dict) or field not in deployment
-    ]
-    role_io = deployment.get("role_io") if isinstance(deployment, dict) else None
-    online_update = deployment.get("online_update") if isinstance(deployment, dict) else None
-    deployment_errors: list[str] = []
-    if not isinstance(role_io, dict) or role_io.get("policy") != "encoded_state_to_raw_action":
-        deployment_errors.append("role_io.policy must be encoded_state_to_raw_action")
-    if not isinstance(online_update, dict) or online_update.get("batch_size") != 1:
-        deployment_errors.append("online_update.batch_size must be 1")
-    if isinstance(online_update, dict):
-        if online_update.get("deployment_replay") is not False:
-            deployment_errors.append("online_update.deployment_replay must be false")
-        if online_update.get("deployment_autograd") is not False:
-            deployment_errors.append("online_update.deployment_autograd must be false")
-        plastic_roles = online_update.get("plastic_roles", [])
-        if meta.get("format") == "walker2d_adaptive_recovery_capture_v2" and not {
-            "transition", "value", "policy"
-        }.issubset(set(plastic_roles)):
-            deployment_errors.append(
-                "adaptive recovery artifacts require plastic transition, value, and policy roles"
-            )
-    add_gate(
-        gates,
-        "deployment_contract",
-        not missing_deployment and not deployment_errors,
-        {"missing": missing_deployment, "errors": deployment_errors},
-    )
-
-    experiment = deployment.get("continuous_experiment") if isinstance(deployment, dict) else None
-    missing_experiment = [
-        field for field in REQUIRED_EXPERIMENT_FIELDS
-        if not isinstance(experiment, dict) or field not in experiment
-    ]
-    behavioral_passed, behavioral_details = behavioral_recovery_details(experiment)
-    add_gate(
-        gates,
-        "continuous_recovery_contract",
-        not missing_experiment and behavioral_passed,
-        {"missing": missing_experiment, **behavioral_details},
-    )
-
-    transfer = meta.get("transfer")
-    source_paths: dict[str, object] = {}
-    if isinstance(transfer, dict):
-        for field in ("source_checkpoint", "qat_policy_state"):
-            value = transfer.get(field)
-            if value:
-                candidate = Path(str(value))
-                source_paths[field] = {"path": str(candidate), "exists": candidate.exists()}
-    missing_sources = [name for name, item in source_paths.items() if not bool(item["exists"])]
-    add_gate(gates, "source_provenance", bool(source_paths) and not missing_sources, source_paths)
-
-    if not isinstance(deployment, dict):
-        warnings.append("artifact translates parameters but does not completely define deployed behavior")
-
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    required_for_golden = (
-        "five_roles",
-        "array_schema",
-        "quantization_range",
-        "locality_contract",
-        "deployment_contract",
-        "continuous_recovery_contract",
-        "source_provenance",
-    )
-    passed = all(bool(gates[name]["passed"]) for name in required_for_golden)
-    return {
-        "artifact": str(path),
-        "sha256": digest,
-        "format": meta.get("format"),
-        "task_name": meta.get("task_name"),
-        "numeric": numeric,
-        "logical_neurons": total_neurons,
-        "active_edges": total_active_edges,
-        "roles": role_summary,
-        "gates": gates,
-        "warnings": warnings,
-        "golden_artifact_ready": passed,
-    }
-
-
-MANIFEST_Q_BITS = 14
-MANIFEST_FRAC_BITS = 10
-MANIFEST_Q_MIN = -(1 << (MANIFEST_Q_BITS - 1))
-MANIFEST_Q_MAX = (1 << (MANIFEST_Q_BITS - 1)) - 1
-
-
-def manifest_artifact_q_format(meta: dict[str, object]) -> tuple[int, int, str]:
+def artifact_q_format(meta: dict[str, object]) -> tuple[int, int, str]:
     transfer = meta.get("transfer")
     numeric = transfer.get("numeric", "q4.10") if isinstance(transfer, dict) else "q4.10"
     match = re.fullmatch(r"q(\d+)\.(\d+)", str(numeric))
     if match is None:
-        return MANIFEST_Q_BITS, MANIFEST_FRAC_BITS, "q4_10"
+        return Q_BITS, FRAC_BITS, "q4_10"
     integer_bits, frac_bits = (int(value) for value in match.groups())
     q_bits = 1 + integer_bits + frac_bits
     return q_bits, frac_bits, f"q{integer_bits}_{frac_bits}"
 
 
-def manifest_parse_widths(value: str) -> list[int]:
+def parse_widths(value: str) -> list[int]:
     widths = [int(part.strip()) for part in value.split(",") if part.strip()]
     if len(widths) < 2:
         raise argparse.ArgumentTypeError("expected at least two comma-separated layer widths")
@@ -451,7 +57,7 @@ def manifest_parse_widths(value: str) -> list[int]:
     return widths
 
 
-def manifest_centered_window(length: int, center_num: int, center_den: int, count: int) -> list[int]:
+def centered_window(length: int, center_num: int, center_den: int, count: int) -> list[int]:
     if length <= 0 or count <= 0:
         return []
     if count >= length:
@@ -462,7 +68,7 @@ def manifest_centered_window(length: int, center_num: int, center_den: int, coun
     return list(range(start, start + count))
 
 
-def manifest_layer_pair_edges(lower_width: int, upper_width: int, degree: int) -> list[dict[str, int]]:
+def layer_pair_edges(lower_width: int, upper_width: int, degree: int) -> list[dict[str, int]]:
     """Return bidirectional local-window edges for a lower/upper layer pair.
 
     Edge entries are unique lower-to-upper weight connections. The bidirectional
@@ -473,27 +79,26 @@ def manifest_layer_pair_edges(lower_width: int, upper_width: int, degree: int) -
     for lower_idx in range(lower_width):
         center_num = lower_idx * max(upper_width - 1, 0)
         center_den = max(lower_width - 1, 1)
-        for upper_idx in manifest_centered_window(upper_width, center_num, center_den, degree):
+        for upper_idx in centered_window(upper_width, center_num, center_den, degree):
             edge_set.add((lower_idx, upper_idx))
     for upper_idx in range(upper_width):
         center_num = upper_idx * max(lower_width - 1, 0)
         center_den = max(upper_width - 1, 1)
-        for lower_idx in manifest_centered_window(lower_width, center_num, center_den, degree):
+        for lower_idx in centered_window(lower_width, center_num, center_den, degree):
             edge_set.add((lower_idx, upper_idx))
     return [
         {"lower": lower_idx, "upper": upper_idx}
         for lower_idx, upper_idx in sorted(edge_set)
     ]
 
-
-def build_local_manifest(widths: list[int], degree: int, networks: int) -> dict[str, object]:
+def build_manifest(widths: list[int], degree: int, networks: int) -> dict[str, object]:
     pairs = []
     total_active = 0
     total_possible = 0
     for layer_idx in range(len(widths) - 1):
         lower_width = widths[layer_idx]
         upper_width = widths[layer_idx + 1]
-        edges = manifest_layer_pair_edges(lower_width, upper_width, degree)
+        edges = layer_pair_edges(lower_width, upper_width, degree)
         possible = lower_width * upper_width
         active = len(edges)
         total_active += active
@@ -539,8 +144,7 @@ def build_local_manifest(widths: list[int], degree: int, networks: int) -> dict[
         "layer_pairs": pairs,
     }
 
-
-def manifest_artifact_role_spec(meta: dict[str, object], kernel: str) -> dict[str, object] | None:
+def artifact_role_spec(meta: dict[str, object], kernel: str) -> dict[str, object] | None:
     roles = meta.get("roles")
     if not isinstance(roles, dict):
         return None
@@ -549,26 +153,9 @@ def manifest_artifact_role_spec(meta: dict[str, object], kernel: str) -> dict[st
         return None
     return spec
 
-
-def manifest_kernel_widths(kernel: str, hidden: int, meta: dict[str, object] | None = None) -> list[int]:
+def kernel_act_kinds(kernel: str, widths: list[int], meta: dict[str, object] | None = None) -> list[int]:
     if meta is not None:
-        spec = manifest_artifact_role_spec(meta, kernel)
-        if spec is not None and "widths" in spec:
-            widths = [int(v) for v in spec["widths"]]  # type: ignore[index]
-            if len(widths) < 2 or any(width <= 0 for width in widths):
-                raise ValueError(f"invalid widths for artifact role {kernel}: {widths}")
-            return widths
-    if kernel in {"value", "policy"}:
-        return [2, hidden, 4]
-    if kernel in {"transition", "encoder", "decoder"}:
-        top_dim = 6 if kernel == "transition" else 4
-        return [4, hidden, top_dim]
-    raise ValueError(f"unsupported artifact kernel: {kernel}")
-
-
-def manifest_kernel_act_kinds(kernel: str, widths: list[int], meta: dict[str, object] | None = None) -> list[int]:
-    if meta is not None:
-        spec = manifest_artifact_role_spec(meta, kernel)
+        spec = artifact_role_spec(meta, kernel)
         if spec is not None and "act_kinds" in spec:
             act_kinds = [int(v) for v in spec["act_kinds"]]  # type: ignore[index]
             if len(act_kinds) != len(widths):
@@ -580,19 +167,18 @@ def manifest_kernel_act_kinds(kernel: str, widths: list[int], meta: dict[str, ob
         return [0, 1, 0]
     return [1 for _ in widths]
 
-
 def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: int) -> dict[str, object]:
     data = np.load(artifact, allow_pickle=False)
     meta = json.loads(str(data["meta_json"]))
-    q_bits, frac_bits, numeric_name = manifest_artifact_q_format(meta)
+    q_bits, frac_bits, numeric_name = artifact_q_format(meta)
     q_min = -(1 << (q_bits - 1))
     q_max = (1 << (q_bits - 1)) - 1
 
     def quantize(value: float) -> int:
         return int(np.clip(np.rint(float(value) * (1 << frac_bits)), q_min, q_max))
     hidden = int(meta["hidden"])
-    widths = manifest_kernel_widths(kernel, hidden, meta)
-    manifest = build_local_manifest(widths, degree, networks)
+    widths = kernel_widths(kernel, hidden, meta)
+    manifest = build_manifest(widths, degree, networks)
 
     weight_arrays = [
         np.asarray(data[f"{kernel}_W{idx}"], dtype=np.float64)
@@ -673,8 +259,8 @@ def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: 
     manifest["active_edges_per_network"] = total_active
     manifest["possible_edges_per_network"] = total_possible
     manifest["edge_density"] = total_active / total_possible if total_possible else 0.0
-    manifest["act_kinds"] = manifest_kernel_act_kinds(kernel, widths, meta)
-    role_spec = manifest_artifact_role_spec(meta, kernel)
+    manifest["act_kinds"] = kernel_act_kinds(kernel, widths, meta)
+    role_spec = artifact_role_spec(meta, kernel)
     manifest["output_activation"] = (
         str(role_spec.get("output_activation", "linear"))
         if role_spec is not None
@@ -693,8 +279,7 @@ def build_artifact_manifest(artifact: Path, kernel: str, degree: int, networks: 
     ]
     return manifest
 
-
-def write_manifest_markdown(path: Path, manifest: dict[str, object]) -> None:
+def write_markdown(path: Path, manifest: dict[str, object]) -> None:
     pairs = manifest["layer_pairs"]
     assert isinstance(pairs, list)
     lines = [
@@ -744,271 +329,37 @@ def write_manifest_markdown(path: Path, manifest: dict[str, object]) -> None:
     )
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
+Q_ONE = 1 << FRAC_BITS
 
-def build_role_ownership_manifest(role: str, module: str, manifest: dict[str, object]) -> dict[str, object]:
-    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
-    networks = int(manifest.get("networks", 1))
-    pairs = manifest["layer_pairs"]
-    assert isinstance(pairs, list)
-    neurons: list[dict[str, object]] = []
-    synapses: list[dict[str, object]] = []
-    memories: list[dict[str, object]] = []
+def q_sat(value: int) -> int:
+    return max(Q_MIN, min(Q_MAX, int(value)))
 
-    for network in range(networks):
-        for layer_idx, width in enumerate(widths):
-            for neuron_idx in range(width):
-                neuron_id = f"{role}.net{network}.layer{layer_idx}.neuron{neuron_idx}"
-                neurons.append(
-                    {
-                        "id": neuron_id,
-                        "role": role,
-                        "module": module,
-                        "network": network,
-                        "layer": layer_idx,
-                        "index": neuron_idx,
-                        "owner_scope": "neuron",
-                        "state_owned": ["activity", "prediction_error", "bias"],
-                    }
-                )
-                memories.append(
-                    {
-                        "id": f"{neuron_id}.experience_memory",
-                        "owner": neuron_id,
-                        "owner_scope": "neuron",
-                        "fields": ["activity", "prediction_error"],
-                        "bounded": True,
-                        "role_wide": False,
-                    }
-                )
-        for pair_idx, pair in enumerate(pairs):
-            assert isinstance(pair, dict)
-            edges = pair["edges"]
-            assert isinstance(edges, list)
-            for edge_idx, edge in enumerate(edges):
-                assert isinstance(edge, dict)
-                src = f"{role}.net{network}.layer{int(pair['from_layer'])}.neuron{int(edge['lower'])}"
-                dst = f"{role}.net{network}.layer{int(pair['to_layer'])}.neuron{int(edge['upper'])}"
-                synapses.append(
-                    {
-                        "id": f"{dst}.synapse_from.layer{int(pair['from_layer'])}.neuron{int(edge['lower'])}",
-                        "role": role,
-                        "module": module,
-                        "network": network,
-                        "layer_pair": pair_idx,
-                        "edge_index": edge_idx,
-                        "source_neuron": src,
-                        "destination_neuron": dst,
-                        "owner": dst,
-                        "owner_scope": "synapse",
-                        "state_owned": ["weight", "eligibility", "slow_weight_if_enabled"],
-                    }
-                )
-    return {
-        "role": role,
-        "module": module,
-        "numeric": manifest.get("numeric"),
-        "widths": widths,
-        "networks": networks,
-        "neurons": neurons,
-        "synapses": synapses,
-        "local_memories": memories,
-        "counts": {
-            "neurons": len(neurons),
-            "synapses": len(synapses),
-            "local_memories": len(memories),
-        },
-    }
+def q_add(a: int, b: int) -> int:
+    return q_sat(a + b)
 
+def q_sub(a: int, b: int) -> int:
+    return q_sat(a - b)
 
-def build_engine_ownership_manifest(module: str, blocks: list[tuple[str, str, dict[str, object]]]) -> dict[str, object]:
-    roles = [build_role_ownership_manifest(role, block_module, manifest) for role, block_module, manifest in blocks]
-    return {
-        "schema": "neuron_synapse_ownership_manifest_v1",
-        "engine_module": module,
-        "global_coordination_allowed": ["clock", "reset", "phase", "fan_in_slot", "fixed_modulatory_scalars"],
-        "forbidden_global_owners": [
-            "central_replay_buffer",
-            "global_sampler",
-            "role_wide_experience_store",
-            "layer_wide_experience_store",
-            "central_training_datapath",
-        ],
-        "roles": roles,
-        "counts": {
-            "roles": len(roles),
-            "neurons": sum(int(role["counts"]["neurons"]) for role in roles),  # type: ignore[index]
-            "synapses": sum(int(role["counts"]["synapses"]) for role in roles),  # type: ignore[index]
-            "local_memories": sum(int(role["counts"]["local_memories"]) for role in roles),  # type: ignore[index]
-        },
-    }
-
-
-def audit_engine_ownership_manifest(manifest: dict[str, object]) -> dict[str, object]:
-    errors: list[str] = []
-    warnings: list[str] = []
-    roles = manifest.get("roles")
-    if not isinstance(roles, list) or not roles:
-        errors.append("roles must be a non-empty list")
-        roles = []
-    seen_neurons: set[str] = set()
-    seen_synapses: set[str] = set()
-    for role in roles:
-        if not isinstance(role, dict):
-            errors.append("role entry is not an object")
-            continue
-        role_name = str(role.get("role", "<missing>"))
-        neurons = role.get("neurons")
-        synapses = role.get("synapses")
-        memories = role.get("local_memories")
-        if not isinstance(neurons, list):
-            errors.append(f"{role_name}: neurons must be a list")
-            neurons = []
-        if not isinstance(synapses, list):
-            errors.append(f"{role_name}: synapses must be a list")
-            synapses = []
-        if not isinstance(memories, list):
-            errors.append(f"{role_name}: local_memories must be a list")
-            memories = []
-        role_neurons: set[str] = set()
-        for neuron in neurons:
-            if not isinstance(neuron, dict):
-                errors.append(f"{role_name}: neuron entry is not an object")
-                continue
-            neuron_id = str(neuron.get("id", ""))
-            if not neuron_id:
-                errors.append(f"{role_name}: neuron without id")
-                continue
-            if neuron_id in seen_neurons:
-                errors.append(f"duplicate neuron id: {neuron_id}")
-            seen_neurons.add(neuron_id)
-            role_neurons.add(neuron_id)
-            if neuron.get("owner_scope") != "neuron":
-                errors.append(f"{neuron_id}: owner_scope must be neuron")
-            state_owned = neuron.get("state_owned")
-            if not isinstance(state_owned, list) or not {"activity", "prediction_error", "bias"}.issubset(set(state_owned)):
-                errors.append(f"{neuron_id}: missing required neuron-owned state")
-        for synapse in synapses:
-            if not isinstance(synapse, dict):
-                errors.append(f"{role_name}: synapse entry is not an object")
-                continue
-            synapse_id = str(synapse.get("id", ""))
-            if not synapse_id:
-                errors.append(f"{role_name}: synapse without id")
-                continue
-            if synapse_id in seen_synapses:
-                errors.append(f"duplicate synapse id: {synapse_id}")
-            seen_synapses.add(synapse_id)
-            if synapse.get("owner_scope") != "synapse":
-                errors.append(f"{synapse_id}: owner_scope must be synapse")
-            owner = str(synapse.get("owner", ""))
-            destination = str(synapse.get("destination_neuron", ""))
-            source = str(synapse.get("source_neuron", ""))
-            if owner != destination:
-                errors.append(f"{synapse_id}: synapse owner must equal destination neuron")
-            if destination not in role_neurons:
-                errors.append(f"{synapse_id}: destination neuron is undeclared")
-            if source not in role_neurons:
-                errors.append(f"{synapse_id}: source neuron is undeclared")
-            state_owned = synapse.get("state_owned")
-            if not isinstance(state_owned, list) or "weight" not in state_owned:
-                errors.append(f"{synapse_id}: missing synapse-owned weight")
-        for memory in memories:
-            if not isinstance(memory, dict):
-                errors.append(f"{role_name}: memory entry is not an object")
-                continue
-            memory_id = str(memory.get("id", ""))
-            owner = str(memory.get("owner", ""))
-            if memory.get("owner_scope") != "neuron":
-                errors.append(f"{memory_id}: memory owner_scope must be neuron")
-            if owner not in role_neurons:
-                errors.append(f"{memory_id}: memory owner is undeclared")
-            if memory.get("bounded") is not True:
-                errors.append(f"{memory_id}: memory must be bounded")
-            if memory.get("role_wide") is not False:
-                errors.append(f"{memory_id}: memory must not be role-wide")
-    forbidden = manifest.get("forbidden_global_owners")
-    if not isinstance(forbidden, list) or not forbidden:
-        errors.append("forbidden_global_owners must be declared")
-    counts = manifest.get("counts")
-    if isinstance(counts, dict):
-        if int(counts.get("neurons", -1)) != len(seen_neurons):
-            errors.append("neuron count does not match declared neurons")
-        if int(counts.get("synapses", -1)) != len(seen_synapses):
-            errors.append("synapse count does not match declared synapses")
-    else:
-        errors.append("counts object is missing")
-    return {
-        "schema": "neuron_synapse_ownership_audit_v1",
-        "passed": not errors,
-        "errors": errors,
-        "warnings": warnings,
-        "counts": counts if isinstance(counts, dict) else {},
-    }
-
-
-def write_engine_ownership_artifacts(out_dir: Path, module: str, blocks: list[tuple[str, str, dict[str, object]]]) -> tuple[Path, Path, dict[str, object]]:
-    ownership_manifest = build_engine_ownership_manifest(module, blocks)
-    ownership_audit = audit_engine_ownership_manifest(ownership_manifest)
-    manifest_path = out_dir / "ownership_manifest.json"
-    audit_path = out_dir / "ownership_audit.json"
-    manifest_path.write_text(json.dumps(ownership_manifest, indent=2) + "\n", encoding="ascii")
-    audit_path.write_text(json.dumps(ownership_audit, indent=2) + "\n", encoding="ascii")
-    if ownership_audit.get("passed") is not True:
-        raise RuntimeError(f"ownership audit failed: {ownership_audit['errors']}")
-    return manifest_path, audit_path, ownership_audit
-
-
-TB_FRAC_BITS = 10
-TB_Q_ONE = 1 << TB_FRAC_BITS
-TB_Q_MAX = (1 << 13) - 1
-TB_Q_MIN = -(1 << 13)
-
-
-def tb_q_sat(value: int) -> int:
-    return max(TB_Q_MIN, min(TB_Q_MAX, int(value)))
-
-
-def tb_q_add(a: int, b: int) -> int:
-    return tb_q_sat(a + b)
-
-
-def tb_q_sub(a: int, b: int) -> int:
-    return tb_q_sat(a - b)
-
-
-def tb_q_mul(a: int, b: int) -> int:
+def q_mul(a: int, b: int) -> int:
     product = int(a) * int(b)
-    half = 1 << (TB_FRAC_BITS - 1)
-    magnitude = (abs(product) + half) >> TB_FRAC_BITS
-    return tb_q_sat(magnitude if product >= 0 else -magnitude)
+    half = 1 << (FRAC_BITS - 1)
+    magnitude = (abs(product) + half) >> FRAC_BITS
+    return q_sat(magnitude if product >= 0 else -magnitude)
 
-
-def tb_q_phi(value: int, act_kind: int) -> int:
+def q_phi(value: int, act_kind: int) -> int:
     if act_kind == 1:
         return 0 if value < 0 else value
     return value
 
-
-def tb_q_phi_prime(value: int, act_kind: int) -> int:
+def q_phi_prime(value: int, act_kind: int) -> int:
     if act_kind == 1:
-        return TB_Q_ONE if value > 0 else 0
-    return TB_Q_ONE
+        return Q_ONE if value > 0 else 0
+    return Q_ONE
 
+def q_from_float(value: float) -> int:
+    return q_sat(round(value * Q_ONE))
 
-def tb_q_from_float(value: float) -> int:
-    return tb_q_sat(round(value * TB_Q_ONE))
-
-
-def tb_clog2_width(value: int) -> int:
-    width = 1
-    span = 2
-    while span < max(value, 1):
-        width += 1
-        span <<= 1
-    return width
-
-
-def simulate_reference_tb(
+def simulate(
     manifest: dict[str, object],
     *,
     ticks: int,
@@ -1050,19 +401,19 @@ def simulate_reference_tb(
             for row in raw_bias  # type: ignore[union-attr]
         ]
     weights = [
-        [int(edge.get("weight_q", TB_Q_ONE)) for edge in edges]  # type: ignore[union-attr]
+        [int(edge.get("weight_q", Q_ONE)) for edge in edges]  # type: ignore[union-attr]
         for edges in [pair["edges"] for pair in pairs]  # type: ignore[index]
     ]
 
     default_init = [
-        tb_q_from_float(1.0),
-        tb_q_from_float(-0.5),
-        tb_q_from_float(0.25),
-        tb_q_from_float(0.0),
-        tb_q_from_float(0.75),
-        tb_q_from_float(-1.0),
-        tb_q_from_float(0.125),
-        tb_q_from_float(0.5),
+        q_from_float(1.0),
+        q_from_float(-0.5),
+        q_from_float(0.25),
+        q_from_float(0.0),
+        q_from_float(0.75),
+        q_from_float(-1.0),
+        q_from_float(0.125),
+        q_from_float(0.5),
     ]
     init = default_init[: widths[0]]
     if initial_x_q is None:
@@ -1076,7 +427,7 @@ def simulate_reference_tb(
             if len(values) > widths[layer_idx]:
                 raise ValueError(f"too many initial values for layer {layer_idx}")
             for idx, value in enumerate(values):
-                x[layer_idx][idx] = tb_q_sat(value)
+                x[layer_idx][idx] = q_sat(value)
 
     x_trace: list[list[list[int]]] = []
     eps_trace: list[list[list[int]]] = []
@@ -1091,32 +442,32 @@ def simulate_reference_tb(
 
         for lp, edges in enumerate(edge_lists):
             for edge_idx, (lower, upper) in enumerate(edges):
-                mu[lp + 1][upper] = tb_q_add(
+                mu[lp + 1][upper] = q_add(
                     mu[lp + 1][upper],
-                    tb_q_mul(weights[lp][edge_idx], tb_q_phi(x[lp][lower], act_kinds[lp])),
+                    q_mul(weights[lp][edge_idx], q_phi(x[lp][lower], act_kinds[lp])),
                 )
 
         for layer_idx, width in enumerate(widths):
             for idx in range(width):
-                next_eps[layer_idx][idx] = tb_q_sub(x[layer_idx][idx], mu[layer_idx][idx])
+                next_eps[layer_idx][idx] = q_sub(x[layer_idx][idx], mu[layer_idx][idx])
 
         for lp, edges in enumerate(edge_lists):
             for edge_idx, (lower, upper) in enumerate(edges):
-                back[lp][lower] = tb_q_add(back[lp][lower], tb_q_mul(weights[lp][edge_idx], next_eps[lp + 1][upper]))
+                back[lp][lower] = q_add(back[lp][lower], q_mul(weights[lp][edge_idx], next_eps[lp + 1][upper]))
 
         for layer_idx, width in enumerate(widths):
             for idx in range(width):
-                next_x[layer_idx][idx] = tb_q_add(x[layer_idx][idx], tb_q_mul(gamma_q, tb_q_sub(tb_q_mul(tb_q_phi_prime(x[layer_idx][idx], act_kinds[layer_idx]), back[layer_idx][idx]), next_eps[layer_idx][idx])))
+                next_x[layer_idx][idx] = q_add(x[layer_idx][idx], q_mul(gamma_q, q_sub(q_mul(q_phi_prime(x[layer_idx][idx], act_kinds[layer_idx]), back[layer_idx][idx]), next_eps[layer_idx][idx])))
 
         if learn:
             for layer_idx, width in enumerate(widths):
                 for idx in range(width):
-                    bias[layer_idx][idx] = tb_q_add(bias[layer_idx][idx], tb_q_mul(alpha_q, next_eps[layer_idx][idx]))
+                    bias[layer_idx][idx] = q_add(bias[layer_idx][idx], q_mul(alpha_q, next_eps[layer_idx][idx]))
             for lp, edges in enumerate(edge_lists):
                 for edge_idx, (lower, upper) in enumerate(edges):
-                    weights[lp][edge_idx] = tb_q_add(
+                    weights[lp][edge_idx] = q_add(
                         weights[lp][edge_idx],
-                        tb_q_mul(tb_q_mul(alpha_q, next_eps[lp + 1][upper]), tb_q_phi(x[lp][lower], act_kinds[lp])),
+                        q_mul(q_mul(alpha_q, next_eps[lp + 1][upper]), q_phi(x[lp][lower], act_kinds[lp])),
                     )
 
         x = next_x
@@ -1128,24 +479,19 @@ def simulate_reference_tb(
 
     return x_trace, eps_trace, bias_trace, weight_trace, init[: widths[0]]
 
-
-def tb_sv_q(value: int) -> str:
-    return f"-14'sd{abs(value)}" if value < 0 else f"14'sd{value}"
-
-
-def write_reference_tb(path: Path, *, module: str, manifest: dict[str, object], ticks: int, act_kind: int, gamma_q: int, alpha_q: int, learn: bool) -> None:
+def write_tb(path: Path, *, module: str, manifest: dict[str, object], ticks: int, act_kind: int, gamma_q: int, alpha_q: int, learn: bool) -> None:
     widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
     networks = int(manifest["networks"])
     max_width = max(widths)
-    net_addr_w = tb_clog2_width(networks)
-    layer_addr_w = tb_clog2_width(len(widths))
-    idx_addr_w = tb_clog2_width(max_width)
+    net_addr_w = clog2_width(networks)
+    layer_addr_w = clog2_width(len(widths))
+    idx_addr_w = clog2_width(max_width)
     pairs = manifest["layer_pairs"]
     assert isinstance(pairs, list)
     edge_counts = [int(pair["active_edges"]) for pair in pairs]  # type: ignore[index]
     active_edges_total = int(manifest["active_edges_per_network"])
     logical_neurons_total = int(manifest["logical_neurons_total"])
-    x_trace, eps_trace, bias_trace, weight_trace, init = simulate_reference_tb(
+    x_trace, eps_trace, bias_trace, weight_trace, init = simulate(
         manifest,
         ticks=ticks,
         act_kind=act_kind,
@@ -1165,8 +511,8 @@ def write_reference_tb(path: Path, *, module: str, manifest: dict[str, object], 
         "  logic state_reset_i = 1'b0;",
         "  logic tick_i = 1'b0;",
         f"  logic learn_enable_i = 1'b{1 if learn else 0};",
-        f"  logic signed [13:0] alpha_q_i = {tb_sv_q(alpha_q)};",
-        f"  logic signed [13:0] gamma_q_i = {tb_sv_q(gamma_q)};",
+        f"  logic signed [13:0] alpha_q_i = {sv_q(alpha_q)};",
+        f"  logic signed [13:0] gamma_q_i = {sv_q(gamma_q)};",
         "  logic load_x_i = 1'b0;",
         f"  logic [{net_addr_w - 1}:0] load_network_i = '0;",
         f"  logic [{layer_addr_w - 1}:0] load_layer_i = '0;",
@@ -1243,7 +589,7 @@ def write_reference_tb(path: Path, *, module: str, manifest: dict[str, object], 
         f"    if (logical_neurons_total_o !== 32'd{logical_neurons_total}) $fatal(1, \"neuron count mismatch\");",
     ]
     for idx, value in enumerate(init):
-        lines.append(f"    load_x({layer_addr_w}'d0, {idx_addr_w}'d{idx}, {tb_sv_q(value)});")
+        lines.append(f"    load_x({layer_addr_w}'d0, {idx_addr_w}'d{idx}, {sv_q(value)});")
     lines.append("")
 
     for tick_idx in range(ticks):
@@ -1253,17 +599,17 @@ def write_reference_tb(path: Path, *, module: str, manifest: dict[str, object], 
                 x_expected = x_trace[tick_idx][layer_idx][idx]
                 eps_expected = eps_trace[tick_idx][layer_idx][idx]
                 lines.append(
-                    f"    if (dut.x_state_q[0][{layer_idx}][{idx}] !== {tb_sv_q(x_expected)}) "
+                    f"    if (dut.x_state_q[0][{layer_idx}][{idx}] !== {sv_q(x_expected)}) "
                     f"$fatal(1, \"x mismatch tick {tick_idx + 1} l{layer_idx} i{idx}: got %0d\", dut.x_state_q[0][{layer_idx}][{idx}]);"
                 )
                 lines.append(
-                    f"    if (dut.eps_q[0][{layer_idx}][{idx}] !== {tb_sv_q(eps_expected)}) "
+                    f"    if (dut.eps_q[0][{layer_idx}][{idx}] !== {sv_q(eps_expected)}) "
                     f"$fatal(1, \"eps mismatch tick {tick_idx + 1} l{layer_idx} i{idx}: got %0d\", dut.eps_q[0][{layer_idx}][{idx}]);"
                 )
                 if learn:
                     bias_expected = bias_trace[tick_idx][layer_idx][idx]
                     lines.append(
-                        f"    if (dut.bias_q[0][{layer_idx}][{idx}] !== {tb_sv_q(bias_expected)}) "
+                        f"    if (dut.bias_q[0][{layer_idx}][{idx}] !== {sv_q(bias_expected)}) "
                         f"$fatal(1, \"bias mismatch tick {tick_idx + 1} l{layer_idx} i{idx}: got %0d\", dut.bias_q[0][{layer_idx}][{idx}]);"
                     )
         if learn:
@@ -1271,7 +617,7 @@ def write_reference_tb(path: Path, *, module: str, manifest: dict[str, object], 
                 for edge_idx in range(edge_count):
                     weight_expected = weight_trace[tick_idx][pair_idx][edge_idx]
                     lines.append(
-                        f"    if (dut.weight_q[0][{pair_idx}][{edge_idx}] !== {tb_sv_q(weight_expected)}) "
+                        f"    if (dut.weight_q[0][{pair_idx}][{edge_idx}] !== {sv_q(weight_expected)}) "
                         f"$fatal(1, \"weight mismatch tick {tick_idx + 1} pair{pair_idx} e{edge_idx}: got %0d\", dut.weight_q[0][{pair_idx}][{edge_idx}]);"
                     )
         lines.append("")
@@ -1289,6 +635,7 @@ def write_reference_tb(path: Path, *, module: str, manifest: dict[str, object], 
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+
 def sv_ident(value: str) -> str:
     out = re.sub(r"[^a-zA-Z0-9_$]", "_", value)
     if not out or out[0].isdigit():
@@ -1301,779 +648,140 @@ def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
 
 
-def run_local_rtl_stack() -> int:
-    build_dir = ROOT / "runs" / "rtl_local_replay"
-    build_dir.mkdir(parents=True, exist_ok=True)
-    for name, sources, top in LOCAL_RTL_STACK_TESTS:
-        output = build_dir / f"{top}.vvp"
-        compile_cmd = [
-            "iverilog",
-            "-g2012",
-            "-Wall",
-            "-o",
-            str(output),
-            *sources,
+def run_verilator_test(
+    testbench: Path,
+    top_module: str,
+    extra_args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+) -> None:
+    environment = os.environ.copy() if env is None else env
+    verilator = shutil.which("verilator")
+    compiler = shutil.which("g++")
+    if verilator is None or compiler is None:
+        missing = [
+            name for name, path in (("verilator", verilator), ("g++", compiler))
+            if path is None
         ]
-        print("+ " + " ".join(compile_cmd), flush=True)
-        subprocess.run(compile_cmd, cwd=ROOT, check=True)
-        run_cmd = ["vvp", str(output)]
-        print("+ " + " ".join(run_cmd), flush=True)
-        subprocess.run(run_cmd, cwd=ROOT, check=True)
+        raise SystemExit(
+            "ERROR: required HDL test tools not found: "
+            + ", ".join(missing)
+            + ". Install Verilator and g++ to run simulations."
+        )
 
-        lint_cmd = ["verilator", "--lint-only", "--timing", "--Wall", "--top-module", top, *sources]
-        print("+ " + " ".join(lint_cmd), flush=True)
-        subprocess.run(lint_cmd, cwd=ROOT, check=True)
-        print(f"local RTL stack stage PASS: {name}", flush=True)
-    print("local RTL stack PASS")
-    return 0
+    mdir = Path(environment.get("VERILATOR_MDIR", "obj_dir"))
+    if not mdir.is_absolute():
+        mdir = ROOT / mdir
+    mdir.mkdir(parents=True, exist_ok=True)
+    binary = mdir / f"V{top_module}"
+    dpi_source = mdir / "dpi_casts.cc"
+    dpi_source.write_text(
+        """#include <stdint.h>
+#include <string.h>
 
+extern "C" {
 
-LOCAL_TILE_MODULE = "local_pc_neuron_tile"
-LOCAL_TILE_FANIN = 4
-LOCAL_TILE_DATA_WIDTH = 16
-LOCAL_TILE_FRAC_BITS = 8
-LOCAL_TILE_ADDR_WIDTH = 6
+uint32_t real_to_f32(double r) {
+    float f = (float)r;
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    return u;
+}
 
+double f32_to_real(uint32_t u) {
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return (double)f;
+}
 
-def write_local_pc_neuron_tile_wrapper(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        f"""`default_nettype none
-
-module {LOCAL_TILE_MODULE} (
-  input  logic clk,
-  input  logic rst_n,
-  input  logic load_i,
-  input  logic [1:0] load_synapse_i,
-  input  logic signed [15:0] load_weight_i,
-  input  logic signed [15:0] load_eligibility_i,
-  input  logic live_write_i,
-  input  logic signed [15:0] live_activity_i,
-  input  logic signed [15:0] live_error_i,
-  input  logic recall_valid_i,
-  input  logic [5:0] recall_slot_i,
-  input  logic update_i,
-  input  logic signed [63:0] pre_activity_i,
-  input  logic signed [15:0] decay_i,
-  input  logic signed [15:0] learning_rate_i,
-  input  logic signed [15:0] precision_i,
-  input  logic signed [15:0] target_rate_i,
-  input  logic signed [15:0] transition_coupling_i,
-  output logic recall_valid_o,
-  output logic signed [15:0] recall_activity_o,
-  output logic signed [15:0] recall_error_o,
-  output logic signed [15:0] activation_sum_o,
-  output logic signed [63:0] weight_o,
-  output logic signed [63:0] eligibility_o,
-  output logic signed [63:0] target_weight_o,
-  output logic signed [63:0] adam_m_o,
-  output logic signed [63:0] adam_v_o
-);
-  local_pc_neuron #(
-    .FANIN({LOCAL_TILE_FANIN}),
-    .DATA_WIDTH({LOCAL_TILE_DATA_WIDTH}),
-    .FRAC_BITS({LOCAL_TILE_FRAC_BITS}),
-    .ADDR_WIDTH({LOCAL_TILE_ADDR_WIDTH})
-  ) u_tile (
-    .clk(clk),
-    .rst_n(rst_n),
-    .load_i(load_i),
-    .load_synapse_i(load_synapse_i),
-    .load_weight_i(load_weight_i),
-    .load_eligibility_i(load_eligibility_i),
-    .live_write_i(live_write_i),
-    .live_activity_i(live_activity_i),
-    .live_error_i(live_error_i),
-    .recall_valid_i(recall_valid_i),
-    .recall_slot_i(recall_slot_i),
-    .update_i(update_i),
-    .pre_activity_i(pre_activity_i),
-    .decay_i(decay_i),
-    .learning_rate_i(learning_rate_i),
-    .precision_i(precision_i),
-    .target_rate_i(target_rate_i),
-    .transition_coupling_i(transition_coupling_i),
-    .recall_valid_o(recall_valid_o),
-    .recall_activity_o(recall_activity_o),
-    .recall_error_o(recall_error_o),
-    .activation_sum_o(activation_sum_o),
-    .weight_o(weight_o),
-    .eligibility_o(eligibility_o),
-    .target_weight_o(target_weight_o),
-    .adam_m_o(adam_m_o),
-    .adam_v_o(adam_v_o)
-  );
-endmodule
-
-`default_nettype wire
+} // extern "C"
 """,
         encoding="ascii",
     )
 
-
-def local_tile_pin_order_lines() -> list[str]:
-    return [
-        "#S",
-        "@min_distance=2.0",
-        "clk",
-        "rst_n",
-        "load_i",
-        "load_synapse_i.*",
-        "load_weight_i.*",
-        "load_eligibility_i.*",
-        "live_write_i",
-        "live_activity_i.*",
-        "live_error_i.*",
-        "",
-        "#W",
-        "@min_distance=2.0",
-        "recall_valid_i",
-        "recall_slot_i.*",
-        "update_i",
-        "pre_activity_i.*",
-        "decay_i.*",
-        "learning_rate_i.*",
-        "precision_i.*",
-        "target_rate_i.*",
-        "transition_coupling_i.*",
-        "",
-        "#E",
-        "@min_distance=2.0",
-        "recall_valid_o",
-        "recall_activity_o.*",
-        "recall_error_o.*",
-        "activation_sum_o.*",
-        "",
-        "#N",
-        "@min_distance=2.0",
-        "weight_o.*",
-        "eligibility_o.*",
-        "target_weight_o.*",
-        "adam_m_o.*",
-        "adam_v_o.*",
-        "",
-    ]
-
-
-def write_local_tile_manifest(work_dir: Path, *, run_tag: str | None, openlane_ran: bool) -> dict[str, object]:
-    run_dir = work_dir / "runs" / run_tag if run_tag else None
-    gds = run_dir / "results" / "signoff" / f"{LOCAL_TILE_MODULE}.klayout.gds" if run_dir else None
-    final_def = run_dir / "results" / "final" / "def" / f"{LOCAL_TILE_MODULE}.def" if run_dir else None
-    gate_netlist = run_dir / "results" / "final" / "verilog" / "gl" / f"{LOCAL_TILE_MODULE}.v" if run_dir else None
-    manifest = {
-        "kind": "gds5_local_pc_neuron_tile_optimizer_target_precision_transition",
-        "hardware_claim": "local_tile_gds_only",
-        "walker_full_engine": False,
-        "anchor": "transition_precision_epistemic_batch64_warmup5000_three_seed",
-        "top_module": LOCAL_TILE_MODULE,
-        "fanin": LOCAL_TILE_FANIN,
-        "data_width": LOCAL_TILE_DATA_WIDTH,
-        "frac_bits": LOCAL_TILE_FRAC_BITS,
-        "addr_width": LOCAL_TILE_ADDR_WIDTH,
-        "replay_slots": 1 << LOCAL_TILE_ADDR_WIDTH,
-        "batch64_capacity": True,
-        "local_replay_owner": True,
-        "synapse_owned_weight": True,
-        "synapse_owned_eligibility": True,
-        "batch64_grad_accumulator": True,
-        "adam_state": True,
-        "target_state": True,
-        "entropy_precision_state": True,
-        "transition_coupling_path": True,
-        "openlane_ran": openlane_ran,
-        "run_tag": run_tag,
-        "gds": str(gds) if gds and gds.exists() else None,
-        "def": str(final_def) if final_def and final_def.exists() else None,
-        "gate_netlist": str(gate_netlist) if gate_netlist and gate_netlist.exists() else None,
-        "status": "gds5_complete" if gds and gds.exists() else "prepared",
-        "implemented_steps": [
-            "per-synapse batch64 gradient accumulator",
-            "per-synapse Adam-equivalent m/v optimizer state",
-            "per-synapse target slow copy",
-            "explicit precision/temperature modulation input",
-            "transition-coupling gradient input path",
-        ],
-        "next_steps": [
-            "replace autograd role updates with PC/local gradient role-by-role",
-            "compose multiple tiles into a role block",
-            "route a five-role skeleton",
-        ],
-    }
-    (work_dir / "gds5_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
-    return manifest
-
-
-def prepare_local_tile_gds(work_dir: Path) -> dict[str, object]:
-    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
-    wrapper = work_dir / "src" / f"{LOCAL_TILE_MODULE}.sv"
-    write_local_pc_neuron_tile_wrapper(wrapper)
-    sources = [
-        ROOT / "rtl" / "local_replay_memory.sv",
-        ROOT / "rtl" / "local_replay_neuron.sv",
-        ROOT / "rtl" / "local_pc_synapse.sv",
-        ROOT / "rtl" / "local_pc_neuron.sv",
-        wrapper,
-    ]
-    prepare_plain_openlane(
-        work_dir=work_dir,
-        module=LOCAL_TILE_MODULE,
-        sources=sources,
-        pin_order_lines=local_tile_pin_order_lines(),
-        clock_period=100.0,
-        die_area="0 0 1600 1600",
-        core_area="40 40 1560 1560",
-        density=0.45,
-        core_util=25,
-        heuristic_diodes=False,
-        diode_on_ports="none",
-        run_signoff=False,
-        extra_config={
-            "DESIGN_IS_CORE": False,
-            "FP_PDN_MULTILAYER": False,
-            "SYNTH_ELABORATE_ONLY": False,
-        },
-    )
-    return write_local_tile_manifest(work_dir, run_tag=None, openlane_ran=False)
-
-
-def run_local_tile_gds(work_dir: Path, *, run_tag: str, cpus: int, memory: str, timeout_min: int | None) -> dict[str, object]:
-    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
-    prepare_local_tile_gds(work_dir)
-    run_openlane_docker(work_dir=work_dir, run_tag=run_tag, cpus=cpus, memory=memory, timeout_min=timeout_min)
-    return write_local_tile_manifest(work_dir, run_tag=run_tag, openlane_ran=True)
-
-
-HIERARCHY_SUPPORT_SV = [
-    ROOT / "rtl" / "local_replay_memory.sv",
-    ROOT / "rtl" / "local_replay_neuron.sv",
-    ROOT / "rtl" / "local_pc_synapse.sv",
-    ROOT / "rtl" / "local_pc_neuron.sv",
-]
-
-
-def hierarchy_pin_order_lines(kind: str) -> list[str]:
-    common_west = [
-        "load_i", "load_neuron_i", "load_weight_i.*", "load_eligibility_i.*",
-        "live_write_i", "live_activity_i.*", "live_error_i.*", "recall_valid_i",
-        "recall_slot_i.*", "update_i", "decay_i.*", "learning_rate_i.*",
-        "precision_i.*", "target_rate_i.*", "transition_coupling_i.*",
-    ]
-    if kind == "five_role":
-        common_west.insert(1, "load_role_i.*")
-        east = ["recall_valid_o", "policy_activity_o.*", "value_activity_o.*"]
-        north: list[str] = []
-    else:
-        east = ["recall_valid_o", "recall_activity_o.*", "recall_error_o.*", "activation_sum_o.*"]
-        north = ["weight_o.*", "target_weight_o.*", "adam_m_o.*", "adam_v_o.*"]
-    return [
-        "#S", "@min_distance=2.0", "clk", "rst_n", "",
-        "#W", "@min_distance=2.0", *common_west, "",
-        "#E", "@min_distance=2.0", *east, "",
-        "#N", "@min_distance=2.0", *north, "",
-    ]
-
-
-def hierarchy_manifest(work_dir: Path, *, kind: str, module: str, run_tag: str | None, openlane_ran: bool) -> dict[str, object]:
-    run_dir = work_dir / "runs" / run_tag if run_tag else None
-    gds = run_dir / "results" / "signoff" / f"{module}.klayout.gds" if run_dir else None
-    final_def = run_dir / "results" / "final" / "def" / f"{module}.def" if run_dir else None
-    gate_netlist = run_dir / "results" / "final" / "verilog" / "gl" / f"{module}.v" if run_dir else None
-    manifest = {
-        "kind": kind,
-        "hardware_claim": "hierarchical_gds_skeleton_only",
-        "walker_full_engine": False,
-        "module": module,
-        "openlane_ran": openlane_ran,
-        "run_tag": run_tag,
-        "gds": str(gds) if gds and gds.exists() else None,
-        "def": str(final_def) if final_def and final_def.exists() else None,
-        "gate_netlist": str(gate_netlist) if gate_netlist and gate_netlist.exists() else None,
-        "status": "complete" if gds and gds.exists() else "prepared",
-        "preserves": [
-            "local tile-owned replay memory",
-            "per-synapse batch64 accumulator",
-            "per-synapse optimizer state",
-            "per-synapse target copy",
-            "explicit precision and transition-coupling inputs",
-        ],
-    }
-    (work_dir / f"{kind}_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
-    return manifest
-
-
-def prepare_hierarchy_gds(work_dir: Path, *, kind: str) -> dict[str, object]:
-    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
-    run_signoff = kind in {"gds8_role_block_signoff", "gds9_five_role_signoff", "gds10_role_block_clean", "gds10_five_role_clean"}
-    clean_physical = kind in {"gds10_role_block_clean", "gds10_five_role_clean"}
-    if kind in {"gds6_role_block", "gds8_role_block_signoff", "gds10_role_block_clean"}:
-        module = "local_pc_role_block"
-        sources = [*HIERARCHY_SUPPORT_SV, ROOT / "rtl" / "local_pc_role_block.sv"]
-        if clean_physical:
-            die_area, core_area, density, util = "0 0 2800 2800", "100 100 2700 2700", 0.28, 14
-        else:
-            die_area, core_area, density, util = "0 0 2200 2200", "50 50 2150 2150", 0.42, 25
-        pins = hierarchy_pin_order_lines("role_block")
-    elif kind in {"gds7_five_role_skeleton", "gds9_five_role_signoff", "gds10_five_role_clean"}:
-        module = "local_pc_five_role_skeleton"
-        sources = [*HIERARCHY_SUPPORT_SV, ROOT / "rtl" / "local_pc_role_block.sv", ROOT / "rtl" / "local_pc_five_role_skeleton.sv"]
-        if clean_physical:
-            die_area, core_area, density, util = "0 0 5000 5000", "140 140 4860 4860", 0.24, 12
-        else:
-            die_area, core_area, density, util = "0 0 3600 3600", "80 80 3520 3520", 0.35, 20
-        pins = hierarchy_pin_order_lines("five_role")
-    else:
-        raise ValueError(f"unknown hierarchy kind: {kind}")
-    extra_config = {"DESIGN_IS_CORE": False, "FP_PDN_MULTILAYER": False}
-    if clean_physical:
-        extra_config.update({
-            "RUN_HEURISTIC_DIODE_INSERTION": True,
-            "DIODE_ON_PORTS": "both",
-            "HEURISTIC_ANTENNA_THRESHOLD": 75,
-            "HEURISTIC_ANTENNA_INSERTION_MODE": "balanced",
-            "GRT_REPAIR_ANTENNAS": True,
-            "GRT_ANT_ITERS": 64,
-            "GRT_MAX_DIODE_INS_ITERS": 64,
-            "GRT_ANT_MARGIN": 25,
-            "MAX_FANOUT_CONSTRAINT": 64,
-            "PL_RESIZER_MAX_SLEW_MARGIN": 35,
-            "PL_RESIZER_MAX_CAP_MARGIN": 20,
-            "GLB_RESIZER_MAX_SLEW_MARGIN": 25,
-            "GLB_RESIZER_MAX_CAP_MARGIN": 15,
-            "GRT_ADJUSTMENT": 0.18,
-            "DRT_OPT_ITERS": 40,
-        })
-    prepare_plain_openlane(
-        work_dir=work_dir,
-        module=module,
-        sources=sources,
-        pin_order_lines=pins,
-        clock_period=100.0,
-        die_area=die_area,
-        core_area=core_area,
-        density=density,
-        core_util=util,
-        heuristic_diodes=clean_physical,
-        diode_on_ports="both" if clean_physical else "none",
-        run_signoff=run_signoff,
-        extra_config=extra_config,
-    )
-    return hierarchy_manifest(work_dir, kind=kind, module=module, run_tag=None, openlane_ran=False)
-
-
-def run_hierarchy_gds(work_dir: Path, *, kind: str, run_tag: str, cpus: int, memory: str, timeout_min: int | None) -> dict[str, object]:
-    work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
-    prepared = prepare_hierarchy_gds(work_dir, kind=kind)
-    module = str(prepared["module"])
-    run_openlane_docker(work_dir=work_dir, run_tag=run_tag, cpus=cpus, memory=memory, timeout_min=timeout_min)
-    return hierarchy_manifest(work_dir, kind=kind, module=module, run_tag=run_tag, openlane_ran=True)
-
-
-def default_local_rtl_engine_manifest() -> dict:
-    return {
-        "module": "local_rtl_engine_stub",
-        "roles": [
-            {"name": name, "index": idx, "neurons": 2, "fanin": 1}
-            for idx, name in enumerate(LOCAL_RTL_ENGINE_ROLES)
-        ],
-        "data_width": 16,
-        "frac_bits": 8,
-        "addr_width": 4,
-        "batch_size": 16,
-    }
-
-
-def load_local_rtl_engine_manifest(path: Path | None) -> dict:
-    manifest = default_local_rtl_engine_manifest()
-    if path is not None:
-        loaded = json.loads(path.read_text(encoding="ascii"))
-        manifest.update(loaded)
-    roles = manifest.get("roles", [])
-    if not roles:
-        raise ValueError("local RTL engine manifest must declare at least one role")
-    if len(roles) > 8:
-        raise ValueError("generated smoke shell supports up to 8 roles")
-    for idx, role in enumerate(roles):
-        role.setdefault("index", idx)
-        role.setdefault("neurons", 2)
-        role.setdefault("fanin", 1)
-        if role["neurons"] != 2 or role["fanin"] != 1:
-            raise ValueError("current generated shell requires neurons=2 and fanin=1 per role")
-    return manifest
-
-
-def write_generated_local_rtl_engine(out_dir: Path, manifest: dict) -> tuple[Path, Path, Path]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rtl_dir = out_dir / "rtl"
-    tb_dir = out_dir / "tb"
-    rtl_dir.mkdir(parents=True, exist_ok=True)
-    tb_dir.mkdir(parents=True, exist_ok=True)
-
-    module_name = sv_ident(str(manifest.get("module", "local_rtl_engine_stub")))
-    tb_module = f"tb_{module_name}"
-    roles = manifest["roles"]
-    engine_path = rtl_dir / f"{module_name}.sv"
-    tb_path = tb_dir / f"{tb_module}.sv"
-    manifest_path = out_dir / "manifest.json"
-
-    port_decls = [
-        "input  logic clk",
-        "input  logic rst_n",
-        "input  logic recall_start_i",
-        "input  logic load_i",
-        "input  logic [2:0] load_role_i",
-        "input  logic load_neuron_i",
-        "input  logic signed [DATA_WIDTH-1:0] load_weight_i",
-        "input  logic signed [DATA_WIDTH-1:0] load_eligibility_i",
-        "input  logic live_write_i",
-        "input  logic update_i",
-        "input  logic signed [DATA_WIDTH-1:0] decay_i",
-        "input  logic signed [DATA_WIDTH-1:0] learning_rate_i",
-        "output logic recall_valid_o",
-        "output logic recall_done_o",
-    ]
-    for role in roles:
-        ident = sv_ident(role["name"])
-        port_decls.extend([
-            f"input  logic signed [DATA_WIDTH-1:0] {ident}_activity_i",
-            f"input  logic signed [DATA_WIDTH-1:0] {ident}_error_i",
-            f"output logic signed [DATA_WIDTH-1:0] {ident}_sum_o",
-            f"output logic signed [DATA_WIDTH-1:0] {ident}_recall_activity_o",
-        ])
-
-    lines = [
-        "`default_nettype none",
-        "/* verilator lint_off DECLFILENAME */",
-        "",
-        "// Generated composition smoke shell: five named roles built from local PC network slices.",
-        f"module {module_name} #(",
-        "  parameter integer DATA_WIDTH = 16,",
-        "  parameter integer FRAC_BITS = 8,",
-        "  parameter integer ADDR_WIDTH = 4,",
-        "  parameter integer BATCH_SIZE = 16",
-        ")(",
-    ]
-    for idx, decl in enumerate(port_decls):
-        comma = "," if idx + 1 < len(port_decls) else ""
-        lines.append(f"  {decl}{comma}")
-    lines.extend([
-        ");",
-        f"  localparam integer ROLE_COUNT = {len(roles)};",
-        "  logic [ROLE_COUNT-1:0] role_valid;",
-        "  logic [ROLE_COUNT-1:0] role_done;",
-        "  assign recall_valid_o = &role_valid;",
-        "  assign recall_done_o = &role_done;",
-        "  logic signed [DATA_WIDTH-1:0] precision_const = 16'sd256;",
-        "  logic signed [DATA_WIDTH-1:0] target_rate_const = 16'sd13;",
-        "  logic signed [DATA_WIDTH-1:0] transition_coupling_const = '0;",
-        "",
-    ])
-
-    for role_pos, role in enumerate(roles):
-        ident = sv_ident(role["name"])
-        role_index = int(role["index"])
-        lines.extend([
-            "  /* verilator lint_off UNUSEDSIGNAL */",
-            f"  logic signed [DATA_WIDTH-1:0] {ident}_n1_sum;",
-            f"  logic signed [DATA_WIDTH-1:0] {ident}_n1_recall_activity;",
-            "  /* verilator lint_on UNUSEDSIGNAL */",
-            f"  local_pc_network_slice #(",
-            "    .DATA_WIDTH(DATA_WIDTH),",
-            "    .FRAC_BITS(FRAC_BITS),",
-            "    .ADDR_WIDTH(ADDR_WIDTH),",
-            "    .BATCH_SIZE(BATCH_SIZE)",
-            f"  ) u_{ident} (",
-            "    .clk(clk),",
-            "    .rst_n(rst_n),",
-            "    .recall_start_i(recall_start_i),",
-            f"    .load_i(load_i && (load_role_i == 3'd{role_index})),",
-            "    .load_neuron_i(load_neuron_i),",
-            "    .load_weight_i(load_weight_i),",
-            "    .load_eligibility_i(load_eligibility_i),",
-            "    .live_write_i(live_write_i),",
-            f"    .neuron0_activity_i({ident}_activity_i),",
-            f"    .neuron0_error_i({ident}_error_i),",
-            f"    .neuron1_activity_i({ident}_activity_i),",
-            f"    .neuron1_error_i({ident}_error_i),",
-            "    .update_i(update_i),",
-            "    .decay_i(decay_i),",
-            "    .learning_rate_i(learning_rate_i),",
-            "    .precision_i(precision_const),",
-            "    .target_rate_i(target_rate_const),",
-            "    .transition_coupling_i(transition_coupling_const),",
-            f"    .recall_valid_o(role_valid[{role_pos}]),",
-            f"    .recall_done_o(role_done[{role_pos}]),",
-            f"    .neuron0_sum_o({ident}_sum_o),",
-            f"    .neuron1_sum_o({ident}_n1_sum),",
-            f"    .neuron0_recall_activity_o({ident}_recall_activity_o),",
-            f"    .neuron1_recall_activity_o({ident}_n1_recall_activity)",
-            "  );",
-            "",
-        ])
-    lines.extend([
-        "endmodule",
-        "",
-        "/* verilator lint_on DECLFILENAME */",
-        "`default_nettype wire",
-        "",
-    ])
-    engine_path.write_text("\n".join(lines), encoding="ascii")
-
-    tb = [
-        "`default_nettype none",
-        "",
-        f"module {tb_module};",
-        "  localparam integer DATA_WIDTH = 16;",
-        "",
-        "  logic clk;",
-        "  logic rst_n;",
-        "  logic recall_start;",
-        "  logic load;",
-        "  logic [2:0] load_role;",
-        "  logic load_neuron;",
-        "  logic signed [DATA_WIDTH-1:0] load_weight;",
-        "  logic signed [DATA_WIDTH-1:0] load_eligibility;",
-        "  logic live_write;",
-        "  logic update;",
-        "  logic signed [DATA_WIDTH-1:0] decay;",
-        "  logic signed [DATA_WIDTH-1:0] learning_rate;",
-        "  logic recall_valid;",
-        "  logic recall_done;",
-    ]
-    for role in roles:
-        ident = sv_ident(role["name"])
-        tb.extend([
-            f"  logic signed [DATA_WIDTH-1:0] {ident}_activity;",
-            f"  logic signed [DATA_WIDTH-1:0] {ident}_error;",
-            f"  logic signed [DATA_WIDTH-1:0] {ident}_sum;",
-            f"  logic signed [DATA_WIDTH-1:0] {ident}_recall_activity;",
-        ])
-    tb.extend([
-        "  integer i;",
-        "  integer observed;",
-        "",
-        "  always #5 clk = !clk;",
-        "",
-        f"  {module_name} dut (",
-        "    .clk(clk),",
-        "    .rst_n(rst_n),",
-        "    .recall_start_i(recall_start),",
-        "    .load_i(load),",
-        "    .load_role_i(load_role),",
-        "    .load_neuron_i(load_neuron),",
-        "    .load_weight_i(load_weight),",
-        "    .load_eligibility_i(load_eligibility),",
-        "    .live_write_i(live_write),",
-        "    .update_i(update),",
-        "    .decay_i(decay),",
-        "    .learning_rate_i(learning_rate),",
-        "    .recall_valid_o(recall_valid),",
-        "    .recall_done_o(recall_done),",
-    ])
-    role_ports = []
-    for role in roles:
-        ident = sv_ident(role["name"])
-        role_ports.extend([
-            f"    .{ident}_activity_i({ident}_activity)",
-            f"    .{ident}_error_i({ident}_error)",
-            f"    .{ident}_sum_o({ident}_sum)",
-            f"    .{ident}_recall_activity_o({ident}_recall_activity)",
-        ])
-    for idx, line in enumerate(role_ports):
-        comma = "," if idx + 1 < len(role_ports) else ""
-        tb.append(f"{line}{comma}")
-    tb.extend([
-        "  );",
-        "",
-        "  task load_role_weight(input logic [2:0] role, input logic neuron, input logic signed [DATA_WIDTH-1:0] value);",
-        "    begin",
-        "      @(negedge clk);",
-        "      load = 1'b1;",
-        "      load_role = role;",
-        "      load_neuron = neuron;",
-        "      load_weight = value;",
-        "      load_eligibility = '0;",
-        "      @(posedge clk);",
-        "      @(negedge clk);",
-        "      load = 1'b0;",
-        "    end",
-        "  endtask",
-        "",
-        "  initial begin",
-        "    clk = 1'b0;",
-        "    rst_n = 1'b0;",
-        "    recall_start = 1'b0;",
-        "    load = 1'b0;",
-        "    load_role = '0;",
-        "    load_neuron = 1'b0;",
-        "    load_weight = '0;",
-        "    load_eligibility = '0;",
-        "    live_write = 1'b0;",
-        "    update = 1'b0;",
-        "    decay = 16'sd230;",
-        "    learning_rate = 16'sd26;",
-        "    observed = 0;",
-    ])
-    for role_pos, role in enumerate(roles):
-        ident = sv_ident(role["name"])
-        tb.extend([
-            f"    {ident}_activity = '0;",
-            f"    {ident}_error = '0;",
-        ])
-    tb.extend([
-        "",
-        "    repeat (3) @(posedge clk);",
-        "    rst_n = 1'b1;",
-        "",
-    ])
-    for role_pos, role in enumerate(roles):
-        role_index = int(role["index"])
-        tb.extend([
-            f"    load_role_weight(3'd{role_index}, 1'b0, 16'sd{256 + 32 * role_pos});",
-            f"    load_role_weight(3'd{role_index}, 1'b1, 16'sd{384 + 32 * role_pos});",
-        ])
-    tb.extend([
-        "",
-        "    for (i = 0; i < 16; i = i + 1) begin",
-        "      @(negedge clk);",
-        "      live_write = 1'b1;",
-    ])
-    for role_pos, role in enumerate(roles):
-        ident = sv_ident(role["name"])
-        tb.extend([
-            f"      {ident}_activity = 16'sd{256 + 64 * role_pos} + i[15:0];",
-            f"      {ident}_error = 16'sd{16 + role_pos};",
-        ])
-    tb.extend([
-        "      @(posedge clk);",
-        "    end",
-        "    @(negedge clk);",
-        "    live_write = 1'b0;",
-        "",
-        "    @(negedge clk);",
-        "    recall_start = 1'b1;",
-        "    @(negedge clk);",
-        "    recall_start = 1'b0;",
-        "",
-        "    while (observed < 1) begin",
-        "      @(posedge clk);",
-        "      if (recall_valid) begin",
-        "        observed = observed + 1;",
-        "      end",
-        "    end",
-        "    #1;",
-        "    if (^recall_done === 1'bx) $fatal(1, \"recall_done unknown\");",
-        "",
-    ])
-    for role in roles:
-        ident = sv_ident(role["name"])
-        tb.extend([
-            f"    if (^{ident}_recall_activity === 1'bx) $fatal(1, \"{ident} recalled activity unknown\");",
-            f"    if (^{ident}_sum === 1'bx) $fatal(1, \"{ident} sum unknown\");",
-        ])
-    tb.extend([
-        "    update = 1'b1;",
-        "    @(posedge clk);",
-        "    @(negedge clk);",
-        "    update = 1'b0;",
-        "",
-        f"    $display(\"generated local RTL engine stub PASS: roles={len(roles)}\");",
-        "    $finish;",
-        "  end",
-        "endmodule",
-        "",
-        "`default_nettype wire",
-        "",
-    ])
-    tb_path.write_text("\n".join(tb), encoding="ascii")
-
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
-    return engine_path, tb_path, manifest_path
-
-
-def run_generated_local_rtl_engine(manifest_path: Path | None, out_dir: Path | None) -> int:
-    manifest = load_local_rtl_engine_manifest(manifest_path)
-    build_root = out_dir or Path("runs/local_rtl_engine_stub")
-    build_root = build_root if build_root.is_absolute() else ROOT / build_root
-    engine_path, tb_path, written_manifest = write_generated_local_rtl_engine(build_root, manifest)
-    build_dir = build_root / "build"
-    build_dir.mkdir(parents=True, exist_ok=True)
-
-    sources = [
-        "rtl/local_replay_memory.sv",
-        "rtl/local_replay_neuron.sv",
-        "rtl/local_pc_synapse.sv",
-        "rtl/local_pc_neuron.sv",
-        "rtl/local_pc_network_slice.sv",
-        str(engine_path.relative_to(ROOT)),
-        str(tb_path.relative_to(ROOT)),
-    ]
-    tb_top = f"tb_{sv_ident(str(manifest.get('module', 'local_rtl_engine_stub')))}"
-    output = build_dir / f"{tb_top}.vvp"
-    compile_cmd = ["iverilog", "-g2012", "-Wall", "-o", str(output), *sources]
-    print("+ " + " ".join(compile_cmd), flush=True)
-    subprocess.run(compile_cmd, cwd=ROOT, check=True)
-    run_cmd = ["vvp", str(output)]
-    print("+ " + " ".join(run_cmd), flush=True)
-    subprocess.run(run_cmd, cwd=ROOT, check=True)
-    lint_cmd = ["verilator", "--lint-only", "--timing", "--Wall", "--top-module", tb_top, *sources]
-    print("+ " + " ".join(lint_cmd), flush=True)
-    subprocess.run(lint_cmd, cwd=ROOT, check=True)
-    print(json.dumps({"generated_local_rtl_engine_stub": "PASS", "manifest": str(written_manifest.relative_to(ROOT))}, indent=2))
-    return 0
-
-def run_verilator(
-    testbench: str,
-    top_module: str,
-    *extra: str,
-    env: dict[str, str] | None = None,
-) -> None:
-    """Build and run one generated SystemVerilog testbench."""
-    effective_env = os.environ.copy() if env is None else env
-    missing = [tool for tool in ("verilator", "g++", "make") if shutil.which(tool) is None]
-    if missing:
-        raise RuntimeError(f"missing RTL test dependencies: {', '.join(missing)}")
-
-    testbench_path = Path(testbench)
-    if not testbench_path.is_absolute():
-        testbench_path = ROOT / testbench_path
-    build_dir = Path(effective_env.get("VERILATOR_MDIR", "obj_dir"))
-    if not build_dir.is_absolute():
-        build_dir = ROOT / build_dir
-    build_dir.mkdir(parents=True, exist_ok=True)
-    binary = build_dir / f"V{top_module}"
-
-    separator = extra.index("--") if "--" in extra else len(extra)
-    verilator_extra = list(extra[:separator])
-    simulation_extra = list(extra[separator + 1 :]) if separator < len(extra) else []
-    timing_mode = "--no-timing" if effective_env.get("VERILATOR_NO_TIMING") == "1" else "--timing"
     flags = [
-        "-sv", "--binary", timing_mode, "-Wno-fatal",
+        "-sv", "--binary", "--timing", "-Wno-fatal",
         "-Wno-TIMESCALEMOD", "-Wno-WIDTHTRUNC", "-Wno-WIDTHEXPAND",
         "-Wno-DECLFILENAME", "-Wno-GENUNNAMED", "-Wno-VARHIDDEN",
         "-Wno-PROCASSINIT", "-Wno-UNUSEDSIGNAL", "-Wno-UNOPTFLAT",
         "-Wno-UNSIGNED", "-Wno-UNDRIVEN", "-Wno-LATCH",
-        "-Wno-WIDTHCONCAT", "--Mdir", str(build_dir),
+        "-Wno-WIDTHCONCAT", "--Mdir", str(mdir),
     ]
-    optional_flags = {
-        "VERILATOR_BUILD_JOBS": "--build-jobs",
-        "VERILATOR_VERILATE_JOBS": "--verilate-jobs",
-        "VERILATOR_THREADS": "--threads",
-        "VERILATOR_OUTPUT_SPLIT": "--output-split",
-        "VERILATOR_OUTPUT_SPLIT_CFUNCS": "--output-split-cfuncs",
-    }
-    for variable, flag in optional_flags.items():
-        if effective_env.get(variable):
-            flags.extend((flag, effective_env[variable]))
+    env_options = (
+        ("VERILATOR_BUILD_JOBS", "--build-jobs"),
+        ("VERILATOR_VERILATE_JOBS", "--verilate-jobs"),
+        ("VERILATOR_THREADS", "--threads"),
+        ("VERILATOR_OUTPUT_SPLIT", "--output-split"),
+        ("VERILATOR_OUTPUT_SPLIT_CFUNCS", "--output-split-cfuncs"),
+    )
+    for variable, option in env_options:
+        value = environment.get(variable)
+        if value:
+            flags.extend([option, value])
 
-    if effective_env.get("VERILATOR_REUSE_BINARY", "0") != "1" or not binary.is_file():
-        run(
-            [
-                "verilator", *flags, *verilator_extra, str(testbench_path),
-                "--top-module", top_module,
-            ],
-            env=effective_env,
+    if environment.get("VERILATOR_REUSE_BINARY") != "1" or not binary.is_file():
+        command = [
+            verilator,
+            *flags,
+            *extra_args,
+            str(testbench if testbench.is_absolute() else ROOT / testbench),
+            "--top-module",
+            top_module,
+            "--exe",
+            str(dpi_source),
+        ]
+        run(command, env=environment)
+    run([str(binary)], env=environment)
+
+
+def write_topology_manifest(
+    *,
+    artifact: Path | None,
+    kernel: str | None,
+    widths: list[int] | None,
+    degree: int,
+    networks: int,
+    out_json: Path,
+    out_md: Path,
+) -> dict[str, object]:
+    if degree <= 0:
+        raise ValueError("--degree must be positive")
+    if networks <= 0:
+        raise ValueError("--networks must be positive")
+    if (artifact is None) != (kernel is None):
+        raise ValueError("artifact and kernel must be provided together")
+    if artifact is None and widths is None:
+        raise ValueError("provide either widths or artifact/kernel")
+    if artifact is not None and kernel is not None:
+        manifest = build_artifact_manifest(artifact, kernel, degree, networks)
+    else:
+        assert widths is not None
+        if len(widths) < 2 or any(width <= 0 for width in widths):
+            raise ValueError("widths must contain at least two positive layer sizes")
+        manifest = build_manifest(widths, degree, networks)
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_md.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii")
+    write_markdown(out_md, manifest)
+    print(
+        json.dumps(
+            {
+                key: manifest[key]
+                for key in (
+                    "widths",
+                    "layers",
+                    "networks",
+                    "degree",
+                    "logical_neurons_total",
+                    "active_edges_per_network",
+                    "possible_edges_per_network",
+                    "edge_density",
+                )
+            },
+            indent=2,
         )
-    run([str(binary), *simulation_extra], env=effective_env)
+    )
+    return manifest
 
 
 def rel(path: Path) -> str:
@@ -2604,6 +1312,8 @@ def write_reference_role_rtl(
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+
+
 def write_local_core_role_rtl(
     path: Path,
     *,
@@ -2636,9 +1346,6 @@ def write_local_core_role_rtl(
     wire_lines: list[str] = []
     inst_lines: list[str] = []
     output_lines: list[str] = []
-    replay_wire_lines: list[str] = []
-    replay_inst_lines: list[str] = []
-    replay_output_lines: list[str] = []
     mu_init_lines: list[str] = []
     pred_lines: list[str] = []
     back_lines: list[str] = []
@@ -2695,44 +1402,6 @@ def write_local_core_role_rtl(
                 dst = (n * layers * max_width + l * max_width + i) * 14
                 final_dst = (n * max_width + i) * 14
                 if i < width:
-                    replay_idx = n * layers * max_width + l * max_width + i
-                    replay_valid_name = sv_ident(f"replay_valid_n{n}_l{l}_i{i}")
-                    replay_data_name = sv_ident(f"replay_data_n{n}_l{l}_i{i}")
-                    replay_write_slot_name = sv_ident(f"replay_write_slot_n{n}_l{l}_i{i}")
-                    replay_count_name = sv_ident(f"replay_count_n{n}_l{l}_i{i}")
-                    replay_wire_lines.extend(
-                        [
-                            f"  logic {replay_valid_name};",
-                            f"  logic [27:0] {replay_data_name};",
-                            f"  logic [3:0] {replay_write_slot_name};",
-                            f"  logic [4:0] {replay_count_name};",
-                        ]
-                    )
-                    replay_inst_lines.extend(
-                        [
-                            "  local_replay_owner #(.DATA_WIDTH(28), .ADDR_WIDTH(4)) "
-                            f"u_replay_n{n}_l{l}_i{i} (",
-                            "    .clk(clk),",
-                            "    .rst_n(replay_rst_n),",
-                            "    .live_write_i(replay_live_write_i),",
-                            f"    .live_data_i({{{x_name}, {eps_state_name}}}),",
-                            "    .recall_valid_i(replay_controller_valid),",
-                            "    .recall_slot_i(replay_slot),",
-                            f"    .recall_valid_o({replay_valid_name}),",
-                            f"    .recall_data_o({replay_data_name}),",
-                            f"    .write_slot_o({replay_write_slot_name}),",
-                            f"    .stored_count_o({replay_count_name})",
-                            "  );",
-                            "",
-                        ]
-                    )
-                    replay_output_lines.extend(
-                        [
-                            f"  assign replay_valid_vec[{replay_idx}] = {replay_valid_name};",
-                            f"  assign replay_x_flat_q_o[{dst} +: 14] = {replay_data_name}[27:14];",
-                            f"  assign replay_eps_flat_q_o[{dst} +: 14] = {replay_data_name}[13:0];",
-                        ]
-                    )
                     neuron_macro = sv_ident(f"{core_module}_act{act_kinds[l]}")
                     inst_lines.extend(
                         [
@@ -2760,13 +1429,6 @@ def write_local_core_role_rtl(
                         pass
                 else:
                     output_lines.append(f"  assign all_x_flat_q_o[{dst} +: 14] = Q_ZERO;")
-                    replay_output_lines.extend(
-                        [
-                            f"  assign replay_valid_vec[{n * layers * max_width + l * max_width + i}] = 1'b1;",
-                            f"  assign replay_x_flat_q_o[{dst} +: 14] = Q_ZERO;",
-                            f"  assign replay_eps_flat_q_o[{dst} +: 14] = Q_ZERO;",
-                        ]
-                    )
                     if l == layers - 1:
                         output_lines.append(f"  assign final_x_flat_q_o[{final_dst} +: 14] = Q_ZERO;")
                 if i < width:
@@ -2928,16 +1590,9 @@ def write_local_core_role_rtl(
         f"    input  logic [{layer_addr_w - 1}:0] load_layer_i,",
         f"    input  logic [{idx_addr_w - 1}:0] load_index_i,",
         "    input  logic signed [13:0] load_value_q_i,",
-        "    input  logic replay_live_write_i,",
-        "    input  logic replay_recall_start_i,",
         "    output logic tick_o,",
         f"    output logic signed [{final_flat_bits - 1}:0] final_x_flat_q_o,",
         f"    output logic signed [{all_flat_bits - 1}:0] all_x_flat_q_o,",
-        "    output logic replay_recall_valid_o,",
-        "    output logic replay_recall_done_o,",
-        f"    output logic signed [{all_flat_bits - 1}:0] replay_x_flat_q_o,",
-        f"    output logic signed [{all_flat_bits - 1}:0] replay_eps_flat_q_o,",
-        "    output logic [31:0] replay_local_memories_o,",
         "    output logic [31:0] active_edges_per_network_o,",
         "    output logic [31:0] logical_neurons_total_o",
         ");",
@@ -2946,12 +1601,6 @@ def write_local_core_role_rtl(
         "  st_e st;",
         f"  logic [{latency_w - 1}:0] wait_count;",
         "  logic update_cores;",
-        "  logic replay_rst_n;",
-        "  logic replay_controller_busy;",
-        "  logic replay_controller_valid;",
-        "  logic [3:0] replay_slot;",
-        "  logic [4:0] replay_batch_index;",
-        f"  logic [{networks * layers * max_width - 1}:0] replay_valid_vec;",
         "  q_t x_state_q [NETWORKS][LAYERS][MAX_WIDTH];",
         "  q_t eps_q     [NETWORKS][LAYERS][MAX_WIDTH];",
         "  q_t bias_q    [NETWORKS][LAYERS][MAX_WIDTH];",
@@ -2959,20 +1608,7 @@ def write_local_core_role_rtl(
         *param_lines,
         f"  assign active_edges_per_network_o = 32'd{active_edges};",
         f"  assign logical_neurons_total_o = 32'd{total_neurons};",
-        f"  assign replay_local_memories_o = 32'd{total_neurons};",
-        "  assign replay_rst_n = rst_n && !state_reset_i;",
-        "  assign replay_recall_valid_o = &replay_valid_vec;",
         "  assign update_cores = (st == S_IDLE) && tick_i;",
-        "  local_replay_batch_controller #(.ADDR_WIDTH(4), .BATCH_SIZE(16)) u_replay_controller (",
-        "    .clk(clk),",
-        "    .rst_n(replay_rst_n),",
-        "    .start_i(replay_recall_start_i),",
-        "    .busy_o(replay_controller_busy),",
-        "    .valid_o(replay_controller_valid),",
-        "    .done_o(replay_recall_done_o),",
-        "    .slot_o(replay_slot),",
-        "    .batch_index_o(replay_batch_index)",
-        "  );",
         "  always_comb begin",
         *mu_init_lines,
         "",
@@ -2982,14 +1618,11 @@ def write_local_core_role_rtl(
         "  end",
         "",
         *wire_lines,
-        *replay_wire_lines,
         "",
         *debug_lines,
         "",
         *inst_lines,
-        *replay_inst_lines,
         *output_lines,
-        *replay_output_lines,
         "",
         "  always_ff @(posedge clk) begin",
         "    if (!rst_n || state_reset_i) begin",
@@ -3068,10 +1701,8 @@ def physical_fixed_roles(meta: dict[str, object], setting: str) -> set[str]:
     return {role.strip() for role in normalized.split(",") if role.strip()}
 
 """
-manifest is a hardware recipe for one PC network/role
-.npz artifact
--> integrated local-neighbor manifest generation
--> manifest JSON
+A topology manifest is a hardware recipe for one PC network/role:
+.npz artifact -> manifest JSON
 
 tells RTL generation:
 how many layers
@@ -3083,204 +1714,6 @@ what each bias is
 which roles are fixed/plastic
 """
 
-def write_local_core_replay_tb(
-    path: Path,
-    *,
-    module: str,
-    tb_module: str,
-    manifest: dict[str, object],
-    ticks: int,
-) -> None:
-    q_from_float = tb_q_from_float
-
-    widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
-    layers = len(widths)
-    networks = int(manifest["networks"])
-    max_width = max(widths)
-    net_addr_w = clog2_width(networks)
-    layer_addr_w = clog2_width(layers)
-    idx_addr_w = clog2_width(max_width)
-    final_bits = networks * max_width * 14
-    all_bits = networks * layers * max_width * 14
-    total_neurons = int(manifest["logical_neurons_total"])
-    default_init = [
-        q_from_float(1.0),
-        q_from_float(-0.5),
-        q_from_float(0.25),
-        q_from_float(0.0),
-        q_from_float(0.75),
-        q_from_float(-1.0),
-        q_from_float(0.125),
-        q_from_float(0.5),
-    ][: widths[0]]
-    lines = [
-        "`timescale 1ns/1ps",
-        "`default_nettype none",
-        "",
-        f"module {tb_module};",
-        "  logic clk = 1'b0;",
-        "  logic rst_n = 1'b0;",
-        "  logic state_reset_i = 1'b0;",
-        "  logic tick_i = 1'b0;",
-        "  logic learn_enable_i = 1'b0;",
-        "  logic replay_live_write_i = 1'b0;",
-        "  logic replay_recall_start_i = 1'b0;",
-        "  logic signed [13:0] alpha_q_i = 14'sd102;",
-        "  logic signed [13:0] gamma_q_i = 14'sd102;",
-        "  logic load_x_i = 1'b0;",
-        f"  logic [{net_addr_w - 1}:0] load_network_i = '0;",
-        f"  logic [{layer_addr_w - 1}:0] load_layer_i = '0;",
-        f"  logic [{idx_addr_w - 1}:0] load_index_i = '0;",
-        "  logic signed [13:0] load_value_q_i = 14'sd0;",
-        "  logic tick_o;",
-        "  logic replay_recall_valid_o;",
-        "  logic replay_recall_done_o;",
-        f"  logic signed [{final_bits - 1}:0] final_x_flat_q_o;",
-        f"  logic signed [{all_bits - 1}:0] all_x_flat_q_o;",
-        f"  logic signed [{all_bits - 1}:0] replay_x_flat_q_o;",
-        f"  logic signed [{all_bits - 1}:0] replay_eps_flat_q_o;",
-        "  logic [31:0] replay_local_memories_o;",
-        "  logic [31:0] active_edges_per_network_o;",
-        "  logic [31:0] logical_neurons_total_o;",
-        "",
-        "  always #5 clk = ~clk;",
-        "",
-        f"  {module} dut (",
-        "    .clk(clk),",
-        "    .rst_n(rst_n),",
-        "    .state_reset_i(state_reset_i),",
-        "    .tick_i(tick_i),",
-        "    .learn_enable_i(learn_enable_i),",
-        "    .alpha_q_i(alpha_q_i),",
-        "    .gamma_q_i(gamma_q_i),",
-        "    .load_x_i(load_x_i),",
-        "    .load_network_i(load_network_i),",
-        "    .load_layer_i(load_layer_i),",
-        "    .load_index_i(load_index_i),",
-        "    .load_value_q_i(load_value_q_i),",
-        "    .replay_live_write_i(replay_live_write_i),",
-        "    .replay_recall_start_i(replay_recall_start_i),",
-        "    .tick_o(tick_o),",
-        "    .final_x_flat_q_o(final_x_flat_q_o),",
-        "    .all_x_flat_q_o(all_x_flat_q_o),",
-        "    .replay_recall_valid_o(replay_recall_valid_o),",
-        "    .replay_recall_done_o(replay_recall_done_o),",
-        "    .replay_x_flat_q_o(replay_x_flat_q_o),",
-        "    .replay_eps_flat_q_o(replay_eps_flat_q_o),",
-        "    .replay_local_memories_o(replay_local_memories_o),",
-        "    .active_edges_per_network_o(active_edges_per_network_o),",
-        "    .logical_neurons_total_o(logical_neurons_total_o)",
-        "  );",
-        "",
-        f"  task automatic load_x(input logic [{layer_addr_w - 1}:0] layer, input logic [{idx_addr_w - 1}:0] idx, input logic signed [13:0] value);",
-        "    begin",
-        "      @(negedge clk);",
-        "      load_network_i = '0;",
-        "      load_layer_i = layer;",
-        "      load_index_i = idx;",
-        "      load_value_q_i = value;",
-        "      load_x_i = 1'b1;",
-        "      @(posedge clk);",
-        "      @(negedge clk);",
-        "      load_x_i = 1'b0;",
-        "    end",
-        "  endtask",
-        "",
-        "  task automatic do_tick(input int tick_no);",
-        "    begin",
-        "      @(negedge clk);",
-        "      tick_i = 1'b1;",
-        "      @(posedge clk);",
-        "      @(negedge clk);",
-        "      tick_i = 1'b0;",
-        "      for (int wait_cycle = 0; wait_cycle < 100000; wait_cycle++) begin",
-        "        @(posedge clk);",
-        "        if (tick_o) begin",
-        "          @(negedge clk);",
-        "          #1;",
-        "          return;",
-        "        end",
-        "      end",
-        "      $fatal(1, \"timeout waiting for tick_o on tick %0d\", tick_no);",
-        "    end",
-        "  endtask",
-        "",
-        "  task automatic write_all_replay_slots;",
-        "    begin",
-        "      repeat (16) begin",
-        "        @(negedge clk);",
-        "        replay_live_write_i = 1'b1;",
-        "        @(posedge clk);",
-        "      end",
-        "      @(negedge clk);",
-        "      replay_live_write_i = 1'b0;",
-        "    end",
-        "  endtask",
-        "",
-        "  task automatic recall_once;",
-        "    begin",
-        "      @(negedge clk);",
-        "      replay_recall_start_i = 1'b1;",
-        "      @(posedge clk);",
-        "      @(negedge clk);",
-        "      replay_recall_start_i = 1'b0;",
-        "      for (int wait_cycle = 0; wait_cycle < 1000; wait_cycle++) begin",
-        "        @(posedge clk);",
-        "        if (replay_recall_valid_o) begin",
-        "          #1;",
-        "          return;",
-        "        end",
-        "      end",
-        "      $fatal(1, \"timeout waiting for replay recall\");",
-        "    end",
-        "  endtask",
-        "",
-        "  initial begin",
-        "    repeat (2) @(posedge clk);",
-        "    rst_n = 1'b1;",
-        "    repeat (1) @(posedge clk);",
-        f"    if (logical_neurons_total_o !== 32'd{total_neurons}) $fatal(1, \"neuron count mismatch\");",
-        f"    if (replay_local_memories_o !== 32'd{total_neurons}) $fatal(1, \"local replay memory count mismatch\");",
-    ]
-    for idx, value in enumerate(default_init):
-        lines.append(f"    load_x({layer_addr_w}'d0, {idx_addr_w}'d{idx}, {sv_q(value)});")
-    for tick_idx in range(max(ticks, 1)):
-        lines.append(f"    do_tick({tick_idx + 1});")
-    lines.extend(
-        [
-            "    write_all_replay_slots();",
-            "    recall_once();",
-            "    if (replay_x_flat_q_o !== all_x_flat_q_o) $fatal(1, \"recalled local x fields mismatch\");",
-        ]
-    )
-    for n in range(networks):
-        for l, width in enumerate(widths):
-            for i in range(max_width):
-                dst = (n * layers * max_width + l * max_width + i) * 14
-                if i < width:
-                    lines.append(
-                        f"    if (replay_eps_flat_q_o[{dst} +: 14] !== dut.eps_q[{n}][{l}][{i}]) "
-                        f"$fatal(1, \"recalled local eps mismatch n{n} l{l} i{i}\");"
-                    )
-                else:
-                    lines.append(
-                        f"    if (replay_eps_flat_q_o[{dst} +: 14] !== 14'sd0) "
-                        f"$fatal(1, \"inactive replay eps nonzero n{n} l{l} i{i}\");"
-                    )
-    lines.extend(
-        [
-            f"    $display(\"PASS {tb_module}\");",
-            "    $finish;",
-            "  end",
-            "endmodule",
-            "",
-            "`default_nettype wire",
-        ]
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="ascii")
-
-
 def write_role_compare_tb(
     path: Path,
     *,
@@ -3290,8 +1723,6 @@ def write_role_compare_tb(
     manifest: dict[str, object],
     ticks: int,
 ) -> None:
-    q_from_float = tb_q_from_float
-
     widths = [int(v) for v in manifest["widths"]]  # type: ignore[index]
     networks = int(manifest["networks"])
     max_width = max(widths)
@@ -3956,8 +2387,6 @@ def write_engine_equiv_tb(
     total_neurons: int,
     ticks: int,
 ) -> str:
-    simulate = simulate_reference_tb
-
     manifests = {role: manifest for role, _block_module, manifest in blocks}
     role_widths = {
         role: [int(v) for v in manifest["widths"]]  # type: ignore[index]
@@ -4154,121 +2583,834 @@ def write_engine_equiv_tb(
     return tb_module
 
 
-def run_local_inference_bridge(output: Path) -> int:
-    output = output if output.is_absolute() else ROOT / output
-    output.parent.mkdir(parents=True, exist_ok=True)
-    bridge_dir = output.parent
-    python = shutil.which("python3") or "python3"
-    script = ROOT / "scripts" / "inference_engine.py"
 
-    commands = [
-        [python, str(script), "audit-distributed-field-memory", "--batch-size", "16", "--audit-memory-size", "64", "--audit-observation-dim", "17", "--audit-action-dim", "6", "--audit-phase", "5", "--local-recall-stride", "3", "--output", str(bridge_dir / "distributed_field_memory_recall_audit")],
-        [python, str(script), "policy-ablation", "--policy-objective", "variational", "--seed", "7", "--device", "cpu", "--timesteps", "32", "--batch-size", "16", "--learning-starts", "16", "--log-every", "0", "--eval-episodes", "1", "--audit-gradient-accumulator", str(bridge_dir / "batch16_gradient_accumulator_audit_smoke_audit.json"), "--output", str(bridge_dir / "batch16_gradient_accumulator_audit_smoke_run"), "--tolerance", "1e-5"],
-        [python, str(script), "audit-local-adam", "--seed", "7", "--learning-rate", "0.0003", "--audit-adam-steps", "64", "--audit-adam-size", "257", "--output", str(bridge_dir / "local_adam_equivalence_audit"), "--tolerance", "1e-6"],
-        [python, str(script), "audit-local-target-copy", "--seed", "7", "--target-rate", "0.005", "--output", str(bridge_dir / "local_target_copy_audit"), "--tolerance", "1e-12"],
-        [python, str(script), "audit-local-temperature", "--seed", "7", "--batch-size", "16", "--audit-action-dim", "6", "--initial-entropy-coefficient", "1.0", "--learning-rate", "0.0003", "--audit-temperature-steps", "64", "--output", str(bridge_dir / "local_temperature_precision_audit"), "--tolerance", "1e-5"],
-        [python, str(script), "audit-local-pc-gradient", "--seed", "7", "--batch-size", "16", "--audit-pc-input-dim", "17", "--audit-pc-output-dim", "32", "--output", str(bridge_dir / "local_pc_gradient_audit"), "--tolerance", "1e-7"],
-        [python, str(script), "audit-local-pc-mlp-gradient", "--seed", "7", "--batch-size", "16", "--audit-pc-input-dim", "17", "--audit-pc-hidden-dim", "32", "--audit-pc-output-dim", "6", "--output", str(bridge_dir / "local_pc_mlp_gradient_audit"), "--tolerance", "1e-7"],
-        [python, str(script), "audit-walker-anchor-role-inventory", "--seed", "7", "--batch-size", "16", "--learning-starts", "16", "--output", str(bridge_dir / "walker_anchor_role_inventory")],
-        [python, str(script), "audit-integrated-local-update-parity", "--seed", "7", "--batch-size", "16", "--learning-starts", "16", "--policy-samples", "64", "--output", str(bridge_dir / "integrated_local_update_parity_audit"), "--tolerance", "1e-5"],
-        [python, str(script), "audit-integrated-local-trajectory-parity", "--seed", "7", "--batch-size", "16", "--learning-starts", "16", "--policy-samples", "64", "--audit-trajectory-steps", "8", "--output", str(bridge_dir / "integrated_local_trajectory_parity_audit"), "--tolerance", "1e-5"],
-        [python, str(script), "audit-walker-critic-local-gradient", "--seed", "7", "--batch-size", "16", "--learning-starts", "16", "--output", str(bridge_dir / "walker_critic_local_gradient_audit"), "--tolerance", "1e-6"],
-        [python, str(script), "audit-walker-policy-local-gradient", "--seed", "7", "--batch-size", "16", "--learning-starts", "16", "--policy-samples", "64", "--output", str(bridge_dir / "walker_policy_local_gradient_audit"), "--tolerance", "1e-5"],
-    ]
 
-    failures: list[dict[str, object]] = []
-    for command in commands:
-        completed = subprocess.run(command, cwd=ROOT)
-        # The short policy-ablation smoke exits nonzero because it is not a gait
-        # claim. The accumulator audit JSON is the relevant pass/fail artifact.
-        is_batch_smoke = "--audit-gradient-accumulator" in command
-        if completed.returncode != 0 and not is_batch_smoke:
-            failures.append({"command": command, "returncode": completed.returncode})
+def _trunc_div(numerator: int, denominator: int) -> int:
+    if denominator == 0:
+        raise ZeroDivisionError("fixed-point adaptive update denominator is zero")
+    sign = -1 if (numerator < 0) != (denominator < 0) else 1
+    return sign * (abs(numerator) // abs(denominator))
 
-    manifest_cmd = [python, str(script), "audit-local-integration-manifest", "--output", str(output)]
-    manifest_completed = subprocess.run(manifest_cmd, cwd=ROOT)
-    if manifest_completed.returncode != 0:
-        failures.append({"command": manifest_cmd, "returncode": manifest_completed.returncode})
-    if failures:
-        print(json.dumps({"local_inference_bridge": str(output), "failures": failures}, indent=2))
-        return 1
-    print(json.dumps({"local_inference_bridge": str(output), "status": "PASS"}, indent=2))
-    return 0
 
+def _adaptive_pc_fixed_step(
+    state: tuple[int, int, int, int, int],
+    gradient: int,
+    *,
+    beta1: int,
+    beta2: int,
+    learning_rate: int,
+    epsilon: int,
+    frac_bits: int = 20,
+    beta_frac_bits: int = 30,
+) -> tuple[int, int, int, int, int]:
+    """Independent integer reference for one local adaptive-PC synapse."""
+    weight, first, second, beta1_power, beta2_power = state
+    beta_one = 1 << beta_frac_bits
+    first = (
+        beta1 * first + (beta_one - beta1) * gradient
+    ) >> beta_frac_bits
+    gradient_square = (gradient * gradient) >> frac_bits
+    second = (
+        beta2 * second + (beta_one - beta2) * gradient_square
+    ) >> beta_frac_bits
+    beta1_power = (beta1_power * beta1) >> beta_frac_bits
+    beta2_power = (beta2_power * beta2) >> beta_frac_bits
+    correction1 = beta_one - beta1_power
+    correction2 = beta_one - beta2_power
+    first_hat = _trunc_div(first << beta_frac_bits, correction1)
+    second_hat = (second << beta_frac_bits) // correction2
+    root = math.isqrt(max(second_hat, 0) << frac_bits)
+    normalized = _trunc_div(first_hat << frac_bits, root + epsilon)
+    delta = (learning_rate * normalized) >> frac_bits
+    return weight - delta, first, second, beta1_power, beta2_power
+
+
+def write_adaptive_pc_synapse_rtl(path: Path, module: str) -> None:
+    """Emit a local fixed-point w/m/v adaptive predictive-coding synapse."""
+    path.write_text(f'''`timescale 1ns/1ps
+`default_nettype none
+module {module} #(
+  parameter integer FRAC_BITS=20,
+  parameter integer BETA_FRAC_BITS=30
+)(
+  input logic clk,input logic rst_n,input logic load_i,input logic update_i,
+  input logic signed[63:0] weight_i,first_i,
+  input logic[63:0] second_i,
+  input logic[31:0] beta1_power_i,beta2_power_i,
+  input logic signed[47:0] gradient_i,
+  input logic[31:0] beta1_i,beta2_i,
+  input logic signed[31:0] learning_rate_i,
+  input logic[31:0] epsilon_i,
+  output logic signed[63:0] weight_o,first_o,
+  output logic[63:0] second_o,
+  output logic[31:0] beta1_power_o,beta2_power_o
+);
+  localparam logic[31:0] BETA_ONE=32'(1<<BETA_FRAC_BITS);
+  localparam logic[63:0] FRAC_ONE=64'(1<<FRAC_BITS);
+  logic signed[63:0] weight_q,first_q;
+  logic[63:0] second_q; logic[31:0] beta1_power_q,beta2_power_q;
+  logic signed[127:0] first_mix,gradient_square,first_extended,first_hat_num,norm_extended,norm_num,delta_product,correction1_extended,denominator_extended;
+  logic[127:0] second_mix,second_extended,second_hat_num,root_extended,root_input;
+  logic signed[63:0] first_next,first_hat,normalized,delta,weight_next;
+  logic[63:0] gradient_square_q,second_next,second_hat,root,denominator;
+  logic[63:0] beta1_power_product,beta2_power_product;
+  logic[31:0] beta1_power_next,beta2_power_next,correction1,correction2;
+
+  function automatic [63:0] isqrt128(input logic[127:0] value);
+    logic[127:0] remainder,result,bit_value;
+    integer index;
+    begin
+      remainder=value; result='0; bit_value=128'(1)<<126;
+      for(index=0;index<64;index=index+1) begin
+        if(bit_value>remainder) bit_value=bit_value>>2;
+      end
+      for(index=0;index<64;index=index+1) begin
+        if(bit_value!=0) begin
+          if(remainder>=result+bit_value) begin
+            remainder=remainder-(result+bit_value);
+            result=(result>>1)+bit_value;
+          end else result=result>>1;
+          bit_value=bit_value>>2;
+        end
+      end
+      isqrt128=result[63:0];
+    end
+  endfunction
+
+  always_comb begin
+    first_mix=$signed(first_q)*$signed({{1'b0,beta1_i}})
+      +$signed(gradient_i)*$signed({{1'b0,(BETA_ONE-beta1_i)}});
+    first_next=first_mix>>>BETA_FRAC_BITS;
+    gradient_square=$signed(gradient_i)*$signed(gradient_i);
+    gradient_square_q=gradient_square>>>FRAC_BITS;
+    second_mix=second_q*beta2_i+gradient_square_q*(BETA_ONE-beta2_i);
+    second_next=second_mix>>BETA_FRAC_BITS;
+    beta1_power_product=beta1_power_q*beta1_i;
+    beta2_power_product=beta2_power_q*beta2_i;
+    beta1_power_next=beta1_power_product>>BETA_FRAC_BITS;
+    beta2_power_next=beta2_power_product>>BETA_FRAC_BITS;
+    correction1=BETA_ONE-beta1_power_next;
+    correction2=BETA_ONE-beta2_power_next;
+    correction1_extended=$signed({{96'd0,correction1}});
+    first_extended={{{{64{{first_next[63]}}}},first_next}};
+    first_hat_num=first_extended<<<BETA_FRAC_BITS;
+    if(correction1==0) first_hat='0;
+    else first_hat=$signed(first_hat_num)/$signed(correction1_extended);
+    second_extended={{64'd0,second_next}};
+    second_hat_num=second_extended<<BETA_FRAC_BITS;
+    second_hat=(correction2==0)?'0:second_hat_num/correction2;
+    root_extended={{64'd0,second_hat}};
+    root_input=root_extended<<FRAC_BITS;
+    root=isqrt128(root_input); denominator=root+epsilon_i;
+    denominator_extended=$signed({{64'd0,denominator}});
+    norm_extended={{{{64{{first_hat[63]}}}},first_hat}};
+    norm_num=norm_extended<<<FRAC_BITS;
+    if(denominator==0) normalized='0;
+    else normalized=$signed(norm_num)/$signed(denominator_extended);
+    delta_product=$signed(learning_rate_i)*$signed(normalized);
+    delta=delta_product>>>FRAC_BITS; weight_next=weight_q-delta;
+    weight_o=weight_q;first_o=first_q;second_o=second_q;
+    beta1_power_o=beta1_power_q;beta2_power_o=beta2_power_q;
+  end
+  always_ff @(posedge clk) begin
+    if(!rst_n) begin
+      weight_q<='0;first_q<='0;second_q<='0;
+      beta1_power_q<=BETA_ONE;beta2_power_q<=BETA_ONE;
+    end else if(load_i) begin
+      weight_q<=weight_i;first_q<=first_i;second_q<=second_i;
+      beta1_power_q<=beta1_power_i;beta2_power_q<=beta2_power_i;
+    end else if(update_i) begin
+      weight_q<=weight_next;first_q<=first_next;second_q<=second_next;
+      beta1_power_q<=beta1_power_next;beta2_power_q<=beta2_power_next;
+    end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_synapse_test(path: Path, module: str) -> None:
+    frac_bits,beta_frac_bits=20,30
+    beta1=round(.9*(1<<beta_frac_bits));beta2=round(.999*(1<<beta_frac_bits))
+    learning_rate=round(3e-4*(1<<frac_bits));epsilon=1
+    gradients=[round(value*(1<<frac_bits)) for value in (.25,-.5,.125,.75,-.2,.05)]
+    state=(round(.1*(1<<frac_bits)),0,0,1<<beta_frac_bits,1<<beta_frac_bits)
+    expected=[]
+    for gradient in gradients:
+        state=_adaptive_pc_fixed_step(
+            state,gradient,beta1=beta1,beta2=beta2,
+            learning_rate=learning_rate,epsilon=epsilon,
+            frac_bits=frac_bits,beta_frac_bits=beta_frac_bits,
+        );expected.append(state)
+    def signed_literal(width: int, value: int) -> str:
+        return f"-{width}'sd{abs(value)}" if value < 0 else f"{width}'sd{value}"
+    gradient_text=", ".join(signed_literal(48,value) for value in gradients)
+    checks=[]
+    for index,(weight,first,second,power1,power2) in enumerate(expected):
+        checks.append(
+            f'''gradient_i=gradients[{index}];update_i=1;@(negedge clk);update_i=0;
+    if(weight_o!=={signed_literal(64,weight)})$fatal(1,"weight step {index}: %0d first=%0d second=%0d p1=%0d p2=%0d next_first_hat=%0d next_root=%0d next_norm=%0d next_delta=%0d",weight_o,first_o,second_o,beta1_power_o,beta2_power_o,dut.first_hat,dut.root,dut.normalized,dut.delta);
+    if(first_o!=={signed_literal(64,first)})$fatal(1,"first step {index}: %0d",first_o);
+    if(second_o!==64'd{second})$fatal(1,"second step {index}: %0d",second_o);
+    if(beta1_power_o!==32'd{power1})$fatal(1,"beta1 power step {index}: %0d",beta1_power_o);
+    if(beta2_power_o!==32'd{power2})$fatal(1,"beta2 power step {index}: %0d",beta2_power_o);'''
+        )
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};
+  logic clk=0,rst_n=0,load_i=0,update_i=0;always #5 clk=~clk;
+  logic signed[63:0]weight_i,first_i,weight_o,first_o;
+  logic[63:0]second_i,second_o;logic[31:0]beta1_power_i,beta2_power_i,beta1_power_o,beta2_power_o;
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{learning_rate};logic[31:0]epsilon_i=32'd{epsilon};
+  logic signed[47:0]gradients[0:{len(gradients)-1}]='{{{gradient_text}}};
+  {module} dut(.*);
+  initial begin
+    repeat(2)@(negedge clk);rst_n=1;weight_i=64'sd{round(.1*(1<<frac_bits))};first_i=0;second_i=0;
+    beta1_power_i=32'd{1<<beta_frac_bits};beta2_power_i=32'd{1<<beta_frac_bits};load_i=1;@(negedge clk);load_i=0;
+    {''.join(checks)}
+    $display("PASS tb_{module} ({len(gradients)} consecutive local adaptive updates)");$finish;
+  end
+endmodule
+''',encoding="ascii")
+
+
+def write_adaptive_pc_neuron_rtl(
+    path: Path, module: str, synapse_module: str, fanin: int = 4
+) -> None:
+    """Emit one neuron-owned adaptive synapse bank and local arithmetic lane."""
+    index_width=max(1,(fanin-1).bit_length())
+    path.write_text(f'''`timescale 1ns/1ps
+`default_nettype none
+module {module} #(
+  parameter integer FANIN={fanin},parameter integer INDEX_WIDTH={index_width}
+)(
+  input logic clk,input logic rst_n,
+  input logic load_i,input logic[INDEX_WIDTH-1:0]load_index_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
+  input logic update_i,input logic[INDEX_WIDTH-1:0]update_index_i,
+  input logic signed[47:0]gradient_i,input logic[31:0]beta1_i,beta2_i,
+  input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
+  input logic[INDEX_WIDTH-1:0]read_index_i,
+  output logic signed[63:0]read_weight_o,read_first_o,output logic[63:0]read_second_o,
+  output logic[31:0]read_beta1_power_o,read_beta2_power_o,
+  output logic busy_o,done_o
+);
+  logic signed[63:0]weight_mem[0:FANIN-1],first_mem[0:FANIN-1];
+  logic[63:0]second_mem[0:FANIN-1];
+  logic[31:0]beta1_power_mem[0:FANIN-1],beta2_power_mem[0:FANIN-1];
+  logic[INDEX_WIDTH-1:0]active_index_q;logic[1:0]state_q;
+  logic primitive_load,primitive_update;
+  logic signed[63:0]primitive_weight_o,primitive_first_o;logic[63:0]primitive_second_o;
+  logic[31:0]primitive_beta1_power_o,primitive_beta2_power_o;
+  assign primitive_load=(state_q==0)&&update_i;
+  assign primitive_update=(state_q==1);
+  assign busy_o=(state_q!=0);
+  assign read_weight_o=weight_mem[read_index_i];assign read_first_o=first_mem[read_index_i];
+  assign read_second_o=second_mem[read_index_i];
+  assign read_beta1_power_o=beta1_power_mem[read_index_i];
+  assign read_beta2_power_o=beta2_power_mem[read_index_i];
+  {synapse_module} arithmetic(
+    .clk(clk),.rst_n(rst_n),.load_i(primitive_load),.update_i(primitive_update),
+    .weight_i(weight_mem[update_index_i]),.first_i(first_mem[update_index_i]),
+    .second_i(second_mem[update_index_i]),
+    .beta1_power_i(beta1_power_mem[update_index_i]),.beta2_power_i(beta2_power_mem[update_index_i]),
+    .gradient_i(gradient_i),.beta1_i(beta1_i),.beta2_i(beta2_i),
+    .learning_rate_i(learning_rate_i),.epsilon_i(epsilon_i),
+    .weight_o(primitive_weight_o),.first_o(primitive_first_o),.second_o(primitive_second_o),
+    .beta1_power_o(primitive_beta1_power_o),.beta2_power_o(primitive_beta2_power_o));
+  integer i;
+  always_ff@(posedge clk)begin
+    if(!rst_n)begin state_q<=0;active_index_q<=0;done_o<=0;
+      for(i=0;i<FANIN;i=i+1)begin weight_mem[i]<=0;first_mem[i]<=0;second_mem[i]<=0;
+        beta1_power_mem[i]<=32'(1<<30);beta2_power_mem[i]<=32'(1<<30);end
+    end else begin
+      done_o<=0;
+      if(load_i&&state_q==0)begin weight_mem[load_index_i]<=load_weight_i;
+        first_mem[load_index_i]<=load_first_i;second_mem[load_index_i]<=load_second_i;
+        beta1_power_mem[load_index_i]<=load_beta1_power_i;beta2_power_mem[load_index_i]<=load_beta2_power_i;end
+      case(state_q)
+        0:if(update_i)begin active_index_q<=update_index_i;state_q<=1;end
+        1:state_q<=2;
+        2:begin weight_mem[active_index_q]<=primitive_weight_o;
+          first_mem[active_index_q]<=primitive_first_o;second_mem[active_index_q]<=primitive_second_o;
+          beta1_power_mem[active_index_q]<=primitive_beta1_power_o;
+          beta2_power_mem[active_index_q]<=primitive_beta2_power_o;done_o<=1;state_q<=0;end
+        default:state_q<=0;
+      endcase
+    end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_neuron_test(path: Path, module: str, fanin: int = 4) -> None:
+    frac_bits,beta_frac_bits=20,30
+    beta1=round(.9*(1<<beta_frac_bits));beta2=round(.999*(1<<beta_frac_bits))
+    learning_rate=round(3e-4*(1<<frac_bits));epsilon=1
+    states=[(round((.05*(index+1))*(1<<frac_bits)),0,0,1<<beta_frac_bits,1<<beta_frac_bits) for index in range(fanin)]
+    gradient_rounds=(
+        (.25,-.5,.125,.75),
+        (-.2,.05,.4,-.1),
+        (.1,.2,-.3,.6),
+    )
+    quantized_rounds=[]
+    for values in gradient_rounds:
+        quantized=[round(value*(1<<frac_bits)) for value in values]
+        quantized_rounds.append(quantized)
+        states=[_adaptive_pc_fixed_step(state,gradient,beta1=beta1,beta2=beta2,
+            learning_rate=learning_rate,epsilon=epsilon,frac_bits=frac_bits,
+            beta_frac_bits=beta_frac_bits) for state,gradient in zip(states,quantized,strict=True)]
+    def lit(width: int,value: int) -> str:
+        return f"-{width}'sd{abs(value)}" if value<0 else f"{width}'sd{value}"
+    initial_weights=[round((.05*(index+1))*(1<<frac_bits)) for index in range(fanin)]
+    loads="".join(
+        f"load_index_i={index};load_weight_i={lit(64,weight)};load_i=1;@(negedge clk);load_i=0;"
+        for index,weight in enumerate(initial_weights)
+    )
+    updates=""
+    for gradients in quantized_rounds:
+        updates += "".join(
+            f"update_index_i={index};gradient_i={lit(48,gradient)};update_i=1;@(negedge clk);update_i=0;wait(done_o);@(negedge clk);"
+            for index,gradient in enumerate(gradients)
+        )
+    checks="".join(
+        f'''read_index_i={index};#1;
+    if(read_weight_o!=={lit(64,state[0])})$fatal(1,"weight[{index}] %0d",read_weight_o);
+    if(read_first_o!=={lit(64,state[1])})$fatal(1,"first[{index}] %0d",read_first_o);
+    if(read_second_o!==64'd{state[2]})$fatal(1,"second[{index}] %0d",read_second_o);
+    if(read_beta1_power_o!==32'd{state[3]})$fatal(1,"p1[{index}] %0d",read_beta1_power_o);
+    if(read_beta2_power_o!==32'd{state[4]})$fatal(1,"p2[{index}] %0d",read_beta2_power_o);'''
+        for index,state in enumerate(states)
+    )
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};
+  logic clk=0,rst_n=0,load_i=0,update_i=0;always #5 clk=~clk;
+  logic[1:0]load_index_i,update_index_i,read_index_i;
+  logic signed[63:0]load_weight_i,load_first_i=0,read_weight_o,read_first_o;
+  logic[63:0]load_second_i=0,read_second_o;
+  logic[31:0]load_beta1_power_i=32'd{1<<beta_frac_bits},load_beta2_power_i=32'd{1<<beta_frac_bits};
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{learning_rate};logic[31:0]epsilon_i=1;
+  logic[31:0]read_beta1_power_o,read_beta2_power_o;logic busy_o,done_o;
+  {module} dut(.*);
+  initial begin repeat(2)@(negedge clk);rst_n=1;{loads}{updates}{checks}
+    $display("PASS tb_{module} ({fanin} local synapses, {len(gradient_rounds)} update rounds)");$finish;end
+endmodule
+''',encoding="ascii")
+
+
+def write_adaptive_pc_five_role_rtl(
+    path: Path, module: str, neuron_module: str
+) -> None:
+    """Emit fixed routing across the five adaptive PC role banks."""
+    path.write_text(f'''`timescale 1ns/1ps
+`default_nettype none
+module {module}(
+  input logic clk,input logic rst_n,input logic[2:0]role_i,
+  input logic load_i,input logic[1:0]load_index_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
+  input logic update_i,input logic[1:0]update_index_i,input logic signed[47:0]gradient_i,
+  input logic[31:0]beta1_i,beta2_i,input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
+  input logic[1:0]read_index_i,
+  output logic signed[63:0]read_weight_o,read_first_o,output logic[63:0]read_second_o,
+  output logic[31:0]read_beta1_power_o,read_beta2_power_o,output logic busy_o,done_o
+);
+  logic signed[63:0]role_weight[0:4],role_first[0:4];logic[63:0]role_second[0:4];
+  logic[31:0]role_power1[0:4],role_power2[0:4];logic role_busy[0:4],role_done[0:4];
+  genvar role;
+  generate for(role=0;role<5;role=role+1)begin:roles
+    {neuron_module} bank(
+      .clk(clk),.rst_n(rst_n),.load_i(load_i&&(role_i==role)),.load_index_i(load_index_i),
+      .load_weight_i(load_weight_i),.load_first_i(load_first_i),.load_second_i(load_second_i),
+      .load_beta1_power_i(load_beta1_power_i),.load_beta2_power_i(load_beta2_power_i),
+      .update_i(update_i&&(role_i==role)),.update_index_i(update_index_i),.gradient_i(gradient_i),
+      .beta1_i(beta1_i),.beta2_i(beta2_i),.learning_rate_i(learning_rate_i),.epsilon_i(epsilon_i),
+      .read_index_i(read_index_i),.read_weight_o(role_weight[role]),.read_first_o(role_first[role]),
+      .read_second_o(role_second[role]),.read_beta1_power_o(role_power1[role]),
+      .read_beta2_power_o(role_power2[role]),.busy_o(role_busy[role]),.done_o(role_done[role]));
+  end endgenerate
+  always_comb begin
+    if(role_i<5)begin read_weight_o=role_weight[role_i];read_first_o=role_first[role_i];
+      read_second_o=role_second[role_i];read_beta1_power_o=role_power1[role_i];
+      read_beta2_power_o=role_power2[role_i];busy_o=role_busy[role_i];done_o=role_done[role_i];end
+    else begin read_weight_o=0;read_first_o=0;read_second_o=0;read_beta1_power_o=0;
+      read_beta2_power_o=0;busy_o=0;done_o=0;end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_five_role_test(path: Path, module: str) -> None:
+    frac_bits,beta_frac_bits=20,30
+    beta1=round(.9*(1<<beta_frac_bits));beta2=round(.999*(1<<beta_frac_bits))
+    learning_rate=round(3e-4*(1<<frac_bits));epsilon=1
+    initial=[];gradients=[];expected=[]
+    for role in range(5):
+        weight=round((.1+.02*role)*(1<<frac_bits));gradient=round((.1*(role+1))*(1<<frac_bits))
+        initial.append(weight);gradients.append(gradient)
+        expected.append(_adaptive_pc_fixed_step((weight,0,0,1<<beta_frac_bits,1<<beta_frac_bits),gradient,
+            beta1=beta1,beta2=beta2,learning_rate=learning_rate,epsilon=epsilon,
+            frac_bits=frac_bits,beta_frac_bits=beta_frac_bits))
+    def lit(width: int,value: int) -> str:
+        return f"-{width}'sd{abs(value)}" if value<0 else f"{width}'sd{value}"
+    sequence=""
+    for role,(weight,gradient) in enumerate(zip(initial,gradients,strict=True)):
+        sequence+=f"role_i={role};load_weight_i={lit(64,weight)};load_i=1;@(negedge clk);load_i=0;gradient_i={lit(48,gradient)};update_i=1;@(negedge clk);update_i=0;wait(done_o);@(negedge clk);"
+    for role,state in enumerate(expected):
+        sequence+=f'''role_i={role};#1;
+    if(read_weight_o!=={lit(64,state[0])})$fatal(1,"role {role} weight %0d",read_weight_o);
+    if(read_first_o!=={lit(64,state[1])})$fatal(1,"role {role} first %0d",read_first_o);
+    if(read_second_o!==64'd{state[2]})$fatal(1,"role {role} second %0d",read_second_o);'''
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};
+  logic clk=0,rst_n=0,load_i=0,update_i=0;always #5 clk=~clk;logic[2:0]role_i;
+  logic[1:0]load_index_i=0,update_index_i=0,read_index_i=0;
+  logic signed[63:0]load_weight_i,load_first_i=0,read_weight_o,read_first_o;
+  logic[63:0]load_second_i=0,read_second_o;logic[31:0]load_beta1_power_i=32'd{1<<beta_frac_bits};
+  logic[31:0]load_beta2_power_i=32'd{1<<beta_frac_bits},read_beta1_power_o,read_beta2_power_o;
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{learning_rate};logic[31:0]epsilon_i=1;logic busy_o,done_o;
+  {module} dut(.*);
+  initial begin repeat(2)@(negedge clk);rst_n=1;{sequence}
+    $display("PASS tb_{module} (encoder/decoder/transition/policy/G local banks)");$finish;end
+endmodule
+''',encoding="ascii")
+
+
+def write_adaptive_pc_role_store_rtl(
+    path: Path, module: str, synapse_module: str
+) -> None:
+    """Emit a complete role-local parameter store with one adaptive lane."""
+    path.write_text(f'''`timescale 1ns/1ps
+`default_nettype none
+module {module} #(
+  parameter integer PARAMETERS=306,
+  parameter integer ADDRESS_WIDTH=PARAMETERS>1?$clog2(PARAMETERS):1
+)(
+  input logic clk,input logic rst_n,
+  input logic load_i,input logic[ADDRESS_WIDTH-1:0]load_address_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
+  input logic update_i,input logic[ADDRESS_WIDTH-1:0]update_address_i,
+  input logic signed[47:0]gradient_i,input logic[31:0]beta1_i,beta2_i,
+  input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
+  input logic[ADDRESS_WIDTH-1:0]read_address_i,
+  output logic signed[63:0]read_weight_o,read_first_o,output logic[63:0]read_second_o,
+  output logic[31:0]read_beta1_power_o,read_beta2_power_o,output logic busy_o,done_o
+);
+  logic signed[63:0]weight_mem[0:PARAMETERS-1],first_mem[0:PARAMETERS-1];
+  logic[63:0]second_mem[0:PARAMETERS-1];
+  logic[31:0]beta1_power_mem[0:PARAMETERS-1],beta2_power_mem[0:PARAMETERS-1];
+  logic[ADDRESS_WIDTH-1:0]active_address_q;logic[1:0]state_q;
+  logic primitive_load,primitive_update;logic signed[47:0]gradient_q;
+  logic signed[63:0]primitive_weight_o,primitive_first_o;logic[63:0]primitive_second_o;
+  logic[31:0]primitive_beta1_power_o,primitive_beta2_power_o;
+  assign primitive_load=(state_q==0)&&update_i;assign primitive_update=(state_q==1);
+  assign busy_o=(state_q!=0);
+  assign read_weight_o=weight_mem[read_address_i];assign read_first_o=first_mem[read_address_i];
+  assign read_second_o=second_mem[read_address_i];
+  assign read_beta1_power_o=beta1_power_mem[read_address_i];
+  assign read_beta2_power_o=beta2_power_mem[read_address_i];
+  {synapse_module} arithmetic(
+    .clk,.rst_n,.load_i(primitive_load),.update_i(primitive_update),
+    .weight_i(weight_mem[update_address_i]),.first_i(first_mem[update_address_i]),
+    .second_i(second_mem[update_address_i]),.beta1_power_i(beta1_power_mem[update_address_i]),
+    .beta2_power_i(beta2_power_mem[update_address_i]),.gradient_i(gradient_q),
+    .beta1_i,.beta2_i,.learning_rate_i,.epsilon_i,
+    .weight_o(primitive_weight_o),.first_o(primitive_first_o),.second_o(primitive_second_o),
+    .beta1_power_o(primitive_beta1_power_o),.beta2_power_o(primitive_beta2_power_o));
+  always_ff@(posedge clk)begin
+    if(!rst_n)begin state_q<=0;active_address_q<=0;gradient_q<=0;done_o<=0;end
+    else begin
+      done_o<=0;
+      if(load_i&&state_q==0)begin weight_mem[load_address_i]<=load_weight_i;
+        first_mem[load_address_i]<=load_first_i;second_mem[load_address_i]<=load_second_i;
+        beta1_power_mem[load_address_i]<=load_beta1_power_i;
+        beta2_power_mem[load_address_i]<=load_beta2_power_i;end
+      case(state_q)
+        0:if(update_i)begin active_address_q<=update_address_i;gradient_q<=gradient_i;state_q<=1;end
+        1:state_q<=2;
+        2:begin weight_mem[active_address_q]<=primitive_weight_o;
+          first_mem[active_address_q]<=primitive_first_o;second_mem[active_address_q]<=primitive_second_o;
+          beta1_power_mem[active_address_q]<=primitive_beta1_power_o;
+          beta2_power_mem[active_address_q]<=primitive_beta2_power_o;done_o<=1;state_q<=0;end
+        default:state_q<=0;
+      endcase
+    end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_full_engine_rtl(
+    path: Path, module: str, store_module: str
+) -> None:
+    """Emit real-dimension adaptive stores for all five inference-engine roles."""
+    counts=(306,306,76305,73484,144386)
+    instances=[]
+    for role,count in enumerate(counts):
+        instances.append(f'''  {store_module} #(.PARAMETERS({count}),.ADDRESS_WIDTH(18)) role_{role}(
+    .clk,.rst_n,.load_i(load_i&&(role_i==3'd{role})),.load_address_i(load_address_i),
+    .load_weight_i,.load_first_i,.load_second_i,.load_beta1_power_i,.load_beta2_power_i,
+    .update_i(update_i&&(role_i==3'd{role})),.update_address_i(update_address_i),.gradient_i,
+    .beta1_i,.beta2_i,.learning_rate_i,.epsilon_i,.read_address_i,
+    .read_weight_o(role_weight[{role}]),.read_first_o(role_first[{role}]),
+    .read_second_o(role_second[{role}]),.read_beta1_power_o(role_power1[{role}]),
+    .read_beta2_power_o(role_power2[{role}]),.busy_o(role_busy[{role}]),.done_o(role_done[{role}]));''')
+    path.write_text(f'''`timescale 1ns/1ps
+`default_nettype none
+module {module}(
+  input logic clk,input logic rst_n,input logic[2:0]role_i,
+  input logic load_i,input logic[17:0]load_address_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
+  input logic update_i,input logic[17:0]update_address_i,input logic signed[47:0]gradient_i,
+  input logic[31:0]beta1_i,beta2_i,input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
+  input logic[17:0]read_address_i,
+  output logic signed[63:0]read_weight_o,read_first_o,output logic[63:0]read_second_o,
+  output logic[31:0]read_beta1_power_o,read_beta2_power_o,output logic busy_o,done_o
+);
+  logic signed[63:0]role_weight[0:4],role_first[0:4];logic[63:0]role_second[0:4];
+  logic[31:0]role_power1[0:4],role_power2[0:4];logic role_busy[0:4],role_done[0:4];
+{chr(10).join(instances)}
+  always_comb begin
+    if(role_i<5)begin read_weight_o=role_weight[role_i];read_first_o=role_first[role_i];
+      read_second_o=role_second[role_i];read_beta1_power_o=role_power1[role_i];
+      read_beta2_power_o=role_power2[role_i];busy_o=role_busy[role_i];done_o=role_done[role_i];end
+    else begin read_weight_o=0;read_first_o=0;read_second_o=0;read_beta1_power_o=0;
+      read_beta2_power_o=0;busy_o=0;done_o=0;end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_full_engine_test(
+    path: Path, module: str, memory_dir: Path, capture_path: Path | None = None
+) -> None:
+    """Exercise every adaptive state location in the real five-role topology."""
+    counts=(306,306,76305,73484,144386);total=sum(counts)
+    frac_bits,beta_frac_bits=20,30
+    beta1=round(.9*(1<<beta_frac_bits));beta2=round(.999*(1<<beta_frac_bits))
+    learning_rate=round(3e-4*(1<<frac_bits));epsilon=1
+    initial_values: list[int] = []
+    gradient_values: list[int] = []
+    captured_mode=capture_path is not None
+    if capture_path is not None:
+        with np.load(capture_path,allow_pickle=False) as source:
+            capture={name:np.asarray(source[name]) for name in source.files}
+
+        def captured_role(prefixes: tuple[str,...]) -> tuple[list[int],list[int]]:
+            weights: list[int]=[];gradients: list[int]=[]
+            for prefix in prefixes:
+                index=0
+                while f"{prefix}_parameter_{index}_pre" in capture:
+                    parameter=np.asarray(capture[f"{prefix}_parameter_{index}_pre"],dtype=np.float64).reshape(-1)
+                    gradient=np.asarray(capture[f"{prefix}_gradient_{index}"],dtype=np.float64).reshape(-1)
+                    weights.extend(np.rint(parameter*(1<<frac_bits)).astype(np.int64).tolist())
+                    gradients.extend(np.rint(gradient*(1<<frac_bits)).astype(np.int64).tolist())
+                    index+=1
+            return weights,gradients
+
+        identity=np.eye(17,dtype=np.float64).reshape(-1).tolist()+[0.0]*17
+        identity_q=np.rint(np.asarray(identity)*(1<<frac_bits)).astype(np.int64).tolist()
+        for weights,gradients in (
+            (identity_q,[0]*306),(identity_q,[0]*306),
+            captured_role(("transition",)),captured_role(("policy",)),captured_role(("g0","g1")),
+        ):
+            initial_values.extend(weights);gradient_values.extend(gradients)
+        if len(initial_values)!=total or len(gradient_values)!=total:
+            raise ValueError(
+                f"captured adaptive topology mismatch: {len(initial_values)} states, expected {total}"
+            )
+    else:
+        for role,count in enumerate(counts):
+            for index in range(count):
+                initial_values.append(((index%257)-128)*1024)
+                gradient=(((index*17+role*13)%511)-255)*4096
+                gradient_values.append(4096 if gradient==0 else gradient)
+
+    expected=[[],[],[],[],[]]
+    for weight,gradient in zip(initial_values,gradient_values,strict=True):
+            state=_adaptive_pc_fixed_step((weight,0,0,1<<beta_frac_bits,1<<beta_frac_bits),gradient,
+                beta1=beta1,beta2=beta2,learning_rate=learning_rate,epsilon=epsilon,
+                frac_bits=frac_bits,beta_frac_bits=beta_frac_bits)
+            for values,value in zip(expected,state,strict=True):values.append(value)
+    memory_dir.mkdir(parents=True,exist_ok=True)
+    widths=(64,48,64,64,64,32,32)
+    names=("initial","gradient","weight","first","second","power1","power2")
+    all_values=(initial_values,gradient_values,*expected)
+    paths=[]
+    for name,width,values in zip(names,widths,all_values,strict=True):
+        target=(memory_dir/f"full_engine_expected_{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{value&mask:0{width//4}x}\n" for value in values),encoding="ascii")
+        paths.append(target)
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};
+  localparam integer TOTAL={total};logic clk=0,rst_n=0,load_i=0,update_i=0;always #1 clk=~clk;
+  logic[2:0]role_i;logic[17:0]load_address_i,update_address_i,read_address_i;
+  logic signed[63:0]load_weight_i,load_first_i=0,read_weight_o,read_first_o;
+  logic[63:0]load_second_i=0,read_second_o;logic[31:0]load_beta1_power_i=32'd{1<<beta_frac_bits};
+  logic[31:0]load_beta2_power_i=32'd{1<<beta_frac_bits},read_beta1_power_o,read_beta2_power_o;
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{learning_rate};logic[31:0]epsilon_i=1;logic busy_o,done_o;
+  logic signed[63:0]initial_weight[0:TOTAL-1];logic signed[47:0]captured_gradient[0:TOTAL-1];
+  logic signed[63:0]expected_weight[0:TOTAL-1],expected_first[0:TOTAL-1];
+  logic[63:0]expected_second[0:TOTAL-1];logic[31:0]expected_power1[0:TOTAL-1],expected_power2[0:TOTAL-1];
+  integer role,index,offset,count;{module} dut(.*);
+  initial begin
+    $readmemh("{paths[0]}",initial_weight);$readmemh("{paths[1]}",captured_gradient);
+    $readmemh("{paths[2]}",expected_weight);$readmemh("{paths[3]}",expected_first);
+    $readmemh("{paths[4]}",expected_second);$readmemh("{paths[5]}",expected_power1);
+    $readmemh("{paths[6]}",expected_power2);repeat(2)@(negedge clk);rst_n=1;offset=0;
+    for(role=0;role<5;role=role+1)begin
+      case(role)0:count=306;1:count=306;2:count=76305;3:count=73484;default:count=144386;endcase
+      role_i=role;
+      for(index=0;index<count;index=index+1)begin
+        load_address_i=index;load_weight_i=initial_weight[offset+index];load_i=1;@(negedge clk);load_i=0;
+        gradient_i=captured_gradient[offset+index];
+        update_address_i=index;update_i=1;@(negedge clk);update_i=0;wait(done_o);@(negedge clk);
+        read_address_i=index;#1;
+        if(read_weight_o!==expected_weight[offset+index])$fatal(1,"role %0d weight %0d",role,index);
+        if(read_first_o!==expected_first[offset+index])$fatal(1,"role %0d first %0d",role,index);
+        if(read_second_o!==expected_second[offset+index])$fatal(1,"role %0d second %0d",role,index);
+        if(read_beta1_power_o!==expected_power1[offset+index])$fatal(1,"role %0d p1 %0d",role,index);
+        if(read_beta2_power_o!==expected_power2[offset+index])$fatal(1,"role %0d p2 %0d",role,index);
+      end
+      offset=offset+count;
+    end
+    $display("PASS tb_{module} (294787 real-dimension adaptive states{', captured PC gradients' if captured_mode else ''})");$finish;
+  end
+endmodule
+''',encoding="ascii")
+
+
+def write_adaptive_pc_trainable_mlp_rtl(
+    path: Path, module: str, synapse_module: str
+) -> None:
+    """Emit a 256-hidden-layer MLP whose forward and update paths share weights."""
+    path.write_text(f'''`timescale 1ns/1ps
+`default_nettype none
+module {module} #(
+  parameter integer INPUTS=23,parameter integer OUTPUTS=17,parameter integer HIDDEN=256,
+  parameter integer PARAMETERS=HIDDEN*INPUTS+HIDDEN+HIDDEN*HIDDEN+HIDDEN+OUTPUTS*HIDDEN+OUTPUTS,
+  parameter integer ADDRESS_WIDTH=$clog2(PARAMETERS),parameter integer FRAC_BITS=20
+)(
+  input logic clk,input logic rst_n,input logic start_i,
+  input logic signed[INPUTS*64-1:0]input_q_i,output logic done_o,
+  output logic signed[OUTPUTS*64-1:0]output_q_o,
+  input logic load_i,input logic[ADDRESS_WIDTH-1:0]load_address_i,
+  input logic signed[63:0]load_weight_i,load_first_i,input logic[63:0]load_second_i,
+  input logic[31:0]load_beta1_power_i,load_beta2_power_i,
+  input logic update_i,input logic[ADDRESS_WIDTH-1:0]update_address_i,
+  input logic signed[47:0]gradient_i,input logic[31:0]beta1_i,beta2_i,
+  input logic signed[31:0]learning_rate_i,input logic[31:0]epsilon_i,
+  output logic busy_o,update_done_o
+);
+  localparam integer W0=0,B0=HIDDEN*INPUTS,W1=B0+HIDDEN,B1=W1+HIDDEN*HIDDEN;
+  localparam integer W2=B1+HIDDEN,B2=W2+OUTPUTS*HIDDEN;
+  typedef enum logic[2:0]{{IDLE,L0,L1,L2,UWAIT,UAPPLY}} state_t;state_t state_q;
+  logic signed[63:0]weight_mem[0:PARAMETERS-1],first_mem[0:PARAMETERS-1];
+  logic[63:0]second_mem[0:PARAMETERS-1];logic[31:0]power1_mem[0:PARAMETERS-1],power2_mem[0:PARAMETERS-1];
+  logic signed[63:0]hidden0[0:HIDDEN-1],hidden1[0:HIDDEN-1],result[0:OUTPUTS-1];
+  integer row_q,col_q;logic signed[127:0]accum_q;logic[ADDRESS_WIDTH-1:0]active_address_q;
+  logic signed[47:0]gradient_q;logic primitive_load,primitive_update;
+  logic signed[63:0]primitive_weight,primitive_first;logic[63:0]primitive_second;
+  logic[31:0]primitive_power1,primitive_power2;
+  logic signed[63:0]source_q,current_weight,q_product;logic signed[127:0]sum_q;
+  function automatic logic signed[63:0]qmul(input logic signed[63:0]a,input logic signed[63:0]b);
+    logic signed[127:0]wide;begin wide=a*b;qmul=wide>>>FRAC_BITS;end
+  endfunction
+  always_comb begin
+    source_q=0;current_weight=0;
+    case(state_q)
+      L0:begin source_q=$signed(input_q_i[col_q*64+:64]);current_weight=weight_mem[W0+row_q*INPUTS+col_q];end
+      L1:begin source_q=hidden0[col_q];current_weight=weight_mem[W1+row_q*HIDDEN+col_q];end
+      L2:begin source_q=hidden1[col_q];current_weight=weight_mem[W2+row_q*HIDDEN+col_q];end
+      default:begin source_q=0;current_weight=0;end
+    endcase
+    q_product=qmul(source_q,current_weight);sum_q=accum_q+q_product;
+  end
+  generate for(genvar o=0;o<OUTPUTS;o++)assign output_q_o[o*64+:64]=result[o];endgenerate
+  assign primitive_load=(state_q==IDLE)&&update_i;assign primitive_update=(state_q==UWAIT);
+  assign busy_o=(state_q!=IDLE);
+  {synapse_module} arithmetic(.clk,.rst_n,.load_i(primitive_load),.update_i(primitive_update),
+    .weight_i(weight_mem[update_address_i]),.first_i(first_mem[update_address_i]),
+    .second_i(second_mem[update_address_i]),.beta1_power_i(power1_mem[update_address_i]),
+    .beta2_power_i(power2_mem[update_address_i]),.gradient_i(gradient_q),
+    .beta1_i,.beta2_i,.learning_rate_i,.epsilon_i,.weight_o(primitive_weight),
+    .first_o(primitive_first),.second_o(primitive_second),
+    .beta1_power_o(primitive_power1),.beta2_power_o(primitive_power2));
+  always_ff@(posedge clk)begin
+    if(!rst_n)begin state_q<=IDLE;row_q<=0;col_q<=0;accum_q<=0;done_o<=0;update_done_o<=0;end
+    else begin done_o<=0;update_done_o<=0;
+      if(load_i&&state_q==IDLE)begin weight_mem[load_address_i]<=load_weight_i;
+        first_mem[load_address_i]<=load_first_i;second_mem[load_address_i]<=load_second_i;
+        power1_mem[load_address_i]<=load_beta1_power_i;power2_mem[load_address_i]<=load_beta2_power_i;end
+      case(state_q)
+        IDLE:begin
+          if(start_i)begin row_q<=0;col_q<=0;accum_q<=$signed(weight_mem[B0]);state_q<=L0;end
+          else if(update_i)begin active_address_q<=update_address_i;gradient_q<=gradient_i;state_q<=UWAIT;end
+        end
+        L0:if(col_q==INPUTS-1)begin hidden0[row_q]<=sum_q[63]?0:sum_q[63:0];col_q<=0;
+          if(row_q==HIDDEN-1)begin row_q<=0;accum_q<=$signed(weight_mem[B1]);state_q<=L1;end
+          else begin row_q<=row_q+1;accum_q<=$signed(weight_mem[B0+row_q+1]);end end
+          else begin col_q<=col_q+1;accum_q<=sum_q;end
+        L1:if(col_q==HIDDEN-1)begin hidden1[row_q]<=sum_q[63]?0:sum_q[63:0];col_q<=0;
+          if(row_q==HIDDEN-1)begin row_q<=0;accum_q<=$signed(weight_mem[B2]);state_q<=L2;end
+          else begin row_q<=row_q+1;accum_q<=$signed(weight_mem[B1+row_q+1]);end end
+          else begin col_q<=col_q+1;accum_q<=sum_q;end
+        L2:if(col_q==HIDDEN-1)begin result[row_q]<=sum_q[63:0];col_q<=0;
+          if(row_q==OUTPUTS-1)begin row_q<=0;state_q<=IDLE;done_o<=1;end
+          else begin row_q<=row_q+1;accum_q<=$signed(weight_mem[B2+row_q+1]);end end
+          else begin col_q<=col_q+1;accum_q<=sum_q;end
+        UWAIT:state_q<=UAPPLY;
+        UAPPLY:begin weight_mem[active_address_q]<=primitive_weight;first_mem[active_address_q]<=primitive_first;
+          second_mem[active_address_q]<=primitive_second;power1_mem[active_address_q]<=primitive_power1;
+          power2_mem[active_address_q]<=primitive_power2;state_q<=IDLE;update_done_o<=1;end
+        default:state_q<=IDLE;
+      endcase
+    end
+  end
+endmodule
+`default_nettype wire
+''',encoding="ascii")
+
+
+def write_adaptive_pc_transition_tick_test(
+    path: Path,module: str,capture_path: Path,memory_dir: Path
+) -> None:
+    """Verify prediction -> captured PC update -> next prediction in shared RTL state."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        data={name:np.asarray(source[name]) for name in source.files}
+    frac=20;scale=1<<frac
+    arrays=[];gradients=[];index=0
+    while f"transition_parameter_{index}_pre" in data:
+        arrays.append(data[f"transition_parameter_{index}_pre"].reshape(-1))
+        gradients.append(data[f"transition_gradient_{index}"].reshape(-1));index+=1
+    weight=np.rint(np.concatenate(arrays)*scale).astype(np.int64)
+    gradient=np.rint(np.concatenate(gradients)*scale).astype(np.int64)
+    beta1=round(.9*(1<<30));beta2=round(.999*(1<<30));lr=round(3e-4*scale)
+    post=np.asarray([_adaptive_pc_fixed_step((int(w),0,0,1<<30,1<<30),int(g),
+        beta1=beta1,beta2=beta2,learning_rate=lr,epsilon=1)[0]
+        for w,g in zip(weight,gradient,strict=True)],dtype=np.int64)
+    sample=np.rint(data["transition_input_batch"][0]*scale).astype(np.int64)
+    def forward(flat: np.ndarray) -> np.ndarray:
+        offset=0
+        w0=flat[offset:offset+256*23].reshape(256,23);offset+=256*23
+        b0=flat[offset:offset+256];offset+=256
+        w1=flat[offset:offset+256*256].reshape(256,256);offset+=256*256
+        b1=flat[offset:offset+256];offset+=256
+        w2=flat[offset:offset+17*256].reshape(17,256);offset+=17*256
+        b2=flat[offset:offset+17]
+        def layer(w: np.ndarray,b: np.ndarray,x: np.ndarray,relu: bool) -> np.ndarray:
+            y=np.asarray([int(b[r])+sum((int(w[r,c])*int(x[c]))>>frac for c in range(x.size)) for r in range(w.shape[0])],dtype=np.int64)
+            return np.maximum(y,0) if relu else y
+        return layer(w2,b2,layer(w1,b1,layer(w0,b0,sample,True),True),False)
+    before,after=forward(weight),forward(post)
+    memory_dir.mkdir(parents=True,exist_ok=True)
+    vectors=(("weight",64,weight),("gradient",48,gradient),("input",64,sample),("before",64,before),("after",64,after))
+    paths={}
+    for name,width,values in vectors:
+        target=(memory_dir/f"transition_tick_{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(v)&mask:0{width//4}x}\n" for v in values),encoding="ascii");paths[name]=target
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam integer PARAMETERS=76305;logic clk=0,rst_n=0,start_i=0,done_o;
+  logic signed[1471:0]input_q_i;logic signed[1087:0]output_q_o;logic load_i=0,update_i=0;
+  logic[16:0]load_address_i,update_address_i;logic signed[63:0]load_weight_i,load_first_i=0;
+  logic[63:0]load_second_i=0;logic[31:0]load_beta1_power_i=32'd{1<<30},load_beta2_power_i=32'd{1<<30};
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{lr};logic[31:0]epsilon_i=1;logic busy_o,update_done_o;
+  logic signed[63:0]weights[0:PARAMETERS-1],inputs[0:22],expected_before[0:16],expected_after[0:16];
+  logic signed[47:0]gradients[0:PARAMETERS-1];integer i;always #1 clk=~clk;{module} dut(.*);
+  task run_and_check(input integer phase);begin start_i=1;@(negedge clk);start_i=0;wait(done_o);@(negedge clk);
+    for(i=0;i<17;i=i+1)if($signed(output_q_o[i*64+:64])!==(phase==0?expected_before[i]:expected_after[i]))$fatal(1,"phase %0d output %0d",phase,i);end endtask
+  initial begin $readmemh("{paths['weight']}",weights);$readmemh("{paths['gradient']}",gradients);
+    $readmemh("{paths['input']}",inputs);$readmemh("{paths['before']}",expected_before);$readmemh("{paths['after']}",expected_after);
+    for(i=0;i<23;i=i+1)input_q_i[i*64+:64]=inputs[i];repeat(2)@(negedge clk);rst_n=1;
+    for(i=0;i<PARAMETERS;i=i+1)begin load_address_i=i;load_weight_i=weights[i];load_i=1;@(negedge clk);load_i=0;end
+    run_and_check(0);
+    for(i=0;i<PARAMETERS;i=i+1)begin update_address_i=i;gradient_i=gradients[i];update_i=1;@(negedge clk);update_i=0;wait(update_done_o);@(negedge clk);end
+    run_and_check(1);$display("PASS tb_{module} (shared-state prediction/update/prediction)");$finish;end
+endmodule
+''',encoding="ascii")
+
+
+def write_adaptive_pc_role_tick_test(
+    path: Path,module: str,capture_path: Path,memory_dir: Path,*,
+    role: str,input_key: str,inputs: int,outputs: int,parameter_arrays: int
+) -> None:
+    """Generate the shared-state tick audit for policy or one G network."""
+    with np.load(capture_path,allow_pickle=False) as source:
+        data={name:np.asarray(source[name]) for name in source.files}
+    frac=20;scale=1<<frac
+    weight=np.rint(np.concatenate([data[f"{role}_parameter_{i}_pre"].reshape(-1)
+        for i in range(parameter_arrays)])*scale).astype(np.int64)
+    gradient=np.rint(np.concatenate([data[f"{role}_gradient_{i}"].reshape(-1)
+        for i in range(parameter_arrays)])*scale).astype(np.int64)
+    beta1=round(.9*(1<<30));beta2=round(.999*(1<<30));lr=round(3e-4*scale)
+    post=np.asarray([_adaptive_pc_fixed_step((int(w),0,0,1<<30,1<<30),int(g),
+        beta1=beta1,beta2=beta2,learning_rate=lr,epsilon=1)[0]
+        for w,g in zip(weight,gradient,strict=True)],dtype=np.int64)
+    sample=np.rint(data[input_key][0]*scale).astype(np.int64)
+    parameters=256*inputs+256+256*256+256+outputs*256+outputs
+    if weight.size!=parameters:
+        raise ValueError(f"{role} captured {weight.size} parameters, expected {parameters}")
+    def forward(flat: np.ndarray) -> np.ndarray:
+        offset=0;w0=flat[offset:offset+256*inputs].reshape(256,inputs);offset+=256*inputs
+        b0=flat[offset:offset+256];offset+=256;w1=flat[offset:offset+256*256].reshape(256,256);offset+=256*256
+        b1=flat[offset:offset+256];offset+=256;w2=flat[offset:offset+outputs*256].reshape(outputs,256);offset+=outputs*256
+        b2=flat[offset:offset+outputs]
+        def layer(w: np.ndarray,b: np.ndarray,x: np.ndarray,relu: bool) -> np.ndarray:
+            y=np.asarray([int(b[r])+sum((int(w[r,c])*int(x[c]))>>frac for c in range(x.size)) for r in range(w.shape[0])],dtype=np.int64)
+            return np.maximum(y,0) if relu else y
+        return layer(w2,b2,layer(w1,b1,layer(w0,b0,sample,True),True),False)
+    before,after=forward(weight),forward(post);memory_dir.mkdir(parents=True,exist_ok=True)
+    vectors=(("weight",64,weight),("gradient",48,gradient),("input",64,sample),("before",64,before),("after",64,after));paths={}
+    for name,width,values in vectors:
+        target=(memory_dir/f"{role}_tick_{name}.mem").resolve();mask=(1<<width)-1
+        target.write_text("".join(f"{int(v)&mask:0{width//4}x}\n" for v in values),encoding="ascii");paths[name]=target
+    address_width=max(1,(parameters-1).bit_length())
+    path.write_text(f'''`timescale 1ns/1ps
+module tb_{module};localparam integer PARAMETERS={parameters};logic clk=0,rst_n=0,start_i=0,done_o;
+  logic signed[{inputs*64-1}:0]input_q_i;logic signed[{outputs*64-1}:0]output_q_o;logic load_i=0,update_i=0;
+  logic[{address_width-1}:0]load_address_i,update_address_i;logic signed[63:0]load_weight_i,load_first_i=0;
+  logic[63:0]load_second_i=0;logic[31:0]load_beta1_power_i=32'd{1<<30},load_beta2_power_i=32'd{1<<30};
+  logic signed[47:0]gradient_i;logic[31:0]beta1_i=32'd{beta1},beta2_i=32'd{beta2};
+  logic signed[31:0]learning_rate_i=32'sd{lr};logic[31:0]epsilon_i=1;logic busy_o,update_done_o;
+  logic signed[63:0]weights[0:PARAMETERS-1],inputs_mem[0:{inputs-1}],expected_before[0:{outputs-1}],expected_after[0:{outputs-1}];
+  logic signed[47:0]gradients[0:PARAMETERS-1];integer i;always #1 clk=~clk;
+  {module} #(.INPUTS({inputs}),.OUTPUTS({outputs}),.PARAMETERS(PARAMETERS),.ADDRESS_WIDTH({address_width})) dut(.*);
+  task run_and_check(input integer phase);begin start_i=1;@(negedge clk);start_i=0;wait(done_o);@(negedge clk);
+    for(i=0;i<{outputs};i=i+1)if($signed(output_q_o[i*64+:64])!==(phase==0?expected_before[i]:expected_after[i]))$fatal(1,"phase %0d output %0d",phase,i);end endtask
+  initial begin $readmemh("{paths['weight']}",weights);$readmemh("{paths['gradient']}",gradients);
+    $readmemh("{paths['input']}",inputs_mem);$readmemh("{paths['before']}",expected_before);$readmemh("{paths['after']}",expected_after);
+    for(i=0;i<{inputs};i=i+1)input_q_i[i*64+:64]=inputs_mem[i];repeat(2)@(negedge clk);rst_n=1;
+    for(i=0;i<PARAMETERS;i=i+1)begin load_address_i=i;load_weight_i=weights[i];load_i=1;@(negedge clk);load_i=0;end
+    run_and_check(0);for(i=0;i<PARAMETERS;i=i+1)begin update_address_i=i;gradient_i=gradients[i];update_i=1;
+      @(negedge clk);update_i=0;wait(update_done_o);@(negedge clk);end
+    run_and_check(1);$display("PASS tb_{module} ({role} shared-state prediction/update/prediction)");$finish;end
+endmodule
+''',encoding="ascii")
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Run the active software-to-local-hardware artifact, RTL, "
-            "equivalence, and physical-design flow."
-        )
-    )
+    parser = argparse.ArgumentParser(description="Generate a local-neighbor manifest from a Python artifact, generate RTL, generate equivalence testbenches, and run Verilator.")
+    legacy_help = argparse.SUPPRESS
     parser.add_argument("--artifact", type=Path, default=DEFAULT_ARTIFACT)
-    parser.add_argument(
-        "--run-local-rtl-stack",
-        action="store_true",
-        help="Run the checked-in local memory/synapse/neuron/network RTL stack.",
-    )
-    parser.add_argument(
-        "--run-generated-local-rtl-engine",
-        action="store_true",
-        help="Generate and verify the five-role local RTL engine shell.",
-    )
-    parser.add_argument(
-        "--run-local-inference-bridge",
-        action="store_true",
-        help="Run the localized learner-to-hardware bridge audits.",
-    )
-    parser.add_argument(
-        "--local-inference-bridge-output",
-        type=Path,
-        default=Path("runs/millidge_m3/local_inference_bridge_manifest.json"),
-    )
-    parser.add_argument("--local-rtl-manifest", type=Path, default=None)
-    parser.add_argument("--local-rtl-out-dir", type=Path, default=None)
-    parser.add_argument("--audit-artifact-only", action="store_true")
-    parser.add_argument("--artifact-audit-report", type=Path)
     parser.add_argument("--degree", type=int, default=4)
-    parser.add_argument("--emit-local-core-role-rtl", action="store_true")
+    parser.add_argument("--emit-local-core-role-rtl", action="store_true", help="Emit local neuron-core role RTL and compare it against reference RTL.")
     parser.add_argument("--module", default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--learn-mode", choices=["full", "bias-only", "none"], default="full")
-    parser.add_argument("--physical-fixed-roles", default="auto")
+    parser.add_argument("--physical-fixed-roles", default="auto", help="Comma-separated engine roles whose weights/biases synthesize as constants. Use 'auto' for fixed-G artifacts, or 'none' to disable.")
     parser.add_argument("--ticks", type=int, default=3)
     parser.add_argument("--skip-learn", action="store_true")
     parser.add_argument("--skip-verilator", action="store_true")
-    parser.add_argument("--prepare-local-tile-gds", action="store_true")
-    parser.add_argument("--run-local-tile-gds", action="store_true")
-    parser.add_argument(
-        "--local-tile-work-dir",
-        type=Path,
-        default=Path("runs/gds5_local_pc_neuron_tile_optimizer_target_precision_transition"),
-    )
-    parser.add_argument("--local-tile-run-tag", default="gds5_local_pc_neuron_tile_optimizer_target_precision_transition")
-    parser.add_argument("--prepare-gds6-role-block", action="store_true")
-    parser.add_argument("--run-gds6-role-block", action="store_true")
-    parser.add_argument("--gds6-work-dir", type=Path, default=Path("runs/gds6_local_pc_role_block"))
-    parser.add_argument("--gds6-run-tag", default="gds6_local_pc_role_block")
-    parser.add_argument("--prepare-gds7-five-role", action="store_true")
-    parser.add_argument("--run-gds7-five-role", action="store_true")
-    parser.add_argument("--gds7-work-dir", type=Path, default=Path("runs/gds7_local_pc_five_role_skeleton"))
-    parser.add_argument("--gds7-run-tag", default="gds7_local_pc_five_role_skeleton")
-    parser.add_argument("--prepare-gds8-role-block-signoff", action="store_true")
-    parser.add_argument("--run-gds8-role-block-signoff", action="store_true")
-    parser.add_argument("--gds8-work-dir", type=Path, default=Path("runs/gds8_local_pc_role_block_signoff"))
-    parser.add_argument("--gds8-run-tag", default="gds8_local_pc_role_block_signoff")
-    parser.add_argument("--prepare-gds9-five-role-signoff", action="store_true")
-    parser.add_argument("--run-gds9-five-role-signoff", action="store_true")
-    parser.add_argument("--gds9-work-dir", type=Path, default=Path("runs/gds9_local_pc_five_role_signoff"))
-    parser.add_argument("--gds9-run-tag", default="gds9_local_pc_five_role_signoff")
-    parser.add_argument("--prepare-gds10-role-block-clean", action="store_true")
-    parser.add_argument("--run-gds10-role-block-clean", action="store_true")
-    parser.add_argument("--gds10-role-work-dir", type=Path, default=Path("runs/gds10_local_pc_role_block_clean"))
-    parser.add_argument("--gds10-role-run-tag", default="gds10_local_pc_role_block_clean")
-    parser.add_argument("--prepare-gds10-five-role-clean", action="store_true")
-    parser.add_argument("--run-gds10-five-role-clean", action="store_true")
-    parser.add_argument("--gds10-five-work-dir", type=Path, default=Path("runs/gds10_local_pc_five_role_clean"))
-    parser.add_argument("--gds10-five-run-tag", default="gds10_local_pc_five_role_clean")
     parser.add_argument("--run-openlane", action="store_true")
     parser.add_argument("--prepare-openlane", action="store_true")
     parser.add_argument("--openlane-roles", default="all")
@@ -4277,125 +3419,153 @@ def main() -> int:
     parser.add_argument("--openlane-cpus", type=int, default=4)
     parser.add_argument("--openlane-memory", default="16g")
     parser.add_argument("--openlane-timeout-min", type=int, default=30)
-    parser.add_argument("--openlane-heuristic-diodes", action="store_true")
-    parser.add_argument(
-        "--openlane-diode-on-ports",
-        choices=["none", "in", "out", "both"],
-        default="none",
-    )
-    parser.add_argument("--openlane-grt-ant-iters", type=int, default=8)
-    parser.add_argument("--openlane-grt-ant-margin", type=int, default=10)
+    parser.add_argument("--openlane-heuristic-diodes", action="store_true", help=legacy_help)
+    parser.add_argument("--openlane-diode-on-ports", choices=["none", "in", "out", "both"], default="none", help=legacy_help)
+    parser.add_argument("--openlane-grt-ant-iters", type=int, default=8, help=legacy_help)
+    parser.add_argument("--openlane-grt-ant-margin", type=int, default=10, help=legacy_help)
     parser.add_argument("--openlane-core-util", type=int, default=6)
     parser.add_argument("--openlane-density", type=float, default=None)
     parser.add_argument("--prepare-role-parent", action="store_true")
     parser.add_argument("--run-role-parent", action="store_true")
-    parser.add_argument("--role-local-parent", action="store_true")
-    parser.add_argument("--orfs-direct-droute-parent", action="store_true")
-    parser.add_argument("--role-macro-work-dir", type=Path, default=None)
+    parser.add_argument("--role-local-parent", action="store_true", help="Expose one external access port group per role instead of a shared serialized parent bus.")
+    parser.add_argument("--orfs-direct-droute-parent", action="store_true", help="After parent global routing, finish detailed route with openroad/orfs:latest and stream out GDS.")
+    parser.add_argument("--role-macro-work-dir", type=Path, default=None, help="OpenLane work dir containing hardened whole-role runs.")
+    parser.add_argument("--adaptive-pc-synapse-only", action="store_true", help="Generate and verify the fixed-point synapse-local w/m/v adaptive PC primitive.")
+    parser.add_argument("--adaptive-pc-full-engine-only", action="store_true", help="Generate and verify all adaptive states at the real five-role Walker dimensions.")
+    parser.add_argument("--adaptive-pc-update-capture", type=Path, default=None, help="Captured real PC update used by the full-engine adaptive RTL audit.")
+    parser.add_argument("--adaptive-pc-transition-tick-only", action="store_true", help="Verify shared-state transition prediction, adaptive PC update, and next prediction.")
+    parser.add_argument("--adaptive-pc-all-role-ticks-only", action="store_true", help="Verify shared-state prediction/update/prediction for transition, policy, and twin G.")
     args = parser.parse_args()
-
-    if args.run_local_rtl_stack:
-        return run_local_rtl_stack()
-    if args.run_local_inference_bridge:
-        return run_local_inference_bridge(args.local_inference_bridge_output)
-    if args.run_generated_local_rtl_engine:
-        return run_generated_local_rtl_engine(
-            args.local_rtl_manifest, args.local_rtl_out_dir
+    if args.adaptive_pc_all_role_ticks_only:
+        if args.adaptive_pc_update_capture is None:
+            raise SystemExit("--adaptive-pc-all-role-ticks-only requires --adaptive-pc-update-capture")
+        capture=args.adaptive_pc_update_capture
+        capture=capture if capture.is_absolute() else ROOT/capture
+        out_dir=args.out_dir or Path("runs/adaptive_pc_all_role_ticks_flow")
+        out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
+        rtl_dir,tb_dir,memory_dir=out_dir/"generated",out_dir/"tb",out_dir/"mem"
+        rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
+        synapse_module="adaptive_pc_synapse_q20";role_module="adaptive_pc_trainable_mlp_q20"
+        synapse_rtl=rtl_dir/f"{synapse_module}.sv"
+        write_adaptive_pc_synapse_rtl(synapse_rtl,synapse_module)
+        specs=(
+            ("transition","transition_input_batch",23,17,6),
+            ("policy","observation_batch",17,6,6),
+            ("g0","transition_input_batch",23,1,6),
+            ("g1","transition_input_batch",23,1,6),
         )
-    if args.prepare_local_tile_gds:
-        work_dir = args.local_tile_work_dir
-        work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
-        manifest = prepare_local_tile_gds(work_dir)
-        print(json.dumps(manifest, indent=2))
+        tests=[]
+        for role,input_key,inputs,outputs,parameter_arrays in specs:
+            module=f"{role_module}_{role}";role_rtl=rtl_dir/f"{module}.sv"
+            tb=tb_dir/f"tb_{module}.sv"
+            write_adaptive_pc_trainable_mlp_rtl(role_rtl,module,synapse_module)
+            if role=="transition":
+                write_adaptive_pc_transition_tick_test(tb,module,capture,memory_dir)
+            else:
+                write_adaptive_pc_role_tick_test(tb,module,capture,memory_dir,role=role,
+                    input_key=input_key,inputs=inputs,outputs=outputs,parameter_arrays=parameter_arrays)
+            tests.append((role,module,tb,role_rtl))
+        if not args.skip_verilator:
+            for role,module,tb,role_rtl in tests:
+                env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/f"obj_{role}")
+                run_verilator_test(
+                    tb, f"tb_{module}", [rel(synapse_rtl), rel(role_rtl)], env=env
+                )
+        print(f"Adaptive all-role tick RTL: {rtl_dir}")
         return 0
-    if args.run_local_tile_gds:
-        work_dir = args.local_tile_work_dir
-        work_dir = work_dir if work_dir.is_absolute() else ROOT / work_dir
-        manifest = run_local_tile_gds(
-            work_dir,
-            run_tag=args.local_tile_run_tag,
-            cpus=args.openlane_cpus,
-            memory=args.openlane_memory,
-            timeout_min=args.openlane_timeout_min,
-        )
-        print(json.dumps(manifest, indent=2))
-        return 0
-    if args.prepare_gds6_role_block:
-        work_dir = args.gds6_work_dir if args.gds6_work_dir.is_absolute() else ROOT / args.gds6_work_dir
-        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds6_role_block"), indent=2))
-        return 0
-    if args.run_gds6_role_block:
-        work_dir = args.gds6_work_dir if args.gds6_work_dir.is_absolute() else ROOT / args.gds6_work_dir
-        manifest = run_hierarchy_gds(work_dir, kind="gds6_role_block", run_tag=args.gds6_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
-        print(json.dumps(manifest, indent=2))
-        return 0
-    if args.prepare_gds7_five_role:
-        work_dir = args.gds7_work_dir if args.gds7_work_dir.is_absolute() else ROOT / args.gds7_work_dir
-        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds7_five_role_skeleton"), indent=2))
-        return 0
-    if args.run_gds7_five_role:
-        work_dir = args.gds7_work_dir if args.gds7_work_dir.is_absolute() else ROOT / args.gds7_work_dir
-        manifest = run_hierarchy_gds(work_dir, kind="gds7_five_role_skeleton", run_tag=args.gds7_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
-        print(json.dumps(manifest, indent=2))
-        return 0
-    if args.prepare_gds8_role_block_signoff:
-        work_dir = args.gds8_work_dir if args.gds8_work_dir.is_absolute() else ROOT / args.gds8_work_dir
-        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds8_role_block_signoff"), indent=2))
-        return 0
-    if args.run_gds8_role_block_signoff:
-        work_dir = args.gds8_work_dir if args.gds8_work_dir.is_absolute() else ROOT / args.gds8_work_dir
-        manifest = run_hierarchy_gds(work_dir, kind="gds8_role_block_signoff", run_tag=args.gds8_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
-        print(json.dumps(manifest, indent=2))
-        return 0
-    if args.prepare_gds9_five_role_signoff:
-        work_dir = args.gds9_work_dir if args.gds9_work_dir.is_absolute() else ROOT / args.gds9_work_dir
-        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds9_five_role_signoff"), indent=2))
-        return 0
-    if args.run_gds9_five_role_signoff:
-        work_dir = args.gds9_work_dir if args.gds9_work_dir.is_absolute() else ROOT / args.gds9_work_dir
-        manifest = run_hierarchy_gds(work_dir, kind="gds9_five_role_signoff", run_tag=args.gds9_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
-        print(json.dumps(manifest, indent=2))
-        return 0
-    if args.prepare_gds10_role_block_clean:
-        work_dir = args.gds10_role_work_dir if args.gds10_role_work_dir.is_absolute() else ROOT / args.gds10_role_work_dir
-        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds10_role_block_clean"), indent=2))
-        return 0
-    if args.run_gds10_role_block_clean:
-        work_dir = args.gds10_role_work_dir if args.gds10_role_work_dir.is_absolute() else ROOT / args.gds10_role_work_dir
-        manifest = run_hierarchy_gds(work_dir, kind="gds10_role_block_clean", run_tag=args.gds10_role_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
-        print(json.dumps(manifest, indent=2))
-        return 0
-    if args.prepare_gds10_five_role_clean:
-        work_dir = args.gds10_five_work_dir if args.gds10_five_work_dir.is_absolute() else ROOT / args.gds10_five_work_dir
-        print(json.dumps(prepare_hierarchy_gds(work_dir, kind="gds10_five_role_clean"), indent=2))
-        return 0
-    if args.run_gds10_five_role_clean:
-        work_dir = args.gds10_five_work_dir if args.gds10_five_work_dir.is_absolute() else ROOT / args.gds10_five_work_dir
-        manifest = run_hierarchy_gds(work_dir, kind="gds10_five_role_clean", run_tag=args.gds10_five_run_tag, cpus=args.openlane_cpus, memory=args.openlane_memory, timeout_min=args.openlane_timeout_min)
-        print(json.dumps(manifest, indent=2))
-        return 0
-    if args.audit_artifact_only:
-        artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
-        result = audit(artifact)
-        rendered = json.dumps(result, indent=2) + "\n"
-        if args.artifact_audit_report is not None:
-            report = (
-                args.artifact_audit_report
-                if args.artifact_audit_report.is_absolute()
-                else ROOT / args.artifact_audit_report
+    if args.adaptive_pc_transition_tick_only:
+        if args.adaptive_pc_update_capture is None:
+            raise SystemExit("--adaptive-pc-transition-tick-only requires --adaptive-pc-update-capture")
+        capture=args.adaptive_pc_update_capture
+        capture=capture if capture.is_absolute() else ROOT/capture
+        out_dir=args.out_dir or Path("runs/adaptive_pc_transition_tick_flow")
+        out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
+        rtl_dir,tb_dir,memory_dir=out_dir/"generated",out_dir/"tb",out_dir/"mem"
+        rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
+        synapse_module="adaptive_pc_synapse_q20";role_module="adaptive_pc_trainable_transition_q20"
+        synapse_rtl=rtl_dir/f"{synapse_module}.sv";role_rtl=rtl_dir/f"{role_module}.sv"
+        tb=tb_dir/f"tb_{role_module}.sv"
+        write_adaptive_pc_synapse_rtl(synapse_rtl,synapse_module)
+        write_adaptive_pc_trainable_mlp_rtl(role_rtl,role_module,synapse_module)
+        write_adaptive_pc_transition_tick_test(tb,role_module,capture,memory_dir)
+        if not args.skip_verilator:
+            env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
+            run_verilator_test(
+                tb,
+                f"tb_{role_module}",
+                [rel(synapse_rtl), rel(role_rtl)],
+                env=env,
             )
-            report.parent.mkdir(parents=True, exist_ok=True)
-            report.write_text(rendered, encoding="ascii")
-        print(rendered, end="")
-        return 0 if result["golden_artifact_ready"] else 1
-    if (
-        args.prepare_openlane
-        or args.run_openlane
-        or args.prepare_role_parent
-        or args.run_role_parent
-    ):
+        print(f"Adaptive transition tick RTL: {role_rtl}")
+        return 0
+    if args.adaptive_pc_full_engine_only:
+        out_dir=args.out_dir or Path("runs/adaptive_pc_full_engine_flow")
+        out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
+        rtl_dir,tb_dir,memory_dir=out_dir/"generated",out_dir/"tb",out_dir/"mem"
+        rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
+        synapse_module="adaptive_pc_synapse_q20";store_module="adaptive_pc_role_store_q20"
+        engine_module="adaptive_pc_full_five_role_q20"
+        synapse_rtl=rtl_dir/f"{synapse_module}.sv";store_rtl=rtl_dir/f"{store_module}.sv"
+        engine_rtl=rtl_dir/f"{engine_module}.sv";tb=tb_dir/f"tb_{engine_module}.sv"
+        write_adaptive_pc_synapse_rtl(synapse_rtl,synapse_module)
+        write_adaptive_pc_role_store_rtl(store_rtl,store_module,synapse_module)
+        write_adaptive_pc_full_engine_rtl(engine_rtl,engine_module,store_module)
+        capture=(
+            args.adaptive_pc_update_capture
+            if args.adaptive_pc_update_capture is None or args.adaptive_pc_update_capture.is_absolute()
+            else ROOT/args.adaptive_pc_update_capture
+        )
+        write_adaptive_pc_full_engine_test(tb,engine_module,memory_dir,capture)
+        if not args.skip_verilator:
+            env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
+            run_verilator_test(
+                tb,
+                f"tb_{engine_module}",
+                [rel(synapse_rtl), rel(store_rtl), rel(engine_rtl)],
+                env=env,
+            )
+        print(f"Adaptive full five-role RTL: {engine_rtl}")
+        return 0
+    if args.adaptive_pc_synapse_only:
+        out_dir=args.out_dir or Path("runs/adaptive_pc_synapse_flow")
+        out_dir=out_dir if out_dir.is_absolute() else ROOT/out_dir
+        rtl_dir,tb_dir=out_dir/"generated",out_dir/"tb"
+        rtl_dir.mkdir(parents=True,exist_ok=True);tb_dir.mkdir(parents=True,exist_ok=True)
+        module="adaptive_pc_synapse_q20"
+        rtl,tb=rtl_dir/f"{module}.sv",tb_dir/f"tb_{module}.sv"
+        neuron_module="adaptive_pc_neuron_q20"
+        neuron_rtl,neuron_tb=rtl_dir/f"{neuron_module}.sv",tb_dir/f"tb_{neuron_module}.sv"
+        engine_module="adaptive_pc_five_role_update_q20"
+        engine_rtl,engine_tb=rtl_dir/f"{engine_module}.sv",tb_dir/f"tb_{engine_module}.sv"
+        write_adaptive_pc_synapse_rtl(rtl,module)
+        write_adaptive_pc_synapse_test(tb,module)
+        write_adaptive_pc_neuron_rtl(neuron_rtl,neuron_module,module)
+        write_adaptive_pc_neuron_test(neuron_tb,neuron_module)
+        write_adaptive_pc_five_role_rtl(engine_rtl,engine_module,neuron_module)
+        write_adaptive_pc_five_role_test(engine_tb,engine_module)
+        if not args.skip_verilator:
+            env=os.environ.copy();env["VERILATOR_MDIR"]=str(out_dir/"obj")
+            run_verilator_test(tb, f"tb_{module}", [rel(rtl)], env=env)
+            env["VERILATOR_MDIR"]=str(out_dir/"obj_neuron")
+            run_verilator_test(
+                neuron_tb,
+                f"tb_{neuron_module}",
+                [rel(rtl), rel(neuron_rtl)],
+                env=env,
+            )
+            env["VERILATOR_MDIR"]=str(out_dir/"obj_engine")
+            run_verilator_test(
+                engine_tb,
+                f"tb_{engine_module}",
+                [rel(rtl), rel(neuron_rtl), rel(engine_rtl)],
+                env=env,
+            )
+        print(f"Adaptive PC synapse RTL: {rtl}")
+        print(f"Adaptive PC neuron RTL:  {neuron_rtl}")
+        print(f"Adaptive five-role RTL:  {engine_rtl}")
+        return 0
+    if args.prepare_openlane or args.run_openlane or args.prepare_role_parent or args.run_role_parent:
         args.emit_local_core_role_rtl = True
-
     artifact = args.artifact if args.artifact.is_absolute() else ROOT / args.artifact
     if not artifact.exists():
         raise SystemExit(f"artifact not found: {artifact}")
@@ -4424,13 +3594,21 @@ def main() -> int:
         topology_md = out_dir / f"{block_module}_topology.md"
         role_spec = meta.get("roles", {}).get(kernel, {}) if isinstance(meta.get("roles"), dict) else {}
         role_networks = int(role_spec.get("networks", 1)) if isinstance(role_spec, dict) else 1
-        if f"{kernel}_W0" in keys:
-            role_manifest = build_artifact_manifest(artifact, kernel, args.degree, role_networks)
-        else:
-            role_manifest = build_local_manifest(kernel_widths(kernel, hidden, meta), args.degree, role_networks)
-        topology_json.parent.mkdir(parents=True, exist_ok=True)
-        topology_json.write_text(json.dumps(role_manifest, indent=2) + "\n", encoding="ascii")
-        write_manifest_markdown(topology_md, role_manifest)
+        role_artifact = artifact if f"{kernel}_W0" in keys else None
+        role_widths = (
+            None
+            if role_artifact is not None
+            else kernel_widths(kernel, hidden, meta)
+        )
+        role_manifest = write_topology_manifest(
+            artifact=role_artifact,
+            kernel=kernel if role_artifact is not None else None,
+            widths=role_widths,
+            degree=args.degree,
+            networks=role_networks,
+            out_json=topology_json,
+            out_md=topology_md,
+        )
         role_is_fixed = kernel in fixed_roles
         role_learn_mode = "none" if role_is_fixed else args.learn_mode
         rtl_dir.mkdir(parents=True, exist_ok=True)
@@ -4443,11 +3621,26 @@ def main() -> int:
         for tb_module, learn in tests:
             tb_sv = tb_dir / f"{tb_module}.sv"
             tb_sv.parent.mkdir(parents=True, exist_ok=True)
-            write_reference_tb(tb_sv, module=block_module, manifest=role_manifest, ticks=args.ticks, act_kind=1, gamma_q=102, alpha_q=102, learn=learn)
+            write_tb(
+                tb_sv,
+                module=block_module,
+                manifest=role_manifest,
+                ticks=args.ticks,
+                act_kind=1,
+                gamma_q=102,
+                alpha_q=102,
+                learn=learn,
+            )
+            print(f"Wrote {tb_sv}")
             if not args.skip_verilator:
                 env = os.environ.copy()
                 env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-                run_verilator( rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv"), env=env)
+                run_verilator_test(
+                    tb_sv,
+                    tb_module,
+                    ["-I" + rel(rtl_dir), rel(rtl_dir / f"{block_module}.sv")],
+                    env=env,
+                )
         blocks.append((kernel, block_module, load_json(topology_json)))
         if args.emit_local_core_role_rtl:
             local_core_module_role = sv_ident(f"{block_module}_local_core")
@@ -4461,40 +3654,42 @@ def main() -> int:
             for tb_module, learn in local_core_tests:
                 tb_sv = tb_dir / f"{tb_module}.sv"
                 tb_sv.parent.mkdir(parents=True, exist_ok=True)
-                write_reference_tb(tb_sv, module=local_core_module_role, manifest=role_manifest, ticks=args.ticks, act_kind=1, gamma_q=102, alpha_q=102, learn=learn)
+                write_tb(
+                    tb_sv,
+                    module=local_core_module_role,
+                    manifest=blocks[-1][2],
+                    ticks=args.ticks,
+                    act_kind=1,
+                    gamma_q=102,
+                    alpha_q=102,
+                    learn=learn,
+                )
+                print(f"Wrote {tb_sv}")
                 if not args.skip_verilator:
                     env = os.environ.copy()
                     env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
-                    run_verilator( rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(ROOT / "rtl" / "local_replay_memory.sv"), rel(local_core_module_role_sv), env=env)
+                    run_verilator_test(
+                        tb_sv,
+                        tb_module,
+                        ["-I" + rel(rtl_dir), rel(local_core_module_role_sv)],
+                        env=env,
+                    )
             compare_tb = tb_dir / f"tb_{block_module}_vs_local_core_equiv.sv"
             compare_tb_module = f"tb_{block_module}_vs_local_core_equiv"
             write_role_compare_tb(compare_tb, ref_module=block_module, dut_module=local_core_module_role, tb_module=compare_tb_module, manifest=blocks[-1][2], ticks=args.ticks)
             if not args.skip_verilator:
                 env = os.environ.copy()
                 env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
-                run_verilator( rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(ROOT / "rtl" / "local_replay_memory.sv"), rel(rtl_dir / f"{block_module}.sv"), rel(local_core_module_role_sv), env=env)
-            replay_tb = tb_dir / f"tb_{local_core_module_role}_local_replay.sv"
-            replay_tb_module = f"tb_{local_core_module_role}_local_replay"
-            write_local_core_replay_tb(replay_tb, module=local_core_module_role, tb_module=replay_tb_module, manifest=blocks[-1][2], ticks=args.ticks)
-            if not args.skip_verilator:
-                env = os.environ.copy()
-                env["VERILATOR_MDIR"] = str(out_dir / f"{replay_tb_module}_obj")
-                run_verilator(
-                    rel(replay_tb),
-                    replay_tb_module,
-                    "-I" + rel(rtl_dir),
-                    rel(ROOT / "rtl" / "local_replay_memory.sv"),
-                    rel(local_core_module_role_sv),
+                run_verilator_test(
+                    compare_tb,
+                    compare_tb_module,
+                    [
+                        "-I" + rel(rtl_dir),
+                        rel(rtl_dir / f"{block_module}.sv"),
+                        rel(local_core_module_role_sv),
+                    ],
                     env=env,
                 )
-    ownership_manifest_path, ownership_audit_path, ownership_audit = write_engine_ownership_artifacts(out_dir, module, blocks)
-    print(json.dumps({
-        "ownership_manifest": rel(ownership_manifest_path),
-        "ownership_audit": rel(ownership_audit_path),
-        "ownership_passed": ownership_audit["passed"],
-        "ownership_counts": ownership_audit["counts"],
-    }, indent=2))
-
     engine_sv = rtl_dir / f"{module}.sv"
     write_engine_top(engine_sv, module=module, blocks=blocks)
     total_neurons = sum(int(block[2]["logical_neurons_total"]) for block in blocks)
@@ -4505,7 +3700,12 @@ def main() -> int:
         env = os.environ.copy()
         env["VERILATOR_MDIR"] = str(out_dir / f"{tb_module}_obj")
         rtl_sources = [rel(rtl_dir / f"{block_module}.sv") for _, block_module, _ in blocks]
-        run_verilator( rel(tb_sv), tb_module, "-I" + rel(rtl_dir), rel(engine_sv), *rtl_sources, env=env)
+        run_verilator_test(
+            tb_sv,
+            tb_module,
+            ["-I" + rel(rtl_dir), rel(engine_sv), *rtl_sources],
+            env=env,
+        )
 
     if args.emit_local_core_role_rtl:
         if len(local_core_blocks) != len(blocks):
@@ -4520,7 +3720,18 @@ def main() -> int:
             env = os.environ.copy()
             env["VERILATOR_MDIR"] = str(out_dir / f"{compare_tb_module}_obj")
             rtl_sources = [rtl_dir / f"{block_module}.sv" for _, block_module, _ in blocks]
-            run_verilator( rel(compare_tb), compare_tb_module, "-I" + rel(rtl_dir), rel(ROOT / "rtl" / "local_replay_memory.sv"), rel(engine_sv), rel(local_core_engine_sv), *[rel(path) for path in rtl_sources], *[rel(path) for path in local_core_sources], env=env)
+            run_verilator_test(
+                compare_tb,
+                compare_tb_module,
+                [
+                    "-I" + rel(rtl_dir),
+                    rel(engine_sv),
+                    rel(local_core_engine_sv),
+                    *[rel(path) for path in rtl_sources],
+                    *[rel(path) for path in local_core_sources],
+                ],
+                env=env,
+            )
 
     openlane_work_dir = args.openlane_work_dir or Path("/tmp") / f"ol_{module}_flow"
     openlane_run_tag = args.openlane_run_tag or f"{module}_route"
@@ -4541,7 +3752,7 @@ def main() -> int:
             prep_module, manifest = openlane_lookup[role]
             base_module = prep_module.removesuffix("_local_core")
             block_sv = rtl_dir / f"{prep_module}.sv"
-            support_sv = [rtl_dir / f"{base_module}_pkg.sv", ROOT / "rtl" / "local_replay_memory.sv"]
+            support_sv = [rtl_dir / f"{base_module}_pkg.sv"]
             role_dir = openlane_work_dir / "roles" / prep_module
             prepare_block_openlane(work_dir=role_dir, module=prep_module, block_sv=block_sv, support_sv=support_sv, role_name=role, manifest=manifest, clock_period=100.0, heuristic_diodes=args.openlane_heuristic_diodes, diode_on_ports=args.openlane_diode_on_ports, grt_ant_iters=args.openlane_grt_ant_iters, grt_ant_margin=args.openlane_grt_ant_margin, core_util=args.openlane_core_util, placement_density=args.openlane_density, extra_config={
                 "SYNTH_NO_FLAT": True,
