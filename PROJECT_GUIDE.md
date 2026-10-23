@@ -40,10 +40,17 @@ not requirements for the planned AVG learner or final PC hardware.
 
 Implement and evaluate AVG as a distinct online learner. Preserve its
 per-experience update semantics: do not add replay, minibatch aggregation,
-target networks, Adam, or other SAC machinery unless the AVG specification
-itself requires it. Before implementation, pin down the exact AVG equations,
-state, and update timing; the name alone is not a sufficient algorithm
-specification.
+or target networks. The AVG paper's Walker2d configuration does use Adam,
+with one optimizer update per transition and betas `[0.0, 0.999]`; this is
+part of the reference algorithm rather than a replay/minibatch mechanism.
+Implementations should match the paper's equations, state, and update timing;
+the name alone is not a sufficient algorithm specification.
+
+[`scripts/avg_replication.py`](./scripts/avg_replication.py) is the separate
+Walker2d-v4 reproduction runner. Its defaults match the paper's selected
+Walker2d hyperparameters and 30-run, 10-million-step-scale protocol. Short
+smoke runs are useful for checking the implementation, but do not reproduce
+the reported result.
 
 ### Local PC hardware
 
