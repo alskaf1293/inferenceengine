@@ -1,19 +1,72 @@
 #!/usr/bin/env python3
-"""Run the five-role Q4.10 artifact-to-RTL verification flow."""
+"""Generate and verify AVG RTL and the legacy five-role engine."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
-import re
+from pathlib import Path
 import shutil
 import subprocess
-import sys
-from pathlib import Path
-
+import time
 import numpy as np
+import torch
+from avg_replication import AVG
+from avg_replication import AVGConfig
+from avg_replication import avg_pc_features_FixedPredictionFeatures
+from torch.nn import functional as F
+import copy
+from avg_replication import TDErrorScaler
+import queue
+import threading
+from dataclasses import asdict
+from avg_replication import TinyAVG
+from avg_replication import make_pendulum_env
+from avg_replication import pendulum_observation
+import traceback
+import re
+import base64
+import html
+import io
+import tempfile
+import unittest
+from unittest.mock import patch
+from avg_replication import avg_capture_capture
+from avg_replication import avg_capture_compare
+from avg_replication import avg_capture_execute
+from avg_replication import avg_capture_restore
+from avg_replication import avg_capture_snapshot
+from avg_replication import avg_capture_verify
+import sys
+from avg_replication import avg_graph_UpdateGraph
+from types import SimpleNamespace
+from avg_replication import avg_pc_closed_loop_ClosedLoopLearner
+from avg_replication import avg_pc_closed_loop_run
+from avg_replication import avg_pc_features_audit_case
+from avg_replication import avg_pc_stream_PCStreamLearner
+from avg_replication import avg_pc_stream_PROTOCOL
+from avg_replication import avg_pc_stream_run_stream
+from avg_replication import avg_pc_stream_tensor_check
+from avg_replication import avg_pc_update_PCUpdate
+from avg_replication import avg_pc_update_audit
+from avg_replication import avg_pc_update_candidate_inputs
+from avg_replication import avg_pc_update_check_gradients
+from torch.distributions import MultivariateNormal
+from avg_replication import DiagonalActor
+from avg_replication import evaluate_pendulum_legacy
+from avg_replication import run_pendulum_legacy
+from gymnasium.wrappers import NormalizeObservation
+from avg_replication import pendulum_deployment_gate
+from avg_replication import evaluate_pendulum
+from avg_replication import normalize_pendulum
+from avg_replication import pendulum_rms_state
+from avg_replication import run_pendulum
+from avg_replication import pendulum_seed_gate
+
+
 
 from openlane_flow import (
     export_role_lefs,
@@ -3399,7 +3452,9 @@ endmodule
 ''',encoding="ascii")
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate a local-neighbor manifest from a Python artifact, generate RTL, generate equivalence testbenches, and run Verilator.")
+    if "--avg" in sys.argv:
+        return run_avg_flow()
+    parser = argparse.ArgumentParser(description="Generate RTL, equivalence testbenches, and run Verilator.", epilog="AVG: --avg tests, --avg transition --help, --avg session --help, or --avg pendulum --help.")
     legacy_help = argparse.SUPPRESS
     parser.add_argument("--artifact", type=Path, default=DEFAULT_ARTIFACT)
     parser.add_argument("--degree", type=int, default=4)
@@ -3839,6 +3894,4418 @@ def main() -> int:
     print(f"Tests:      {tb_dir}")
     return 0
 
+
+
+AVG_RTL = {
+    'avg_action_path.sv': r'''// Synthesizable fixed-point nonlinear arithmetic; no real-valued system tasks.
+// Range-reduced degree-12 exp polynomial, and tanh via exp(-2*abs(x)).
+// The exact integer contract and float approximation errors are audited in
+// avg_action_bridge.py. This arithmetic has not been physically optimized.
+`timescale 1ns/1ps
+package avg_action_math;
+  import avg_fixed_pkg::*;
+  localparam q_t LN2=64'sd195103586505167 >>> (48-F);
+  function automatic q_t expq(input q_t x);
+    integer k,shift;
+    q_t r,p;
+    logic [63:0] factorial;
+    wide_t shifted;
+    k=integer'(x/LN2);
+    if(x<0 && x%LN2!=0)k=k-1;
+    r=x-q_t'(k)*LN2;
+    // Horner coefficients rounded independently to the value format.
+    factorial=64'd479001600;
+    p=q_t'((64'(ONE)+factorial/2)/factorial);
+    for(integer n=11;n>=0;n=n-1)begin
+      factorial=factorial/64'(n+1);
+      p=addq(mulq(p,r),q_t'((64'(ONE)+factorial/2)/factorial));
+    end
+    if(k>=0)begin shifted=wide_t'(p)<<<k;return sat(shifted);end
+    shift=-k;
+    if(shift>=64)return 0;
+    return q_t'((64'(p)+(64'd1<<(shift-1)))>>shift);
+  endfunction
+  function automatic q_t tanhq(input q_t z);
+    q_t magnitude,e,t;
+    magnitude=(z<0)?-z:z;
+    // |1-tanh(16)| < 2.6e-14; explicit saturation is part of this contract.
+    if(magnitude>=16*ONE)return (z<0)?-ONE:ONE;
+    e=expq(-2*magnitude);
+    t=divq(ONE-e,ONE+e);
+    return (z<0)?-t:t;
+  endfunction
+  function automatic q_t logq(input q_t value);
+    q_t m,t,t2,p,sum;
+    integer k;
+    m=value;k=0;
+    if(value<=0)begin
+`ifndef SYNTHESIS
+      $error("log domain");
+`endif
+      return 0;
+    end
+    for(integer i=0;i<63;i=i+1)begin
+      if(m>=2*ONE)begin m=m>>>1;k=k+1;end
+      else if(m<ONE)begin m=m<<<1;k=k-1;end
+    end
+    t=divq(m-ONE,m+ONE);t2=mulq(t,t);p=t;sum=t;
+    for(integer n=3;n<=25;n=n+2)begin p=mulq(p,t2);sum=addq(sum,p/q_t'(n));end
+    return addq(2*sum,q_t'(k)*LN2);
+  endfunction
+endpackage
+
+module avg_action_path #(parameter integer ACTIONS=6)(
+  input logic clk,rst_n,forward_i,backward_i,
+  input avg_fixed_pkg::q_t heads_i[2*ACTIONS],noise_i[ACTIONS],action_error_i[ACTIONS],
+  input avg_fixed_pkg::q_t entropy_alpha_i,
+  output logic done_o,
+  output avg_fixed_pkg::q_t action_o[ACTIONS],head_error_o[2*ACTIONS],log_prob_o
+);
+  import avg_fixed_pkg::*;
+  import avg_action_math::*;
+  q_t scale[ACTIONS],scaled_noise[ACTIONS],z[ACTIONS],pre_tanh_error[ACTIONS];
+  q_t scale_next[ACTIONS],offset_next[ACTIONS],z_next[ACTIONS],gz[ACTIONS];
+  q_t log_terms[ACTIONS],e[ACTIONS],absz[ACTIONS],correction[ACTIONS];
+  wide_t log_sum;
+  localparam q_t LN2PI=64'sd517316404464619 >>> (48-F);
+  logic context_valid,backward_valid;
+  for(genvar i=0;i<ACTIONS;i=i+1)begin: lanes
+    assign scale_next[i]=expq(heads_i[ACTIONS+i]/2);
+    assign offset_next[i]=mulq(scale_next[i],noise_i[i]);
+    assign z_next[i]=addq(heads_i[i],offset_next[i]);
+    assign gz[i]=addq(mulq(action_error_i[i],ONE-mulq(action_o[i],action_o[i])),
+                     mulq(2*entropy_alpha_i,action_o[i]));
+    assign absz[i]=(z_next[i]<0)?-z_next[i]:z_next[i];
+    assign e[i]=(absz[i]>=16*ONE)?64'sd0:expq(-2*absz[i]);
+    assign correction[i]=2*addq(LN2-absz[i],-logq(ONE+e[i]));
+    assign log_terms[i]=addq(-mulq(ONE/2,addq(addq(mulq(noise_i[i],noise_i[i]),heads_i[ACTIONS+i]),LN2PI)),-correction[i]);
+  end
+  always_comb begin
+    log_sum=0;
+    for(integer i=0;i<ACTIONS;i=i+1)log_sum=log_sum+wide_t'(log_terms[i]);
+  end
+  always_ff @(posedge clk)begin
+    if(!rst_n)begin
+      done_o<=0;context_valid<=0;backward_valid<=0;log_prob_o<=0;
+      for(integer i=0;i<ACTIONS;i=i+1)begin
+        scale[i]<=0;scaled_noise[i]<=0;z[i]<=0;action_o[i]<=0;
+        pre_tanh_error[i]<=0;head_error_o[i]<=0;head_error_o[ACTIONS+i]<=0;
+      end
+    end else begin
+      done_o<=0;
+      assert(!(forward_i&&backward_i))else $fatal(1,"Overlapping sample commands");
+      if(forward_i)begin
+        for(integer i=0;i<ACTIONS;i=i+1)begin
+          assert(heads_i[ACTIONS+i]>=-20*ONE && heads_i[ACTIONS+i]<=2*ONE)
+            else $fatal(1,"Sampling requires clamped log variance");
+          scale[i]<=scale_next[i];scaled_noise[i]<=offset_next[i];z[i]<=z_next[i];
+          action_o[i]<=tanhq(z_next[i]);
+        end
+        log_prob_o<=sat(log_sum);context_valid<=1;backward_valid<=0;done_o<=1;
+      end else if(backward_i)begin
+        assert(context_valid&&!backward_valid)else $fatal(1,"Sampling backward without fresh context");
+        for(integer i=0;i<ACTIONS;i=i+1)begin
+          pre_tanh_error[i]<=gz[i];head_error_o[i]<=gz[i];
+          head_error_o[ACTIONS+i]<=addq(mulq(gz[i],mulq(ONE/2,scaled_noise[i])),-mulq(ONE/2,entropy_alpha_i));
+        end
+        backward_valid<=1;done_o<=1;
+      end
+    end
+  end
+endmodule
+''',
+    'avg_actor_critic_action.sv': r'''// Connected -Q policy-gradient component. Standard-normal noise is supplied;
+// critic parameters never learn here. Entropy/TD/scaler/full AVG are not here.
+`timescale 1ns/1ps
+module avg_actor_critic_action #(
+  parameter integer OBS=17,ACTIONS=6,HIDDEN=3
+)(
+  input logic clk,rst_n,cfg_we,cfg_role,
+  input integer cfg_layer,cfg_neuron,cfg_index,
+  input avg_fixed_pkg::q_t cfg_value,
+  input logic forward_i,propagate_i,learn_i,
+  input avg_fixed_pkg::q_t observation_i[OBS],noise_i[ACTIONS],
+  input avg_fixed_pkg::q_t slope_i,floor_i,beta2_i,actor_lr_i,critic_lr_i,epsilon_i,
+  output logic busy_o,done_o,
+  output avg_fixed_pkg::q_t action_o[ACTIONS],value_o,action_error_o[ACTIONS]
+);
+  import avg_fixed_pkg::*;
+  typedef enum logic[4:0] {IDLE,AFWD,AWAIT,SFWD,SWAIT,CFWD,CWAIT,
+    CBACK,CBWAIT,SBACK,SBWAIT,ABACK,ABWAIT,ALEARN,ALWAIT} phase_t;
+  phase_t phase;
+  logic actor_done,critic_done,sample_done,actor_busy,critic_busy;
+  logic context_valid,errors_valid;
+  q_t observation[OBS],noise[ACTIONS],actor_output[2*ACTIONS],head_errors[2*ACTIONS];
+  q_t critic_inputs[OBS+ACTIONS],critic_error[OBS+ACTIONS],critic_seed[1],critic_output[1];
+  assign busy_o=(phase!=IDLE);
+  assign critic_seed[0]=-ONE;
+  assign value_o=critic_output[0];
+  for(genvar i=0;i<OBS;i=i+1)assign critic_inputs[i]=observation[i];
+  for(genvar i=0;i<ACTIONS;i=i+1)begin
+    assign critic_inputs[OBS+i]=action_o[i];
+    assign action_error_o[i]=critic_error[OBS+i];
+  end
+  avg_network_heads #(.INPUTS(OBS),.HIDDEN(HIDDEN),.ACTIONS(ACTIONS),.ACTOR(1)) actor(
+    .clk,.rst_n,.cfg_we(cfg_we&&!busy_o&&!cfg_role),.cfg_layer,.cfg_neuron,.cfg_index,.cfg_value,
+    .forward_i(phase==AFWD),.propagate_i(phase==ABACK),.learn_i(phase==ALEARN),
+    .inputs_i(observation),.output_error_i(head_errors),.slope_i,.floor_i,.beta2_i,
+    .lr_i(actor_lr_i),.epsilon_i,.busy_o(actor_busy),.done_o(actor_done),
+    .outputs_o(actor_output),.input_error_o());
+  avg_action_path #(.ACTIONS(ACTIONS)) sample(
+    .clk,.rst_n,.forward_i(phase==SFWD),.backward_i(phase==SBACK),
+    .heads_i(actor_output),.noise_i(noise),.action_error_i(action_error_o),
+    .entropy_alpha_i(64'sd0),.log_prob_o(),
+    .done_o(sample_done),.action_o,.head_error_o(head_errors));
+  avg_network_heads #(.INPUTS(OBS+ACTIONS),.HIDDEN(HIDDEN),.ACTIONS(ACTIONS),
+                      .ACTOR(0),.EXPORT_INPUT_ERRORS(1)) critic(
+    .clk,.rst_n,.cfg_we(cfg_we&&!busy_o&&cfg_role),.cfg_layer,.cfg_neuron,.cfg_index,.cfg_value,
+    .forward_i(phase==CFWD),.propagate_i(phase==CBACK),.learn_i(1'b0),
+    .inputs_i(critic_inputs),.output_error_i(critic_seed),.slope_i,.floor_i,.beta2_i,
+    .lr_i(critic_lr_i),.epsilon_i,.busy_o(critic_busy),.done_o(critic_done),
+    .outputs_o(critic_output),.input_error_o(critic_error));
+  always_ff @(posedge clk)begin
+    if(!rst_n)begin
+      phase<=IDLE;context_valid<=0;errors_valid<=0;done_o<=0;
+      for(integer i=0;i<OBS;i=i+1)observation[i]<=0;
+      for(integer i=0;i<ACTIONS;i=i+1)noise[i]<=0;
+    end else begin
+      done_o<=0;
+      assert(!(busy_o&&(cfg_we||forward_i||propagate_i||learn_i)))else $fatal(1,"Bridge busy");
+      assert(integer'(cfg_we)+integer'(forward_i)+integer'(propagate_i)+integer'(learn_i)<=1)
+        else $fatal(1,"Overlapping bridge commands");
+      if(cfg_we)begin context_valid<=0;errors_valid<=0;end
+      if(propagate_i)assert(context_valid&&!errors_valid)else $fatal(1,"No fresh action context");
+      if(learn_i)assert(context_valid&&errors_valid)else $fatal(1,"No actor errors");
+      case(phase)
+        IDLE:begin
+          if(forward_i)begin
+            for(integer i=0;i<OBS;i=i+1)observation[i]<=observation_i[i];
+            for(integer i=0;i<ACTIONS;i=i+1)noise[i]<=noise_i[i];
+            context_valid<=0;errors_valid<=0;phase<=AFWD;
+          end else if(propagate_i)phase<=CBACK;
+          else if(learn_i)phase<=ALEARN;
+        end
+        AFWD:phase<=AWAIT;
+        AWAIT:if(actor_done)phase<=SFWD;
+        SFWD:phase<=SWAIT;
+        SWAIT:if(sample_done)phase<=CFWD;
+        CFWD:phase<=CWAIT;
+        CWAIT:if(critic_done)begin phase<=IDLE;done_o<=1;context_valid<=1;end
+        CBACK:phase<=CBWAIT;
+        CBWAIT:if(critic_done)phase<=SBACK;
+        SBACK:phase<=SBWAIT;
+        SBWAIT:if(sample_done)phase<=ABACK;
+        ABACK:phase<=ABWAIT;
+        ABWAIT:if(actor_done)begin phase<=IDLE;done_o<=1;errors_valid<=1;end
+        ALEARN:phase<=ALWAIT;
+        ALWAIT:if(actor_done)begin phase<=IDLE;done_o<=1;context_valid<=0;errors_valid<=0;end
+        default:phase<=IDLE;
+      endcase
+    end
+  end
+endmodule
+''',
+    'avg_feature_block.sv': r'''// One actor OR critic feature block: two affine/LeakyReLU layers + norm.
+// Boundary is dL/d(normalized features), supplied by the not-yet-integrated
+// heads/loss graph. It is NOT a supplied parameter gradient or weight update.
+`timescale 1ns/1ps
+module avg_wide_sum #(parameter integer N=4)(
+  input avg_fixed_pkg::wide_t terms [N],
+  output avg_fixed_pkg::wide_t result
+);
+  if(N==1) begin: leaf
+    assign result=terms[0];
+  end else begin: branch
+    localparam integer LEFT=N/2, RIGHT=N-LEFT;
+    avg_fixed_pkg::wide_t lower[LEFT],upper[RIGHT],lower_sum,upper_sum;
+    for(genvar i=0;i<LEFT;i=i+1)assign lower[i]=terms[i];
+    for(genvar i=0;i<RIGHT;i=i+1)assign upper[i]=terms[LEFT+i];
+    avg_wide_sum #(.N(LEFT)) left_sum(.terms(lower),.result(lower_sum));
+    avg_wide_sum #(.N(RIGHT)) right_sum(.terms(upper),.result(upper_sum));
+    assign result=lower_sum+upper_sum;
+  end
+endmodule
+
+module avg_feature_block #(
+  parameter integer INPUTS=3, HIDDEN=4,
+  // Integrated heads supply a stable boundary after their backward phase.
+  // Default retains the original forward-latched standalone interface.
+  parameter bit DYNAMIC_BOUNDARY=0, EXPORT_INPUT_ERRORS=0
+)(
+  input logic clk,rst_n,
+  input logic cfg_we,
+  input integer cfg_layer,cfg_neuron,cfg_index,
+  input avg_fixed_pkg::q_t cfg_value,
+  input logic forward_i,tick_i,learn_i,
+  input avg_fixed_pkg::q_t inputs_i [INPUTS], boundary_i [HIDDEN],
+  input avg_fixed_pkg::q_t slope_i,floor_i,beta2_i,lr_i,epsilon_i,
+  output logic busy_o,done_o,
+  output avg_fixed_pkg::q_t normalized_o [HIDDEN], input_error_o [INPUTS]
+);
+  import avg_fixed_pkg::*;
+  typedef enum logic[3:0] {IDLE,START0,WAIT0,START1,WAIT1,NORMALIZE,
+                          STARTBACK,WAITBACK,COMMIT,STARTLEARN,WAITLEARN,
+                          INPUTBACK,INPUTWAIT,INPUTCOMMIT} phase_t;
+  phase_t phase;
+  q_t z0[HIDDEN],h0[HIDDEN],eh0[HIDDEN],ez0[HIDDEN];
+  q_t z1[HIDDEN],h1[HIDDEN],eh1[HIDDEN],ez1[HIDDEN];
+  q_t w0[HIDDEN][INPUTS+1],m0[HIDDEN][INPUTS+1],g0[HIDDEN][INPUTS+1];
+  q_t w1[HIDDEN][HIDDEN+1],m1[HIDDEN][HIDDEN+1],g1[HIDDEN][HIDDEN+1];
+  wide_t v0[HIDDEN][INPUTS+1],v1[HIDDEN][HIDDEN+1];
+  q_t bp0[HIDDEN],bp1[HIDDEN];
+  wide_t back0[HIDDEN][INPUTS],back1[HIDDEN][HIDDEN];
+  logic[HIDDEN-1:0] done0,done1,seen0,seen1;
+  q_t boundary[HIDDEN],effective_boundary[HIDDEN],input_saved[INPUTS],target0[HIDDEN],target1[HIDDEN];
+  q_t norm_q,denom_q,ed_q,en_q,ed_next,safe_denom;
+  wide_t squares[HIDDEN],norm_sum,ed_terms[HIDDEN],ed_sum;
+  wide_t incoming[HIDDEN][HIDDEN],incoming_sum[HIDDEN];
+  wide_t input_terms[INPUTS][HIDDEN],input_sums[INPUTS];
+  logic forward0,forward1,backward1,error_commit,learning;
+  logic has_forward;
+  integer ticks_q;
+  assign forward0=(phase==START0);
+  assign forward1=(phase==START1);
+  assign backward1=(phase==STARTBACK);
+  assign error_commit=(phase==COMMIT);
+  assign learning=(phase==STARTLEARN);
+  assign busy_o=(phase!=IDLE);
+  // Combinational outputs also evaluate before the first reset clock.
+  assign safe_denom=(denom_q>0)?denom_q:ONE;
+  for(genvar n=0;n<HIDDEN;n=n+1) begin: neurons
+    avg_neuron_tile #(.FANIN(INPUTS)) layer0(
+      .clk,.rst_n,.cfg_we(cfg_we&&!busy_o&&cfg_layer==0&&cfg_neuron==n),
+      .cfg_index,.cfg_value,.forward_i(forward0),.backward_i(phase==INPUTBACK),
+      .error_i(error_commit),.learn_i(learning),.pre_i(input_saved),
+      .error_target_i(target0[n]),.slope_i,.beta2_i,.lr_i,.epsilon_i,
+      .done_o(done0[n]),.z_o(z0[n]),.h_o(h0[n]),.eh_o(eh0[n]),.ez_o(ez0[n]),
+      .back_o(back0[n]),.weights_o(w0[n]),.first_o(m0[n]),.second_o(v0[n]),
+      .gradients_o(g0[n]),.beta_power_o(bp0[n]));
+    avg_neuron_tile #(.FANIN(HIDDEN)) layer1(
+      .clk,.rst_n,.cfg_we(cfg_we&&!busy_o&&cfg_layer==1&&cfg_neuron==n),
+      .cfg_index,.cfg_value,.forward_i(forward1),.backward_i(backward1),
+      .error_i(error_commit),.learn_i(learning),.pre_i(h0),
+      .error_target_i(target1[n]),.slope_i,.beta2_i,.lr_i,.epsilon_i,
+      .done_o(done1[n]),.z_o(z1[n]),.h_o(h1[n]),.eh_o(eh1[n]),.ez_o(ez1[n]),
+      .back_o(back1[n]),.weights_o(w1[n]),.first_o(m1[n]),.second_o(v1[n]),
+      .gradients_o(g1[n]),.beta_power_o(bp1[n]));
+    assign squares[n]=wide_t'(h1[n])*wide_t'(h1[n]);
+    assign effective_boundary[n]=DYNAMIC_BOUNDARY?boundary_i[n]:boundary[n];
+    assign normalized_o[n]=divq(h1[n],safe_denom);
+    assign ed_terms[n]=-wide_t'(divq(mulq(effective_boundary[n],divq(h1[n],safe_denom)),safe_denom));
+    assign target1[n]=addq(divq(effective_boundary[n],safe_denom),
+                              mulq(en_q,(norm_q==0)?64'sd0:divq(h1[n],norm_q)));
+    for(genvar j=0;j<HIDDEN;j=j+1) begin: incoming_edges
+      assign incoming[n][j]=back1[j][n];
+    end
+    avg_wide_sum #(.N(HIDDEN)) errors(.terms(incoming[n]),.result(incoming_sum[n]));
+    assign target0[n]=rounded(incoming_sum[n]);
+  end
+  avg_wide_sum #(.N(HIDDEN)) norms(.terms(squares),.result(norm_sum));
+  for(genvar i=0;i<INPUTS;i=i+1)begin: input_error_reduction
+    for(genvar n=0;n<HIDDEN;n=n+1)assign input_terms[i][n]=back0[n][i];
+    avg_wide_sum #(.N(HIDDEN)) sum(.terms(input_terms[i]),.result(input_sums[i]));
+  end
+  avg_wide_sum #(.N(HIDDEN)) denominator_errors(.terms(ed_terms),.result(ed_sum));
+  assign ed_next=sat(ed_sum);
+  always_ff @(posedge clk) begin
+    if(!rst_n) begin
+      phase<=IDLE; done_o<=0; seen0<=0; seen1<=0;
+      has_forward<=0;ticks_q<=0;
+      norm_q<=0;denom_q<=ONE;ed_q<=0;en_q<=0;
+      for(integer i=0;i<INPUTS;i=i+1)input_saved[i]<=0;
+      for(integer i=0;i<INPUTS;i=i+1)input_error_o[i]<=0;
+      for(integer i=0;i<HIDDEN;i=i+1)boundary[i]<=0;
+    end else begin
+      done_o<=0;
+      assert (!(busy_o && (forward_i || tick_i || learn_i || cfg_we)))
+        else $fatal(1,"Command while feature block busy");
+      assert ((integer'(forward_i)+integer'(tick_i)+integer'(learn_i)+integer'(cfg_we))<=1)
+        else $fatal(1,"Overlapping commands");
+      assert (floor_i>0 && epsilon_i>0 && beta2_i>0 && beta2_i<ONE)
+        else $fatal(1,"Unsupported numerical configuration");
+      if(tick_i || learn_i) assert(has_forward)
+        else $fatal(1,"Error/learning command without a forward pass");
+      if(learn_i) assert(ticks_q>=8)
+        else $fatal(1,"Learning before PC errors have settled");
+      if(cfg_we) begin
+        assert(cfg_layer>=0 && cfg_layer<=1 && cfg_neuron>=0 && cfg_neuron<HIDDEN &&
+               cfg_index>=0 && cfg_index<=((cfg_layer==0)?INPUTS:HIDDEN))
+          else $fatal(1,"Invalid local parameter address");
+        has_forward<=0;
+      end
+      case(phase)
+        IDLE: begin
+          if(forward_i) begin
+            for(integer i=0;i<INPUTS;i=i+1)input_saved[i]<=inputs_i[i];
+            for(integer i=0;i<INPUTS;i=i+1)input_error_o[i]<=0;
+            for(integer i=0;i<HIDDEN;i=i+1)boundary[i]<=boundary_i[i];
+            ed_q<=0;en_q<=0;phase<=START0;has_forward<=1;ticks_q<=0;
+          end else if(tick_i) phase<=STARTBACK;
+          else if(learn_i) phase<=STARTLEARN;
+        end
+        START0:phase<=WAIT0;
+        WAIT0:if(&done0)phase<=START1;
+        START1:phase<=WAIT1;
+        WAIT1:if(&done1)phase<=NORMALIZE;
+        NORMALIZE:begin
+          norm_q<=rootq(128'(norm_sum));
+          denom_q<=(rootq(128'(norm_sum))<floor_i)?floor_i:rootq(128'(norm_sum));
+          phase<=IDLE;done_o<=1;
+        end
+        STARTBACK:phase<=WAITBACK;
+        WAITBACK:if(&done1)phase<=COMMIT;
+        COMMIT:begin
+          ticks_q<=ticks_q+1;
+          ed_q<=ed_next;en_q<=(norm_q>=floor_i)?ed_q:64'sd0;
+          if(EXPORT_INPUT_ERRORS && ticks_q>=7)phase<=INPUTBACK;
+          else begin phase<=IDLE;done_o<=1;end
+        end
+        INPUTBACK:phase<=INPUTWAIT;
+        INPUTWAIT:if(&done0)phase<=INPUTCOMMIT;
+        INPUTCOMMIT:begin
+          for(integer i=0;i<INPUTS;i=i+1)input_error_o[i]<=rounded(input_sums[i]);
+          phase<=IDLE;done_o<=1;
+        end
+        STARTLEARN:begin seen0<=0;seen1<=0;phase<=WAITLEARN;end
+        WAITLEARN:begin
+          seen0<=seen0|done0;seen1<=seen1|done1;
+          if((&(seen0|done0))&&(&(seen1|done1)))begin
+            phase<=IDLE;done_o<=1;has_forward<=0;
+          end
+        end
+        default:phase<=IDLE;
+      endcase
+    end
+  end
+endmodule
+''',
+    'avg_fixed_pkg.sv': r'''// Integer executable contract. Wide division/sqrt are functional arithmetic;
+// they still require a scheduled physical implementation before area claims.
+`timescale 1ns/1ps
+`ifndef AVG_FRAC
+`define AVG_FRAC 48
+`endif
+package avg_fixed_pkg;
+  localparam integer F = `AVG_FRAC;
+  typedef logic signed [63:0] q_t;
+  typedef logic signed [127:0] wide_t;
+  localparam q_t ONE = 64'sd1 <<< F;
+  function automatic q_t sat(input wide_t a);
+    if (a > 128'sh7fffffffffffffff) return 64'sh7fffffffffffffff;
+    if (a < -128'sh8000000000000000) return 64'sh8000000000000000;
+    return a[63:0];
+  endfunction
+  function automatic q_t rounded(input wide_t a);
+    wide_t mag;
+    mag = (a < 0) ? -a : a;
+    mag = (mag + (128'sd1 <<< (F-1))) >>> F;
+    return sat((a < 0) ? -mag : mag);
+  endfunction
+  function automatic q_t addq(input q_t a, b);
+    return sat(wide_t'(a) + wide_t'(b));
+  endfunction
+  function automatic q_t mulq(input q_t a, b);
+    return rounded(wide_t'(a) * wide_t'(b));
+  endfunction
+  function automatic q_t divq(input q_t a, b);
+    // Truncate toward zero; zero divisors are a protocol violation.
+    if (b == 0) begin
+`ifndef SYNTHESIS
+      $error("AVG zero divisor");
+`endif
+      return 0;
+    end
+    return sat((wide_t'(a) <<< F) / wide_t'(b));
+  endfunction
+  function automatic q_t rootq(input logic [127:0] a);
+    logic [127:0] remnant, result, bitval;
+    remnant=a; result=0; bitval=128'd1 << 126;
+    for (integer k=0;k<64;k=k+1) begin
+      if (remnant >= result + bitval) begin
+        remnant=remnant-result-bitval; result=(result>>1)+bitval;
+      end else result=result>>1;
+      bitval=bitval>>2;
+    end
+    return sat(wide_t'(result));
+  endfunction
+endpackage
+''',
+    'avg_network_heads.sv': r'''// Actor (mean + clamped log-variance) or critic (scalar value).
+// Explicit phased FPA schedule: head errors settle, head contributions reduce,
+// then eight synchronous feature PC ticks. Same frozen forward context/weights
+// throughout propagation; no claim of global-graph tick-for-tick equivalence.
+`timescale 1ns/1ps
+module avg_network_heads #(
+  parameter integer INPUTS=3,HIDDEN=3,ACTIONS=2,
+  parameter bit ACTOR=1,
+  parameter bit EXPORT_INPUT_ERRORS=0,
+  parameter integer OUTPUTS=ACTOR?2*ACTIONS:1
+)(
+  input logic clk,rst_n,cfg_we,
+  input integer cfg_layer,cfg_neuron,cfg_index,
+  input avg_fixed_pkg::q_t cfg_value,
+  input logic forward_i,propagate_i,learn_i,
+  input avg_fixed_pkg::q_t inputs_i[INPUTS],output_error_i[OUTPUTS],
+  input avg_fixed_pkg::q_t slope_i,floor_i,beta2_i,lr_i,epsilon_i,
+  output logic busy_o,done_o,
+  output avg_fixed_pkg::q_t outputs_o[OUTPUTS],input_error_o[INPUTS]
+);
+  import avg_fixed_pkg::*;
+  typedef enum logic[3:0] {IDLE,FSTART,FWAIT,HSTART,HWAIT,ERROR1,ERROR2,
+                          BSTART,BWAIT,FERROR,FERRORWAIT,LSTART,LWAIT} phase_t;
+  phase_t phase;
+  logic context_valid,errors_valid,feature_done,feature_busy,seen_feature;
+  logic [OUTPUTS-1:0] head_done,seen_heads;
+  integer ticks;
+  q_t normalized[HIDDEN],feature_boundary[HIDDEN],seed[OUTPUTS],raw[OUTPUTS],saved_inputs[INPUTS];
+  q_t head_h[OUTPUTS],head_eh[OUTPUTS],head_ez[OUTPUTS],gated_error[OUTPUTS];
+  q_t hw[OUTPUTS][HIDDEN+1],hm[OUTPUTS][HIDDEN+1],hg[OUTPUTS][HIDDEN+1],hbp[OUTPUTS];
+  wide_t hv[OUTPUTS][HIDDEN+1],back[OUTPUTS][HIDDEN],terms[HIDDEN][OUTPUTS],sums[HIDDEN];
+  assign busy_o=(phase!=IDLE);
+  avg_feature_block #(.INPUTS(INPUTS),.HIDDEN(HIDDEN),.DYNAMIC_BOUNDARY(1),
+                      .EXPORT_INPUT_ERRORS(EXPORT_INPUT_ERRORS)) features(
+    .clk,.rst_n,.cfg_we(cfg_we&&!busy_o&&cfg_layer<2),.cfg_layer,.cfg_neuron,.cfg_index,.cfg_value,
+    .forward_i(phase==FSTART),.tick_i(phase==FERROR),.learn_i(phase==LSTART),
+    .inputs_i(saved_inputs),.boundary_i(feature_boundary),.slope_i,.floor_i,.beta2_i,.lr_i,.epsilon_i,
+    .busy_o(feature_busy),.done_o(feature_done),.normalized_o(normalized),.input_error_o);
+  for(genvar o=0;o<OUTPUTS;o=o+1)begin: heads
+    if(ACTOR && o>=ACTIONS)begin: variance_head
+      assign outputs_o[o]=(raw[o]<-20*ONE)?-20*ONE:((raw[o]>2*ONE)?2*ONE:raw[o]);
+      // Match clamp's derivative at BOTH equality boundaries.
+      assign gated_error[o]=(raw[o]>=-20*ONE && raw[o]<=2*ONE)?seed[o]:64'sd0;
+    end else begin: linear_head
+      assign outputs_o[o]=raw[o];
+      assign gated_error[o]=seed[o];
+    end
+    avg_neuron_tile #(.FANIN(HIDDEN),.LINEAR(1)) neuron(
+      .clk,.rst_n,.cfg_we(cfg_we&&!busy_o&&cfg_layer==2&&cfg_neuron==o),.cfg_index,.cfg_value,
+      .forward_i(phase==HSTART),.backward_i(phase==BSTART),
+      .error_i(phase==ERROR1 || phase==ERROR2),.learn_i(phase==LSTART),
+      .pre_i(normalized),.error_target_i(gated_error[o]),.slope_i,.beta2_i,.lr_i,.epsilon_i,
+      .done_o(head_done[o]),.z_o(raw[o]),.h_o(head_h[o]),.eh_o(head_eh[o]),.ez_o(head_ez[o]),
+      .back_o(back[o]),.weights_o(hw[o]),.first_o(hm[o]),.second_o(hv[o]),
+      .gradients_o(hg[o]),.beta_power_o(hbp[o]));
+  end
+  for(genvar i=0;i<HIDDEN;i=i+1)begin: boundary_reduction
+    for(genvar o=0;o<OUTPUTS;o=o+1)assign terms[i][o]=back[o][i];
+    avg_wide_sum #(.N(OUTPUTS)) sum(.terms(terms[i]),.result(sums[i]));
+  end
+  always_ff @(posedge clk)begin
+    if(!rst_n)begin
+      phase<=IDLE;context_valid<=0;errors_valid<=0;done_o<=0;ticks<=0;
+      seen_feature<=0;seen_heads<=0;
+      for(integer i=0;i<HIDDEN;i=i+1)feature_boundary[i]<=0;
+      for(integer i=0;i<INPUTS;i=i+1)saved_inputs[i]<=0;
+      for(integer o=0;o<OUTPUTS;o=o+1)seed[o]<=0;
+    end else begin
+      done_o<=0;
+      assert(!(busy_o&&(cfg_we||forward_i||propagate_i||learn_i)))
+        else $fatal(1,"Network command while busy");
+      assert(integer'(cfg_we)+integer'(forward_i)+integer'(propagate_i)+integer'(learn_i)<=1)
+        else $fatal(1,"Overlapping network commands");
+      if(cfg_we)begin
+        assert(cfg_layer>=0 && cfg_layer<=2 && cfg_neuron>=0 &&
+          cfg_neuron<((cfg_layer==2)?OUTPUTS:HIDDEN) && cfg_index>=0 &&
+          cfg_index<=((cfg_layer==0)?INPUTS:HIDDEN))else $fatal(1,"Invalid network address");
+        context_valid<=0;errors_valid<=0;
+      end
+      if(propagate_i)assert(context_valid&&!errors_valid)
+        else $fatal(1,"Propagation requires a fresh forward context");
+      if(learn_i)assert(context_valid&&errors_valid)
+        else $fatal(1,"Learning requires settled errors");
+      case(phase)
+        IDLE:begin
+          if(forward_i)begin
+            for(integer i=0;i<INPUTS;i=i+1)saved_inputs[i]<=inputs_i[i];
+            context_valid<=0;errors_valid<=0;phase<=FSTART;
+          end
+          else if(propagate_i)begin
+            for(integer o=0;o<OUTPUTS;o=o+1)seed[o]<=output_error_i[o];
+            phase<=ERROR1;
+          end else if(learn_i)phase<=LSTART;
+        end
+        FSTART:phase<=FWAIT;
+        FWAIT:if(feature_done)phase<=HSTART;
+        HSTART:phase<=HWAIT;
+        HWAIT:if(&head_done)begin context_valid<=1;phase<=IDLE;done_o<=1;end
+        ERROR1:phase<=ERROR2;
+        ERROR2:phase<=BSTART;
+        BSTART:phase<=BWAIT;
+        BWAIT:if(&head_done)begin
+          for(integer i=0;i<HIDDEN;i=i+1)feature_boundary[i]<=rounded(sums[i]);
+          ticks<=0;phase<=FERROR;
+        end
+        FERROR:phase<=FERRORWAIT;
+        FERRORWAIT:if(feature_done)begin
+          ticks<=ticks+1;
+          if(ticks==7)begin errors_valid<=1;phase<=IDLE;done_o<=1;end
+          else phase<=FERROR;
+        end
+        LSTART:begin seen_heads<=0;seen_feature<=0;phase<=LWAIT;end
+        LWAIT:begin
+          seen_heads<=seen_heads|head_done;seen_feature<=seen_feature|feature_done;
+          if((&(seen_heads|head_done))&&(seen_feature|feature_done))begin
+            context_valid<=0;errors_valid<=0;phase<=IDLE;done_o<=1;
+          end
+        end
+        default:phase<=IDLE;
+      endcase
+    end
+  end
+endmodule
+''',
+    'avg_neuron_tile.sv': r'''// One permanent logical neuron. All incoming weights/moments are private.
+// A single selected edge-product datapath serves forward/backward/gradient
+// phases. Adam arithmetic is also private, and is not yet area optimized.
+`timescale 1ns/1ps
+(* keep_hierarchy = "yes" *)
+module avg_neuron_tile #(
+  parameter integer FANIN=3,
+  parameter bit LINEAR=0
+)(
+  input logic clk, rst_n,
+  input logic cfg_we,
+  input integer cfg_index,
+  input avg_fixed_pkg::q_t cfg_value,
+  input logic forward_i, backward_i, error_i, learn_i,
+  input avg_fixed_pkg::q_t pre_i [FANIN],
+  input avg_fixed_pkg::q_t error_target_i, slope_i, beta2_i, lr_i, epsilon_i,
+  output logic done_o,
+  output avg_fixed_pkg::q_t z_o, h_o, eh_o, ez_o,
+  output avg_fixed_pkg::wide_t back_o [FANIN],
+  output avg_fixed_pkg::q_t weights_o [FANIN+1],
+  output avg_fixed_pkg::q_t first_o [FANIN+1],
+  output avg_fixed_pkg::wide_t second_o [FANIN+1],
+  output avg_fixed_pkg::q_t gradients_o [FANIN+1],
+  output avg_fixed_pkg::q_t beta_power_o
+);
+  import avg_fixed_pkg::*;
+  typedef enum logic[2:0] {IDLE, FWD, BACK, GRAD, ADAM} phase_t;
+  phase_t phase;
+  integer slot;
+  wide_t accumulator, product, total;
+  q_t multiplicand_a, multiplicand_b;
+  q_t saved_pre [FANIN];
+  wide_t vn, vhat;
+  logic [255:0] moment_mix, corrected_moment;
+  q_t denominator, delta;
+  always_comb begin
+    multiplicand_a=0; multiplicand_b=0;
+    case (phase)
+      FWD: begin multiplicand_a=weights_o[slot]; multiplicand_b=saved_pre[slot]; end
+      BACK: begin multiplicand_a=weights_o[slot]; multiplicand_b=ez_o; end
+      GRAD: begin
+        multiplicand_a=ez_o;
+        multiplicand_b=(slot==FANIN) ? ONE : saved_pre[slot];
+      end
+      default: begin end
+    endcase
+    product=wide_t'(multiplicand_a)*wide_t'(multiplicand_b);
+    total=accumulator+product;
+    // Second moment keeps 2*F fractional bits. Squaring then narrowing to
+    // the weight format would erase small gradients before averaging.
+    moment_mix=256'(second_o[slot])*256'(beta2_i)
+      +256'(wide_t'(gradients_o[slot])*wide_t'(gradients_o[slot]))*256'(ONE-beta2_i);
+    vn=128'((moment_mix+(256'd1<<(F-1)))>>F);
+    corrected_moment=0;
+    vhat=0; denominator=ONE; delta=0;
+    if (phase==ADAM) begin
+      corrected_moment=(256'(vn)<<F)/256'(ONE-beta_power_o);
+      vhat=128'(corrected_moment);
+      denominator=addq(rootq(128'(vhat)),epsilon_i);
+      delta=mulq(lr_i,divq(gradients_o[slot],denominator));
+    end
+  end
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      phase<=IDLE; slot<=0; accumulator<=0; done_o<=0;
+      z_o<=0; h_o<=0; eh_o<=0; ez_o<=0; beta_power_o<=ONE;
+      for (integer i=0;i<=FANIN;i=i+1) begin
+        weights_o[i]<=0; first_o[i]<=0; second_o[i]<=0; gradients_o[i]<=0;
+      end
+      for (integer i=0;i<FANIN;i=i+1) begin saved_pre[i]<=0; back_o[i]<=0; end
+    end else begin
+      done_o<=0;
+      case (phase)
+        IDLE: begin
+          if (cfg_we) weights_o[cfg_index]<=cfg_value;
+          if (forward_i) begin
+            for (integer i=0;i<FANIN;i=i+1) saved_pre[i]<=pre_i[i];
+            accumulator<=wide_t'(weights_o[FANIN])<<<F;
+            slot<=0; phase<=FWD; eh_o<=0; ez_o<=0;
+          end else if (backward_i) begin slot<=0; phase<=BACK; end
+          else if (error_i) begin
+            // Nonblocking assignment preserves the OLD error bank.
+            eh_o<=error_target_i;
+            ez_o<=mulq(eh_o,LINEAR?ONE:((z_o>0)?ONE:slope_i));
+            done_o<=1;
+          end else if (learn_i) begin
+            beta_power_o<=mulq(beta_power_o,beta2_i);
+            slot<=0; phase<=GRAD;
+          end
+        end
+        FWD: begin
+          if (slot==FANIN-1) begin
+            z_o<=rounded(total);
+            h_o<=LINEAR?rounded(total):((rounded(total)>0)?rounded(total):mulq(rounded(total),slope_i));
+            phase<=IDLE; done_o<=1;
+          end else begin accumulator<=total; slot<=slot+1; end
+        end
+        BACK: begin
+          back_o[slot]<=product;
+          if (slot==FANIN-1) begin phase<=IDLE; done_o<=1; end
+          else slot<=slot+1;
+        end
+        GRAD: begin
+          gradients_o[slot]<=rounded(product);
+          if (slot==FANIN) begin slot<=0; phase<=ADAM; end
+          else slot<=slot+1;
+        end
+        ADAM: begin
+          first_o[slot]<=gradients_o[slot]; // AVG beta1=0 only.
+          second_o[slot]<=vn;
+          weights_o[slot]<=addq(weights_o[slot],-delta);
+          if (slot==FANIN) begin phase<=IDLE; done_o<=1; end
+          else slot<=slot+1;
+        end
+        default: phase<=IDLE;
+      endcase
+    end
+  end
+endmodule
+''',
+    'avg_td_scaler.sv': r'''// Welford return-based AVG TD scaler. Each scalar statistic owns mean/M2/count.
+// Statistics use signed 128-bit Q*.F; data paths remain signed 64-bit Q*.F.
+`timescale 1ns/1ps
+package avg_stats_math;
+  import avg_fixed_pkg::*;
+  typedef logic signed[255:0] huge_t;
+  function automatic wide_t wmul(input wide_t a,b);
+    huge_t p,mag,result;
+    p=huge_t'(a)*huge_t'(b);mag=(p<0)?-p:p;
+    result=(mag+(256'sd1<<<(F-1)))>>>F;
+    if(p<0)result=-result;
+    return wide_t'(result);
+  endfunction
+  function automatic wide_t sample32(input wide_t a);
+    logic[127:0] mag,base,remnant,half;
+    integer highest,shift;
+    mag=128'((a<0)?-a:a);highest=0;
+    for(integer i=0;i<128;i=i+1)if(mag[i])highest=i;
+    shift=highest-23;
+    if(shift<=0)return a;
+    base=mag>>shift;remnant=mag-(base<<shift);half=128'd1<<(shift-1);
+    if(remnant>half || (remnant==half && base[0]))base=base+1;
+    mag=base<<shift;
+    return (a<0)?-wide_t'(mag):wide_t'(mag);
+  endfunction
+endpackage
+
+module avg_td_scaler(
+  input logic clk,rst_n,update_i,terminated_i,
+  input avg_fixed_pkg::q_t reward_i,log_prob_i,alpha_i,gamma_i,
+  output logic done_o,
+  output avg_fixed_pkg::q_t sigma_o
+);
+  import avg_fixed_pkg::*;
+  import avg_stats_math::*;
+  logic[31:0] count[3],count_next[3];
+  wide_t mean[3],m2[3],mean_next[3],m2_next[3],sample[3],delta[3];
+  wide_t episode_return,episode_next,variance;
+  q_t entropy_reward,sigma_next;
+  always_comb begin
+    entropy_reward=addq(reward_i,-mulq(alpha_i,log_prob_i));
+    episode_next=episode_return+wide_t'(entropy_reward);
+    sample[0]=sample32(wide_t'(entropy_reward));
+    sample[1]=sample32(terminated_i?128'sd0:wide_t'(gamma_i));
+    sample[2]=sample32(wmul(episode_next,episode_next));
+    for(integer i=0;i<3;i=i+1)begin
+      count_next[i]=count[i];mean_next[i]=mean[i];m2_next[i]=m2[i];delta[i]=0;
+      if(i<2 || terminated_i)begin
+        count_next[i]=count[i]+1;
+        delta[i]=sample[i]-mean[i];
+        mean_next[i]=mean[i]+delta[i]/wide_t'({96'd0,count_next[i]});
+        m2_next[i]=m2[i]+wmul(delta[i],sample[i]-mean_next[i]);
+      end
+    end
+    variance=m2_next[0]/wide_t'({96'd0,count_next[0]})
+             +wmul(m2_next[1]/wide_t'({96'd0,count_next[1]}),mean_next[2]);
+    if(variance<(wide_t'(ONE)+128'sd5000)/128'sd10000)variance=(wide_t'(ONE)+128'sd5000)/128'sd10000;
+    if(variance<=(wide_t'(ONE)+128'sd50)/128'sd100 && count_next[2]==0)sigma_next=ONE;
+    else sigma_next=rootq(128'(variance)<<F);
+  end
+  always_ff @(posedge clk)begin
+    if(!rst_n)begin
+      done_o<=0;sigma_o<=ONE;episode_return<=0;
+      for(integer i=0;i<3;i=i+1)begin count[i]<=0;mean[i]<=0;m2[i]<=0;end
+    end else begin
+      done_o<=0;
+      if(update_i)begin
+        assert(count[0]!=32'hffffffff)else $fatal(1,"Scaler counter overflow");
+        for(integer i=0;i<3;i=i+1)begin
+          count[i]<=count_next[i];mean[i]<=mean_next[i];m2[i]<=m2_next[i];
+        end
+        episode_return<=terminated_i?128'sd0:episode_next;
+        sigma_o<=sigma_next;done_o<=1;
+      end
+    end
+  end
+endmodule
+''',
+    'avg_transition.sv': r'''// Full AVG mathematical transition: actor entropy/-Q update, then TD critic
+// update. Recompute saved contexts with unchanged weights between graph uses.
+// Supplied observations/noise/reward/termination only; no supplied gradients.
+`timescale 1ns/1ps
+module avg_transition #(parameter integer OBS=17,ACTIONS=6,HIDDEN=3)(
+  input logic clk,rst_n,cfg_we,cfg_role,
+  input integer cfg_layer,cfg_neuron,cfg_index,
+  input avg_fixed_pkg::q_t cfg_value,
+  input logic act_i,update_i,terminated_i,
+  input avg_fixed_pkg::q_t observation_i[OBS],noise_i[ACTIONS],next_observation_i[OBS],next_noise_i[ACTIONS],reward_i,
+  input avg_fixed_pkg::q_t alpha_i,gamma_i,slope_i,floor_i,beta2_i,actor_lr_i,critic_lr_i,epsilon_i,
+  output logic busy_o,done_o,
+  output avg_fixed_pkg::q_t action_o[ACTIONS],log_prob_o,td_error_o,sigma_o,policy_loss_o,
+  output avg_fixed_pkg::wide_t critic_loss_o
+);
+  import avg_fixed_pkg::*;
+  typedef enum logic[5:0] {IDLE,AFWD,AWAIT,SFWD,SWAIT,SCALE,SCALEWAIT,
+    NAFWD,NAWAIT,NSFWD,NSWAIT,NCFWD,NCWAIT,RAFWD,RAWAIT,RSFWD,RSWAIT,
+    CCFWD,CCWAIT,CPROP,CPWAIT,SPROP,SPWAIT,APROP,APWAIT,ALEARN,ALWAIT,
+    RCFWD,RCWAIT,CTPROP,CTWAIT,CLEARN,CLWAIT} phase_t;
+  phase_t phase;
+  logic context_valid,term,adone,cdone,sdone,scaledone,ab,cb;
+  q_t observation[OBS],next_observation[OBS],noise[ACTIONS],next_noise[ACTIONS],reward;
+  q_t ain[OBS],cin[OBS+ACTIONS],sample_noise[ACTIONS],aout[2*ACTIONS],cout[1],sample_action[ACTIONS],sample_lp;
+  q_t head_errors[2*ACTIONS],cseed[1],cinput_errors[OBS+ACTIONS],action_error[ACTIONS];
+  q_t target,current_q,next_q,next_lp,critic_td_seed;
+  logic next_actor,next_critic;
+  assign busy_o=(phase!=IDLE);
+  assign next_actor=(phase==NAFWD || phase==NAWAIT || phase==NSFWD || phase==NSWAIT || phase==NCFWD || phase==NCWAIT);
+  assign next_critic=(phase==NCFWD || phase==NCWAIT);
+  for(genvar i=0;i<OBS;i=i+1)begin
+    assign ain[i]=next_actor?next_observation[i]:observation[i];
+    assign cin[i]=next_critic?next_observation[i]:observation[i];
+  end
+  for(genvar i=0;i<ACTIONS;i=i+1)begin
+    assign sample_noise[i]=next_actor?next_noise[i]:noise[i];
+    assign cin[OBS+i]=next_critic?sample_action[i]:action_o[i];
+    assign action_error[i]=cinput_errors[OBS+i];
+  end
+  assign cseed[0]=(phase==CTPROP || phase==CTWAIT)?critic_td_seed:-ONE;
+  avg_network_heads #(.INPUTS(OBS),.HIDDEN(HIDDEN),.ACTIONS(ACTIONS),.ACTOR(1)) actor(
+    .clk,.rst_n,.cfg_we(cfg_we&&!busy_o&&!cfg_role),.cfg_layer,.cfg_neuron,.cfg_index,.cfg_value,
+    .forward_i(phase==AFWD || phase==NAFWD || phase==RAFWD),.propagate_i(phase==APROP),.learn_i(phase==ALEARN),
+    .inputs_i(ain),.output_error_i(head_errors),.slope_i,.floor_i,.beta2_i,.lr_i(actor_lr_i),.epsilon_i,
+    .busy_o(ab),.done_o(adone),.outputs_o(aout),.input_error_o());
+  avg_action_path #(.ACTIONS(ACTIONS)) sample(
+    .clk,.rst_n,.forward_i(phase==SFWD || phase==NSFWD || phase==RSFWD),.backward_i(phase==SPROP),
+    .heads_i(aout),.noise_i(sample_noise),.action_error_i(action_error),.entropy_alpha_i(alpha_i),
+    .done_o(sdone),.action_o(sample_action),.head_error_o(head_errors),.log_prob_o(sample_lp));
+  avg_network_heads #(.INPUTS(OBS+ACTIONS),.HIDDEN(HIDDEN),.ACTIONS(ACTIONS),.ACTOR(0),.EXPORT_INPUT_ERRORS(1)) critic(
+    .clk,.rst_n,.cfg_we(cfg_we&&!busy_o&&cfg_role),.cfg_layer,.cfg_neuron,.cfg_index,.cfg_value,
+    .forward_i(phase==NCFWD || phase==CCFWD || phase==RCFWD),
+    .propagate_i(phase==CPROP || phase==CTPROP),.learn_i(phase==CLEARN),
+    .inputs_i(cin),.output_error_i(cseed),.slope_i,.floor_i,.beta2_i,.lr_i(critic_lr_i),.epsilon_i,
+    .busy_o(cb),.done_o(cdone),.outputs_o(cout),.input_error_o(cinput_errors));
+  avg_td_scaler scaler(.clk,.rst_n,.update_i(phase==SCALE),.terminated_i(term),
+    .reward_i(reward),.log_prob_i(log_prob_o),.alpha_i,.gamma_i,.done_o(scaledone),.sigma_o);
+  always_ff @(posedge clk)begin
+    if(!rst_n)begin
+      phase<=IDLE;context_valid<=0;done_o<=0;term<=0;reward<=0;log_prob_o<=0;
+      target<=0;current_q<=0;next_q<=0;next_lp<=0;td_error_o<=0;critic_td_seed<=0;policy_loss_o<=0;critic_loss_o<=0;
+      for(integer i=0;i<OBS;i=i+1)begin observation[i]<=0;next_observation[i]<=0;end
+      for(integer i=0;i<ACTIONS;i=i+1)begin noise[i]<=0;next_noise[i]<=0;action_o[i]<=0;end
+    end else begin
+      done_o<=0;
+      assert(!(busy_o&&(cfg_we||act_i||update_i)))else $fatal(1,"Transition busy");
+      assert(integer'(cfg_we)+integer'(act_i)+integer'(update_i)<=1)else $fatal(1,"Overlapping transition commands");
+      if(cfg_we)context_valid<=0;
+      if(act_i)assert(!context_valid)else $fatal(1,"Unconsumed transition");
+      if(update_i)assert(context_valid)else $fatal(1,"Update without action");
+      case(phase)
+        IDLE:begin
+          if(act_i)begin
+            for(integer i=0;i<OBS;i=i+1)observation[i]<=observation_i[i];
+            for(integer i=0;i<ACTIONS;i=i+1)noise[i]<=noise_i[i];
+            phase<=AFWD;
+          end else if(update_i)begin
+            for(integer i=0;i<OBS;i=i+1)next_observation[i]<=next_observation_i[i];
+            for(integer i=0;i<ACTIONS;i=i+1)next_noise[i]<=next_noise_i[i];
+            reward<=reward_i;term<=terminated_i;phase<=SCALE;
+          end
+        end
+        AFWD:phase<=AWAIT;
+        AWAIT:if(adone)phase<=SFWD;
+        SFWD:phase<=SWAIT;
+        SWAIT:if(sdone)begin
+          for(integer i=0;i<ACTIONS;i=i+1)action_o[i]<=sample_action[i];
+          log_prob_o<=sample_lp;context_valid<=1;phase<=IDLE;done_o<=1;
+        end
+        SCALE:phase<=SCALEWAIT;
+        SCALEWAIT:if(scaledone)phase<=NAFWD;
+        NAFWD:phase<=NAWAIT;
+        NAWAIT:if(adone)phase<=NSFWD;
+        NSFWD:phase<=NSWAIT;
+        NSWAIT:if(sdone)begin next_lp<=sample_lp;phase<=NCFWD;end
+        NCFWD:phase<=NCWAIT;
+        NCWAIT:if(cdone)begin
+          next_q<=cout[0];target<=addq(reward,term?64'sd0:mulq(gamma_i,addq(cout[0],-mulq(alpha_i,next_lp))));
+          phase<=RAFWD;
+        end
+        RAFWD:phase<=RAWAIT;
+        RAWAIT:if(adone)phase<=RSFWD;
+        RSFWD:phase<=RSWAIT;
+        RSWAIT:if(sdone)begin
+          for(integer i=0;i<ACTIONS;i=i+1)assert(sample_action[i]==action_o[i])else $fatal(1,"Action recomputation mismatch");
+          assert(sample_lp==log_prob_o)else $fatal(1,"Log probability recomputation mismatch");
+          phase<=CCFWD;
+        end
+        CCFWD:phase<=CCWAIT;
+        CCWAIT:if(cdone)begin
+          current_q<=cout[0];td_error_o<=addq(target,-cout[0]);
+          policy_loss_o<=addq(mulq(alpha_i,log_prob_o),-cout[0]);
+          critic_loss_o<=avg_stats_math::wmul(wide_t'(divq(addq(target,-cout[0]),sigma_o)),wide_t'(divq(addq(target,-cout[0]),sigma_o)));
+          critic_td_seed<=sat(-2*wide_t'(divq(divq(addq(target,-cout[0]),sigma_o),sigma_o)));phase<=CPROP;
+        end
+        CPROP:phase<=CPWAIT;
+        CPWAIT:if(cdone)phase<=SPROP;
+        SPROP:phase<=SPWAIT;
+        SPWAIT:if(sdone)phase<=APROP;
+        APROP:phase<=APWAIT;
+        APWAIT:if(adone)phase<=ALEARN;
+        ALEARN:phase<=ALWAIT;
+        ALWAIT:if(adone)phase<=RCFWD;
+        RCFWD:phase<=RCWAIT;
+        RCWAIT:if(cdone)begin
+          assert(cout[0]==current_q)else $fatal(1,"Critic changed during actor update");
+          phase<=CTPROP;
+        end
+        CTPROP:phase<=CTWAIT;
+        CTWAIT:if(cdone)phase<=CLEARN;
+        CLEARN:phase<=CLWAIT;
+        CLWAIT:if(cdone)begin phase<=IDLE;done_o<=1;context_valid<=0;end
+        default:phase<=IDLE;
+      endcase
+    end
+  end
+endmodule
+''',
+}
+
+def emit_avg_rtl():
+    """Materialize embedded AVG RTL as generated run inputs."""
+    directory = ROOT / 'runs/avg_rtl_sources'
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, source in AVG_RTL.items():
+        path = directory / name
+        if not path.exists() or path.read_text() != source:
+            path.write_text(source)
+    return directory
+
+
+
+# Consolidated AVG tools.
+avg_tile_bridge_SOURCES = [ROOT / 'runs/avg_rtl_sources' / name for name in ('avg_fixed_pkg.sv', 'avg_neuron_tile.sv', 'avg_feature_block.sv')]
+
+avg_tile_bridge_TOLERANCES = {'forward_atol': 1e-07, 'error_atol': 1e-07, 'gradient_relative_l2': 1e-05, 'gradient_atol': 1e-07, 'weight_atol': 1e-07, 'moment_atol': 1e-07}
+
+class avg_tile_bridge_Fixed:
+
+    def __init__(self, frac=48):
+        if not 16 <= frac <= 48:
+            raise ValueError('Require 16..48 fractional bits in signed 64-bit state')
+        (self.frac, self.one, self.saturations) = (frac, 1 << frac, 0)
+
+    def sat(self, n):
+        limit = max(-(1 << 63), min((1 << 63) - 1, int(n)))
+        self.saturations += limit != n
+        return limit
+
+    def encode(self, value):
+        n = float(value) * self.one
+        return self.sat(math.floor(n + 0.5) if n >= 0 else -math.floor(-n + 0.5))
+
+    def decode(self, n):
+        return n / self.one
+
+    def rounded(self, wide):
+        if not -(1 << 127) <= wide < 1 << 127:
+            raise OverflowError('128-bit accumulator overflow')
+        n = abs(wide) + (1 << self.frac - 1) >> self.frac
+        return self.sat(-n if wide < 0 else n)
+
+    def mul(self, a, b):
+        return self.rounded(a * b)
+
+    def div(self, a, b):
+        if b == 0:
+            raise ZeroDivisionError('fixed-point divisor')
+        n = (abs(a) << self.frac) // abs(b)
+        return self.sat(-n if (a < 0) != (b < 0) else n)
+
+    def add(self, a, b):
+        return self.sat(a + b)
+
+    def root(self, raw):
+        if not 0 <= raw < 1 << 127:
+            raise OverflowError('norm accumulator overflow')
+        return self.sat(math.isqrt(raw))
+
+class avg_tile_bridge_FeatureModel:
+    """Owner-local state, wide edge products, synchronous eta=1 PC ticks.
+
+    params contains the two feature layers only. beta1=0 is a hard contract.
+    The denominator error follows a stable explicit operation decomposition;
+    float comparison tests numerical equivalence, not float bitwise identity.
+    """
+
+    def __init__(self, params, fixed, lr):
+        self.q = fixed
+        self.h = len(params['features.0.bias'])
+        self.inputs = params['features.0.weight'].shape[1]
+        self.w = []
+        for layer in (0, 2):
+            self.w.append([[fixed.encode(v) for v in row] + [fixed.encode(b)] for (row, b) in zip(params[f'features.{layer}.weight'], params[f'features.{layer}.bias'])])
+        self.m = [[[0] * len(row) for row in layer] for layer in self.w]
+        self.v = [[[0] * len(row) for row in layer] for layer in self.w]
+        self.g = [[[0] * len(row) for row in layer] for layer in self.w]
+        self.bp = fixed.one
+        (self.lr, self.beta2) = (fixed.encode(lr), fixed.encode(0.999))
+        (self.slope, self.floor) = (fixed.encode(0.01), fixed.encode(1e-08))
+        self.epsilon = fixed.encode(1e-08)
+        if not self.floor or not self.epsilon:
+            raise ValueError('Format cannot represent norm floor/Adam epsilon')
+        self.updates = 0
+
+    def forward(self, inputs, boundary, *, encoded=False):
+        q = self.q
+        self.pre = [list(inputs) if encoded else [q.encode(v) for v in inputs]]
+        self.boundary = list(boundary) if encoded else [q.encode(v) for v in boundary]
+        (self.z, self.hv) = ([], [])
+        for layer in range(2):
+            z = [q.rounded((row[-1] << q.frac) + sum((a * b for (a, b) in zip(row[:-1], self.pre[layer])))) for row in self.w[layer]]
+            h = [v if v > 0 else q.mul(v, self.slope) for v in z]
+            self.z.append(z)
+            self.hv.append(h)
+            if layer == 0:
+                self.pre.append(h)
+        self.norm = q.root(sum((v * v for v in self.hv[1])))
+        self.denom = max(self.norm, self.floor)
+        self.y = [q.div(v, self.denom) for v in self.hv[1]]
+        (self.eh, self.ez) = ([[0] * self.h for _ in range(2)], [[0] * self.h for _ in range(2)])
+        self.ed = self.en = 0
+
+    def tick(self):
+        q = self.q
+        target0 = [q.rounded(sum((self.w[1][j][i] * self.ez[1][j] for j in range(self.h)))) for i in range(self.h)]
+        target1 = [q.add(q.div(e, self.denom), q.mul(self.en, q.div(h, self.norm) if self.norm else 0)) for (e, h) in zip(self.boundary, self.hv[1])]
+        newez = [[q.mul(e, q.one if z > 0 else self.slope) for (e, z) in zip(errors, zs)] for (errors, zs) in zip(self.eh, self.z)]
+        ed = q.sat(-sum((q.div(q.mul(e, q.div(h, self.denom)), self.denom) for (e, h) in zip(self.boundary, self.hv[1]))))
+        self.en = self.ed if self.norm >= self.floor else 0
+        (self.ed, self.eh, self.ez) = (ed, [target0, target1], newez)
+
+    def learn(self):
+        q = self.q
+        self.bp = q.mul(self.bp, self.beta2)
+        for l in range(2):
+            for n in range(self.h):
+                for i in range(len(self.w[l][n])):
+                    pre = q.one if i == len(self.w[l][n]) - 1 else self.pre[l][i]
+                    g = q.mul(self.ez[l][n], pre)
+                    mix = self.beta2 * self.v[l][n][i] + (q.one - self.beta2) * g * g
+                    v = mix + (1 << q.frac - 1) >> q.frac
+                    vh = (v << q.frac) // (q.one - self.bp)
+                    denominator = q.add(q.root(vh), self.epsilon)
+                    delta = q.mul(self.lr, q.div(g, denominator))
+                    (self.g[l][n][i], self.m[l][n][i], self.v[l][n][i]) = (g, g, v)
+                    self.w[l][n][i] = q.add(self.w[l][n][i], -delta)
+        self.updates += 1
+
+    def tensors(self, bank='w'):
+        result = {}
+        for (l, layer) in enumerate(getattr(self, bank)):
+            values = torch.tensor([[float(v) for v in row] for row in layer], dtype=torch.float64) / float(self.q.one ** 2 if bank == 'v' else self.q.one)
+            result[f'features.{2 * l}.weight'] = values[:, :-1].clone()
+            result[f'features.{2 * l}.bias'] = values[:, -1].clone()
+        return result
+
+def avg_tile_bridge_literal(n):
+    return f"64'sh{n & (1 << 64) - 1:016x}"
+
+class avg_tile_bridge_Bench:
+
+    def __init__(self, hidden, obs, action, q):
+        self.expected = []
+        self.groups = {}
+        self.lines = ['`timescale 1ns/1ps', 'module tb;', 'import avg_fixed_pkg::*;', 'logic clk=0,rst_n=0; always #5 clk=~clk;', 'integer checks=0,cycles=0;', 'always @(posedge clk) begin cycles<=cycles+1; if(cycles>2000000)$fatal(1,"timeout"); end', 'task automatic checkexpected(input wide_t got,want,input string label);', '/* verilator no_inline_task */', 'if(got!==want)$fatal(1,"%s got=%h want=%h",label,got,want);', 'endtask']
+        for (role, ni) in [('actor', obs), ('critic', obs + action)]:
+            self.lines += [f'logic {role}_cfg=0,{role}_fwd=0,{role}_tick=0,{role}_learn=0,{role}_busy,{role}_done;', f'integer {role}_layer=0,{role}_neuron=0,{role}_index=0;', f'q_t {role}_cfgvalue=0,{role}_x[{ni}],{role}_boundary[{hidden}],{role}_y[{hidden}];', f'avg_feature_block #(.INPUTS({ni}),.HIDDEN({hidden})) {role}(', f'.clk,.rst_n,.cfg_we({role}_cfg),.cfg_layer({role}_layer),.cfg_neuron({role}_neuron),', f'.cfg_index({role}_index),.cfg_value({role}_cfgvalue),', f'.forward_i({role}_fwd),.tick_i({role}_tick),.learn_i({role}_learn),', f'.inputs_i({role}_x),.boundary_i({role}_boundary),', f'.slope_i({avg_tile_bridge_literal(q.encode(0.01))}),.floor_i({avg_tile_bridge_literal(q.encode(1e-08))}),', f'.beta2_i({avg_tile_bridge_literal(q.encode(0.999))}),.epsilon_i({avg_tile_bridge_literal(q.encode(1e-08))}),', f".lr_i({avg_tile_bridge_literal(q.encode(1.1e-05 if role == 'actor' else 7.7e-05))}),", f'.busy_o({role}_busy),.done_o({role}_done),.normalized_o({role}_y),.input_error_o());']
+        self.lines += ['initial begin repeat(3)@(negedge clk);rst_n=1;']
+
+    def check(self, path, value):
+        self.expected.append(value & (1 << 128) - 1)
+        self.group_paths.append(path)
+
+    def start_group(self, name):
+        (self.group_name, self.group_paths) = (name, [])
+
+    def end_group(self):
+        if self.group_name in self.groups:
+            assert self.groups[self.group_name] == self.group_paths
+        self.groups[self.group_name] = self.group_paths
+        self.lines.append(f'{self.group_name}();')
+
+    def pulse(self, role, signal):
+        self.lines += [f'@(negedge clk);{role}_{signal}=1;', f'@(negedge clk);{role}_{signal}=0;', f'while(!{role}_done)@(negedge clk);']
+
+    def configure(self, role, model):
+        for (l, layer) in enumerate(model.w):
+            for (n, row) in enumerate(layer):
+                for (i, value) in enumerate(row):
+                    self.lines.append(f'@(negedge clk);{role}_cfg=1;{role}_layer={l};{role}_neuron={n};{role}_index={i};{role}_cfgvalue={avg_tile_bridge_literal(value)};')
+        self.lines.append(f'@(negedge clk);{role}_cfg=0;')
+
+    def forward(self, role, model):
+        self.start_group(f'check_{role}_forward')
+        for (i, v) in enumerate(model.pre[0]):
+            self.lines.append(f'{role}_x[{i}]={avg_tile_bridge_literal(v)};')
+        for (i, v) in enumerate(model.boundary):
+            self.lines.append(f'{role}_boundary[{i}]={avg_tile_bridge_literal(v)};')
+        self.pulse(role, 'fwd')
+        for l in range(2):
+            for i in range(model.h):
+                self.check(f'{role}.z{l}[{i}]', model.z[l][i])
+                self.check(f'{role}.h{l}[{i}]', model.hv[l][i])
+        for (i, v) in enumerate(model.y):
+            self.check(f'{role}_y[{i}]', v)
+        self.check(f'{role}.norm_q', model.norm)
+        self.check(f'{role}.denom_q', model.denom)
+        self.end_group()
+
+    def errors(self, role, model):
+        self.start_group(f'check_{role}_errors')
+        self.pulse(role, 'tick')
+        for l in range(2):
+            for i in range(model.h):
+                self.check(f'{role}.eh{l}[{i}]', model.eh[l][i])
+                self.check(f'{role}.ez{l}[{i}]', model.ez[l][i])
+        self.check(f'{role}.ed_q', model.ed)
+        self.check(f'{role}.en_q', model.en)
+        self.end_group()
+
+    def learned(self, role, model):
+        self.start_group(f'check_{role}_learned')
+        self.pulse(role, 'learn')
+        for bank in ('w', 'm', 'v', 'g'):
+            for (l, layer) in enumerate(getattr(model, bank)):
+                for (n, row) in enumerate(layer):
+                    for (i, v) in enumerate(row):
+                        self.check(f'{role}.{bank}{l}[{n}][{i}]', v)
+        for l in range(2):
+            for n in range(model.h):
+                self.check(f'{role}.bp{l}[{n}]', model.bp)
+        self.end_group()
+
+    def write(self, path):
+        vectors = path.parent / 'expected.mem'
+        vectors.write_text('\n'.join((f'{v:032x}' for v in self.expected)) + '\n')
+        tasks = []
+        for (name, paths) in self.groups.items():
+            tasks.append(f'task automatic {name};')
+            tasks += [f'''checkexpected(wide_t'({p}),expected[checks],"{p}");checks=checks+1;''' for p in paths]
+            tasks.append('endtask')
+        lines = [f'wide_t expected [{len(self.expected)}];' if line == 'integer checks=0,cycles=0;' else line for line in self.lines]
+        lines.insert(4, 'integer checks=0,cycles=0;')
+        lines = [line.replace('initial begin repeat(3)', f'initial begin $readmemh("{vectors}",expected); repeat(3)') for line in lines]
+        path.write_text('\n'.join(lines + ['$display("PASS AVG two-network feature tiles checks=%0d cycles=%0d",checks,cycles);$finish;end', *tasks, 'endmodule']) + '\n')
+
+def avg_tile_bridge_comparison(actual, expected):
+    (a, b) = (torch.as_tensor(actual, dtype=torch.float64), torch.as_tensor(expected, dtype=torch.float64))
+    diff = a - b
+    norm = float(b.norm())
+    return {'max_abs': float(diff.abs().max()), 'relative_l2': float(diff.norm()) / norm if norm else None}
+
+def avg_tile_bridge_run(output, *, hidden=8, obs=17, action=6, updates=16, frac=48, seed=7, verilate=True, fixture=None):
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / 'audit.json').exists() or (output / 'build.log').exists():
+        raise FileExistsError('Preserve completed evidence; choose a new output directory')
+    source_snapshot = output / 'main_flow.py'
+    shutil.copyfile(Path(__file__), source_snapshot)
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    captured = None
+    if fixture is not None:
+        captured = torch.load(fixture, map_location='cpu', weights_only=True)
+        hidden = captured['config']['hidden_units']
+        (obs, action) = (captured['config']['obs_dim'], captured['config']['action_dim'])
+    agent = AVG(AVGConfig(obs_dim=obs, action_dim=action, hidden_units=hidden)) if captured is None else None
+    rng = np.random.default_rng(seed)
+    q = avg_tile_bridge_Fixed(frac)
+    bench = avg_tile_bridge_Bench(hidden, obs, action, q) if verilate else None
+    (history, models, ownership) = ([], {}, [])
+    start = time.monotonic()
+    for (role, ni, lr) in [('actor', obs, 1.1e-05), ('critic', obs + action, 7.7e-05)]:
+        state = getattr(agent, role).state_dict() if captured is None else captured['before'][role]
+        params = {k: v.detach().double().clone() for (k, v) in state.items() if k.startswith('features.')}
+        model = avg_tile_bridge_FeatureModel(params, q, lr)
+        models[role] = model
+        if bench:
+            bench.configure(role, model)
+        float_params = {k: torch.nn.Parameter(v.clone()) for (k, v) in params.items()}
+        optimizer = torch.optim.Adam(float_params.values(), lr=lr, betas=(0.0, 0.999))
+        for (l, fan) in [(0, ni), (1, hidden)]:
+            for n in range(hidden):
+                ownership.append({'role': role, 'layer': l, 'neuron': n, 'instance': f'tb.{role}.neurons[{n}].layer{l}', 'fanin': fan, 'parameters': fan + 1, 'banks': ['weight', 'first_moment', 'second_moment', 'gradient'], 'parameter_slots': [{'source': i if i < fan else 'bias', 'slot': i} for i in range(fan + 1)]})
+        for step in range(1, updates + 1):
+            x = rng.normal(0, 0.5, ni)
+            boundary = rng.normal(0, 0.2, hidden)
+            if captured is not None and step == 1:
+                from avg_replication import avg_pc_features_fixture_case as fixture_case
+                (first, _) = fixture_case(captured, 'actor_current' if role == 'actor' else 'critic_current')
+                x = first.inputs.flatten().double().numpy()
+                boundary = first.boundary.flatten().double().numpy()
+            model.forward(x, boundary)
+            if bench:
+                bench.forward(role, model)
+            reference = avg_pc_features_FixedPredictionFeatures(torch.tensor(x).reshape(1, -1), float_params, torch.tensor(boundary).reshape(1, -1))
+            forward = avg_tile_bridge_comparison([q.decode(v) for v in model.y], reference.predictions['normalized_features'].flatten())
+            error_max = 0.0
+            for _ in range(8):
+                model.tick()
+                if bench:
+                    bench.errors(role, model)
+                reference.tick(1.0)
+                for (l, keys) in [(0, ('features_0', 'features_1')), (1, ('features_2', 'features_3'))]:
+                    for (bank, key) in [('ez', keys[0]), ('eh', keys[1])]:
+                        error_max = max(error_max, avg_tile_bridge_comparison([q.decode(v) for v in getattr(model, bank)[l]], reference.errors[key].flatten())['max_abs'])
+            expected_gradients = reference.gradients()
+            model.learn()
+            if bench:
+                bench.learned(role, model)
+            gradients = [avg_tile_bridge_comparison(v, expected_gradients[k]) for (k, v) in model.tensors('g').items()]
+            optimizer.zero_grad()
+            for (k, p) in float_params.items():
+                p.grad = expected_gradients[k].clone()
+            optimizer.step()
+            weights = max((avg_tile_bridge_comparison(v, float_params[k].detach())['max_abs'] for (k, v) in model.tensors().items()))
+            moments = 0.0
+            for (bank, name) in [('m', 'exp_avg'), ('v', 'exp_avg_sq')]:
+                moments = max(moments, max((avg_tile_bridge_comparison(v, optimizer.state[float_params[k]][name])['max_abs'] for (k, v) in model.tensors(bank).items())))
+            passed = forward['max_abs'] <= avg_tile_bridge_TOLERANCES['forward_atol'] and error_max <= avg_tile_bridge_TOLERANCES['error_atol'] and all((g['max_abs'] <= avg_tile_bridge_TOLERANCES['gradient_atol'] and (g['relative_l2'] is None or g['relative_l2'] <= avg_tile_bridge_TOLERANCES['gradient_relative_l2']) for g in gradients)) and (weights <= avg_tile_bridge_TOLERANCES['weight_atol']) and (moments <= avg_tile_bridge_TOLERANCES['moment_atol'])
+            history.append({'role': role, 'update': step, 'passed': passed, 'forward': forward, 'error_max_abs': error_max, 'gradient_max_abs': max((g['max_abs'] for g in gradients)), 'gradient_max_relative_l2': max((g['relative_l2'] or 0 for g in gradients)), 'weight_max_abs': weights, 'moment_max_abs': moments})
+    tb = output / 'tb.sv'
+    if bench:
+        bench.write(tb)
+    else:
+        tb.write_text('// Python-only numerical audit; no RTL testbench generated.\n')
+    (output / 'ownership.json').write_text(json.dumps({'neurons': ownership}, indent=2) + '\n')
+    snapshot_dir = output / 'rtl'
+    snapshot_dir.mkdir(exist_ok=True)
+    build_sources = []
+    for source in avg_tile_bridge_SOURCES:
+        dest = snapshot_dir / source.name
+        shutil.copyfile(source, dest)
+        build_sources.append(dest)
+    rtl = {'status': 'not_run'}
+    if verilate:
+        if not shutil.which('verilator'):
+            raise RuntimeError('Verilator is required; use --python-only for a labeled numeric audit')
+        env = {**os.environ, 'LC_ALL': 'C', 'LANG': 'C'}
+        command = ['verilator', '--binary', '--timing', '--assert', '--top-module', 'tb', '-j', '2', '--output-groups', '0', f'-DAVG_FRAC={frac}', '-CFLAGS', '-O0', '--Mdir', str(output / 'obj'), *[str(p) for p in build_sources], str(tb)]
+        with (output / 'build.log').open('w') as log:
+            built = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
+        rtl = {'status': 'build_failed', 'build_command': command, 'returncode': built.returncode}
+        if built.returncode == 0:
+            result = subprocess.run([str(output / 'obj/Vtb')], capture_output=True, text=True, env=env)
+            (output / 'simulation.log').write_text(result.stdout + result.stderr)
+            passed = result.returncode == 0 and 'PASS AVG two-network feature tiles' in result.stdout
+            rtl = {'status': 'passed' if passed else 'simulation_failed', 'output': result.stdout.strip(), 'build_command': command, 'returncode': result.returncode}
+    hashed = [source_snapshot, *build_sources, tb, output / 'ownership.json']
+    if bench:
+        hashed.append(output / 'expected.mem')
+    report = {'schema': 'avg-two-network-feature-tiles-v1', 'scope': 'Actor/critic feature blocks with supplied normalized-feature error boundaries; NOT full AVG learning', 'passed': all((h['passed'] for h in history)) and q.saturations == 0 and (not verilate or rtl['status'] == 'passed'), 'hidden': hidden, 'observation_dim': obs, 'action_dim': action, 'seed': seed, 'updates_per_role': updates, 'pc_ticks_per_update': 8, 'eta': 1, 'beta1': 0, 'beta2': 0.999, 'inputs': 'Seeded diagnostic inputs and feature-loss boundaries; not an environment rollout', 'fixture': None if fixture is None else {'path': str(fixture), 'sha256': hashlib.sha256(Path(fixture).read_bytes()).hexdigest(), 'use': 'Initial feature weights and first input/error boundary; subsequent steps diagnostic'}, 'numeric': {'state_bits': 64, 'fraction_bits': frac, 'accumulator_bits': 128, 'second_moment_bits': 128, 'second_moment_fraction_bits': 2 * frac, 'multiply_rounding': 'nearest, ties away from zero', 'divide_rounding': 'toward zero', 'sqrt_rounding': 'floor', 'overflow': 'signed saturation; any saturation fails this audit', 'forward_and_backward_accumulation': 'full products, one rounding at receiving neuron'}, 'tolerances': avg_tile_bridge_TOLERANCES, 'saturations': q.saturations, 'history': history, 'rtl': rtl, 'neuron_tiles': len(ownership), 'elapsed_seconds': time.monotonic() - start, 'hashes': {str(p.relative_to(ROOT) if p.is_relative_to(ROOT) else p): hashlib.sha256(p.read_bytes()).hexdigest() for p in hashed}, 'limitations': ['Functional division/sqrt and local Adam arithmetic are not area/timing optimized.', 'Normalization reduction has explicit wiring; physical ownership/layout not verified.', 'No heads, Gaussian sampling, likelihood, full-loss graph, or TD scaler in RTL.', 'No full-size Walker RTL, gait acquisition, synthesis or physical signoff claim.']}
+    (output / 'audit.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report
+
+def avg_tile_bridge_main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=ROOT / 'runs/avg_two_network_tiles')
+    parser.add_argument('--hidden', type=int, default=8)
+    parser.add_argument('--updates', type=int, default=16)
+    parser.add_argument('--frac', type=int, default=48)
+    parser.add_argument('--seed', type=int, default=7)
+    parser.add_argument('--python-only', action='store_true')
+    parser.add_argument('--fixture', type=Path, help='Use captured actor/critic feature sizes/weights and first boundaries')
+    args = parser.parse_args()
+    if args.hidden < 1 or args.updates < 1:
+        parser.error('hidden and updates must be positive')
+    report = avg_tile_bridge_run(args.output, hidden=args.hidden, updates=args.updates, frac=args.frac, seed=args.seed, verilate=not args.python_only, fixture=args.fixture)
+    print(json.dumps({k: report[k] for k in ('passed', 'neuron_tiles', 'updates_per_role', 'saturations', 'elapsed_seconds', 'rtl')}, indent=2))
+    return 0 if report['passed'] else 1
+
+avg_head_bridge_HEAD_SOURCES = [*avg_tile_bridge_SOURCES, ROOT / 'runs/avg_rtl_sources/avg_network_heads.sv']
+
+class avg_head_bridge_NetworkModel:
+    """Integer-only candidate arithmetic; no autograd or reference gradients."""
+
+    def __init__(self, params, role, q):
+        if role not in ('actor', 'critic'):
+            raise ValueError('Only actor and critic are supported')
+        (self.role, self.q) = (role, q)
+        self.features = avg_tile_bridge_FeatureModel(params, q, 1.1e-05 if role == 'actor' else 7.7e-05)
+        self.names = ('mean', 'log_std') if role == 'actor' else ('value',)
+        self.sizes = [len(params[f'{name}.bias']) for name in self.names]
+        self.w = []
+        for name in self.names:
+            self.w += [[q.encode(v) for v in row] + [q.encode(b)] for (row, b) in zip(params[f'{name}.weight'], params[f'{name}.bias'])]
+        self.m = [[0] * len(row) for row in self.w]
+        self.v = [[0] * len(row) for row in self.w]
+        self.g = [[0] * len(row) for row in self.w]
+        self.bp = q.one
+        self.context_valid = self.errors_valid = False
+
+    def forward(self, x, *, encoded=False):
+        q = self.q
+        self.features.forward(x, [0] * self.features.h, encoded=encoded)
+        self.pre = list(self.features.y)
+        self.raw = [q.rounded((row[-1] << q.frac) + sum((a * b for (a, b) in zip(row[:-1], self.pre)))) for row in self.w]
+        self.output = [max(-20 * q.one, min(2 * q.one, v)) if self.role == 'actor' and i >= self.sizes[0] else v for (i, v) in enumerate(self.raw)]
+        self.head_errors = [0] * len(self.w)
+        (self.context_valid, self.errors_valid) = (True, False)
+
+    def propagate(self, output_errors):
+        self.propagate_fixed([self.q.encode(v) for v in output_errors])
+
+    def propagate_fixed(self, output_errors):
+        if not self.context_valid or self.errors_valid:
+            raise ValueError('Propagation requires a fresh forward context')
+        if len(output_errors) != len(self.w):
+            raise ValueError('Wrong output-error width')
+        q = self.q
+        self.seed = list(output_errors)
+        self.head_errors = [0 if self.role == 'actor' and i >= self.sizes[0] and (not -20 * q.one <= self.raw[i] <= 2 * q.one) else e for (i, e) in enumerate(self.seed)]
+        self.features.boundary = [q.rounded(sum((row[i] * e for (row, e) in zip(self.w, self.head_errors)))) for i in range(self.features.h)]
+        for _ in range(8):
+            self.features.tick()
+        self.errors_valid = True
+
+    def learn(self):
+        if not self.context_valid or not self.errors_valid:
+            raise ValueError('Learning requires settled errors')
+        (q, f) = (self.q, self.features)
+        f.learn()
+        self.bp = q.mul(self.bp, f.beta2)
+        for (n, row) in enumerate(self.w):
+            for i in range(len(row)):
+                g = q.mul(self.head_errors[n], q.one if i == len(row) - 1 else self.pre[i])
+                mix = f.beta2 * self.v[n][i] + (q.one - f.beta2) * g * g
+                v = mix + (1 << q.frac - 1) >> q.frac
+                vh = (v << q.frac) // (q.one - self.bp)
+                delta = q.mul(f.lr, q.div(g, q.add(q.root(vh), f.epsilon)))
+                (self.g[n][i], self.m[n][i], self.v[n][i]) = (g, g, v)
+                self.w[n][i] = q.add(self.w[n][i], -delta)
+        self.context_valid = self.errors_valid = False
+
+    def tensors(self, bank='w'):
+        result = self.features.tensors(bank)
+        start = 0
+        for (name, size) in zip(self.names, self.sizes):
+            array = torch.tensor([[float(v) for v in row] for row in getattr(self, bank)[start:start + size]], dtype=torch.float64)
+            array /= float(self.q.one ** 2 if bank == 'v' else self.q.one)
+            (result[f'{name}.weight'], result[f'{name}.bias']) = (array[:, :-1].clone(), array[:, -1].clone())
+            start += size
+        return result
+
+def avg_head_bridge_float_graph(params, role, x):
+    """Independent differentiable reference, used only by the audit."""
+    z0 = F.linear(x, params['features.0.weight'], params['features.0.bias'])
+    h0 = F.leaky_relu(z0, 0.01)
+    z1 = F.linear(h0, params['features.2.weight'], params['features.2.bias'])
+    h1 = F.leaky_relu(z1, 0.01)
+    normalized = h1 / h1.norm().clamp_min(1e-08)
+    if role == 'actor':
+        mean = F.linear(normalized, params['mean.weight'], params['mean.bias'])
+        raw = F.linear(normalized, params['log_std.weight'], params['log_std.bias'])
+        output = torch.cat((mean, raw.clamp(-20.0, 2.0)))
+    else:
+        output = F.linear(normalized, params['value.weight'], params['value.bias'])
+    return (output, {'normalized': normalized, 'z0': z0, 'h0': h0, 'z1': z1, 'h1': h1})
+
+class avg_head_bridge_HeadBench(avg_tile_bridge_Bench):
+
+    def __init__(self, hidden, obs, action, q):
+        super().__init__(hidden, obs, action, q)
+        first = next((i for (i, line) in enumerate(self.lines) if line.startswith('logic actor_cfg')))
+        self.lines = self.lines[:first]
+        for (role, ni, no) in [('actor', obs, 2 * action), ('critic', obs + action, 1)]:
+            self.lines += [f'logic {role}_cfg=0,{role}_fwd=0,{role}_tick=0,{role}_learn=0,{role}_busy,{role}_done;', f'integer {role}_layer=0,{role}_neuron=0,{role}_index=0;', f'q_t {role}_cfgvalue=0,{role}_x[{ni}],{role}_boundary[{no}],{role}_y[{no}];', f"avg_network_heads #(.INPUTS({ni}),.HIDDEN({hidden}),.ACTIONS({action}),.ACTOR({int(role == 'actor')})) {role}(", f'.clk,.rst_n,.cfg_we({role}_cfg),.cfg_layer({role}_layer),.cfg_neuron({role}_neuron),', f'.cfg_index({role}_index),.cfg_value({role}_cfgvalue),', f'.forward_i({role}_fwd),.propagate_i({role}_tick),.learn_i({role}_learn),', f'.inputs_i({role}_x),.output_error_i({role}_boundary),', f'.slope_i({avg_tile_bridge_literal(q.encode(0.01))}),.floor_i({avg_tile_bridge_literal(q.encode(1e-08))}),', f'.beta2_i({avg_tile_bridge_literal(q.encode(0.999))}),.epsilon_i({avg_tile_bridge_literal(q.encode(1e-08))}),', f".lr_i({avg_tile_bridge_literal(q.encode(1.1e-05 if role == 'actor' else 7.7e-05))}),", f'.busy_o({role}_busy),.done_o({role}_done),.outputs_o({role}_y),.input_error_o());']
+        self.lines += ['initial begin repeat(3)@(negedge clk);rst_n=1;']
+
+    def configure(self, role, model):
+        super().configure(role, model.features)
+        for (n, row) in enumerate(model.w):
+            for (i, v) in enumerate(row):
+                self.lines.append(f'@(negedge clk);{role}_cfg=1;{role}_layer=2;{role}_neuron={n};{role}_index={i};{role}_cfgvalue={avg_tile_bridge_literal(v)};')
+        self.lines.append(f'@(negedge clk);{role}_cfg=0;')
+
+    def forward(self, role, model):
+        self.start_group(f'check_{role}_forward')
+        f = model.features
+        for (i, v) in enumerate(f.pre[0]):
+            self.lines.append(f'{role}_x[{i}]={avg_tile_bridge_literal(v)};')
+        self.pulse(role, 'fwd')
+        for l in range(2):
+            for n in range(f.h):
+                self.check(f'{role}.features.z{l}[{n}]', f.z[l][n])
+                self.check(f'{role}.features.h{l}[{n}]', f.hv[l][n])
+        for (n, v) in enumerate(f.y):
+            self.check(f'{role}.normalized[{n}]', v)
+        for (n, v) in enumerate(model.raw):
+            self.check(f'{role}.raw[{n}]', v)
+            self.check(f'{role}_y[{n}]', model.output[n])
+        self.end_group()
+
+    def propagated(self, role, model):
+        self.start_group(f'check_{role}_propagated')
+        for (i, v) in enumerate(model.seed):
+            self.lines.append(f'{role}_boundary[{i}]={avg_tile_bridge_literal(v)};')
+        self.pulse(role, 'tick')
+        f = model.features
+        for (n, v) in enumerate(model.head_errors):
+            self.check(f'{role}.head_eh[{n}]', v)
+            self.check(f'{role}.head_ez[{n}]', v)
+        for (n, v) in enumerate(f.boundary):
+            self.check(f'{role}.feature_boundary[{n}]', v)
+        for l in range(2):
+            for n in range(f.h):
+                self.check(f'{role}.features.eh{l}[{n}]', f.eh[l][n])
+                self.check(f'{role}.features.ez{l}[{n}]', f.ez[l][n])
+        self.check(f'{role}.features.ed_q', f.ed)
+        self.check(f'{role}.features.en_q', f.en)
+        self.end_group()
+
+    def state(self, role, model, learn):
+        self.start_group(f'check_{role}_state')
+        if learn:
+            self.pulse(role, 'learn')
+        f = model.features
+        for bank in ('w', 'm', 'v', 'g'):
+            for (l, layer) in enumerate(getattr(f, bank)):
+                for (n, row) in enumerate(layer):
+                    for (i, v) in enumerate(row):
+                        self.check(f'{role}.features.{bank}{l}[{n}][{i}]', v)
+            for (n, row) in enumerate(getattr(model, bank)):
+                for (i, v) in enumerate(row):
+                    self.check(f'{role}.h{bank}[{n}][{i}]', v)
+        for l in range(2):
+            for n in range(f.h):
+                self.check(f'{role}.features.bp{l}[{n}]', f.bp)
+        for n in range(len(model.w)):
+            self.check(f'{role}.hbp[{n}]', model.bp)
+        self.end_group()
+
+    def write(self, path):
+        super().write(path)
+        text = path.read_text().replace('PASS AVG two-network feature tiles', 'PASS AVG network heads')
+        text = text.replace('$display("PASS AVG network heads', f'assert(checks=={len(self.expected)})else $fatal(1,"check count");$display("PASS AVG network heads')
+        path.write_text(text)
+
+def avg_head_bridge_clamp_cases(bench, state, q, hidden, obs, action):
+    """Independent reset diagnostics, including both inclusive clamp edges."""
+    reports = []
+    for pair in [(-21.0, -20.0), (2.0, 3.0), (-19.5, 1.5)]:
+        params = {k: torch.nn.Parameter(v.detach().double().clone()) for (k, v) in state.items()}
+        with torch.no_grad():
+            params['log_std.weight'].zero_()
+            params['log_std.bias'].copy_(torch.tensor([pair[i % 2] for i in range(action)]))
+            params['mean.bias'].fill_(-0.3)
+        model = avg_head_bridge_NetworkModel(params, 'actor', q)
+        if bench:
+            bench.lines.append('@(negedge clk);rst_n=0;repeat(3)@(negedge clk);rst_n=1;')
+            bench.configure('actor', model)
+        x = np.linspace(-0.3, 0.4, obs)
+        errors = np.array([0.2 if i % 2 else -0.1 for i in range(2 * action)])
+        model.forward(x)
+        if bench:
+            bench.forward('actor', model)
+        (value, _) = avg_head_bridge_float_graph(params, 'actor', torch.tensor(x, dtype=torch.float64))
+        gradients = torch.autograd.grad((value * torch.tensor(errors)).sum(), tuple(params.values()))
+        expected = dict(zip(params, gradients))
+        forward = avg_tile_bridge_comparison([q.decode(v) for v in model.output], value.detach())['max_abs']
+        model.propagate(errors)
+        if bench:
+            bench.propagated('actor', model)
+        model.learn()
+        if bench:
+            bench.state('actor', model, True)
+        checks = [avg_tile_bridge_comparison(v, expected[k]) for (k, v) in model.tensors('g').items()]
+        optimizer = torch.optim.Adam(params.values(), lr=1.1e-05, betas=(0.0, 0.999))
+        for (k, p) in params.items():
+            p.grad = expected[k]
+        optimizer.step()
+        weight = max((avg_tile_bridge_comparison(v, params[k].detach())['max_abs'] for (k, v) in model.tensors().items()))
+        grad = max((c['max_abs'] for c in checks))
+        reports.append({'initial_log_variance_bias_pair': pair, 'independent_reset': True, 'forward_max_abs': forward, 'gradient_max_abs': grad, 'weight_max_abs': weight, 'head_errors': [q.decode(v) for v in model.head_errors], 'passed': forward <= avg_tile_bridge_TOLERANCES['forward_atol'] and grad <= avg_tile_bridge_TOLERANCES['gradient_atol'] and (weight <= avg_tile_bridge_TOLERANCES['weight_atol'])})
+    return reports
+
+def avg_head_bridge_run(output, *, hidden=3, obs=3, action=2, steps=12, seed=7, verilate=True, fixture=None):
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / 'audit.json').exists() or (output / 'build.log').exists():
+        raise FileExistsError('Choose a fresh output directory; preserve completed evidence')
+    start = time.monotonic()
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    captured = torch.load(fixture, map_location='cpu', weights_only=True) if fixture else None
+    if captured:
+        hidden = captured['config']['hidden_units']
+        (obs, action) = (captured['config']['obs_dim'], captured['config']['action_dim'])
+    agent = AVG(AVGConfig(obs_dim=obs, action_dim=action, hidden_units=hidden)) if not captured else None
+    rng = np.random.default_rng(seed)
+    q = avg_tile_bridge_Fixed()
+    bench = avg_head_bridge_HeadBench(hidden, obs, action, q) if verilate else None
+    (history, owners) = ([], [])
+    snapshots = []
+    for source in [Path(__file__), ROOT / 'scripts/main_flow.py', ROOT / 'scripts/avg_replication.py', *avg_head_bridge_HEAD_SOURCES]:
+        dest = output / ('rtl' if source.suffix == '.sv' else 'sources') / source.name
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, dest)
+        snapshots.append(dest)
+    for (role, ni, lr) in [('actor', obs, 1.1e-05), ('critic', obs + action, 7.7e-05)]:
+        state = captured['before'][role] if captured else getattr(agent, role).state_dict()
+        params = {k: torch.nn.Parameter(v.detach().double().clone()) for (k, v) in state.items()}
+        model = avg_head_bridge_NetworkModel(params, role, q)
+        if bench:
+            bench.configure(role, model)
+        optimizer = torch.optim.Adam(params.values(), lr=lr, betas=(0.0, 0.999))
+        for (layer, fan, count) in [(0, ni, hidden), (1, hidden, hidden), (2, hidden, len(model.w))]:
+            for n in range(count):
+                owners.append({'role': role, 'layer': layer, 'neuron': n, 'fanin': fan, 'parameters': fan + 1, 'instance': f'tb.{role}.features.neurons[{n}].layer{layer}' if layer < 2 else f'tb.{role}.heads[{n}].neuron', 'head': None if layer < 2 else 'value' if role == 'critic' else 'mean' if n < action else 'log_variance', 'owned_state': ['weight', 'bias', 'first_moment', 'second_moment', 'gradient', 'forward', 'error']})
+        for step in range(1, steps + 1):
+            x = rng.normal(0, 0.5, ni)
+            errors = rng.normal(0, 0.2, len(model.w))
+            if captured and step == 1:
+                if role == 'actor':
+                    trace = captured['result']['actor_trace']
+                    x = captured['transition']['observation'].double().numpy().reshape(-1)
+                    errors = torch.cat([trace[k]['gradient'].flatten() for k in ('mean', 'clamped_log_variance')]).double().numpy()
+                else:
+                    trace = captured['result']['update_trace']['critic_current']
+                    x = trace['inputs']['value'].double().numpy().reshape(-1)
+                    errors = trace['value']['gradient'].double().numpy().reshape(-1)
+            model.forward(x)
+            if bench:
+                bench.forward(role, model)
+            (expected, trace) = avg_head_bridge_float_graph(params, role, torch.tensor(x, dtype=torch.float64))
+            names = list(params)
+            intermediates = list(trace)
+            grads = torch.autograd.grad((expected * torch.tensor(errors)).sum(), [*params.values(), *trace.values()])
+            expected_g = dict(zip(names, grads[:len(names)]))
+            expected_e = dict(zip(intermediates, grads[len(names):]))
+            forward = avg_tile_bridge_comparison([q.decode(v) for v in model.output], expected.detach())
+            model.propagate(errors)
+            if bench:
+                bench.propagated(role, model)
+            boundary = avg_tile_bridge_comparison([q.decode(v) for v in model.features.boundary], expected_e['normalized'])
+            error_max = boundary['max_abs']
+            for l in range(2):
+                for (bank, key) in [('ez', f'z{l}'), ('eh', f'h{l}')]:
+                    error_max = max(error_max, avg_tile_bridge_comparison([q.decode(v) for v in getattr(model.features, bank)[l]], expected_e[key])['max_abs'])
+            learn = not (role == 'critic' and step % 4 == 0)
+            if learn:
+                model.learn()
+                optimizer.zero_grad()
+                for (k, p) in params.items():
+                    p.grad = expected_g[k].detach().clone()
+                optimizer.step()
+            if bench:
+                bench.state(role, model, learn)
+            gradient_checks = [avg_tile_bridge_comparison(v, expected_g[k]) for (k, v) in model.tensors('g').items()] if learn else []
+            weight = max((avg_tile_bridge_comparison(v, params[k].detach())['max_abs'] for (k, v) in model.tensors().items()))
+            moment = 0.0
+            for (bank, name) in [('m', 'exp_avg'), ('v', 'exp_avg_sq')]:
+                moment = max(moment, max((avg_tile_bridge_comparison(v, optimizer.state[p][name])['max_abs'] for (k, v) in model.tensors(bank).items() for p in [params[k]])))
+            passed = forward['max_abs'] <= avg_tile_bridge_TOLERANCES['forward_atol'] and error_max <= avg_tile_bridge_TOLERANCES['error_atol'] and (weight <= avg_tile_bridge_TOLERANCES['weight_atol']) and (moment <= avg_tile_bridge_TOLERANCES['moment_atol']) and all((g['max_abs'] <= avg_tile_bridge_TOLERANCES['gradient_atol'] and (g['relative_l2'] is None or g['relative_l2'] <= avg_tile_bridge_TOLERANCES['gradient_relative_l2']) for g in gradient_checks))
+            history.append({'role': role, 'step': step, 'learn': learn, 'updates': model.features.updates, 'passed': passed, 'forward_max_abs': forward['max_abs'], 'feature_error_max_abs': error_max, 'gradient_max_abs': max((g['max_abs'] for g in gradient_checks), default=0.0), 'gradient_max_relative_l2': max((g['relative_l2'] or 0.0 for g in gradient_checks), default=0.0), 'weight_max_abs': weight, 'moment_max_abs': moment})
+    actor_state = captured['before']['actor'] if captured else agent.actor.state_dict()
+    corners = avg_head_bridge_clamp_cases(bench, actor_state, q, hidden, obs, action)
+    (output / 'ownership.json').write_text(json.dumps(owners, indent=2) + '\n')
+    rtl = {'status': 'not_run'}
+    if bench:
+        tb = output / 'tb.sv'
+        bench.write(tb)
+        snapshots += [tb, output / 'expected.mem']
+        env = {**os.environ, 'LANG': 'C', 'LC_ALL': 'C'}
+        command = ['verilator', '--binary', '--timing', '--assert', '--top-module', 'tb', '-j', '4', '--output-groups', '0', '-CFLAGS', '-O0', '--Mdir', str(output / 'obj'), *[str(output / 'rtl' / p.name) for p in avg_head_bridge_HEAD_SOURCES], str(tb)]
+        with (output / 'build.log').open('w') as log:
+            built = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
+        rtl = {'status': 'build_failed', 'command': command, 'returncode': built.returncode}
+        if not built.returncode:
+            sim = subprocess.run([str(output / 'obj/Vtb')], capture_output=True, text=True, env=env)
+            (output / 'simulation.log').write_text(sim.stdout + sim.stderr)
+            rtl = {'status': 'passed' if not sim.returncode and 'PASS AVG network heads' in sim.stdout else 'simulation_failed', 'command': command, 'returncode': sim.returncode, 'output': sim.stdout}
+    snapshots.append(output / 'ownership.json')
+    report = {'schema': 'avg-network-heads-v1', 'scope': 'Feature blocks plus actor mean/clamped log-variance and critic value heads; supplied output-loss errors', 'passed': all((h['passed'] for h in [*history, *corners])) and (not q.saturations) and (not bench or rtl['status'] == 'passed'), 'hidden': hidden, 'obs': obs, 'action': action, 'steps_per_role': steps, 'seed': seed, 'tiles': len(owners), 'parameters': sum((o['parameters'] for o in owners)), 'saturations': q.saturations, 'schedule': 'Frozen forward; two linear-head error commits; full-width branch reduction; eight synchronous feature ticks; optional local Adam update', 'tolerances': avg_tile_bridge_TOLERANCES, 'history': history, 'independent_clamp_cases': corners, 'rtl': rtl, 'elapsed_seconds': time.monotonic() - start, 'format': {'value_bits': 64, 'fraction_bits': 48, 'moment_bits': 128, 'moment_fraction_bits': 96}, 'fixture': None if not fixture else {'path': str(fixture), 'sha256': hashlib.sha256(Path(fixture).read_bytes()).hexdigest(), 'use': 'Initial full actor/critic weights and first output-error/input boundaries; later stimuli diagnostic'}, 'hashes': {str(p.relative_to(ROOT) if p.is_relative_to(ROOT) else p): hashlib.sha256(p.read_bytes()).hexdigest() for p in snapshots}, 'limitations': ['Output-loss errors are supplied; no Gaussian sampling, tanh, likelihood, TD scaler or complete AVG loss graph.', 'Backward-only critic calls preserve all adaptive state; critic action-input error export is not implemented.', 'Phased settling preserves the fixed-prediction target; global full-graph tick equivalence is not claimed.', 'No full-width RTL, embodied learning, synthesis/physical signoff or efficiency claim.']}
+    (output / 'audit.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report
+
+def avg_head_bridge_main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output', type=Path, default=ROOT / 'runs/avg_network_heads')
+    p.add_argument('--hidden', type=int, default=3)
+    p.add_argument('--steps', type=int, default=12)
+    p.add_argument('--obs', type=int, default=17)
+    p.add_argument('--action', type=int, default=6)
+    p.add_argument('--seed', type=int, default=7)
+    p.add_argument('--python-only', action='store_true')
+    p.add_argument('--fixture', type=Path)
+    args = p.parse_args()
+    if min(args.hidden, args.steps, args.obs, args.action) < 1:
+        p.error('All dimensions and steps must be positive')
+    report = avg_head_bridge_run(args.output, hidden=args.hidden, obs=args.obs, action=args.action, steps=args.steps, seed=args.seed, verilate=not args.python_only, fixture=args.fixture)
+    print(json.dumps({k: report[k] for k in ('passed', 'tiles', 'parameters', 'saturations', 'elapsed_seconds', 'rtl')}, indent=2))
+    return 0 if report['passed'] else 1
+
+avg_action_bridge_ACTION_SOURCES = [*avg_head_bridge_HEAD_SOURCES, ROOT / 'runs/avg_rtl_sources/avg_action_path.sv', ROOT / 'runs/avg_rtl_sources/avg_actor_critic_action.sv']
+
+avg_action_bridge_MATH_ATOL = 1e-07
+
+class avg_action_bridge_ActionMath:
+
+    def __init__(self, q):
+        self.q = q
+        self.ln2 = 195103586505167 >> 48 - q.frac
+
+    def exp(self, x):
+        q = self.q
+        if not -32 * q.one <= x <= q.one:
+            raise ValueError('exp outside supported [-32,1] domain')
+        k = x // self.ln2
+        r = x - k * self.ln2
+        factorial = math.factorial(12)
+        p = (q.one + factorial // 2) // factorial
+        for n in range(11, -1, -1):
+            factorial //= n + 1
+            p = q.add(q.mul(p, r), (q.one + factorial // 2) // factorial)
+        if k >= 0:
+            return q.sat(p << k)
+        shift = -k
+        return 0 if shift >= 64 else p + (1 << shift - 1) >> shift
+
+    def tanh(self, z):
+        q = self.q
+        if abs(z) >= 16 * q.one:
+            return -q.one if z < 0 else q.one
+        e = self.exp(-2 * abs(z))
+        t = q.div(q.one - e, q.one + e)
+        return -t if z < 0 else t
+
+    def log(self, value):
+        q = self.q
+        if value <= 0:
+            raise ValueError('log domain')
+        m = value
+        k = 0
+        while m >= 2 * q.one:
+            m >>= 1
+            k += 1
+        while m < q.one:
+            m <<= 1
+            k -= 1
+        t = q.div(m - q.one, m + q.one)
+        t2 = q.mul(t, t)
+        p = t
+        total = t
+        for n in range(3, 26, 2):
+            p = q.mul(p, t2)
+            total = q.add(total, p // n)
+        return q.add(2 * total, k * self.ln2)
+
+class avg_action_bridge_SampleModel:
+
+    def __init__(self, q):
+        self.q = q
+        self.math = avg_action_bridge_ActionMath(q)
+        self.valid = False
+
+    def forward(self, heads, noise):
+        q = self.q
+        n = len(noise)
+        if len(heads) != 2 * n:
+            raise ValueError('Head/noise width mismatch')
+        self.noise = list(noise)
+        self.scale = []
+        self.offset = []
+        self.z = []
+        self.action = []
+        for i in range(n):
+            lv = heads[n + i]
+            if not -20 * q.one <= lv <= 2 * q.one:
+                raise ValueError('Expected clamped log variance')
+            half = -(abs(lv) // 2) if lv < 0 else lv // 2
+            s = self.math.exp(half)
+            offset = q.mul(s, noise[i])
+            z = q.add(heads[i], offset)
+            self.scale.append(s)
+            self.offset.append(offset)
+            self.z.append(z)
+            self.action.append(self.math.tanh(z))
+        self.valid = True
+        terms = []
+        ln2pi = 517316404464619 >> 48 - q.frac
+        for i in range(n):
+            mag = abs(self.z[i])
+            e = 0 if mag >= 16 * q.one else self.math.exp(-2 * mag)
+            correction = 2 * q.add(self.math.ln2 - mag, -self.math.log(q.one + e))
+            base = -q.mul(q.one // 2, q.add(q.add(q.mul(noise[i], noise[i]), heads[n + i]), ln2pi))
+            terms.append(q.add(base, -correction))
+        self.log_prob = q.sat(sum(terms))
+
+    def backward(self, error, alpha=0):
+        if not self.valid:
+            raise ValueError('Sampling backward without fresh forward')
+        q = self.q
+        self.gz = [q.add(q.mul(e, q.one - q.mul(a, a)), q.mul(2 * alpha, a)) for (e, a) in zip(error, self.action)]
+        self.head_error = [*self.gz, *[q.add(q.mul(g, q.mul(q.one // 2, v)), -q.mul(q.one // 2, alpha)) for (g, v) in zip(self.gz, self.offset)]]
+        self.valid = False
+
+def avg_action_bridge_input_errors(network):
+    f = network.features
+    q = network.q
+    return [q.rounded(sum((f.w[0][n][i] * f.ez[0][n] for n in range(f.h)))) for i in range(f.inputs)]
+
+class avg_action_bridge_ConnectedModel:
+
+    def __init__(self, actor, critic, q, obs, actions):
+        self.q = q
+        self.obs = obs
+        self.actions = actions
+        self.actor = avg_head_bridge_NetworkModel(actor, 'actor', q)
+        self.critic = avg_head_bridge_NetworkModel(critic, 'critic', q)
+        self.sample = avg_action_bridge_SampleModel(q)
+        self.valid = False
+        self.propagated = False
+
+    def forward(self, observation, noise):
+        self.actor.forward(observation)
+        self.sample.forward(self.actor.output, [self.q.encode(v) for v in noise])
+        self.critic.forward([*self.actor.features.pre[0], *self.sample.action], encoded=True)
+        self.valid = True
+        self.propagated = False
+
+    def propagate(self):
+        if not self.valid or self.propagated:
+            raise ValueError('No fresh action context')
+        self.critic.propagate_fixed([-self.q.one])
+        self.critic_input_error = avg_action_bridge_input_errors(self.critic)
+        self.action_error = self.critic_input_error[self.obs:]
+        self.sample.backward(self.action_error)
+        self.actor.propagate_fixed(self.sample.head_error)
+        self.propagated = True
+
+    def learn(self):
+        if not self.valid or not self.propagated:
+            raise ValueError('No actor errors')
+        self.actor.learn()
+        self.valid = False
+        self.propagated = False
+
+def avg_action_bridge_float_action_graph(actor, critic, x, noise):
+    (heads, atrace) = avg_head_bridge_float_graph(actor, 'actor', x)
+    n = len(noise)
+    scale = heads[n:].exp().sqrt()
+    z = heads[:n] + scale * noise
+    action = z.tanh()
+    critic_input = torch.cat((x, action))
+    (value, ctrace) = avg_head_bridge_float_graph(critic, 'critic', critic_input)
+    return (-value.sum(), {'heads': heads, 'scale': scale, 'z': z, 'action': action, 'critic_input': critic_input, 'value': value, **{f'actor_{k}': v for (k, v) in atrace.items()}, **{f'critic_{k}': v for (k, v) in ctrace.items()}})
+
+class avg_action_bridge_ActionBench(avg_head_bridge_HeadBench):
+
+    def __init__(self, hidden, obs, actions, q):
+        super().__init__(hidden, obs, actions, q)
+        start = next((i for (i, line) in enumerate(self.lines) if line.startswith('logic actor_cfg')))
+        self.lines = self.lines[:start]
+        for role in ('actor', 'critic'):
+            self.lines += [f'logic {role}_cfg=0;', f'integer {role}_layer=0,{role}_neuron=0,{role}_index=0;', f'q_t {role}_cfgvalue=0;']
+        self.lines += ['logic bridge_fwd=0,bridge_tick=0,bridge_learn=0,bridge_done,bridge_busy;', f'q_t observation[{obs}],noise[{actions}],action_value[{actions}],action_error[{actions}],critic_value;', 'q_t exp_input=0,tanh_input=0;', f'avg_actor_critic_action #(.OBS({obs}),.ACTIONS({actions}),.HIDDEN({hidden})) dut(', '.clk,.rst_n,.cfg_we(actor_cfg||critic_cfg),.cfg_role(critic_cfg),', '.cfg_layer(critic_cfg?critic_layer:actor_layer),.cfg_neuron(critic_cfg?critic_neuron:actor_neuron),', '.cfg_index(critic_cfg?critic_index:actor_index),.cfg_value(critic_cfg?critic_cfgvalue:actor_cfgvalue),', '.forward_i(bridge_fwd),.propagate_i(bridge_tick),.learn_i(bridge_learn),', '.observation_i(observation),.noise_i(noise),', f'.slope_i({avg_tile_bridge_literal(q.encode(0.01))}),.floor_i({avg_tile_bridge_literal(q.encode(1e-08))}),', f'.beta2_i({avg_tile_bridge_literal(q.encode(0.999))}),.epsilon_i({avg_tile_bridge_literal(q.encode(1e-08))}),', f'.actor_lr_i({avg_tile_bridge_literal(q.encode(1.1e-05))}),.critic_lr_i({avg_tile_bridge_literal(q.encode(7.7e-05))}),', '.busy_o(bridge_busy),.done_o(bridge_done),.action_o(action_value),.value_o(critic_value),.action_error_o(action_error));', 'initial begin repeat(3)@(negedge clk);rst_n=1;']
+
+    def check(self, path, value):
+        if path.startswith(('actor.', 'critic.')):
+            path = 'dut.' + path
+        super().check(path, value)
+
+    def math_checks(self, q):
+        math_model = avg_action_bridge_ActionMath(q)
+        for val in np.linspace(-32.0, 1.0, 97):
+            raw = q.encode(val)
+            self.start_group('check_exp')
+            self.lines.append(f'exp_input={avg_tile_bridge_literal(raw)};#1;')
+            self.check('avg_action_math::expq(exp_input)', math_model.exp(raw))
+            self.end_group()
+        for val in np.linspace(-20.0, 20.0, 161):
+            raw = q.encode(val)
+            self.start_group('check_tanh')
+            self.lines.append(f'tanh_input={avg_tile_bridge_literal(raw)};#1;')
+            self.check('avg_action_math::tanhq(tanh_input)', math_model.tanh(raw))
+            self.end_group()
+
+    def connected_forward(self, model):
+        self.start_group('check_connected_forward')
+        for (i, v) in enumerate(model.actor.features.pre[0]):
+            self.lines.append(f'observation[{i}]={avg_tile_bridge_literal(v)};')
+        for (i, v) in enumerate(model.sample.noise):
+            self.lines.append(f'noise[{i}]={avg_tile_bridge_literal(v)};')
+        self.pulse('bridge', 'fwd')
+        for role in ('actor', 'critic'):
+            network = getattr(model, role)
+            f = network.features
+            for l in range(2):
+                for i in range(f.h):
+                    self.check(f'{role}.features.z{l}[{i}]', f.z[l][i])
+                    self.check(f'{role}.features.h{l}[{i}]', f.hv[l][i])
+            for (i, v) in enumerate(f.y):
+                self.check(f'{role}.normalized[{i}]', v)
+            for (i, v) in enumerate(network.raw):
+                self.check(f'{role}.raw[{i}]', v)
+        for bank in ('scale', 'z'):
+            for (i, v) in enumerate(getattr(model.sample, bank)):
+                self.check(f'dut.sample.{bank}[{i}]', v)
+        for (i, v) in enumerate(model.sample.action):
+            self.check(f'action_value[{i}]', v)
+        self.check('critic_value', model.critic.output[0])
+        self.end_group()
+
+    def connected_propagated(self, model):
+        self.start_group('check_connected_propagated')
+        self.pulse('bridge', 'tick')
+        for (i, v) in enumerate(model.critic_input_error):
+            self.check(f'dut.critic_error[{i}]', v)
+        for (i, v) in enumerate(model.action_error):
+            self.check(f'action_error[{i}]', v)
+        for (i, v) in enumerate(model.sample.gz):
+            self.check(f'dut.sample.pre_tanh_error[{i}]', v)
+        for (i, v) in enumerate(model.sample.head_error):
+            self.check(f'dut.head_errors[{i}]', v)
+        for role in ('actor', 'critic'):
+            n = getattr(model, role)
+            f = n.features
+            for (i, v) in enumerate(n.head_errors):
+                self.check(f'{role}.head_ez[{i}]', v)
+            for (i, v) in enumerate(f.boundary):
+                self.check(f'{role}.feature_boundary[{i}]', v)
+            for l in range(2):
+                for i in range(f.h):
+                    self.check(f'{role}.features.eh{l}[{i}]', f.eh[l][i])
+                    self.check(f'{role}.features.ez{l}[{i}]', f.ez[l][i])
+        self.end_group()
+
+    def learned(self, model):
+        self.pulse('bridge', 'learn')
+        self.state('actor', model.actor, False)
+        self.state('critic', model.critic, False)
+
+    def write(self, path):
+        super().write(path)
+        path.write_text(path.read_text().replace('PASS AVG network heads', 'PASS AVG actor action critic return'))
+
+def avg_action_bridge_run(output, *, hidden=3, obs=17, actions=6, steps=12, seed=7, verilate=True, fixture=None):
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / 'audit.json').exists() or (output / 'build.log').exists():
+        raise FileExistsError('Choose a fresh evidence directory')
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    captured = torch.load(fixture, map_location='cpu', weights_only=True) if fixture else None
+    if captured:
+        hidden = captured['config']['hidden_units']
+        obs = captured['config']['obs_dim']
+        actions = captured['config']['action_dim']
+    agent = AVG(AVGConfig(obs_dim=obs, action_dim=actions, hidden_units=hidden)) if not captured else None
+    initial = {role: captured['before'][role] if captured else getattr(agent, role).state_dict() for role in ('actor', 'critic')}
+    actor = {k: torch.nn.Parameter(v.detach().double().clone()) for (k, v) in initial['actor'].items()}
+    critic = {k: torch.nn.Parameter(v.detach().double().clone(), requires_grad=False) for (k, v) in initial['critic'].items()}
+    optimizer = torch.optim.Adam(actor.values(), lr=1.1e-05, betas=(0.0, 0.999))
+    q = avg_tile_bridge_Fixed()
+    model = avg_action_bridge_ConnectedModel(actor, critic, q, obs, actions)
+    frozen = copy.deepcopy((model.critic.w, model.critic.m, model.critic.v, model.critic.g, model.critic.bp, model.critic.features.w, model.critic.features.m, model.critic.features.v, model.critic.features.g, model.critic.features.bp))
+    bench = avg_action_bridge_ActionBench(hidden, obs, actions, q) if verilate else None
+    if bench:
+        bench.configure('actor', model.actor)
+        bench.configure('critic', model.critic)
+        bench.math_checks(q)
+    math_model = avg_action_bridge_ActionMath(q)
+    math_errors = {'exp_max_abs': max((abs(q.decode(math_model.exp(q.encode(x))) - math.exp(x)) for x in np.linspace(-32, 1, 4097))), 'tanh_max_abs': max((abs(q.decode(math_model.tanh(q.encode(x))) - math.tanh(x)) for x in np.linspace(-20, 20, 4097)))}
+    snapshots = []
+    for source in [Path(__file__), ROOT / 'scripts/main_flow.py', ROOT / 'scripts/main_flow.py', ROOT / 'scripts/avg_replication.py', *avg_action_bridge_ACTION_SOURCES]:
+        dest = output / ('rtl' if source.suffix == '.sv' else 'sources') / source.name
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, dest)
+        snapshots.append(dest)
+    history = []
+    start = time.monotonic()
+    for step in range(1, steps + 1):
+        x = rng.normal(0, 0.5, obs)
+        noise = rng.normal(0, 1, actions)
+        if captured and step == 1:
+            x = captured['transition']['observation'].double().numpy().reshape(-1)
+            recorded_noise = captured['result']['actor_trace']['standard_normal']
+            if isinstance(recorded_noise, dict):
+                recorded_noise = recorded_noise['value']
+            noise = recorded_noise.double().numpy().reshape(-1)
+        model.forward(x, noise)
+        if bench:
+            bench.connected_forward(model)
+        (loss, trace) = avg_action_bridge_float_action_graph(actor, critic, torch.tensor(x, dtype=torch.float64), torch.tensor(noise, dtype=torch.float64))
+        extra = ('action', 'critic_input', 'heads', 'z')
+        gradients = torch.autograd.grad(loss, [*actor.values(), *[trace[k] for k in extra]])
+        expected = dict(zip(actor, gradients[:len(actor)]))
+        errors = dict(zip(extra, gradients[len(actor):]))
+        action_error = avg_tile_bridge_comparison([q.decode(v) for v in model.sample.action], trace['action'].detach())
+        value_error = avg_tile_bridge_comparison([q.decode(model.critic.output[0])], trace['value'].detach())
+        model.propagate()
+        if bench:
+            bench.connected_propagated(model)
+        return_error = avg_tile_bridge_comparison([q.decode(v) for v in model.critic_input_error], errors['critic_input'])
+        head_error = avg_tile_bridge_comparison([q.decode(v) for v in model.sample.head_error], errors['heads'])
+        model.learn()
+        if bench:
+            bench.learned(model)
+        grad_checks = [avg_tile_bridge_comparison(v, expected[k]) for (k, v) in model.actor.tensors('g').items()]
+        optimizer.zero_grad()
+        for (k, p) in actor.items():
+            p.grad = expected[k].detach().clone()
+        optimizer.step()
+        weight_error = max((avg_tile_bridge_comparison(v, actor[k].detach())['max_abs'] for (k, v) in model.actor.tensors().items()))
+        moment_error = max((avg_tile_bridge_comparison(v, optimizer.state[actor[k]][name])['max_abs'] for (bank, name) in [('m', 'exp_avg'), ('v', 'exp_avg_sq')] for (k, v) in model.actor.tensors(bank).items()))
+        critic_frozen = frozen == (model.critic.w, model.critic.m, model.critic.v, model.critic.g, model.critic.bp, model.critic.features.w, model.critic.features.m, model.critic.features.v, model.critic.features.g, model.critic.features.bp)
+        passed = max(action_error['max_abs'], value_error['max_abs'], return_error['max_abs'], head_error['max_abs']) <= avg_action_bridge_MATH_ATOL and weight_error <= avg_tile_bridge_TOLERANCES['weight_atol'] and (moment_error <= avg_tile_bridge_TOLERANCES['moment_atol']) and critic_frozen and all((g['max_abs'] <= avg_tile_bridge_TOLERANCES['gradient_atol'] and (g['relative_l2'] is None or g['relative_l2'] <= avg_tile_bridge_TOLERANCES['gradient_relative_l2']) for g in grad_checks))
+        history.append({'step': step, 'passed': passed, 'action_max_abs': action_error['max_abs'], 'value_max_abs': value_error['max_abs'], 'critic_input_error_max_abs': return_error['max_abs'], 'head_error_max_abs': head_error['max_abs'], 'gradient_max_abs': max((g['max_abs'] for g in grad_checks)), 'gradient_max_relative_l2': max((g['relative_l2'] or 0 for g in grad_checks)), 'weight_max_abs': weight_error, 'moment_max_abs': moment_error, 'critic_adaptive_state_exact': critic_frozen})
+    owners = []
+    for (role, ni, outputs) in [('actor', obs, 2 * actions), ('critic', obs + actions, 1)]:
+        for (layer, fan, count) in [(0, ni, hidden), (1, hidden, hidden), (2, hidden, outputs)]:
+            for i in range(count):
+                owners.append({'role': role, 'layer': layer, 'neuron': i, 'fanin': fan, 'parameters': fan + 1, 'instance': f'tb.dut.{role}.features.neurons[{i}].layer{layer}' if layer < 2 else f'tb.dut.{role}.heads[{i}].neuron'})
+    (output / 'ownership.json').write_text(json.dumps(owners, indent=2) + '\n')
+    snapshots.append(output / 'ownership.json')
+    rtl = {'status': 'not_run'}
+    if bench:
+        tb = output / 'tb.sv'
+        bench.write(tb)
+        snapshots += [tb, output / 'expected.mem']
+        command = ['verilator', '--binary', '--timing', '--assert', '--top-module', 'tb', '-j', '4', '--output-groups', '0', '-CFLAGS', '-O0', '--Mdir', str(output / 'obj'), *[str(output / 'rtl' / p.name) for p in avg_action_bridge_ACTION_SOURCES], str(tb)]
+        env = {**os.environ, 'LC_ALL': 'C', 'LANG': 'C'}
+        with (output / 'build.log').open('w') as log:
+            built = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
+        rtl = {'status': 'build_failed', 'command': command, 'returncode': built.returncode}
+        if not built.returncode:
+            sim = subprocess.run([str(output / 'obj/Vtb')], capture_output=True, text=True, env=env)
+            (output / 'simulation.log').write_text(sim.stdout + sim.stderr)
+            rtl = {'status': 'passed' if not sim.returncode and 'PASS AVG actor action critic return' in sim.stdout else 'simulation_failed', 'command': command, 'returncode': sim.returncode, 'output': sim.stdout}
+    report = {'schema': 'avg-action-critic-return-v1', 'scope': 'Actor -Q objective component through sampled tanh action and frozen critic; NOT complete AVG', 'passed': all((h['passed'] for h in history)) and max(math_errors.values()) <= avg_action_bridge_MATH_ATOL and (not q.saturations) and (not bench or rtl['status'] == 'passed'), 'hidden': hidden, 'obs': obs, 'actions': actions, 'steps': steps, 'seed': seed, 'tiles': len(owners), 'parameters': sum((o['parameters'] for o in owners)), 'math': math_errors, 'math_atol': avg_action_bridge_MATH_ATOL, 'gradient_tolerances': avg_tile_bridge_TOLERANCES, 'saturations': q.saturations, 'history': history, 'rtl': rtl, 'elapsed_seconds': time.monotonic() - start, 'fixture': None if not fixture else {'path': str(fixture), 'sha256': hashlib.sha256(Path(fixture).read_bytes()).hexdigest(), 'use': 'Initial actor/critic weights; first observation and recorded Gaussian standard noise only'}, 'hashes': {str(p.relative_to(ROOT) if p.is_relative_to(ROOT) else p): hashlib.sha256(p.read_bytes()).hexdigest() for p in snapshots}, 'limitations': ['Noise is supplied, not generated on chip. No entropy/log probability, TD loss/scaler or critic update.', 'Exp/tanh are explicit fixed-point approximations; analytic VJPs approximate the float target.', 'No embodied rollout, full-width RTL, synthesis, physical signoff or speed/energy claim.']}
+    (output / 'audit.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report
+
+def avg_action_bridge_main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output', type=Path, default=ROOT / 'runs/avg_action_critic_return')
+    p.add_argument('--hidden', type=int, default=3)
+    p.add_argument('--obs', type=int, default=17)
+    p.add_argument('--actions', type=int, default=6)
+    p.add_argument('--steps', type=int, default=12)
+    p.add_argument('--seed', type=int, default=7)
+    p.add_argument('--python-only', action='store_true')
+    p.add_argument('--fixture', type=Path)
+    a = p.parse_args()
+    if min(a.hidden, a.obs, a.actions, a.steps) < 1:
+        p.error('Dimensions and steps must be positive')
+    report = avg_action_bridge_run(a.output, hidden=a.hidden, obs=a.obs, actions=a.actions, steps=a.steps, seed=a.seed, verilate=not a.python_only, fixture=a.fixture)
+    print(json.dumps({k: report[k] for k in ('passed', 'tiles', 'parameters', 'saturations', 'math', 'elapsed_seconds', 'rtl')}, indent=2))
+    return 0 if report['passed'] else 1
+
+avg_transition_bridge_SOURCES = [*avg_action_bridge_ACTION_SOURCES, ROOT / 'runs/avg_rtl_sources/avg_td_scaler.sv', ROOT / 'runs/avg_rtl_sources/avg_transition.sv']
+
+avg_transition_bridge_RTOL = 1e-05
+
+avg_transition_bridge_ATOL = 1e-06
+
+def avg_transition_bridge_truncdiv(a, b):
+    if b == 0:
+        raise ZeroDivisionError('wide fixed divide')
+    return (-1 if (a < 0) != (b < 0) else 1) * (abs(a) // abs(b))
+
+def avg_transition_bridge_wide(n):
+    if not -(1 << 127) <= n < 1 << 127:
+        raise OverflowError('128-bit scalar overflow')
+    return n
+
+def avg_transition_bridge_sample32(a):
+    mag = abs(a)
+    shift = mag.bit_length() - 24
+    if shift <= 0:
+        return a
+    base = mag >> shift
+    rem = mag - (base << shift)
+    half = 1 << shift - 1
+    if rem > half or (rem == half and base & 1):
+        base += 1
+    result = base << shift
+    return -result if a < 0 else result
+
+class avg_transition_bridge_Scaler:
+
+    def __init__(self, q):
+        self.q = q
+        self.count = [0] * 3
+        self.mean = [0] * 3
+        self.m2 = [0] * 3
+        self.episode_return = 0
+        self.sigma = q.one
+
+    def mul(self, a, b):
+        n = abs(a * b) + (1 << self.q.frac - 1) >> self.q.frac
+        return avg_transition_bridge_wide(-n if a * b < 0 else n)
+
+    def update(self, reward, log_prob, alpha, gamma, terminated):
+        q = self.q
+        er = q.add(reward, -q.mul(alpha, log_prob))
+        total = avg_transition_bridge_wide(self.episode_return + er)
+        samples = [avg_transition_bridge_sample32(er), avg_transition_bridge_sample32(0 if terminated else gamma), avg_transition_bridge_sample32(self.mul(total, total))]
+        for i in range(3 if terminated else 2):
+            if self.count[i] == (1 << 32) - 1:
+                raise OverflowError('statistics counter overflow')
+            self.count[i] += 1
+            delta = avg_transition_bridge_wide(samples[i] - self.mean[i])
+            self.mean[i] = avg_transition_bridge_wide(self.mean[i] + avg_transition_bridge_truncdiv(delta, self.count[i]))
+            self.m2[i] = avg_transition_bridge_wide(self.m2[i] + self.mul(delta, samples[i] - self.mean[i]))
+        variance = avg_transition_bridge_wide(avg_transition_bridge_truncdiv(self.m2[0], self.count[0]) + self.mul(avg_transition_bridge_truncdiv(self.m2[1], self.count[1]), self.mean[2]))
+        variance = max(variance, (q.one + 5000) // 10000)
+        if variance <= (q.one + 50) // 100 and self.count[2] == 0:
+            self.sigma = q.one
+        else:
+            self.sigma = q.root(variance << q.frac)
+        self.episode_return = 0 if terminated else total
+
+class avg_transition_bridge_Learner:
+
+    def __init__(self, actor, critic, q):
+        self.q = q
+        self.actor = avg_head_bridge_NetworkModel(actor, 'actor', q)
+        self.critic = avg_head_bridge_NetworkModel(critic, 'critic', q)
+        self.sample = avg_action_bridge_SampleModel(q)
+        self.scaler = avg_transition_bridge_Scaler(q)
+        self.alpha = q.encode(0.3)
+        self.gamma = q.encode(0.99)
+        self.pending = False
+        self.updates = 0
+
+    def act(self, obs, noise):
+        if self.pending:
+            raise ValueError('Unconsumed action')
+        self.actor.forward(obs)
+        self.obs = list(self.actor.features.pre[0])
+        self.noise = [self.q.encode(v) for v in noise]
+        self.sample.forward(self.actor.output, self.noise)
+        self.action = list(self.sample.action)
+        self.log_prob = self.sample.log_prob
+        self.pending = True
+        return (self.action, self.log_prob)
+
+    def update(self, next_obs, next_noise, reward, terminated):
+        if not self.pending:
+            raise ValueError('Update without action')
+        q = self.q
+        r = q.encode(reward)
+        self.scaler.update(r, self.log_prob, self.alpha, self.gamma, terminated)
+        self.actor.forward(next_obs)
+        self.sample.forward(self.actor.output, [q.encode(v) for v in next_noise])
+        self.next_log_prob = self.sample.log_prob
+        self.critic.forward([*self.actor.features.pre[0], *self.sample.action], encoded=True)
+        self.next_q = self.critic.output[0]
+        self.target = q.add(r, 0 if terminated else q.mul(self.gamma, q.add(self.next_q, -q.mul(self.alpha, self.next_log_prob))))
+        self.actor.forward(self.obs, encoded=True)
+        self.sample.forward(self.actor.output, self.noise)
+        if self.sample.action != self.action or self.sample.log_prob != self.log_prob:
+            raise AssertionError('Recomputed action changed')
+        self.critic.forward([*self.obs, *self.action], encoded=True)
+        self.current_q = self.critic.output[0]
+        self.td_error = q.add(self.target, -self.current_q)
+        self.policy_loss = q.add(q.mul(self.alpha, self.log_prob), -self.current_q)
+        self.critic_loss = self.scaler.mul(q.div(self.td_error, self.scaler.sigma), q.div(self.td_error, self.scaler.sigma))
+        self.critic_seed = q.sat(-2 * q.div(q.div(self.td_error, self.scaler.sigma), self.scaler.sigma))
+        self.critic.propagate_fixed([-q.one])
+        self.action_error = avg_action_bridge_input_errors(self.critic)[len(self.obs):]
+        self.sample.backward(self.action_error, self.alpha)
+        self.actor.propagate_fixed(self.sample.head_error)
+        self.actor.learn()
+        self.critic.forward([*self.obs, *self.action], encoded=True)
+        if self.critic.output[0] != self.current_q:
+            raise AssertionError('Critic changed during actor update')
+        self.critic.propagate_fixed([self.critic_seed])
+        self.critic.learn()
+        self.pending = False
+        self.updates += 1
+
+def avg_transition_bridge_float_sample(params, x, noise):
+    (heads, trace) = avg_head_bridge_float_graph(params, 'actor', x)
+    n = len(noise)
+    scale = heads[n:].exp().sqrt()
+    z = heads[:n] + scale * noise
+    action = z.tanh()
+    log_prob = -0.5 * (noise.square() + heads[n:] + math.log(2 * math.pi)).sum()
+    log_prob -= (2 * (math.log(2) - z - F.softplus(-2 * z))).sum()
+    return (action, log_prob)
+
+class avg_transition_bridge_Reference:
+
+    def __init__(self, actor, critic):
+        self.actor = {k: torch.nn.Parameter(v.detach().double().clone()) for (k, v) in actor.items()}
+        self.critic = {k: torch.nn.Parameter(v.detach().double().clone()) for (k, v) in critic.items()}
+        self.aopt = torch.optim.Adam(self.actor.values(), lr=1.1e-05, betas=(0.0, 0.999))
+        self.copt = torch.optim.Adam(self.critic.values(), lr=7.7e-05, betas=(0.0, 0.999))
+        self.scaler = TDErrorScaler()
+        self.episode_return = 0.0
+        self.pending = False
+
+    def act(self, obs, noise):
+        self.obs = torch.tensor(obs, dtype=torch.float64)
+        (self.action, self.log_prob) = avg_transition_bridge_float_sample(self.actor, self.obs, torch.tensor(noise, dtype=torch.float64))
+        return (self.action.detach(), float(self.log_prob.detach()))
+
+    def update(self, nobs, nnoise, reward, terminated):
+        er = reward - 0.3 * float(self.log_prob.detach())
+        self.episode_return += er
+        self.scaler.update(er, 0.0 if terminated else 0.99, self.episode_return if terminated else None)
+        if terminated:
+            self.episode_return = 0.0
+        (current_q, _) = avg_head_bridge_float_graph(self.critic, 'critic', torch.cat((self.obs, self.action.detach())))
+        with torch.no_grad():
+            (na, nlp) = avg_transition_bridge_float_sample(self.actor, torch.tensor(nobs, dtype=torch.float64), torch.tensor(nnoise, dtype=torch.float64))
+            (nq, _) = avg_head_bridge_float_graph(self.critic, 'critic', torch.cat((torch.tensor(nobs, dtype=torch.float64), na)))
+            self.next_q = float(nq[0])
+            self.next_log_prob = float(nlp)
+            self.target = reward + (0.0 if terminated else 0.99) * (self.next_q - 0.3 * self.next_log_prob)
+        self.current_q = float(current_q[0].detach())
+        self.td_error = self.target - self.current_q
+        self.critic_seed = -2 * self.td_error / self.scaler.sigma ** 2
+        critic_loss = ((self.target - current_q) / self.scaler.sigma).square().sum()
+        (policy_q, _) = avg_head_bridge_float_graph(self.critic, 'critic', torch.cat((self.obs, self.action)))
+        policy_loss = 0.3 * self.log_prob - policy_q.sum()
+        self.policy_loss = float(policy_loss.detach())
+        self.critic_loss = float(critic_loss.detach())
+        self.agrads = dict(zip(self.actor, torch.autograd.grad(policy_loss, tuple(self.actor.values()))))
+        self.aopt.zero_grad()
+        for (k, p) in self.actor.items():
+            p.grad = self.agrads[k].clone()
+        self.aopt.step()
+        self.cgrads = dict(zip(self.critic, torch.autograd.grad(critic_loss, tuple(self.critic.values()))))
+        self.copt.zero_grad()
+        for (k, p) in self.critic.items():
+            p.grad = self.cgrads[k].clone()
+        self.copt.step()
+
+def avg_transition_bridge_compare(a, b):
+    a = torch.as_tensor(a, dtype=torch.float64)
+    b = torch.as_tensor(b, dtype=torch.float64).detach()
+    difference = (a - b).abs()
+    allowed = avg_transition_bridge_ATOL + avg_transition_bridge_RTOL * b.abs()
+    return {'passed': bool(torch.isfinite(a).all() and torch.isfinite(b).all() and (difference <= allowed).all()), 'max_abs': float(difference.max()), 'max_tolerance_ratio': float((difference / allowed).max())}
+
+class avg_transition_bridge_TransitionBench(avg_action_bridge_ActionBench):
+
+    def __init__(self, h, obs, actions, q):
+        super().__init__(h, obs, actions, q)
+        start = next((i for (i, line) in enumerate(self.lines) if line.startswith('logic actor_cfg')))
+        self.lines = self.lines[:start]
+        for role in ('actor', 'critic'):
+            self.lines += [f'logic {role}_cfg=0;', f'integer {role}_layer=0,{role}_neuron=0,{role}_index=0;', f'q_t {role}_cfgvalue=0;']
+        self.lines += ['logic bridge_act=0,bridge_update=0,bridge_busy,bridge_done,terminated=0;', f'q_t observation[{obs}],noise[{actions}],nobs[{obs}],nnoise[{actions}],action_value[{actions}],lp,td,sigma,policy_loss,reward=0;wide_t critic_loss;', f'avg_transition #(.OBS({obs}),.ACTIONS({actions}),.HIDDEN({h})) dut(', '.clk,.rst_n,.cfg_we(actor_cfg||critic_cfg),.cfg_role(critic_cfg),', '.cfg_layer(critic_cfg?critic_layer:actor_layer),.cfg_neuron(critic_cfg?critic_neuron:actor_neuron),', '.cfg_index(critic_cfg?critic_index:actor_index),.cfg_value(critic_cfg?critic_cfgvalue:actor_cfgvalue),', '.act_i(bridge_act),.update_i(bridge_update),.terminated_i(terminated),', '.observation_i(observation),.noise_i(noise),.next_observation_i(nobs),.next_noise_i(nnoise),.reward_i(reward),', f'.alpha_i({avg_tile_bridge_literal(q.encode(0.3))}),.gamma_i({avg_tile_bridge_literal(q.encode(0.99))}),', f'.slope_i({avg_tile_bridge_literal(q.encode(0.01))}),.floor_i({avg_tile_bridge_literal(q.encode(1e-08))}),', f'.beta2_i({avg_tile_bridge_literal(q.encode(0.999))}),.epsilon_i({avg_tile_bridge_literal(q.encode(1e-08))}),', f'.actor_lr_i({avg_tile_bridge_literal(q.encode(1.1e-05))}),.critic_lr_i({avg_tile_bridge_literal(q.encode(7.7e-05))}),', '.busy_o(bridge_busy),.done_o(bridge_done),.action_o(action_value),.log_prob_o(lp),.td_error_o(td),.sigma_o(sigma),.policy_loss_o(policy_loss),.critic_loss_o(critic_loss));', 'initial begin repeat(3)@(negedge clk);rst_n=1;']
+
+    def acted(self, model):
+        for (i, v) in enumerate(model.obs):
+            self.lines.append(f'observation[{i}]={avg_tile_bridge_literal(v)};')
+        for (i, v) in enumerate(model.noise):
+            self.lines.append(f'noise[{i}]={avg_tile_bridge_literal(v)};')
+        self.pulse('bridge', 'act')
+        self.start_group('check_action')
+        for (i, v) in enumerate(model.action):
+            self.check(f'action_value[{i}]', v)
+        self.check('lp', model.log_prob)
+        self.end_group()
+
+    def updated(self, model, nobs, nnoise, reward, term):
+        q = model.q
+        for (i, v) in enumerate(nobs):
+            self.lines.append(f'nobs[{i}]={avg_tile_bridge_literal(q.encode(v))};')
+        for (i, v) in enumerate(nnoise):
+            self.lines.append(f'nnoise[{i}]={avg_tile_bridge_literal(q.encode(v))};')
+        self.lines.append(f'reward={avg_tile_bridge_literal(q.encode(reward))};terminated={int(term)};')
+        self.pulse('bridge', 'update')
+        self.start_group('check_transition')
+        for (path, value) in [('sigma', model.scaler.sigma), ('td', model.td_error), ('dut.target', model.target), ('dut.current_q', model.current_q), ('dut.next_q', model.next_q), ('dut.next_lp', model.next_log_prob), ('dut.critic_td_seed', model.critic_seed)]:
+            self.check(path, value)
+        self.check('dut.scaler.episode_return', model.scaler.episode_return)
+        self.check('policy_loss', model.policy_loss)
+        self.check('critic_loss', model.critic_loss)
+        for i in range(3):
+            self.check(f'dut.scaler.count[{i}]', model.scaler.count[i])
+            self.check(f'dut.scaler.mean[{i}]', model.scaler.mean[i])
+            self.check(f'dut.scaler.m2[{i}]', model.scaler.m2[i])
+        for (i, v) in enumerate(model.sample.head_error):
+            self.check(f'dut.head_errors[{i}]', v)
+        self.end_group()
+        self.state('actor', model.actor, False)
+        self.state('critic', model.critic, False)
+
+    def write(self, path):
+        super().write(path)
+        path.write_text(path.read_text().replace('PASS AVG actor action critic return', 'PASS complete AVG transition'))
+
+def avg_transition_bridge_run(output, *, h=3, obs=17, actions=6, steps=100, frac=40, seed=7, verilate=True, fixture=None):
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / 'audit.json').exists() or (output / 'build.log').exists():
+        raise FileExistsError('Choose a fresh evidence directory')
+    torch.set_num_threads(1)
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    captured = torch.load(fixture, map_location='cpu', weights_only=True) if fixture else None
+    if captured:
+        h = captured['config']['hidden_units']
+        obs = captured['config']['obs_dim']
+        actions = captured['config']['action_dim']
+    agent = AVG(AVGConfig(obs_dim=obs, action_dim=actions, hidden_units=h)) if not captured else None
+    initial = {r: captured['before'][r] if captured else getattr(agent, r).state_dict() for r in ('actor', 'critic')}
+    q = avg_tile_bridge_Fixed(frac)
+    model = avg_transition_bridge_Learner(initial['actor'], initial['critic'], q)
+    ref = avg_transition_bridge_Reference(initial['actor'], initial['critic'])
+    bench = avg_transition_bridge_TransitionBench(h, obs, actions, q) if verilate else None
+    if bench:
+        bench.configure('actor', model.actor)
+        bench.configure('critic', model.critic)
+    snapshots = []
+    for source in [Path(__file__), ROOT / 'scripts/main_flow.py', ROOT / 'scripts/main_flow.py', ROOT / 'scripts/main_flow.py', ROOT / 'scripts/avg_replication.py', *avg_transition_bridge_SOURCES]:
+        dest = output / ('rtl' if source.suffix == '.sv' else 'sources') / source.name
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, dest)
+        snapshots.append(dest)
+    history = []
+    transitions = []
+    started = time.monotonic()
+    for step in range(1, steps + 1):
+        x = rng.normal(0, 0.5, obs)
+        noise = rng.normal(0, 1, actions)
+        nx = rng.normal(0, 0.5, obs)
+        nn = rng.normal(0, 1, actions)
+        reward = float(rng.normal(0.5, 0.7))
+        term = step % 7 == 0
+        truncated = step % 13 == 0 and (not term)
+        if captured and step == 1:
+            t = captured['transition']
+            x = t['observation'].double().numpy().reshape(-1)
+            nx = t['next_observation'].double().numpy().reshape(-1)
+            noise = captured['result']['actor_trace']['standard_normal'].double().numpy().reshape(-1)
+            nn = captured['result']['update_trace']['actor_next']['standard_normal'].double().numpy().reshape(-1)
+            reward = float(t['reward'])
+            term = bool(t['terminated'])
+        model.act(x, noise)
+        (ra, rlp) = ref.act(x, noise)
+        checks = {'action': avg_transition_bridge_compare([q.decode(v) for v in model.action], ra), 'log_prob': avg_transition_bridge_compare(q.decode(model.log_prob), rlp)}
+        if bench:
+            bench.acted(model)
+        model.update(nx, nn, reward, term)
+        ref.update(nx, nn, reward, term)
+        if bench:
+            bench.updated(model, nx, nn, reward, term)
+        for name in ('target', 'current_q', 'next_q', 'next_log_prob', 'td_error', 'critic_seed', 'policy_loss'):
+            checks[name] = avg_transition_bridge_compare(q.decode(getattr(model, name)), getattr(ref, name))
+        checks['critic_loss'] = avg_transition_bridge_compare(model.critic_loss / q.one, ref.critic_loss)
+        checks['sigma'] = avg_transition_bridge_compare(q.decode(model.scaler.sigma), ref.scaler.sigma)
+        checks['episode_return'] = avg_transition_bridge_compare(model.scaler.episode_return / q.one, ref.episode_return)
+        for (i, name) in enumerate(('reward', 'discount', 'return_squared')):
+            st = getattr(ref.scaler, name)
+            checks[name + '_mean'] = avg_transition_bridge_compare(model.scaler.mean[i] / q.one, float(st.mean))
+            checks[name + '_m2'] = avg_transition_bridge_compare(model.scaler.m2[i] / q.one, float(st.m2))
+            if model.scaler.count[i] != st.count:
+                raise AssertionError('Scaler count mismatch')
+        for (role, params, opt, grads) in [('actor', ref.actor, ref.aopt, ref.agrads), ('critic', ref.critic, ref.copt, ref.cgrads)]:
+            candidate = getattr(model, role)
+            for (bank, state) in [('w', None), ('g', None), ('m', 'exp_avg'), ('v', 'exp_avg_sq')]:
+                for (key, value) in candidate.tensors(bank).items():
+                    expected = params[key].detach() if bank == 'w' else grads[key] if bank == 'g' else opt.state[params[key]][state]
+                    checks[f'{role}.{bank}.{key}'] = avg_transition_bridge_compare(value, expected)
+        history.append({'step': step, 'terminated': term, 'truncated': truncated, 'passed': all((c['passed'] for c in checks.values())), 'checks': checks})
+        transitions.append({'observation': x.tolist(), 'noise': noise.tolist(), 'next_observation': nx.tolist(), 'next_noise': nn.tolist(), 'reward': reward, 'terminated': term, 'truncated': truncated})
+    (output / 'transitions.json').write_text(json.dumps(transitions) + '\n')
+    snapshots.append(output / 'transitions.json')
+    rtl = {'status': 'not_run'}
+    if bench:
+        tb = output / 'tb.sv'
+        bench.write(tb)
+        snapshots += [tb, output / 'expected.mem']
+        command = ['verilator', '--binary', '--timing', '--assert', '--top-module', 'tb', '-j', '4', '--output-groups', '0', f'-DAVG_FRAC={frac}', '-CFLAGS', '-O0', '--Mdir', str(output / 'obj'), *[str(output / 'rtl' / p.name) for p in avg_transition_bridge_SOURCES], str(tb)]
+        env = {**os.environ, 'LC_ALL': 'C', 'LANG': 'C'}
+        with (output / 'build.log').open('w') as log:
+            built = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
+        rtl = {'status': 'build_failed', 'command': command, 'returncode': built.returncode}
+        if not built.returncode:
+            sim = subprocess.run([str(output / 'obj/Vtb')], capture_output=True, text=True, env=env)
+            (output / 'simulation.log').write_text(sim.stdout + sim.stderr)
+            rtl = {'status': 'passed' if not sim.returncode and 'PASS complete AVG transition' in sim.stdout else 'simulation_failed', 'command': command, 'returncode': sim.returncode, 'output': sim.stdout}
+    report = {'schema': 'avg-complete-transition-v1', 'scope': 'Complete supplied-noise AVG transition and both local Adam updates; functional fixed point, not physical signoff', 'passed': all((h['passed'] for h in history)) and (not q.saturations) and (not bench or rtl['status'] == 'passed'), 'obs': obs, 'actions': actions, 'hidden': h, 'steps': steps, 'frac': frac, 'seed': seed, 'rtol': avg_transition_bridge_RTOL, 'atol': avg_transition_bridge_ATOL, 'saturations': q.saturations, 'history': history, 'rtl': rtl, 'elapsed_seconds': time.monotonic() - started, 'fixture': None if not fixture else {'path': str(fixture), 'sha256': hashlib.sha256(Path(fixture).read_bytes()).hexdigest()}, 'hashes': {str(p.relative_to(ROOT) if p.is_relative_to(ROOT) else p): hashlib.sha256(p.read_bytes()).hexdigest() for p in snapshots}, 'limitations': ['Noise supplied externally; no embodied/gait claim.', 'Reference uses float64 graph and original float32-sampled Welford statistics; no float32 bitwise parity claim.', 'Global graph tick timing differs; contexts recomputed before local backward passes.', 'No full-width RTL or physical signoff claim from functional audit.']}
+    (output / 'audit.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report
+
+def avg_transition_bridge_main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output', type=Path, default=ROOT / 'runs/avg_complete_transition')
+    p.add_argument('--hidden', type=int, default=3)
+    p.add_argument('--obs', type=int, default=17)
+    p.add_argument('--actions', type=int, default=6)
+    p.add_argument('--steps', type=int, default=100)
+    p.add_argument('--frac', type=int, default=40)
+    p.add_argument('--seed', type=int, default=7)
+    p.add_argument('--python-only', action='store_true')
+    p.add_argument('--fixture', type=Path)
+    a = p.parse_args()
+    if min(a.hidden, a.obs, a.actions, a.steps) < 1:
+        p.error('Dimensions and steps must be positive')
+    report = avg_transition_bridge_run(a.output, h=a.hidden, obs=a.obs, actions=a.actions, steps=a.steps, frac=a.frac, seed=a.seed, verilate=not a.python_only, fixture=a.fixture)
+    print(json.dumps({k: report[k] for k in ('passed', 'steps', 'saturations', 'elapsed_seconds', 'rtl')}, indent=2))
+    return 0 if report['passed'] else 1
+
+def avg_rtl_session_bindings(model):
+    values = []
+    for role in ('actor', 'critic'):
+        net = getattr(model, role)
+        f = net.features
+        for bank in ('w', 'm', 'v', 'g'):
+            for (layer, rows) in enumerate(getattr(f, bank)):
+                for (n, row) in enumerate(rows):
+                    for (i, value) in enumerate(row):
+                        values.append((f'dut.{role}.features.{bank}{layer}[{n}][{i}]', value))
+            for (n, row) in enumerate(getattr(net, bank)):
+                for (i, value) in enumerate(row):
+                    values.append((f'dut.{role}.h{bank}[{n}][{i}]', value))
+        for layer in range(2):
+            for n in range(f.h):
+                values.append((f'dut.{role}.features.bp{layer}[{n}]', f.bp))
+        for n in range(len(net.w)):
+            values.append((f'dut.{role}.hbp[{n}]', net.bp))
+    for i in range(3):
+        for name in ('count', 'mean', 'm2'):
+            values.append((f'dut.scaler.{name}[{i}]', getattr(model.scaler, name)[i]))
+    values.extend([('dut.scaler.episode_return', model.scaler.episode_return), ('sigma', model.scaler.sigma)])
+    return values
+
+def avg_rtl_session_set_controls(model, config):
+    q = model.q
+    model.alpha = q.encode(config['alpha'])
+    model.gamma = q.encode(config['gamma'])
+    for role in ('actor', 'critic'):
+        getattr(model, role).features.lr = q.encode(config[role + '_lr'])
+
+def avg_rtl_session_build(output, actor, critic, config, *, frac=40, timeout=180):
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / 'manifest.json').exists():
+        raise FileExistsError('Preserve completed simulator build')
+    q = avg_tile_bridge_Fixed(frac)
+    model = avg_transition_bridge_Learner(actor, critic, q)
+    avg_rtl_session_set_controls(model, config)
+    h = config['hidden_units']
+    bench = avg_transition_bridge_TransitionBench(h, 3, 1, q)
+    lines = bench.lines[:bench.lines.index('initial begin repeat(3)@(negedge clk);rst_n=1;')]
+    lines = [line for line in lines if not line.startswith('always @(posedge clk)')]
+    for (key, old) in [('alpha', 0.3), ('gamma', 0.99), ('actor_lr', 1.1e-05), ('critic_lr', 7.7e-05)]:
+        lines = [line.replace(f'.{key}_i({avg_tile_bridge_literal(q.encode(old))})', f'.{key}_i({avg_tile_bridge_literal(q.encode(config[key]))})') for line in lines]
+    lines += ['integer fd,scanned,role_id,layer_id,neuron_id,index_id,term_id; string command; q_t value;', 'task automatic pulse_act;', '@(negedge clk);bridge_act=1;@(negedge clk);bridge_act=0;', 'while(!bridge_done)@(negedge clk);endtask', 'task automatic pulse_update;', '@(negedge clk);bridge_update=1;@(negedge clk);bridge_update=0;', 'while(!bridge_done)@(negedge clk);endtask', 'task automatic dump_state; $write("STATE");']
+    for (path, _) in avg_rtl_session_bindings(model):
+        lines.append(f"""$write(" %032h",wide_t'({path}));""")
+    lines += ['$write("\\n");$fflush();endtask', 'initial begin repeat(3)@(negedge clk);rst_n=1;', 'fd=$fopen("/dev/stdin","r");assert(fd!=0)else $fatal(1,"stdin unavailable");', '$display("READY");$fflush();', 'forever begin scanned=$fscanf(fd,"%s",command);if(scanned!=1)break;', 'if(command=="Q")break;', 'else if(command=="C")begin', 'scanned=$fscanf(fd,"%d %d %d %d %h",role_id,layer_id,neuron_id,index_id,value);', 'assert(scanned==5)else $fatal(1,"bad config");', '@(negedge clk);', 'if(role_id==0)begin actor_cfg=1;actor_layer=layer_id;actor_neuron=neuron_id;actor_index=index_id;actor_cfgvalue=value;end', 'else begin critic_cfg=1;critic_layer=layer_id;critic_neuron=neuron_id;critic_index=index_id;critic_cfgvalue=value;end', '@(negedge clk);actor_cfg=0;critic_cfg=0;$display("CONFIG");$fflush();end', 'else if(command=="A" || command=="E")begin', 'scanned=$fscanf(fd,"%h %h %h %h",observation[0],observation[1],observation[2],noise[0]);', 'assert(scanned==4)else $fatal(1,"bad action input");pulse_act;', 'if(command=="E")begin', f'@(negedge clk);actor_layer=2;actor_neuron=0;actor_index={h};actor_cfgvalue=dut.actor.hw[0][{h}];actor_cfg=1;', '@(negedge clk);actor_cfg=0;end', '$display("ACTION %016h %016h",action_value[0],lp);$fflush();end', 'else if(command=="U")begin', 'scanned=$fscanf(fd,"%h %h %h %h %h %d",nobs[0],nobs[1],nobs[2],nnoise[0],reward,term_id);', 'assert(scanned==6)else $fatal(1,"bad update input");terminated=(term_id!=0);pulse_update;', '$display("UPDATE %016h %016h %016h %032h",td,sigma,policy_loss,critic_loss);$fflush();end', 'else if(command=="S")dump_state;', 'else $fatal(1,"Unknown command");', 'end $fclose(fd);$finish;end endmodule']
+    tb = output / 'tb.sv'
+    tb.write_text('\n'.join(lines) + '\n')
+    sources = []
+    for source in [*avg_transition_bridge_SOURCES, Path(__file__).resolve(), ROOT / 'scripts/main_flow.py', ROOT / 'scripts/main_flow.py', ROOT / 'scripts/main_flow.py', ROOT / 'scripts/main_flow.py']:
+        dest = output / 'sources' / source.name
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, dest)
+        sources.append(dest)
+    cmd = ['verilator', '--binary', '--timing', '--assert', '--top-module', 'tb', '-j', '4', f'-DAVG_FRAC={frac}', '-CFLAGS', '-O2', '--Mdir', str(output / 'obj'), *[str(output / 'sources' / p.name) for p in avg_transition_bridge_SOURCES], str(tb)]
+    start = time.monotonic()
+    with (output / 'build.log').open('w') as f:
+        result = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, 'LC_ALL': 'C', 'LANG': 'C'}, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f'Verilator build failed: {output}/build.log')
+    manifest = {'schema': 'avg-live-rtl-server-v1', 'config': config, 'frac': frac, 'build_seconds': time.monotonic() - start, 'command': cmd, 'state_paths': [p for (p, _) in avg_rtl_session_bindings(model)], 'hashes': {str(p.relative_to(output)): hashlib.sha256(p.read_bytes()).hexdigest() for p in [tb, *sources, output / 'obj/Vtb']}}
+    (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    return output
+
+class avg_rtl_session_RTLSession:
+
+    def __init__(self, build_dir, *, timeout=30):
+        self.build_dir = Path(build_dir).resolve()
+        self.manifest = json.loads((self.build_dir / 'manifest.json').read_text())
+        for (name, digest) in self.manifest['hashes'].items():
+            if hashlib.sha256((self.build_dir / name).read_bytes()).hexdigest() != digest:
+                raise ValueError('Simulator evidence hash mismatch: ' + name)
+        self.q = avg_tile_bridge_Fixed(self.manifest['frac'])
+        self.timeout = timeout
+        self.responses = queue.Queue()
+        self.checks = 0
+        self.commands = 0
+        self.log = (self.build_dir / f'session_{time.time_ns()}.log').open('w')
+        self.process = subprocess.Popen([str(self.build_dir / 'obj/Vtb')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env={**os.environ, 'LC_ALL': 'C', 'LANG': 'C'})
+
+        def reader():
+            for line in self.process.stdout:
+                self.log.write(line)
+                self.responses.put(line.strip())
+            self.responses.put(None)
+        self.thread = threading.Thread(target=reader, daemon=True)
+        self.thread.start()
+        self.receive('READY')
+
+    def receive(self, prefix):
+        while True:
+            try:
+                line = self.responses.get(timeout=self.timeout)
+            except queue.Empty:
+                self.close()
+                raise TimeoutError('RTL response timed out: ' + prefix)
+            if line is None:
+                raise RuntimeError('RTL exited before ' + prefix)
+            if line == prefix or line.startswith(prefix + ' '):
+                return line.split()[1:]
+            if 'Error' in line or 'fatal' in line:
+                raise RuntimeError(line)
+
+    def command(self, line, prefix):
+        self.process.stdin.write(line + '\n')
+        self.process.stdin.flush()
+        self.commands += 1
+        return self.receive(prefix)
+
+    def configure(self, model):
+        for (rid, role) in enumerate(('actor', 'critic')):
+            net = getattr(model, role)
+            for (layer, rows) in [*enumerate(net.features.w), (2, net.w)]:
+                for (n, row) in enumerate(rows):
+                    for (i, value) in enumerate(row):
+                        self.command(f'C {rid} {layer} {n} {i} {value & (1 << 64) - 1:016x}', 'CONFIG')
+
+    def act(self, obs, noise, *, evaluate=False):
+        raw = [self.q.encode(v) for v in [*obs, noise]]
+        result = self.command(('E' if evaluate else 'A') + ' ' + ' '.join((f'{v & (1 << 64) - 1:016x}' for v in raw)), 'ACTION')
+        return [int(v, 16) - (1 << 64) if int(v, 16) & 1 << 63 else int(v, 16) for v in result]
+
+    def update(self, nobs, noise, reward, terminated):
+        raw = [self.q.encode(v) for v in [*nobs, noise, reward]]
+        return self.command('U ' + ' '.join((f'{v & (1 << 64) - 1:016x}' for v in raw)) + f' {int(terminated)}', 'UPDATE')
+
+    def state(self):
+        return self.command('S', 'STATE')
+
+    def check_state(self, model):
+        expected = avg_rtl_session_bindings(model)
+        actual = self.state()
+        if len(actual) != len(expected):
+            raise AssertionError('State response length mismatch')
+        for (got, (path, want)) in zip(actual, expected):
+            if int(got, 16) != want & (1 << 128) - 1:
+                raise AssertionError(f'{path}: RTL {got} != integer {want}')
+        self.checks += len(actual)
+        return hashlib.sha256(' '.join(actual).encode()).hexdigest()
+
+    def close(self):
+        if getattr(self, 'process', None) is not None:
+            if self.process.poll() is None:
+                try:
+                    self.process.stdin.write('Q\n')
+                    self.process.stdin.flush()
+                    self.process.wait(timeout=5)
+                except (BrokenPipeError, subprocess.TimeoutExpired):
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+            self.thread.join(timeout=2)
+            self.process.stdout.close()
+            self.process.stdin.close()
+            self.log.close()
+            self.process = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+def avg_rtl_session_cli():
+    import torch
+    from avg_replication import TinyAVG
+    from avg_replication import AVGConfig
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output', type=Path, default=ROOT / 'runs/avg_live_rtl_build')
+    p.add_argument('--actor-lr', type=float, default=0.0003)
+    p.add_argument('--critic-lr', type=float, default=0.0021)
+    p.add_argument('--alpha', type=float, default=0.03)
+    p.add_argument('--hidden',type=int,default=3)
+    p.add_argument('--gamma',type=float,default=.99)
+    a = p.parse_args()
+    torch.set_num_threads(1)
+    torch.manual_seed(7)
+    config = AVGConfig(obs_dim=3, action_dim=1, hidden_units=a.hidden, actor_lr=a.actor_lr, critic_lr=a.critic_lr, alpha=a.alpha, gamma=a.gamma)
+    agent = TinyAVG(config)
+    from dataclasses import asdict
+    avg_rtl_session_build(a.output, agent.actor.state_dict(), agent.critic.state_dict(), asdict(config))
+    print(a.output)
+
+def avg_pendulum_fixed_demo_evaluate(model, seeds):
+    before = avg_rtl_session_bindings(model)
+    env = make_pendulum_env('balance')
+    returns = []
+    lengths = []
+    try:
+        for seed in seeds:
+            (raw, _) = env.reset(seed=seed)
+            total = 0.0
+            for step in range(200):
+                model.actor.forward(pendulum_observation(raw))
+                model.sample.forward(model.actor.output, [0])
+                action = np.array([2 * model.q.decode(model.sample.action[0])], dtype=np.float32)
+                (raw, reward, term, trunc, _) = env.step(action)
+                total += reward
+                if term or trunc:
+                    break
+            returns.append(total)
+            lengths.append(step + 1)
+        if before != avg_rtl_session_bindings(model):
+            raise AssertionError('Integer evaluation changed adaptive state')
+    finally:
+        env.close()
+    return {'mean': float(np.mean(returns)), 'returns': returns, 'lengths': lengths}
+
+def avg_pendulum_fixed_demo_run(output, *, seeds=(7,), steps=40000, eval_every=10000, actor_lr=0.0003, critic_lr=0.0021, alpha=0.001, eval_seed_start=10000):
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / 'protocol.json').exists():
+        raise FileExistsError('Choose a fresh output directory')
+    config = AVGConfig(obs_dim=3, action_dim=1, hidden_units=3, actor_lr=actor_lr, critic_lr=critic_lr, alpha=alpha)
+    protocol = {'schema': 'avg-integer-balance-gate-v1', 'config': asdict(config), 'seeds': list(seeds), 'steps': steps, 'eval_every': eval_every, 'evaluation_seeds': list(range(eval_seed_start, eval_seed_start + 10)), 'reward_scale': 0.1, 'frac': 40, 'task': 'Explicit UprightBalance wrapper; same definition as avg_replication.py', 'gate': {'minimum_seeds': 3, 'fraction_improved_by_50': 2 / 3, 'minimum_mean_improvement': 75.0, 'minimum_final_mean': 150.0}, 'scope': 'Integer software only; no RTL behavioral claim'}
+    sources = output / 'sources'
+    sources.mkdir()
+    for name in ('main_flow.py', 'avg_replication.py', 'main_flow.py', 'main_flow.py', 'main_flow.py', 'main_flow.py', 'main_flow.py', 'avg_replication.py'):
+        shutil.copyfile(ROOT / 'scripts' / name, sources / name)
+    protocol['source_sha256'] = {str(p.relative_to(output)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources.iterdir()}
+    (output / 'protocol.json').write_text(json.dumps(protocol, indent=2) + '\n')
+    torch.set_num_threads(1)
+    start = time.monotonic()
+    results = []
+    for seed in seeds:
+        torch.manual_seed(seed)
+        initial = TinyAVG(config)
+        q = avg_tile_bridge_Fixed(40)
+        model = avg_transition_bridge_Learner(initial.actor.state_dict(), initial.critic.state_dict(), q)
+        avg_rtl_session_set_controls(model, asdict(config))
+        initial_eval = avg_pendulum_fixed_demo_evaluate(model, protocol['evaluation_seeds'])
+        history = [{'step': 0, 'evaluation': initial_eval}]
+        env = make_pendulum_env('balance')
+        (raw, _) = env.reset(seed=seed)
+        obs = pendulum_observation(raw)
+        trajectory = hashlib.sha256()
+        directory = output / f'seed_{seed}'
+        directory.mkdir()
+        try:
+            for step in range(1, steps + 1):
+                noise = float(torch.randn(1, 1)[0, 0])
+                nn = float(torch.randn(1, 1)[0, 0])
+                model.act(obs, [noise])
+                action = np.array([2 * q.decode(model.action[0])], dtype=np.float32)
+                (raw, reward, term, trunc, _) = env.step(action)
+                nobs = pendulum_observation(raw)
+                row = [step, obs.tolist(), noise, model.action[0], nobs.tolist(), nn, float(reward), bool(term), bool(trunc)]
+                trajectory.update((json.dumps(row) + '\n').encode())
+                model.update(nobs, [nn], float(reward) * 0.1, term)
+                if q.saturations:
+                    raise FloatingPointError(f'Integer saturation at seed {seed} step {step}')
+                if term or trunc:
+                    (raw, _) = env.reset()
+                    obs = pendulum_observation(raw)
+                else:
+                    obs = nobs
+                if step % eval_every == 0 or step == steps:
+                    final = avg_pendulum_fixed_demo_evaluate(model, protocol['evaluation_seeds'])
+                    history.append({'step': step, 'evaluation': final})
+                    state = {p: f'{v & (1 << 128) - 1:032x}' for (p, v) in avg_rtl_session_bindings(model)}
+                    (directory / f'state_{step}.json').write_text(json.dumps(state) + '\n')
+                    (directory / 'evaluations.json').write_text(json.dumps(history, indent=2) + '\n')
+                    print(json.dumps({'seed': seed, 'step': step, 'integer_evaluation_mean': final['mean'], 'elapsed_seconds': round(time.monotonic() - start, 1)}), flush=True)
+        finally:
+            env.close()
+        results.append({'seed': seed, 'initial_mean': initial_eval['mean'], 'final_mean': final['mean'], 'improvement': final['mean'] - initial_eval['mean'], 'history': history, 'trajectory_sha256': trajectory.hexdigest(), 'saturations': q.saturations})
+    mean = float(np.mean([r['final_mean'] for r in results]))
+    improvement = float(np.mean([r['improvement'] for r in results]))
+    fraction = sum((r['improvement'] >= 50 for r in results)) / len(results)
+    audit = {'schema': 'avg-integer-balance-result-v1', 'passed': len(results) >= 3 and mean >= 150 and (improvement >= 75) and (fraction >= 2 / 3), 'seeds': results, 'mean_final_return': mean, 'mean_improvement': improvement, 'fraction_improved': fraction, 'elapsed_seconds': time.monotonic() - start, 'protocol_sha256': hashlib.sha256((output / 'protocol.json').read_bytes()).hexdigest()}
+    (output / 'audit.json').write_text(json.dumps(audit, indent=2) + '\n')
+    return audit
+
+def avg_pendulum_fixed_demo_cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--seeds', type=int, nargs='+', default=[7])
+    p.add_argument('--steps', type=int, default=40000)
+    p.add_argument('--eval-every', type=int, default=10000)
+    p.add_argument('--actor-lr', type=float, default=0.0003)
+    p.add_argument('--critic-lr', type=float, default=0.0021)
+    p.add_argument('--alpha', type=float, default=0.001)
+    p.add_argument('--eval-seed-start', type=int, default=10000)
+    a = p.parse_args()
+    if min(a.steps, a.eval_every) < 1:
+        p.error('Steps and evaluation interval must be positive')
+    r = avg_pendulum_fixed_demo_run(a.output, seeds=a.seeds, steps=a.steps, eval_every=a.eval_every, actor_lr=a.actor_lr, critic_lr=a.critic_lr, alpha=a.alpha, eval_seed_start=a.eval_seed_start)
+    print(json.dumps({k: v for (k, v) in r.items() if k != 'seeds'}, indent=2))
+    raise SystemExit(0 if r['passed'] else 1)
+
+def avg_pendulum_rtl_demo_evaluate(session, model, seeds, task):
+    before = session.state()
+    session.check_state(model)
+    env = make_pendulum_env(task)
+    returns = []
+    lengths = []
+    trajectory = []
+    q = model.q
+    try:
+        for seed in seeds:
+            (raw, _) = env.reset(seed=int(seed))
+            total = 0.0
+            for step in range(200):
+                obs = pendulum_observation(raw)
+                model.actor.forward(obs)
+                model.sample.forward(model.actor.output, [0])
+                (action, lp) = session.act(obs, 0.0, evaluate=True)
+                if [action, lp] != [model.sample.action[0], model.sample.log_prob]:
+                    raise AssertionError('RTL evaluation action differs from integer model')
+                session.checks += 2
+                physical = np.array([2 * q.decode(action)], dtype=np.float32)
+                (nxt, r, term, trunc, _) = env.step(physical)
+                total += r
+                trajectory.append({'episode_seed': int(seed), 'step': step, 'observation': raw.tolist(), 'action': q.decode(action), 'reward': float(r), 'next_observation': nxt.tolist(), 'terminated': bool(term), 'truncated': bool(trunc)})
+                raw = nxt
+                if term or trunc:
+                    break
+            returns.append(total)
+            lengths.append(step + 1)
+        if before != session.state():
+            raise AssertionError('Evaluation modified weights, gradients, optimizer or scaler state')
+        session.check_state(model)
+    finally:
+        env.close()
+    return {'returns': returns, 'lengths': lengths, 'mean': float(np.mean(returns)), 'std': float(np.std(returns)), 'trajectory': trajectory, 'adaptive_state_unchanged': True}
+
+def avg_pendulum_rtl_demo_state_checkpoint(path, session, model, step):
+    digest = session.check_state(model)
+    entries = avg_rtl_session_bindings(model)
+    state = {'step': step, 'rtl_state_sha256': digest, 'state': {p: f'{v & (1 << 128) - 1:032x}' for (p, v) in entries}}
+    path.write_text(json.dumps(state, indent=2) + '\n')
+    return digest
+
+def avg_pendulum_rtl_demo_run(output, build_dir, *, seeds=(31, 43, 59), steps=40000, eval_every=10000, state_every=100, task='balance', reward_scale=0.1, eval_seed_start=20000):
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / 'protocol.json').exists():
+        raise FileExistsError('Choose a fresh output directory')
+    build_dir = Path(build_dir).resolve()
+    manifest = json.loads((build_dir / 'manifest.json').read_text())
+    config = manifest['config']
+    torch.set_num_threads(1)
+    minimum_improvement = 75.0 if task == 'balance' else 200.0
+    minimum_return = 150.0 if task == 'balance' else -500.0
+    seed_improvement = 50.0 if task == 'balance' else 200.0
+    protocol = {'schema': 'avg-live-rtl-pendulum-v1', 'task': task, 'config': config, 'training_seeds': list(seeds), 'steps_per_seed': steps, 'evaluation_every': eval_every, 'state_check_every': state_every, 'evaluation_seeds': list(range(eval_seed_start, eval_seed_start + 10)), 'reward_scale': reward_scale, 'observation': '[cos(theta), sin(theta), angular_velocity/8]', 'physical_action': '2 * RTL tanh output', 'controller': 'avg_transition.sv in a persistent clocked Verilator process; all online updates in RTL', 'checker': 'Independent integer model receives the exact hardware-caused transition; never writes learned state', 'initialization': 'Untrained TinyAVG random weights only; zero moments/statistics; no software-trained weights', 'evaluation': 'RTL action with zero noise, no optimizer/scaler update; complete adaptive-state equality checked before/after', 'evaluation_context': 'Idempotent write of existing actor bias through existing cfg interface discards pending action; no value changes', 'gate': {'minimum_seed_count': 3, 'minimum_fraction_improved': 2 / 3, 'per_seed_improvement': seed_improvement, 'minimum_mean_paired_improvement': minimum_improvement, 'minimum_final_mean_return': minimum_return}, 'build_manifest': str(build_dir / 'manifest.json'), 'build_manifest_sha256': hashlib.sha256((build_dir / 'manifest.json').read_bytes()).hexdigest(), 'limitations': ['RTL simulation, not FPGA or fabricated silicon.', 'Supplied host Gaussian noise and simulated physics.', 'Explicit upright-balancing variant is not standard Pendulum swing-up.' if task == 'balance' else 'Standard Pendulum-v1.']}
+    sources = output / 'sources'
+    sources.mkdir()
+    import shutil
+    for source in [Path(__file__).resolve(), ROOT / 'scripts/avg_replication.py', ROOT / 'scripts/main_flow.py']:
+        shutil.copyfile(source, sources / source.name)
+    protocol['source_sha256'] = {str(p.relative_to(output)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources.iterdir()}
+    (output / 'protocol.json').write_text(json.dumps(protocol, indent=2) + '\n')
+    results = []
+    start = time.monotonic()
+    failure = None
+    try:
+        for seed in seeds:
+            torch.manual_seed(seed)
+            initial = TinyAVG(AVGConfig(**config))
+            q = avg_tile_bridge_Fixed(manifest['frac'])
+            model = avg_transition_bridge_Learner(initial.actor.state_dict(), initial.critic.state_dict(), q)
+            avg_rtl_session_set_controls(model, config)
+            directory = output / f'seed_{seed}'
+            directory.mkdir()
+            history = []
+            updates = 0
+            checks = 0
+            env = make_pendulum_env(task)
+            with avg_rtl_session_RTLSession(build_dir) as session:
+                session.configure(model)
+                avg_pendulum_rtl_demo_state_checkpoint(directory / 'initial_state.json', session, model, 0)
+                baseline = avg_pendulum_rtl_demo_evaluate(session, model, protocol['evaluation_seeds'], task)
+                (directory / 'baseline.json').write_text(json.dumps(baseline) + '\n')
+                history.append({'step': 0, 'mean': baseline['mean'], 'lengths': baseline['lengths'], 'returns': baseline['returns']})
+                print(json.dumps({'seed': seed, 'step': 0, 'rtl_evaluation_mean': baseline['mean']}), flush=True)
+                (raw, _) = env.reset(seed=seed)
+                obs = pendulum_observation(raw)
+                try:
+                    with (directory / 'transitions.jsonl').open('w') as log:
+                        for step in range(1, steps + 1):
+                            noise = float(torch.randn(1, 1)[0, 0])
+                            next_noise = float(torch.randn(1, 1)[0, 0])
+                            (hardware_action, lp) = session.act(obs, noise)
+                            physical = np.array([2 * q.decode(hardware_action)], dtype=np.float32)
+                            (nraw, reward, term, trunc, _) = env.step(physical)
+                            nobs = pendulum_observation(nraw)
+                            model.act(obs, [noise])
+                            if [hardware_action, lp] != [model.action[0], model.log_prob]:
+                                raise AssertionError('RTL training action differs from checker')
+                            session.checks += 2
+                            actual = session.update(nobs, next_noise, float(reward) * reward_scale, term)
+                            model.update(nobs, [next_noise], float(reward) * reward_scale, term)
+                            expected = [model.td_error, model.scaler.sigma, model.policy_loss, model.critic_loss]
+                            for (i, (got, want)) in enumerate(zip(actual, expected)):
+                                if int(got, 16) != want & (1 << (128 if i == 3 else 64)) - 1:
+                                    raise AssertionError(f'Transition output {i} differs at step {step}')
+                            session.checks += 4
+                            updates += 1
+                            if q.saturations or session.q.saturations:
+                                raise FloatingPointError('Fixed-point saturation in live trajectory')
+                            if step <= 10 or step % state_every == 0:
+                                session.check_state(model)
+                            log.write(json.dumps({'step': step, 'observation': obs.tolist(), 'noise': noise, 'action_raw': hardware_action, 'action': q.decode(hardware_action), 'next_observation': nobs.tolist(), 'next_noise': next_noise, 'reward': float(reward), 'learning_reward': float(reward) * reward_scale, 'terminated': bool(term), 'truncated': bool(trunc)}) + '\n')
+                            if term or trunc:
+                                (raw, _) = env.reset()
+                                obs = pendulum_observation(raw)
+                            else:
+                                obs = nobs
+                            if step % eval_every == 0 or step == steps:
+                                avg_pendulum_rtl_demo_state_checkpoint(directory / f'state_{step}.json', session, model, step)
+                                final = avg_pendulum_rtl_demo_evaluate(session, model, protocol['evaluation_seeds'], task)
+                                (directory / f'evaluation_{step}.json').write_text(json.dumps(final) + '\n')
+                                history.append({'step': step, 'mean': final['mean'], 'lengths': final['lengths'], 'returns': final['returns']})
+                                (directory / 'evaluations.json').write_text(json.dumps(history, indent=2) + '\n')
+                                log.flush()
+                                print(json.dumps({'seed': seed, 'step': step, 'rtl_evaluation_mean': final['mean'], 'exact_checks': session.checks, 'elapsed_seconds': round(time.monotonic() - start, 1)}), flush=True)
+                        checks = session.checks
+                finally:
+                    env.close()
+            results.append({'seed': seed, 'updates': updates, 'exact_checks': checks, 'zero_saturations': q.saturations == 0, 'initial_mean': baseline['mean'], 'final_mean': final['mean'], 'improvement': final['mean'] - baseline['mean'], 'history': history})
+    except Exception as error:
+        failure = {'type': type(error).__name__, 'message': str(error), 'traceback': traceback.format_exc()}
+    fraction = sum((r['improvement'] >= seed_improvement for r in results)) / len(results) if results else 0.0
+    improvement = float(np.mean([r['improvement'] for r in results])) if results else None
+    final_mean = float(np.mean([r['final_mean'] for r in results])) if results else None
+    behavioral_pass = not failure and len(results) >= 3 and (fraction >= 2 / 3) and (improvement >= minimum_improvement) and (final_mean >= minimum_return)
+    audit = {'schema': 'avg-live-rtl-pendulum-result-v1', 'passed': behavioral_pass, 'integration_passed': failure is None, 'failure': failure, 'seeds': results, 'fraction_improved': fraction, 'mean_paired_improvement': improvement, 'mean_final_return': final_mean, 'elapsed_seconds': time.monotonic() - start, 'protocol_sha256': hashlib.sha256((output / 'protocol.json').read_bytes()).hexdigest(), 'scope': 'Live clocked RTL learning with hardware actions driving environment; functional simulation only'}
+    audit['evidence_sha256'] = {str(p.relative_to(output)): hashlib.sha256(p.read_bytes()).hexdigest() for p in output.rglob('*') if p.is_file() and p.name != 'audit.json'}
+    (output / 'audit.json').write_text(json.dumps(audit, indent=2) + '\n')
+    return audit
+
+def avg_pendulum_rtl_demo_cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output', type=Path, default=ROOT / 'runs/avg_balance_rtl_demo')
+    p.add_argument('--build-dir', type=Path, required=True)
+    p.add_argument('--seeds', type=int, nargs='+', default=[31, 43, 59])
+    p.add_argument('--steps', type=int, default=40000)
+    p.add_argument('--eval-every', type=int, default=10000)
+    p.add_argument('--state-every', type=int, default=100)
+    p.add_argument('--task', choices=['balance', 'swingup'], default='balance')
+    p.add_argument('--eval-seed-start', type=int, default=20000)
+    a = p.parse_args()
+    if min(a.steps, a.eval_every, a.state_every) < 1:
+        p.error('Step and interval values must be positive')
+    r = avg_pendulum_rtl_demo_run(a.output, a.build_dir, seeds=a.seeds, steps=a.steps, eval_every=a.eval_every, state_every=a.state_every, task=a.task, eval_seed_start=a.eval_seed_start)
+    print(json.dumps({k: v for (k, v) in r.items() if k not in ('seeds', 'evidence_sha256')}, indent=2))
+    raise SystemExit(0 if r['passed'] else 1)
+
+def avg_demo_numerics_signed(raw):
+    n = int(raw, 16)
+    return n - (1 << 128) if n & 1 << 127 else n
+
+def avg_demo_numerics_reconstruct(state, role, config, q):
+    values = {p: avg_demo_numerics_signed(v) for (p, v) in state.items()}
+    h = config['hidden_units']
+    inputs = 3 if role == 'actor' else 4
+    params = {}
+    grads = {}
+    lr = q.encode(config[role + '_lr'])
+    eps = q.encode(1e-08)
+    for (layer, fan, count) in [(0, inputs, h), (1, h, h), (2, h, 2 if role == 'actor' else 1)]:
+        rows = []
+        grows = []
+        for n in range(count):
+            base = f'dut.{role}.features.' if layer < 2 else f'dut.{role}.'
+            prefix = lambda bank: base + (f'{bank}{layer}[{n}]' if layer < 2 else f'h{bank}[{n}]')
+            bp = values[base + (f'bp{layer}[{n}]' if layer < 2 else f'hbp[{n}]')]
+            row = []
+            grow = []
+            for i in range(fan + 1):
+                weight = values[prefix('w') + f'[{i}]']
+                g = values[prefix('g') + f'[{i}]']
+                v = values[prefix('v') + f'[{i}]']
+                vhat = (v << q.frac) // (q.one - bp)
+                delta = q.mul(lr, q.div(g, q.add(q.root(vhat), eps)))
+                row.append((weight + delta) / q.one)
+                grow.append(g / q.one)
+            rows.append(row)
+            grows.append(grow)
+        if layer < 2:
+            name = f'features.{2 * layer}'
+            t = torch.tensor(rows, dtype=torch.float64)
+            g = torch.tensor(grows, dtype=torch.float64)
+            params[name + '.weight'] = t[:, :-1].clone().requires_grad_()
+            params[name + '.bias'] = t[:, -1].clone().requires_grad_()
+            grads[name + '.weight'] = g[:, :-1]
+            grads[name + '.bias'] = g[:, -1]
+        else:
+            for (n, name) in enumerate(('mean', 'log_std') if role == 'actor' else ('value',)):
+                params[name + '.weight'] = torch.tensor([rows[n][:-1]], dtype=torch.float64, requires_grad=True)
+                params[name + '.bias'] = torch.tensor([rows[n][-1]], dtype=torch.float64, requires_grad=True)
+                grads[name + '.weight'] = torch.tensor([grows[n][:-1]], dtype=torch.float64)
+                grads[name + '.bias'] = torch.tensor([grows[n][-1]], dtype=torch.float64)
+    return (params, grads)
+
+def avg_demo_numerics_audit(run_dir):
+    run_dir = Path(run_dir).resolve()
+    protocol = json.loads((run_dir / 'protocol.json').read_text())
+    if protocol.get('backend') == 'rtl' and any(run_dir.glob('worker_*/audit.json')):
+        children = [avg_demo_numerics_audit(run_dir / f'worker_{seed}') for seed in protocol['training_seeds']]
+        result = {'schema': 'avg-live-gradient-numerics-v1', 'passed': all((c['passed'] for c in children)), 'rows': [row for child in children for row in child['rows']], 'scope': 'Recorded gradients at identical reconstructed pre-update state, across independent RTL workers'}
+        (run_dir / 'gradient_numerics.json').write_text(json.dumps(result, indent=2) + '\n')
+        return result
+    config = protocol['config']
+    q = avg_tile_bridge_Fixed(40)
+    rows = []
+    torch.set_num_threads(1)
+    for directory in sorted(run_dir.glob('seed_*')):
+        checkpoints = {int(p.stem.split('_')[1]): p for p in directory.glob('state_*.json')}
+        transitions = {}
+        with (directory / 'transitions.jsonl').open() as f:
+            for line in f:
+                row = json.loads(line)
+                if isinstance(row,list):
+                    step,obs,noise,action,nobs,nnoise,reward,term,trunc=row
+                    row={'step':step,'observation':obs,'noise':noise,'next_observation':nobs,'next_noise':nnoise,
+                         'learning_reward':reward,'terminated':term,'truncated':trunc}
+                if row['step'] in checkpoints:
+                    transitions[row['step']] = row
+        for (step, path) in sorted(checkpoints.items()):
+            state = json.loads(path.read_text())['state']
+            t = transitions[step]
+            (actor, ag) = avg_demo_numerics_reconstruct(state, 'actor', config, q)
+            (critic, cg) = avg_demo_numerics_reconstruct(state, 'critic', config, q)
+            obs = torch.tensor(t['observation'], dtype=torch.float64)
+            nx = torch.tensor(t['next_observation'], dtype=torch.float64)
+            (action, lp) = avg_transition_bridge_float_sample(actor, obs, torch.tensor([t['noise']], dtype=torch.float64))
+            (pq, _) = avg_head_bridge_float_graph(critic, 'critic', torch.cat((obs, action)))
+            actor_loss = config['alpha'] * lp - pq.sum()
+            actual_ag = dict(zip(actor, torch.autograd.grad(actor_loss, tuple(actor.values()))))
+            with torch.no_grad():
+                (na, nlp) = avg_transition_bridge_float_sample(actor, nx, torch.tensor([t['next_noise']], dtype=torch.float64))
+                (nq, _) = avg_head_bridge_float_graph(critic, 'critic', torch.cat((nx, na)))
+                target = t['learning_reward'] + (0.0 if t['terminated'] else config['gamma']) * (nq - config['alpha'] * nlp)
+            (cq, _) = avg_head_bridge_float_graph(critic, 'critic', torch.cat((obs, action.detach())))
+            sigma = avg_demo_numerics_signed(state['sigma']) / q.one
+            critic_loss = ((target - cq) / sigma).square().sum()
+            actual_cg = dict(zip(critic, torch.autograd.grad(critic_loss, tuple(critic.values()))))
+            checks = {role + '.' + name: avg_transition_bridge_compare(values[name], oracle[name]) for (role, values, oracle) in [('actor', ag, actual_ag), ('critic', cg, actual_cg)] for name in values}
+            row = {'seed': int(directory.name.split('_')[1]), 'step': step, 'passed': all((c['passed'] for c in checks.values())), 'checks': checks}
+            rows.append(row)
+    result = {'schema': 'avg-live-gradient-numerics-v1', 'passed': all((r['passed'] for r in rows)), 'rows': rows, 'scope': 'Recorded-update gradients, float64 at the same reconstructed pre-update fixed-point parameter state; not autonomous trajectory parity'}
+    (run_dir / 'gradient_numerics.json').write_text(json.dumps(result, indent=2) + '\n')
+    return result
+
+def avg_demo_numerics_cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('run', type=Path)
+    a = p.parse_args()
+    r = avg_demo_numerics_audit(a.run)
+    print(json.dumps({'passed': r['passed'], 'rows': [{k: v for (k, v) in row.items() if k != 'checks'} for row in r['rows']]}, indent=2))
+    raise SystemExit(0 if r['passed'] else 1)
+
+def avg_demo_equivalence_load(path):
+    return json.loads(path.read_text())
+
+def avg_demo_equivalence_verify(integer, rtl):
+    integer = Path(integer).resolve()
+    rtl = Path(rtl).resolve()
+    reference = avg_demo_equivalence_load(integer / 'audit.json')
+    if reference.get('schema')=='avg-normalized-pendulum-concurrent-result-v1':
+        return normalized_pendulum_equivalence(integer,rtl)
+    hardware = avg_demo_equivalence_load(rtl / 'audit.json')
+    expected = {r['seed']: r for r in reference['seeds']}
+    results = []
+    if set(expected) != {r['seed'] for r in hardware['seeds']}:
+        raise AssertionError('Training seed sets differ')
+    for row in hardware['seeds']:
+        seed = row['seed']
+        source = integer / f'seed_{seed}'
+        actual = rtl / f'seed_{seed}'
+        checkpoints = 0
+        for path in sorted(actual.glob('state_*.json')):
+            wanted = avg_demo_equivalence_load(source / path.name)
+            got = avg_demo_equivalence_load(path)['state']
+            if wanted != got:
+                raise AssertionError(f'Adaptive state differs: seed {seed}, {path.name}')
+            checkpoints += 1
+        digest = hashlib.sha256()
+        count = 0
+        with (actual / 'transitions.jsonl').open() as f:
+            for line in f:
+                t = json.loads(line)
+                canonical = [t['step'], t['observation'], t['noise'], t['action_raw'], t['next_observation'], t['next_noise'], t['reward'], t['terminated'], t['truncated']]
+                digest.update((json.dumps(canonical) + '\n').encode())
+                count += 1
+        if digest.hexdigest() != expected[seed]['trajectory_sha256']:
+            raise AssertionError(f'Autonomous trajectory differs: seed {seed}')
+        history = [h['mean'] for h in row['history']]
+        wanted = [h.get('mean', h.get('evaluation', {}).get('mean')) for h in expected[seed]['history']]
+        if history != wanted:
+            raise AssertionError(f'Evaluation history differs: seed {seed}')
+        results.append({'seed': seed, 'transitions': count, 'checkpoints': checkpoints, 'trajectory_sha256': digest.hexdigest(), 'exact_evaluation_history': True})
+    report = {'schema': 'avg-autonomous-integer-rtl-equivalence-v1', 'passed': True, 'seeds': results, 'matched_transitions': sum((r['transitions'] for r in results)), 'matched_complete_state_checkpoints': sum((r['checkpoints'] for r in results)), 'integer_audit_sha256': hashlib.sha256((integer / 'audit.json').read_bytes()).hexdigest(), 'rtl_audit_sha256': hashlib.sha256((rtl / 'audit.json').read_bytes()).hexdigest(), 'scope': 'Same observations, actions, noise, rewards, termination/truncation, complete state and evaluation histories in independently run closed loops'}
+    (rtl / 'integer_equivalence.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report
+
+def avg_demo_equivalence_cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--integer', type=Path, required=True)
+    p.add_argument('--rtl', type=Path, required=True)
+    a = p.parse_args()
+    print(json.dumps(avg_demo_equivalence_verify(a.integer, a.rtl), indent=2))
+
+
+
+
+def avg_demo_presentation_load(path):
+    return json.loads(Path(path).read_text())
+
+def avg_demo_presentation_presentation(software, rtl, output):
+    os.environ.setdefault('MPLCONFIGDIR', str(Path(tempfile.gettempdir()) / 'avg-demo-matplotlib'))
+    os.environ.setdefault('XDG_CACHE_HOME', str(Path(tempfile.gettempdir()) / 'avg-demo-font-cache'))
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from PIL import Image, ImageDraw, ImageFont
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / 'manifest.json').exists():
+        raise FileExistsError('Choose a fresh presentation output directory')
+    software = Path(software).resolve()
+    rtl = Path(rtl).resolve()
+    sw = avg_demo_presentation_load(software / 'audit.json')
+    hw = avg_demo_presentation_load(rtl / 'audit.json')
+    protocol = avg_demo_presentation_load(rtl / 'protocol.json')
+    if not hw['seeds']:
+        raise ValueError('No completed RTL seed to present')
+    seed = protocol['training_seeds'][0]
+    if not any((s['seed'] == seed for s in hw['seeds'])):
+        raise ValueError('First predeclared RTL seed incomplete')
+    results = [s for s in hw['seeds'] if s['seed'] == seed][0]
+    seed_dir = rtl / f'seed_{seed}'
+    baseline = avg_demo_presentation_load(seed_dir / 'baseline.json')
+    trained = avg_demo_presentation_load(seed_dir / f"evaluation_{results['updates']}.json")
+    first_episode = protocol['evaluation_seeds'][0]
+    a = [r for r in baseline['trajectory'] if r['episode_seed'] == first_episode]
+    b = [r for r in trained['trajectory'] if r['episode_seed'] == first_episode]
+    traces = {'initial': a, 'trained': b, 'seed': seed, 'episode_seed': first_episode}
+    evaluation_traces = {}
+    for path in sorted(seed_dir.glob('evaluation_*.json'), key=lambda p: int(p.stem.split('_')[1])):
+        evaluation_traces[path.stem.split('_')[1]] = [r for r in avg_demo_presentation_load(path)['trajectory'] if r['episode_seed'] == first_episode]
+    (output / 'trajectories.json').write_text(json.dumps(traces) + '\n')
+    plt.rcParams.update({'font.size': 11, 'axes.spines.top': False, 'axes.spines.right': False})
+    (fig, axes) = plt.subplots(1, 2, figsize=(11, 4.2), constrained_layout=True)
+    colors = ['#1769aa', '#b35a00', '#16834a']
+    for (ax, report, label) in zip(axes, [sw, hw], ['Software AVG', 'Clocked RTL AVG']):
+        for (i, row) in enumerate(report['seeds']):
+            history = row['history']
+            x = [v['step'] for v in history]
+            y = [v['evaluation']['mean'] if 'evaluation' in v else v['mean'] for v in history]
+            ax.plot(x, y, 'o-', label=f"Seed {row['seed']}", color=colors[i % len(colors)], markersize=4)
+        ax.axhline(150, color='#777', linestyle='--', linewidth=1, label='Declared final mean threshold')
+        ax.set(title=label, xlabel='Online learning updates', ylabel='Evaluation return (maximum 200)', ylim=(-10, 210))
+        ax.legend(fontsize=8)
+        ax.grid(alpha=0.15)
+    fig.suptitle('Tiny AVG: explicit upright-balancing task, three neurons per hidden layer')
+    fig.savefig(output / 'learning_curves.png', dpi=180)
+    plt.close(fig)
+    (fig, ax) = plt.subplots(figsize=(8, 4), constrained_layout=True)
+    rows = hw['seeds']
+    x = np.arange(len(rows))
+    width = 0.35
+    ax.bar(x - width / 2, [r['initial_mean'] for r in rows], width, label='Frozen initial policy', color='#8c98a8')
+    ax.bar(x + width / 2, [r['final_mean'] for r in rows], width, label='Final RTL-learned policy', color='#1769aa')
+    ax.set(xticks=x, xticklabels=[f"Seed {r['seed']}" for r in rows], ylabel='Mean evaluation return', ylim=(-10, 210), title='Same ten evaluation resets; deterministic actions; learning disabled')
+    ax.legend()
+    ax.grid(axis='y', alpha=0.15)
+    fig.savefig(output / 'before_after.png', dpi=180)
+    plt.close(fig)
+    checkpoints = sorted(seed_dir.glob('state_*.json'), key=lambda p: int(p.stem.split('_')[1]))
+    initial = avg_demo_presentation_load(seed_dir / 'initial_state.json')['state']
+
+    def signed(raw):
+        n = int(raw, 16)
+        return n - (1 << 128) if n & 1 << 127 else n
+    qscale = 2 ** 40
+    weight_paths = [p for p in initial if any((k in p for k in ('.features.w0[', '.features.w1[', '.hw[')))]
+    weight_history = []
+    for path in checkpoints:
+        row = avg_demo_presentation_load(path)
+        values = {role: math.sqrt(sum((((signed(row['state'][p]) - signed(initial[p])) / qscale) ** 2 for p in weight_paths if p.startswith(f'dut.{role}.')))) for role in ('actor', 'critic')}
+        weight_history.append({'step': row['step'], **values})
+    (output / 'weight_changes.json').write_text(json.dumps(weight_history, indent=2) + '\n')
+    (fig, ax) = plt.subplots(figsize=(8, 3.5), constrained_layout=True)
+    for role in ('actor', 'critic'):
+        ax.plot([0] + [r['step'] for r in weight_history], [0] + [r[role] for r in weight_history], 'o-', label=role)
+    ax.set(xlabel='RTL online updates', ylabel='Weight change from initialization (L2)', title=f'Neuron-owned weights changed during learning: seed {seed}')
+    ax.legend()
+    ax.grid(alpha=0.15)
+    fig.savefig(output / 'weight_changes.png', dpi=180)
+    plt.close(fig)
+    font_path = Path('/System/Library/Fonts/Supplemental/Arial.ttf')
+
+    def font(size):
+        return ImageFont.truetype(str(font_path), size) if font_path.exists() else ImageFont.load_default()
+    frames = []
+    for tick in range(0, 200, 2):
+        im = Image.new('RGB', (900, 470), '#f5f7fb')
+        draw = ImageDraw.Draw(im)
+        draw.text((25, 15), '15-neuron AVG learner — live clocked RTL simulation', font=font(24), fill='#172b4d')
+        draw.text((25, 48), f'Upright balancing | training seed {seed} | evaluation reset {first_episode}', font=font(17), fill='#46566f')
+        for (col, (trace, title, color)) in enumerate([(a, 'Before learning', '#7b8796'), (b, f"After {results['updates']:,} RTL updates", '#1769aa')]):
+            row = trace[min(tick, len(trace) - 1)]
+            raw = row['next_observation'] if tick >= len(trace) else row['observation']
+            theta = math.atan2(raw[1], raw[0])
+            cx = 225 + 450 * col
+            cy = 260
+            length = 125
+            tip = (cx + length * math.sin(theta), cy - length * math.cos(theta))
+            draw.text((35 + 450 * col, 95), title, font=font(20), fill=color)
+            draw.line([(cx - 145, cy), (cx + 145, cy)], fill='#d0d8e3', width=2)
+            draw.line([(cx, cy + 140), (cx, cy - 145)], fill='#d0d8e3', width=2)
+            draw.line([(cx, cy), tip], fill=color, width=9)
+            draw.ellipse((tip[0] - 12, tip[1] - 12, tip[0] + 12, tip[1] + 12), fill=color)
+            draw.ellipse((cx - 6, cy - 6, cx + 6, cy + 6), fill='#172b4d')
+            ended = tick >= len(trace)
+            label = f'Fell after {len(trace)} steps' if ended else f"Step {tick + 1}/200 | torque {2 * row['action']:+.2f}"
+            draw.text((35 + 450 * col, 420), label, font=font(18), fill='#9b2929' if ended else '#172b4d')
+        frames.append(im)
+    frames[0].save(output / 'before_after.gif', save_all=True, append_images=frames[1:], duration=100, loop=0, optimize=True)
+
+    def data_image(path):
+        return 'data:image/png;base64,' + base64.b64encode(path.read_bytes()).decode()
+    passed = 'PASS' if hw['passed'] else 'NOT PASSED'
+    count = sum((r['final_mean'] >= 150 for r in hw['seeds']))
+    score_summary = f"{count} of {len(hw['seeds'])} seeds reached a final mean return of at least 150; aggregate final mean {hw['mean_final_return']:.2f}."
+    failure = '' if hw['failure'] is None else '<p>Run failure: ' + html.escape(json.dumps(hw['failure'])) + '</p>'
+    rows = ''.join((f"<tr><td>{r['seed']}</td><td>{r['initial_mean']:.2f}</td><td>{r['final_mean']:.2f}</td><td>{r['exact_checks']:,}</td></tr>" for r in hw['seeds']))
+    page = '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>Tiny AVG hardware learning demonstration</title><style>\nbody{font:17px system-ui,sans-serif;color:#172b4d;background:#f5f7fb;max-width:1080px;margin:30px auto;padding:0 22px;line-height:1.55}\nh1{line-height:1.15}section{background:white;padding:22px;margin:20px 0;border-radius:12px}img,canvas{width:100%;height:auto}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:10px;border-bottom:1px solid #ddd}button{padding:10px 18px;cursor:pointer}input{width:65%}.note{color:#536176;font-size:15px}code{font-size:14px}</style>\n<h1>A tiny AVG learner controls an upright pendulum</h1>\n<p>15 neuron tiles · 63 weights and biases · both networks learn inside clocked RTL simulation</p>\n<section><h2>What was demonstrated</h2><p>Hardware-generated actions drive the simulated pendulum. Observations and rewards return to the hardware, which calculates its own actor and critic updates. No trained software weights or teacher gradients are supplied.</p>\n<p><b>Declared multi-seed behavioral gate: STATUS</b></p><p>SCORE_SUMMARY</p>FAILURE\n<table><thead><tr><th>Training seed</th><th>Frozen initial return</th><th>Final learned return</th><th>Exact numeric checks</th></tr></thead><tbody>ROWS</tbody></table></section>\n<section><h2>Before and after, using recorded RTL evaluation trajectories</h2>\n<label>Recorded checkpoint: <select id="checkpoint"></select></label>\n<canvas id="view" width="900" height="440"></canvas><button id="play">Pause</button> <input id="seek" type="range" min="0" max="199" value="0"><span id="time"></span>\n<p class="note">First predeclared training seed and first evaluation reset. A fallen baseline remains at its last recorded state. Each evaluation uses zero sampling noise and preserves weights, optimizer state, and TD statistics.</p></section>\n<section><h2>Learning curves, including intermediate failures</h2><img src="CURVE" alt="Learning curves across every declared checkpoint"><img src="BARS" alt="Initial and final performance"><img src="WEIGHTS" alt="Changes in actor and critic weights"></section>\n<section><h2>Scope and limits</h2><p>This is an explicit upright-balancing variant, not the standard Pendulum swing-up benchmark. Initial angle and velocity are sampled in [−0.1, 0.1]; episodes terminate beyond 0.5 radians and have a 200-step horizon. Reward is −5 on falling, otherwise 1 − angle² − 0.05 velocity² − 0.001 torque². Learning uses 0.1 times that reward; evaluation reports the raw reward. Standard swing-up development runs did not meet their threshold.</p>\n<p>Scores describe the final declared checkpoint. Development runs also showed deterioration during continued learning. This is not evidence of indefinite training stability. The implementation runs in Verilator, not on an FPGA or fabricated chip; area, power, and hardware frequency remain unmeasured.</p>\n<p class="note">All plots and trajectory data are embedded in this file. Raw protocols, transitions, source snapshots, weight/optimizer state checks and hashes accompany the experiment directories.</p></section>\n<script>const traces=TRACES,checkpoints=CHECKPOINTS;let playing=true,tick=0;const canvas=document.getElementById(\'view\'),ctx=canvas.getContext(\'2d\');\nfunction draw(){ctx.fillStyle=\'#fff\';ctx.fillRect(0,0,900,440);[[\'initial\',\'Before learning\',\'#7b8796\'],[\'trained\',\'After learning\',\'#1769aa\']].forEach(([key,label,color],col)=>{const data=traces[key],r=data[Math.min(tick,data.length-1)],raw=tick>=data.length?r.next_observation:r.observation,theta=Math.atan2(raw[1],raw[0]),x=225+450*col,y=235,len=130;ctx.fillStyle=color;ctx.font=\'22px system-ui\';ctx.fillText(label,50+450*col,45);ctx.strokeStyle=\'#d0d8e3\';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x-155,y);ctx.lineTo(x+155,y);ctx.moveTo(x,y-150);ctx.lineTo(x,y+150);ctx.stroke();ctx.strokeStyle=color;ctx.lineWidth=9;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+len*Math.sin(theta),y-len*Math.cos(theta));ctx.stroke();ctx.fillStyle=color;ctx.beginPath();ctx.arc(x+len*Math.sin(theta),y-len*Math.cos(theta),12,0,2*Math.PI);ctx.fill();ctx.font=\'17px system-ui\';ctx.fillText(tick>=data.length?\'Fell after \'+data.length+\' steps\':\'Torque \'+(2*r.action).toFixed(2),50+450*col,410)});document.getElementById(\'seek\').value=tick;document.getElementById(\'time\').textContent=(tick*.05).toFixed(2)+\' s\'}\nconst selector=document.getElementById(\'checkpoint\');Object.keys(checkpoints).sort((a,b)=>Number(a)-Number(b)).forEach(key=>{const option=document.createElement(\'option\');option.value=key;option.textContent=Number(key).toLocaleString()+\' updates\';selector.appendChild(option)});selector.value=Object.keys(checkpoints).sort((a,b)=>Number(b)-Number(a))[0];selector.onchange=()=>{traces.trained=checkpoints[selector.value];tick=0;draw()};\ndocument.getElementById(\'play\').onclick=()=>{playing=!playing;document.getElementById(\'play\').textContent=playing?\'Pause\':\'Play\'};document.getElementById(\'seek\').oninput=e=>{tick=Number(e.target.value);draw()};setInterval(()=>{if(playing){tick=(tick+1)%200;draw()}},50);draw();</script></html>'
+    for (old, new) in {'STATUS': passed, 'SCORE_SUMMARY': score_summary, 'FAILURE': failure, 'ROWS': rows, 'CURVE': data_image(output / 'learning_curves.png'), 'BARS': data_image(output / 'before_after.png'), 'WEIGHTS': data_image(output / 'weight_changes.png'), 'TRACES': json.dumps(traces), 'CHECKPOINTS': json.dumps(evaluation_traces)}.items():
+        page = page.replace(old, new)
+    (output / 'demo.html').write_text(page)
+    manifest = {'schema': 'avg-demo-presentation-v1', 'software_audit': str(software / 'audit.json'), 'rtl_audit': str(rtl / 'audit.json'), 'software_audit_sha256': hashlib.sha256((software / 'audit.json').read_bytes()).hexdigest(), 'rtl_audit_sha256': hashlib.sha256((rtl / 'audit.json').read_bytes()).hexdigest(), 'generator_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), 'first_predeclared_training_seed': seed, 'first_predeclared_evaluation_seed': first_episode, 'hashes': {str(p.relative_to(output)): hashlib.sha256(p.read_bytes()).hexdigest() for p in output.iterdir() if p.is_file() and p.name != 'manifest.json'}}
+    (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    return output
+
+def avg_demo_presentation_cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--software', type=Path, required=True)
+    p.add_argument('--rtl', type=Path, required=True)
+    p.add_argument('--output', type=Path, default=ROOT / 'runs/avg_balance_presentation')
+    a = p.parse_args()
+    print(avg_demo_presentation_presentation(a.software, a.rtl, a.output))
+
+def test_avg_action_bridge_setup():
+    torch.manual_seed(17)
+    a = AVG(AVGConfig(obs_dim=3, action_dim=2, hidden_units=3))
+    actor = {k: v.detach().double().clone().requires_grad_() for (k, v) in a.actor.state_dict().items()}
+    critic = {k: v.detach().double().clone() for (k, v) in a.critic.state_dict().items()}
+    return (actor, critic)
+
+class test_avg_action_bridge_ActionBridgeTests(unittest.TestCase):
+
+    def test_exp_and_tanh_grid_and_symmetry(self):
+        q = avg_tile_bridge_Fixed()
+        m = avg_action_bridge_ActionMath(q)
+        for x in np.linspace(-32, 1, 1001):
+            self.assertLess(abs(q.decode(m.exp(q.encode(x))) - math.exp(x)), 1e-10)
+        for x in np.linspace(0, 20, 1001):
+            v = q.encode(x)
+            self.assertEqual(m.tanh(-v), -m.tanh(v))
+            self.assertLess(abs(q.decode(m.tanh(v)) - math.tanh(x)), 1e-10)
+        self.assertEqual(m.tanh(0), 0)
+        with self.assertRaises(ValueError):
+            m.exp(q.encode(2))
+
+    def test_log_variance_half_factor_and_saved_noise(self):
+        q = avg_tile_bridge_Fixed()
+        m = avg_action_bridge_SampleModel(q)
+        m.forward([q.encode(0.2), q.encode(-2.0)], [q.encode(0.7)])
+        m.backward([q.encode(0.4)])
+        s = math.exp(-1.0)
+        z = 0.2 + s * 0.7
+        a = math.tanh(z)
+        gz = 0.4 * (1 - a * a)
+        self.assertAlmostEqual(q.decode(m.action[0]), a, places=10)
+        self.assertAlmostEqual(q.decode(m.head_error[0]), gz, places=10)
+        self.assertAlmostEqual(q.decode(m.head_error[1]), gz * 0.5 * s * 0.7, places=10)
+        with self.assertRaises(ValueError):
+            m.backward([1])
+
+    def test_zero_noise_and_saturated_actions(self):
+        q = avg_tile_bridge_Fixed()
+        m = avg_action_bridge_SampleModel(q)
+        m.forward([q.encode(20.0), q.encode(-20.0), 0, 0], [0, 0])
+        m.backward([q.one, q.one])
+        self.assertEqual(m.action, [q.one, -q.one])
+        self.assertEqual(m.head_error, [0] * 4)
+        m.forward([q.encode(0.4), q.encode(2.0)], [0])
+        m.backward([q.one])
+        self.assertEqual(m.head_error[1], 0)
+
+    def test_critic_input_and_all_actor_gradients_match_autograd(self):
+        (actor, critic) = test_avg_action_bridge_setup()
+        q = avg_tile_bridge_Fixed()
+        m = avg_action_bridge_ConnectedModel(actor, critic, q, 3, 2)
+        x = torch.tensor([0.3, -0.4, 0.2], dtype=torch.float64)
+        noise = torch.tensor([0.7, -0.2], dtype=torch.float64)
+        (loss, trace) = avg_action_bridge_float_action_graph(actor, critic, x, noise)
+        grads = torch.autograd.grad(loss, [*actor.values(), trace['critic_input']])
+        m.forward(x, noise)
+        m.propagate()
+        m.learn()
+        torch.testing.assert_close(torch.tensor([q.decode(v) for v in m.critic_input_error], dtype=torch.float64), grads[-1], atol=1e-08, rtol=1e-06)
+        for ((k, value), expected) in zip(m.actor.tensors('g').items(), grads[:-1]):
+            torch.testing.assert_close(value, expected, atol=1e-08, rtol=1e-06, msg=k)
+
+    def test_directional_actor_derivative_with_identical_noise(self):
+        (actor, critic) = test_avg_action_bridge_setup()
+        q = avg_tile_bridge_Fixed()
+        m = avg_action_bridge_ConnectedModel(actor, critic, q, 3, 2)
+        x = torch.tensor([0.3, -0.4, 0.2], dtype=torch.float64)
+        noise = torch.tensor([0.7, -0.2], dtype=torch.float64)
+        m.forward(x, noise)
+        m.propagate()
+        m.learn()
+        generator = torch.Generator().manual_seed(23)
+        direction = {k: torch.randn(v.shape, dtype=torch.float64, generator=generator) for (k, v) in actor.items()}
+        eps = 1e-06
+        plus = {k: v + eps * direction[k] for (k, v) in actor.items()}
+        minus = {k: v - eps * direction[k] for (k, v) in actor.items()}
+        numeric = (avg_action_bridge_float_action_graph(plus, critic, x, noise)[0] - avg_action_bridge_float_action_graph(minus, critic, x, noise)[0]) / (2 * eps)
+        analytic = sum(((g * direction[k]).sum() for (k, g) in m.actor.tensors('g').items()))
+        torch.testing.assert_close(analytic, numeric, atol=1e-07, rtol=1e-05)
+
+    def test_critic_nonzero_adaptive_state_is_preserved(self):
+        (actor, critic) = test_avg_action_bridge_setup()
+        m = avg_action_bridge_ConnectedModel(actor, critic, avg_tile_bridge_Fixed(), 3, 2)
+        m.critic.forward([0.1, 0.2, 0.3, 0.4, 0.5])
+        m.critic.propagate([0.3])
+        m.critic.learn()
+        saved = copy.deepcopy((m.critic.w, m.critic.m, m.critic.v, m.critic.g, m.critic.bp, m.critic.features.w, m.critic.features.m, m.critic.features.v, m.critic.features.g, m.critic.features.bp))
+        m.forward([0.3, -0.4, 0.2], [0.7, -0.2])
+        m.propagate()
+        m.learn()
+        self.assertEqual(saved, (m.critic.w, m.critic.m, m.critic.v, m.critic.g, m.critic.bp, m.critic.features.w, m.critic.features.m, m.critic.features.v, m.critic.features.g, m.critic.features.bp))
+
+    def test_candidate_has_no_autograd_and_requires_fresh_context(self):
+        (actor, critic) = test_avg_action_bridge_setup()
+        m = avg_action_bridge_ConnectedModel(actor, critic, avg_tile_bridge_Fixed(), 3, 2)
+        with self.assertRaises(ValueError):
+            m.propagate()
+        with patch('torch.autograd.grad', side_effect=AssertionError('autograd')), patch.object(torch.Tensor, 'backward', side_effect=AssertionError('backward')):
+            m.forward([0.3, -0.4, 0.2], [0.7, -0.2])
+            m.propagate()
+            m.learn()
+            with self.assertRaises(ValueError):
+                m.learn()
+
+    def test_repeated_reference_gate_and_protected_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = avg_action_bridge_run(Path(d), hidden=3, obs=3, actions=2, steps=8, verilate=False)
+            self.assertTrue(a['passed'])
+            self.assertTrue(all((h['critic_adaptive_state_exact'] for h in a['history'])))
+            with self.assertRaises(FileExistsError):
+                avg_action_bridge_run(Path(d), verilate=False)
+
+class test_avg_capture_CaptureTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+        cls.fixture = avg_capture_capture(7, synthetic=True, terminated=False)
+
+    def test_replay_serialization_and_gradient_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'transition.pt'
+            torch.save(self.fixture, path)
+            loaded = torch.load(path, weights_only=True)
+        avg_capture_compare(self.fixture, loaded)
+        report = avg_capture_verify(loaded)
+        self.assertTrue(report['tracing_preserves_update'])
+        trace = loaded['result']['update_trace']
+        self.assertFalse(trace['actor_next']['action']['requires_grad'])
+        self.assertFalse(trace['next_value']['requires_grad'])
+        self.assertFalse(trace['critic_current']['inputs']['requires_grad'])
+        self.assertTrue(trace['critic_policy']['inputs']['requires_grad'])
+        self.assertIn('gradient', loaded['result']['actor_trace']['mean'])
+
+    def test_terminal_scaler_branch(self):
+        fixture = avg_capture_capture(7, synthetic=True, terminated=True)
+        avg_capture_verify(fixture)
+        state = fixture['result']['after']
+        self.assertEqual(state['episode_return'], 0.0)
+        self.assertEqual(state['td_scaler']['return_squared']['count'], 1)
+        self.assertEqual(state['td_scaler']['discount']['mean'], 0.0)
+
+    def test_replay_with_initialized_optimizer_and_scaler_state(self):
+        fixture = copy.deepcopy(self.fixture)
+        fixture['before'] = fixture['result']['after']
+        fixture['rng_before_action'] = fixture['result']['rng_after_update']
+        fixture['result'] = avg_capture_execute(fixture, traced=True)
+        avg_capture_verify(fixture)
+        for role in ('actor', 'critic'):
+            state = fixture['result']['after'][role + '_optimizer']['state']
+            self.assertTrue(all((item['step'].item() == 2 for item in state.values())))
+
+    def test_corrupted_gradient_is_rejected(self):
+        fixture = copy.deepcopy(self.fixture)
+        gradients = fixture['result']['update_trace']['actor_gradients']
+        next(iter(gradients.values())).flatten()[0] += 1
+        with self.assertRaisesRegex(AssertionError, 'actor_gradients'):
+            avg_capture_verify(fixture)
+
+    def test_populated_scalar_state_restore_matches_continuous_updates(self):
+        torch.manual_seed(31)
+        config = AVGConfig(obs_dim=5, action_dim=2, hidden_units=8)
+        agent = AVG(config)
+        observation = np.arange(5, dtype=np.float32)
+        next_observation = observation + 0.1
+        (action, log_prob) = agent.act(observation)
+        agent.update(observation, action, next_observation, 0.23, False, log_prob)
+        (state, rng) = (avg_capture_snapshot(agent), torch.get_rng_state().clone())
+        from dataclasses import asdict
+        cloned = avg_capture_restore(asdict(config), state)
+        self.assertIs(type(agent.td_scaler.reward.mean), type(cloned.td_scaler.reward.mean))
+        torch.set_rng_state(rng)
+        (action, log_prob) = agent.act(next_observation)
+        agent.update(next_observation, action, observation, -0.75, True, log_prob)
+        torch.set_rng_state(rng)
+        (action, log_prob) = cloned.act(next_observation)
+        cloned.update(next_observation, action, observation, -0.75, True, log_prob)
+        avg_capture_compare(avg_capture_snapshot(agent), avg_capture_snapshot(cloned))
+
+class test_avg_demo_launcher_DemoLauncherTests(unittest.TestCase):
+
+    def test_launcher_import_does_not_load_torch_or_numpy(self):
+        result = subprocess.run([sys.executable, '-c', "import sys;sys.path.insert(0,'scripts');import openlane_flow as avg_demo_batch;assert 'torch' not in sys.modules;assert 'numpy' not in sys.modules;print('clean launcher')"], cwd=ROOT, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('clean launcher', result.stdout)
+
+    def test_runtime_loaded_parent_is_rejected_before_starting_workers(self):
+        result = subprocess.run([sys.executable, '-c', "import sys;sys.path.insert(0,'scripts');import openlane_flow as avg_demo_batch;sys.modules['torch']=object();\ntry:avg_demo_batch.avg_demo_batch_run('/tmp/avg-must-not-launch')\nexcept RuntimeError as error:assert 'fresh Python process' in str(error)\nelse:raise AssertionError('unsafe parent accepted')"], cwd=ROOT, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+class test_avg_graph_GraphTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+        cls.fixture = avg_capture_capture(7, synthetic=True, terminated=False)
+
+    def graph(self, fixture=None):
+        graph = avg_graph_UpdateGraph(fixture or self.fixture)
+        graph.build()
+        return graph
+
+    def test_graph_is_topological_and_matches_capture(self):
+        graph = self.graph()
+        seen = set()
+        for node in graph.nodes:
+            self.assertTrue(set(node['inputs']).issubset(seen))
+            seen.add(node['id'])
+        self.assertEqual(len(seen), len(graph.nodes))
+        self.assertTrue(all((item['exact'] for item in graph.checks)))
+        checks = graph.audit_gradients()
+        self.assertEqual(sum(map(len, checks.values())), 14)
+        self.assertTrue(all((item['exact'] for values in checks.values() for item in values)))
+
+    def test_gradient_stops_and_parameter_sharing(self):
+        graph = self.graph()
+        for name in ('critic_action', 'scaler_log_prob', 'next_value', 'actor_next.action', 'critic_next.value'):
+            self.assertFalse(graph.values[name].requires_grad)
+        action = graph.values['actor_current.action']
+        self.assertIsNone(torch.autograd.grad(graph.values['critic_loss'], action, allow_unused=True, retain_graph=True)[0])
+        self.assertIsNotNone(torch.autograd.grad(graph.values['policy_loss'], action, retain_graph=True)[0])
+        shared = 'critic.features.0.weight'
+        self.assertEqual(sum((node['id'] == shared for node in graph.nodes)), 1)
+        self.assertEqual(sum((shared in node['inputs'] for node in graph.nodes)), 3)
+
+    def test_terminal_graph_matches_and_zeros_next_value_gradient(self):
+        graph = self.graph(avg_capture_capture(9, synthetic=True, terminated=True))
+        graph.audit_gradients()
+        error = graph.values['td_error']
+        expected = graph.fixture['transition']['reward'] - graph.values['critic_current.value']
+        self.assertTrue(torch.equal(error, expected))
+
+    def test_corrupted_reference_is_rejected(self):
+        fixture = copy.deepcopy(self.fixture)
+        fixture['result']['actor_trace']['normalized_features']['value'][0, 0] += 0.1
+        with self.assertRaises(AssertionError):
+            self.graph(fixture)
+
+def test_avg_head_bridge_params(role='actor'):
+    p = {'features.0.weight': torch.tensor([[0.2, -0.1], [0.3, 0.4]], dtype=torch.float64), 'features.0.bias': torch.tensor([0.1, -0.2], dtype=torch.float64), 'features.2.weight': torch.tensor([[0.4, -0.2], [-0.3, 0.1]], dtype=torch.float64), 'features.2.bias': torch.tensor([0.1, 0.2], dtype=torch.float64)}
+    for name in ('mean', 'log_std') if role == 'actor' else ('value',):
+        p[name + '.weight'] = torch.tensor([[0.5, -0.2]], dtype=torch.float64)
+        p[name + '.bias'] = torch.tensor([-0.3], dtype=torch.float64)
+    return p
+
+class test_avg_head_bridge_HeadTests(unittest.TestCase):
+
+    def test_all_head_and_feature_gradients_match_autograd(self):
+        for (role, seed) in [('actor', [0.2, -0.4]), ('critic', [0.7])]:
+            p = {k: v.requires_grad_() for (k, v) in test_avg_head_bridge_params(role).items()}
+            x = torch.tensor([0.2, -0.3], dtype=torch.float64)
+            (output, _) = avg_head_bridge_float_graph(p, role, x)
+            grads = torch.autograd.grad((output * torch.tensor(seed, dtype=torch.float64)).sum(), tuple(p.values()))
+            model = avg_head_bridge_NetworkModel(p, role, avg_tile_bridge_Fixed())
+            model.forward(x)
+            model.propagate(seed)
+            model.learn()
+            for ((k, g), expected) in zip(model.tensors('g').items(), grads):
+                torch.testing.assert_close(g, expected, atol=1e-10, rtol=1e-09, msg=k)
+
+    def test_negative_linear_head_does_not_apply_leaky_relu(self):
+        p = test_avg_head_bridge_params('critic')
+        p['value.weight'].zero_()
+        p['value.bias'].fill_(-0.5)
+        model = avg_head_bridge_NetworkModel(p, 'critic', avg_tile_bridge_Fixed())
+        model.forward([0.2, -0.3])
+        self.assertEqual(model.q.decode(model.output[0]), -0.5)
+        model.propagate([1.0])
+        model.learn()
+        self.assertEqual(model.q.decode(model.g[0][-1]), 1.0)
+
+    def test_clamp_derivative_is_inclusive_at_both_edges(self):
+        for (bias, expected) in [(-21.0, 0.0), (-20.0, 0.4), (-19.0, 0.4), (2.0, 0.4), (3.0, 0.0)]:
+            p = test_avg_head_bridge_params()
+            p['log_std.weight'].zero_()
+            p['log_std.bias'].fill_(bias)
+            model = avg_head_bridge_NetworkModel(p, 'actor', avg_tile_bridge_Fixed())
+            model.forward([0.2, -0.3])
+            model.propagate([0.1, 0.4])
+            model.learn()
+            self.assertAlmostEqual(model.q.decode(model.head_errors[1]), expected, places=12)
+            self.assertEqual(model.q.decode(model.output[1]), max(-20.0, min(2.0, bias)))
+            self.assertAlmostEqual(model.q.decode(model.g[1][-1]), expected, places=12)
+
+    def test_two_actor_branches_cancel_before_feature_propagation(self):
+        p = test_avg_head_bridge_params()
+        p['mean.weight'].fill_(0.5)
+        p['log_std.weight'].fill_(-0.5)
+        p['mean.bias'].zero_()
+        p['log_std.bias'].zero_()
+        model = avg_head_bridge_NetworkModel(p, 'actor', avg_tile_bridge_Fixed())
+        model.forward([0.2, -0.3])
+        model.propagate([1.0, 1.0])
+        model.learn()
+        self.assertEqual(model.features.boundary, [0, 0])
+        for (k, v) in model.tensors('g').items():
+            if k.startswith('features.'):
+                self.assertEqual(torch.count_nonzero(v), 0)
+        self.assertEqual(model.g[0][-1], model.q.one)
+        self.assertEqual(model.g[1][-1], model.q.one)
+
+    def test_backward_only_preserves_nonzero_optimizer_state(self):
+        model = avg_head_bridge_NetworkModel(test_avg_head_bridge_params('critic'), 'critic', avg_tile_bridge_Fixed())
+        model.forward([0.2, -0.3])
+        model.propagate([0.4])
+        model.learn()
+        saved = copy.deepcopy((model.w, model.m, model.v, model.g, model.bp, model.features.w, model.features.m, model.features.v, model.features.g, model.features.bp, model.features.updates))
+        model.forward([-0.1, 0.5])
+        model.propagate([-0.7])
+        self.assertEqual(saved, (model.w, model.m, model.v, model.g, model.bp, model.features.w, model.features.m, model.features.v, model.features.g, model.features.bp, model.features.updates))
+
+    def test_candidate_uses_no_autograd_and_enforces_context(self):
+        model = avg_head_bridge_NetworkModel(test_avg_head_bridge_params(), 'actor', avg_tile_bridge_Fixed())
+        with self.assertRaises(ValueError):
+            model.learn()
+        with patch('torch.autograd.grad', side_effect=AssertionError('autograd')), patch.object(torch.Tensor, 'backward', side_effect=AssertionError('backward')):
+            model.forward([0.2, -0.3])
+            model.propagate([0.1, -0.2])
+            with self.assertRaises(ValueError):
+                model.propagate([0.1, -0.2])
+            model.learn()
+            with self.assertRaises(ValueError):
+                model.learn()
+
+    def test_repeated_complete_network_numeric_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            report = avg_head_bridge_run(Path(d), steps=12, verilate=False)
+            self.assertTrue(report['passed'])
+            self.assertEqual(len(report['history']), 24)
+            self.assertEqual(len(report['independent_clamp_cases']), 3)
+            self.assertEqual(sum((not h['learn'] for h in report['history'])), 3)
+            with self.assertRaises(FileExistsError):
+                avg_head_bridge_run(Path(d), verilate=False)
+
+class test_avg_pc_closed_loop_ActionDrivenEnv:
+
+    def __init__(self, invalid=False):
+        self.action_space = SimpleNamespace(shape=(2,))
+        self.unwrapped = self
+        self.data = SimpleNamespace(qpos=np.zeros(3), qvel=np.zeros(3), time=0.0)
+        self.obs_rms = SimpleNamespace(mean=np.zeros(3), var=np.ones(3), count=0.0001)
+        self.epsilon = 1e-08
+        self.actions = []
+        self.resets = 0
+        self.closed = False
+        self.invalid = invalid
+
+    def reset(self, seed=None):
+        self.resets += 1
+        self.obs_rms.count += 1
+        self.data.time = 0.0
+        return (np.array([0.2, -0.1, 0.3], dtype=np.float32), {})
+
+    def step(self, action):
+        self.actions.append(action.copy())
+        observation = np.array([0.1 + action[0], 0.2 + action[1], 0.3 + action.sum()], dtype=np.float32)
+        if self.invalid:
+            observation[0] = float('nan')
+        self.data.qpos = observation.copy()
+        self.data.qvel = np.array([*action, 0.0])
+        self.data.time += 0.01
+        self.obs_rms.count += 1
+        count = len(self.actions)
+        return (observation, float(action.sum()), count == 2, count == 5, {})
+
+    def close(self):
+        self.closed = True
+
+class test_avg_pc_closed_loop_ClosedLoopTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
+    def test_actions_drive_observations_without_reference_or_autograd(self):
+        env = test_avg_pc_closed_loop_ActionDrivenEnv()
+        with tempfile.TemporaryDirectory() as directory, patch.object(AVG, 'act', side_effect=AssertionError('reference action called')), patch.object(AVG, 'update', side_effect=AssertionError('reference update called')), patch('torch.autograd.grad', side_effect=AssertionError('autograd called')), patch.object(torch.Tensor, 'backward', side_effect=AssertionError('backward called')):
+            report = avg_pc_closed_loop_run(Path(directory), steps=6, smoke_steps=2, checkpoint_every=1, hidden_units=8, env_factory=lambda _: (env, env))
+            self.assertTrue(report['passed'], report['failure'])
+            self.assertEqual(report['action_update_exact_matches'], 6)
+            self.assertEqual(report['completed_episodes'], 2)
+            self.assertEqual([stage['steps'] for stage in report['stages']], [2, 6])
+            trajectory = np.load(Path(directory) / 'trajectory.npz')
+            np.testing.assert_array_equal(trajectory['action'], np.stack(env.actions))
+            np.testing.assert_allclose(trajectory['next_observation'][:, 0], 0.1 + trajectory['action'][:, 0], atol=1e-07)
+            self.assertTrue(trajectory['terminated'][1])
+            self.assertTrue(trajectory['truncated'][4])
+            final = torch.load(Path(directory) / 'checkpoint_000006.pt', weights_only=True)
+            self.assertEqual(final['updates'], 6)
+            self.assertIsNone(final['pending_action'])
+            for role in ('actor', 'critic'):
+                self.assertTrue(all((item['step'].item() == 6 for item in final['state'][role + '_optimizer']['state'].values())))
+            self.assertEqual(final['state']['td_scaler']['reward']['count'], 6)
+            self.assertEqual(final['state']['td_scaler']['return_squared']['count'], 1)
+            self.assertEqual(env.resets, 3)
+            self.assertTrue(env.closed)
+
+    def test_handshake_and_sampler_independence(self):
+        torch.manual_seed(21)
+        config = asdict(AVGConfig(obs_dim=3, action_dim=2, hidden_units=8))
+        initial = avg_capture_snapshot(AVG(AVGConfig(**config)))
+        rng = torch.get_rng_state().clone()
+        (a, b) = (avg_pc_closed_loop_ClosedLoopLearner(config, initial, rng), avg_pc_closed_loop_ClosedLoopLearner(config, initial, rng))
+        observation = np.ones(3, dtype=np.float32)
+        with self.assertRaises(RuntimeError):
+            a.learn(observation, 0.3, False)
+        action_a = a.act(observation)
+        torch.randn(100)
+        action_b = b.act(observation)
+        np.testing.assert_array_equal(action_a, action_b)
+        with self.assertRaises(RuntimeError):
+            a.act(observation)
+        a.learn(observation, 0.3, False)
+        b.learn(observation, 0.3, False)
+        np.testing.assert_array_equal(a.act(observation), b.act(observation))
+
+    def test_nonfinite_transition_stops_and_keeps_diagnostics(self):
+        env = test_avg_pc_closed_loop_ActionDrivenEnv(invalid=True)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            report = avg_pc_closed_loop_run(output, steps=6, smoke_steps=2, hidden_units=8, env_factory=lambda _: (env, env))
+            self.assertFalse(report['passed'])
+            self.assertEqual(report['steps_completed'], 0)
+            self.assertEqual(report['failure']['type'], 'FloatingPointError')
+            self.assertTrue((output / 'failure.pt').exists())
+            self.assertEqual(report['stages'], [])
+            self.assertTrue(env.closed)
+            with self.assertRaises(FileExistsError):
+                avg_pc_closed_loop_run(output, steps=6, smoke_steps=2, hidden_units=8, env_factory=lambda _: (env, env))
+
+def test_avg_pc_features_small_case():
+    generator = torch.Generator().manual_seed(21)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=generator, dtype=torch.float64)
+    inputs = rand(1, 3)
+    params = {'features.0.weight': rand(4, 3), 'features.0.bias': rand(4), 'features.2.weight': rand(5, 4), 'features.2.bias': rand(5)}
+    return (inputs, params, rand(1, 5))
+
+def test_avg_pc_features_oracle(inputs, params, boundary, floor=1e-08):
+    value = F.leaky_relu(F.linear(inputs, params['features.0.weight'], params['features.0.bias']), 0.01)
+    value = F.leaky_relu(F.linear(value, params['features.2.weight'], params['features.2.bias']), 0.01)
+    return (value / value.norm(dim=1, keepdim=True).clamp_min(floor) * boundary).sum()
+
+class test_avg_pc_features_PCFeatureTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
+    def assert_oracle(self, inputs, params, boundary, floor=1e-08):
+        leaves = {key: value.clone().requires_grad_() for (key, value) in params.items()}
+        expected = torch.autograd.grad(test_avg_pc_features_oracle(inputs, leaves, boundary, floor), tuple(leaves.values()))
+        pc = avg_pc_features_FixedPredictionFeatures(inputs, params, boundary, floor=floor)
+        for _ in range(8):
+            pc.tick(1.0)
+        for (key, reference) in zip(leaves, expected):
+            torch.testing.assert_close(pc.gradients()[key], reference, rtol=1e-10, atol=1e-10)
+        return pc
+
+    def test_gradients_match_independent_autograd_and_finite_difference(self):
+        (inputs, params, boundary) = test_avg_pc_features_small_case()
+        pc = self.assert_oracle(inputs, params, boundary)
+        generator = torch.Generator().manual_seed(9)
+        direction = {key: torch.randn(value.shape, generator=generator, dtype=value.dtype) for (key, value) in params.items()}
+        step = 1e-06
+        plus = {key: value + step * direction[key] for (key, value) in params.items()}
+        minus = {key: value - step * direction[key] for (key, value) in params.items()}
+        numerical = (test_avg_pc_features_oracle(inputs, plus, boundary) - test_avg_pc_features_oracle(inputs, minus, boundary)) / (2 * step)
+        analytical = sum(((pc.gradients()[key] * direction[key]).sum() for key in params))
+        torch.testing.assert_close(analytical, numerical, rtol=1e-07, atol=1e-08)
+
+    def test_synchronous_tick_does_not_perform_reverse_sweep(self):
+        pc = avg_pc_features_FixedPredictionFeatures(*test_avg_pc_features_small_case())
+        pc.tick(1.0)
+        for key in ('features_0', 'features_1', 'features_2', 'norm_raw'):
+            self.assertEqual(torch.count_nonzero(pc.errors[key]), 0)
+        self.assertGreater(torch.count_nonzero(pc.errors['features_3']), 0)
+
+    def test_radial_boundary_cancels_through_normalization_route(self):
+        (inputs, params, boundary) = test_avg_pc_features_small_case()
+        probe = avg_pc_features_FixedPredictionFeatures(inputs, params, boundary)
+        pc = avg_pc_features_FixedPredictionFeatures(inputs, params, probe.predictions['normalized_features'])
+        pc.tick(1.0)
+        self.assertGreater(float(pc.errors['features_3'].norm()), 0.01)
+        for _ in range(7):
+            pc.tick(1.0)
+        torch.testing.assert_close(pc.errors['features_3'], torch.zeros_like(boundary), atol=1e-12, rtol=0)
+
+    def test_zero_features_and_norm_clamp_boundary(self):
+        (inputs, params, boundary) = test_avg_pc_features_small_case()
+        floor = 0.001
+        for magnitude in (0.0, floor / 2, floor):
+            modified = {key: value.clone() for (key, value) in params.items()}
+            modified['features.2.weight'].zero_()
+            modified['features.2.bias'].zero_()
+            modified['features.2.bias'][0] = magnitude
+            self.assert_oracle(inputs, modified, boundary, floor)
+
+    def test_pc_runtime_cannot_call_autograd(self):
+        (inputs, params, boundary) = test_avg_pc_features_small_case()
+        with patch('torch.autograd.grad', side_effect=AssertionError('autograd called')), patch.object(torch.Tensor, 'backward', side_effect=AssertionError('backward called')):
+            pc = avg_pc_features_FixedPredictionFeatures(inputs, params, boundary)
+            for _ in range(8):
+                pc.tick(1.0)
+            for value in [*pc.errors.values(), *pc.gradients().values()]:
+                self.assertFalse(value.requires_grad)
+                self.assertIsNone(value.grad_fn)
+
+    def test_captured_signals_relax_and_short_run_is_not_accepted(self):
+        fixture = avg_capture_capture(19, synthetic=True, terminated=False)
+        for case in ('actor_current', 'critic_current', 'critic_policy'):
+            (report, _) = avg_pc_features_audit_case(fixture, case, 0.5, 64)
+            self.assertTrue(report['passed'])
+            self.assertGreater(report['first_signal_parity_tick'], 1)
+            (report, _) = avg_pc_features_audit_case(fixture, case, 1.0, 1)
+            self.assertFalse(report['passed'])
+
+    def test_invalid_step_and_nonfinite_boundary_are_rejected(self):
+        pc = avg_pc_features_FixedPredictionFeatures(*test_avg_pc_features_small_case())
+        for eta in (0, -0.5, 1.1, float('nan')):
+            with self.assertRaises(ValueError):
+                pc.tick(eta)
+        (inputs, params, boundary) = test_avg_pc_features_small_case()
+        boundary[0, 0] = float('nan')
+        with self.assertRaises(ValueError):
+            avg_pc_features_FixedPredictionFeatures(inputs, params, boundary)
+
+class test_avg_pc_stream_StreamTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
+    def test_independent_state_and_candidate_uses_no_autograd(self):
+        torch.manual_seed(21)
+        config = AVGConfig(obs_dim=3, action_dim=2, hidden_units=8)
+        reference = AVG(config)
+        candidate = avg_pc_stream_PCStreamLearner(asdict(config), avg_capture_snapshot(reference))
+        transition = {'observation': torch.ones(3), 'next_observation': torch.zeros(3), 'reward': 0.3, 'terminated': False}
+        noise = {'current': torch.randn(1, 2), 'next': torch.randn(1, 2)}
+        for role in ('actor', 'critic'):
+            for (ref, cand) in zip(getattr(reference, role).parameters(), getattr(candidate.agent, role).parameters()):
+                self.assertNotEqual(ref.data_ptr(), cand.data_ptr())
+        initial = avg_capture_snapshot(reference)
+        with patch('torch.autograd.grad', side_effect=AssertionError('autograd called')), patch.object(torch.Tensor, 'backward', side_effect=AssertionError('backward called')):
+            candidate.step(transition, noise)
+            candidate.step(transition, noise)
+        for role in ('actor', 'critic'):
+            for (name, value) in getattr(reference, role).state_dict().items():
+                self.assertTrue(torch.equal(value, initial[role][name]))
+            state = getattr(candidate.agent, role + '_optimizer').state_dict()['state']
+            self.assertTrue(all((item['step'].item() == 2 for item in state.values())))
+        self.assertEqual(candidate.agent.td_scaler.reward.count, 2)
+
+    def test_saved_stream_replays_every_comparison_exactly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / 'first'
+            report = avg_pc_stream_run_stream(first, stages=(12,), synthetic=True, hidden_units=8)
+            stream = torch.load(first / 'stream.pt', weights_only=True)
+            replay = avg_pc_stream_run_stream(Path(directory) / 'replay', stages=(12,), replay=stream)
+            self.assertEqual(report['history'], replay['history'])
+            self.assertEqual(report['first_divergence'], replay['first_divergence'])
+            self.assertEqual(report['steps_completed'], 12)
+            self.assertEqual(report['episodes_ended'], 2)
+            self.assertEqual(stream['records'][6]['transition']['terminated'], True)
+            self.assertEqual(stream['records'][10]['truncated'], True)
+
+    def test_failed_stage_does_not_extend_or_overwrite_evidence(self):
+        original = avg_pc_stream_PCStreamLearner.step
+
+        def broken_step(candidate, transition, noise):
+            result = original(candidate, transition, noise)
+            with torch.no_grad():
+                next(candidate.agent.actor.parameters()).add_(0.1)
+            return result
+        with tempfile.TemporaryDirectory() as directory, patch.object(avg_pc_stream_PCStreamLearner, 'step', broken_step):
+            output = Path(directory)
+            report = avg_pc_stream_run_stream(output, stages=(2, 4), synthetic=True, hidden_units=8)
+            self.assertFalse(report['passed'])
+            self.assertEqual(report['first_divergence']['step'], 1)
+            self.assertEqual(report['steps_completed'], 2)
+            self.assertEqual(report['stages'], [{'steps': 2, 'passed': False}])
+            self.assertTrue((output / 'first_divergence.pt').exists())
+            with self.assertRaises(FileExistsError):
+                avg_pc_stream_run_stream(output, stages=(2,), synthetic=True, hidden_units=8)
+
+    def test_scalars_compare_in_their_numeric_domain_and_nan_fails(self):
+        self.assertTrue(avg_pc_stream_tensor_check('scalar', np.float64(0.123456789), 0.123456789, 0)['passed'])
+        self.assertFalse(avg_pc_stream_tensor_check('step', 1, 2, 0, exact=True)['passed'])
+        self.assertFalse(avg_pc_stream_tensor_check('nonfinite', torch.tensor(float('nan')), torch.tensor(0.0), 1)['passed'])
+        self.assertEqual(avg_pc_stream_PROTOCOL['adam_exp_avg_sq_atol'], 1e-10)
+
+class test_avg_pc_update_PCUpdateTests(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+        cls.fixture = avg_capture_capture(7, synthetic=True, terminated=False)
+
+    def settle(self, inputs, ticks=64):
+        pc = avg_pc_update_PCUpdate(inputs)
+        for _ in range(ticks):
+            pc.tick(1.0)
+        return pc
+
+    def test_all_fourteen_gradients_and_insufficient_settling(self):
+        for (eta, ticks) in ((0.5, 128), (1.0, 64)):
+            (report, _) = avg_pc_update_audit(self.fixture, eta, ticks)
+            self.assertTrue(report['passed'])
+            self.assertEqual(len(report['gradient_checks']), 14)
+            self.assertGreater(report['first_gradient_parity_tick'], 1)
+        (report, _) = avg_pc_update_audit(self.fixture, 1.0, 1)
+        self.assertFalse(report['passed'])
+
+    def test_small_norm_reference_gradients_and_adam_moments_are_exact(self):
+        fixture = copy.deepcopy(self.fixture)
+        fixture['transition']['observation'] *= 0.0001
+        fixture['result'] = avg_capture_execute(fixture, traced=True)
+        learner = avg_pc_stream_PCStreamLearner(fixture['config'], fixture['before'])
+        with patch('torch.autograd.grad', side_effect=AssertionError('autograd called')), patch.object(torch.Tensor, 'backward', side_effect=AssertionError('backward called')):
+            (pc, _) = learner.step(fixture['transition'], avg_pc_update_candidate_inputs(fixture)['noise'])
+        for (role, gradients) in pc.gradients().items():
+            for (name, value) in gradients.items():
+                self.assertTrue(torch.equal(value, fixture['result']['update_trace'][role + '_gradients'][name]), f'{role}.{name}')
+            actual = getattr(learner.agent, role + '_optimizer').state_dict()['state']
+            expected = fixture['result']['after'][role + '_optimizer']['state']
+            for (key, fields) in actual.items():
+                for (field, value) in fields.items():
+                    self.assertTrue(torch.equal(value, expected[key][field]), f'{role}.{key}.{field}')
+
+    def test_shared_cholesky_and_synchronous_error_transport(self):
+        pc = avg_pc_update_PCUpdate(avg_pc_update_candidate_inputs(self.fixture))
+        scale = 'actor_current.scale_tril'
+        self.assertEqual(pc.nodes['actor_current.pre_tanh_action']['parents'][1], scale)
+        self.assertEqual(pc.nodes['actor_current.whitened']['parents'][0], scale)
+        self.assertEqual(pc.nodes['actor_current.diagonal_log']['parents'][0], scale)
+        self.assertEqual(pc.nodes['actor_current.correction']['parents'], ['actor_current.pre_tanh_action', 'actor_current.pre_tanh_action'])
+        pc.tick(1.0)
+        self.assertTrue(all((torch.count_nonzero(value) == 0 for params in pc.gradients().values() for value in params.values())))
+
+    def test_candidate_has_no_access_to_reference_gradients_or_autograd(self):
+        reduced = copy.deepcopy(self.fixture)
+        reduced['result'] = {'actor_trace': {'standard_normal': self.fixture['result']['actor_trace']['standard_normal']}, 'update_trace': {'actor_next': {'standard_normal': self.fixture['result']['update_trace']['actor_next']['standard_normal']}}}
+        del reduced['before']['parameter_gradients']
+        inputs = avg_pc_update_candidate_inputs(reduced)
+        with patch('torch.autograd.grad', side_effect=AssertionError('autograd called')), patch.object(torch.Tensor, 'backward', side_effect=AssertionError('backward called')):
+            pc = self.settle(inputs)
+            gradients = pc.gradients()
+        self.assertTrue(all((check['passed'] for check in avg_pc_update_check_gradients(pc, self.fixture).values())))
+        for role in gradients.values():
+            for value in role.values():
+                self.assertFalse(value.requires_grad)
+                self.assertIsNone(value.grad_fn)
+
+    def test_terminal_and_noninitial_scalar_state(self):
+        fixture = avg_capture_capture(13, synthetic=True, terminated=True)
+        fixture['before'] = fixture['result']['after']
+        fixture['rng_before_action'] = fixture['result']['rng_after_update']
+        fixture['transition']['reward'] = -0.75
+        fixture['result'] = avg_capture_execute(fixture, traced=True)
+        (report, _) = avg_pc_update_audit(fixture, 1.0, 64)
+        self.assertTrue(report['passed'])
+
+    def test_clipped_log_variance_and_saturated_action(self):
+        fixture = copy.deepcopy(self.fixture)
+        p = fixture['before']['actor']
+        p['mean.weight'].zero_()
+        p['mean.bias'].fill_(12)
+        p['log_std.weight'].zero_()
+        p['log_std.bias'][:3] = -25
+        p['log_std.bias'][3:] = 3
+        fixture['result'] = avg_capture_execute(fixture, traced=True)
+        (report, state) = avg_pc_update_audit(fixture, 1.0, 64)
+        self.assertTrue(report['passed'])
+        self.assertEqual(torch.count_nonzero(state['gradients']['actor']['log_std.bias']), 0)
+
+    def test_gradient_stops_exclude_target_and_policy_critic_updates(self):
+        pc = self.settle(avg_pc_update_candidate_inputs(self.fixture))
+        for name in pc.nodes:
+            if name.startswith(('actor_next.', 'critic_next.')) or name in ('td_sigma', 'next_value', 'detached_action'):
+                self.assertEqual(torch.count_nonzero(pc.errors[name]), 0)
+        self.assertGreater(torch.count_nonzero(pc.errors['critic_policy.inputs']), 0)
+        trainable_critic = {name for (name, node) in pc.nodes.items() if node['op'] == 'affine' and node['role'] == 'critic' and node['trainable']}
+        self.assertEqual(trainable_critic, {'critic_current.features_0', 'critic_current.features_2', 'critic_current.output'})
+        checks = avg_pc_update_check_gradients(pc, self.fixture)
+        self.assertTrue(all((check['passed'] for check in checks.values())))
+
+    def test_complete_actor_and_critic_directional_finite_differences(self):
+        torch.manual_seed(21)
+        agent = AVG(AVGConfig(obs_dim=3, action_dim=2, hidden_units=5))
+        before = avg_capture_snapshot(agent)
+        inputs = {'config': asdict(agent.config), 'parameters': {role: {key: value.double() for (key, value) in before[role].items()} for role in ('actor', 'critic')}, 'td_scaler': before['td_scaler'], 'episode_return': 0.0, 'transition': {'observation': torch.randn(3, dtype=torch.float64), 'next_observation': torch.randn(3, dtype=torch.float64), 'reward': 0.3, 'terminated': False}, 'noise': {'current': torch.randn(1, 2, dtype=torch.float64), 'next': torch.randn(1, 2, dtype=torch.float64)}}
+        pc = self.settle(inputs)
+        generator = torch.Generator().manual_seed(8)
+        step = 1e-06
+        for role in ('actor', 'critic'):
+            directions = {key: torch.randn(value.shape, dtype=value.dtype, generator=generator) for (key, value) in inputs['parameters'][role].items()}
+            objectives = []
+            for sign in (1, -1):
+                changed = copy.deepcopy(inputs)
+                for key in directions:
+                    changed['parameters'][role][key] += sign * step * directions[key]
+                evaluation = avg_pc_update_PCUpdate(changed)
+                if role == 'actor':
+                    objectives.append(evaluation.values['policy_loss'])
+                else:
+                    (t, c) = (inputs['transition'], inputs['config'])
+                    error = t['reward'] + c['gamma'] * pc.values['next_value'] - evaluation.values['critic_current.value']
+                    objectives.append((error / pc.values['td_sigma']).square())
+            numerical = (objectives[0] - objectives[1]) / (2 * step)
+            analytic = sum(((pc.gradients()[role][key] * direction).sum() for (key, direction) in directions.items()))
+            torch.testing.assert_close(analytic.reshape_as(numerical), numerical, rtol=1e-07, atol=1e-08)
+
+class test_avg_pendulum_demo_PendulumDemoTests(unittest.TestCase):
+
+    def setUp(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(7)
+
+    def test_analytic_actor_matches_native_distribution_and_every_gradient(self):
+        config = AVGConfig(obs_dim=3, action_dim=1, hidden_units=3)
+        original = AVG(config)
+        fast = DiagonalActor(3, 1, 3)
+        fast.load_state_dict(original.actor.state_dict())
+        x = torch.tensor([[0.3, -0.2, 0.4]])
+        noise = torch.tensor([[0.7]])
+
+        def sample(dist, sample_shape=torch.Size()):
+            return dist.loc + (dist.scale_tril @ noise.unsqueeze(-1)).squeeze(-1)
+        with patch.object(MultivariateNormal, 'rsample', sample):
+            (a, lp) = original.actor(x)
+        (b, blp) = fast(x, noise=noise)
+        torch.testing.assert_close(a, b, atol=1e-07, rtol=1e-06)
+        torch.testing.assert_close(lp, blp, atol=1e-07, rtol=1e-06)
+        ga = torch.autograd.grad(0.03 * lp.sum() + a.square().sum(), tuple(original.actor.parameters()))
+        gb = torch.autograd.grad(0.03 * blp.sum() + b.square().sum(), tuple(fast.parameters()))
+        for (left, right) in zip(ga, gb):
+            torch.testing.assert_close(left, right, atol=1e-06, rtol=1e-05)
+
+    def test_fast_full_update_matches_original_avg(self):
+        config = AVGConfig(obs_dim=3, action_dim=1, hidden_units=3, alpha=0.001, actor_lr=0.001, critic_lr=0.007)
+        source = AVG(config)
+        fast = TinyAVG(config)
+        fast.actor.load_state_dict(source.actor.state_dict())
+        fast.critic.load_state_dict(source.critic.state_dict())
+        x = np.array([0.9, 0.1, 0.01], dtype=np.float32)
+        nx = np.array([0.8, 0.2, 0.03], dtype=np.float32)
+        rng = torch.get_rng_state().clone()
+        (a, lp) = source.act(x)
+        source.update(x, a, nx, 0.1, True, lp)
+        torch.set_rng_state(rng)
+        (b, blp) = fast.act(x)
+        fast.update(x, b, nx, 0.1, True, blp)
+        torch.testing.assert_close(a, b)
+        torch.testing.assert_close(lp, blp)
+        for role in ('actor', 'critic'):
+            for (p, q) in zip(getattr(source, role).parameters(), getattr(fast, role).parameters()):
+                torch.testing.assert_close(p, q, atol=1e-06, rtol=1e-05)
+                torch.testing.assert_close(p.grad, q.grad, atol=1e-05, rtol=1e-05)
+            so = getattr(source, role + '_optimizer')
+            fo = getattr(fast, role + '_optimizer')
+            for (p, q) in zip(getattr(source, role).parameters(), getattr(fast, role).parameters()):
+                for key in ('exp_avg', 'exp_avg_sq', 'step'):
+                    torch.testing.assert_close(so.state[p][key], fo.state[q][key], atol=1e-05, rtol=1e-05)
+
+    def test_balance_variant_is_explicit_and_has_real_failure_termination(self):
+        standard = make_pendulum_env('swingup')
+        balance = make_pendulum_env('balance')
+        try:
+            (raw, _) = balance.reset(seed=7)
+            self.assertLessEqual(abs(np.arctan2(raw[1], raw[0])), 0.1)
+            self.assertLessEqual(abs(raw[2]), 0.1)
+            standard.reset(seed=7)
+            standard.unwrapped.state = np.array([0.6, 0.0])
+            balance.unwrapped.state = np.array([0.6, 0.0])
+            (_, _, term, _, _) = standard.step(np.array([0.0], dtype=np.float32))
+            self.assertFalse(term)
+            (_, reward, term, _, _) = balance.step(np.array([0.0], dtype=np.float32))
+            self.assertTrue(term)
+            self.assertEqual(reward, -5.0)
+            np.testing.assert_array_equal(pendulum_observation([1.0, 0.0, 8.0]), [1.0, 0.0, 1.0])
+        finally:
+            standard.close()
+            balance.close()
+
+    def test_evaluation_preserves_parameters_optimizer_and_sampler_rng(self):
+        agent = TinyAVG(AVGConfig(obs_dim=3, action_dim=1, hidden_units=3))
+        before = copy.deepcopy(agent.actor.state_dict())
+        rng = torch.get_rng_state().clone()
+        first = evaluate_pendulum_legacy(agent.actor, [20000, 20001], task='balance')
+        second = evaluate_pendulum_legacy(agent.actor, [20000, 20001], task='balance')
+        self.assertEqual(first, second)
+        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+        for (name, value) in before.items():
+            self.assertTrue(torch.equal(value, agent.actor.state_dict()[name]))
+        self.assertFalse(agent.actor_optimizer.state)
+        self.assertFalse(agent.critic_optimizer.state)
+
+    def test_short_run_cannot_claim_behavior_and_preserves_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            report = run_pendulum_legacy(Path(d), seeds=[7], steps=2, eval_every=2, task='balance')
+            self.assertFalse(report['passed'])
+            self.assertEqual(report['seeds'][0]['updates'], 2)
+            protocol = json.loads((Path(d) / 'protocol.json').read_text())
+            for (name, digest) in protocol['archived_source_sha256'].items():
+                self.assertEqual(hashlib.sha256((Path(d) / name).read_bytes()).hexdigest(), digest)
+            checkpoint = torch.load(Path(d) / 'seed_7/step_2.pt', weights_only=True)
+            self.assertEqual(checkpoint['step'], 2)
+            with self.assertRaises(FileExistsError):
+                run_pendulum_legacy(Path(d), steps=2)
+
+    def test_retention_gate_rejects_a_good_final_score_after_bad_checkpoints(self):
+        from openlane_flow import avg_demo_batch_gate_summary as gate_summary
+        good = [{'initial_mean': 5.0, 'final_mean': 199.0, 'history': [{'mean': x} for x in (5.0, 180.0, 190.0, 199.0)]} for _ in range(3)]
+        self.assertTrue(gate_summary(good, 3, 3)['passed'])
+        collapsed = copy.deepcopy(good)
+        for row in collapsed:
+            row['history'][1]['mean'] = 0.0
+        self.assertFalse(gate_summary(collapsed, 3, 3)['passed'])
+        self.assertFalse(gate_summary(good[:1], 1, 3)['passed'])
+        self.assertFalse(gate_summary(good, 3, 3, [{'error': 'worker incomplete'}])['passed'])
+
+    def test_saved_adam_state_reconstructs_exact_preupdate_weights(self):
+        reconstruct = avg_demo_numerics_reconstruct
+        bindings = avg_rtl_session_bindings
+        config = AVGConfig(obs_dim=3, action_dim=1, hidden_units=3, alpha=0.001, actor_lr=0.001, critic_lr=0.007)
+        initial = TinyAVG(config)
+        q = avg_tile_bridge_Fixed(40)
+        model = avg_transition_bridge_Learner(initial.actor.state_dict(), initial.critic.state_dict(), q)
+        avg_rtl_session_set_controls(model, asdict(config))
+        for term in (False, True):
+            before = {role: getattr(model, role).tensors('w') for role in ('actor', 'critic')}
+            model.act([0.95, 0.1, 0.02], [0.7])
+            model.update([0.96, 0.11, 0.03], [-0.3], 0.1, term)
+            state = {path: f'{value & (1 << 128) - 1:032x}' for (path, value) in bindings(model)}
+            for role in ('actor', 'critic'):
+                (params, grads) = reconstruct(state, role, asdict(config), q)
+                for (name, value) in before[role].items():
+                    torch.testing.assert_close(value, params[name].detach(), atol=0, rtol=0)
+            self.assertEqual(q.saturations, 0)
+
+    @unittest.skipUnless(os.environ.get('AVG_RTL_BUILD'), 'Set AVG_RTL_BUILD for live simulator regression')
+    def test_live_rtl_actions_updates_and_frozen_evaluation(self):
+        build = Path(os.environ['AVG_RTL_BUILD'])
+        config = json.loads((build / 'manifest.json').read_text())['config']
+        agent = TinyAVG(AVGConfig(**config))
+        model = avg_transition_bridge_Learner(agent.actor.state_dict(), agent.critic.state_dict(), avg_tile_bridge_Fixed(40))
+        avg_rtl_session_set_controls(model, config)
+        with avg_rtl_session_RTLSession(build, timeout=15) as session:
+            session.configure(model)
+            session.check_state(model)
+            for i in range(8):
+                obs = np.array([0.95, 0.1, 0.02 * i])
+                nx = np.array([0.96, 0.11, 0.03 * i])
+                noise = 0.7
+                nn = -0.3
+                term = i == 4
+                got = session.act(obs, noise)
+                model.act(obs, [noise])
+                self.assertEqual(got, [model.action[0], model.log_prob])
+                outputs = session.update(nx, nn, 0.1, term)
+                model.update(nx, [nn], 0.1, term)
+                expected = [model.td_error, model.scaler.sigma, model.policy_loss, model.critic_loss]
+                self.assertEqual([int(v, 16) for v in outputs], [v & (1 << (128 if j == 3 else 64)) - 1 for (j, v) in enumerate(expected)])
+                session.check_state(model)
+            rtl_evaluate = avg_pendulum_rtl_demo_evaluate
+            result = rtl_evaluate(session, model, [20000], task='balance')
+            self.assertTrue(result['adaptive_state_unchanged'])
+            session.check_state(model)
+
+class test_avg_pendulum_demo_NormalizedBaselineTests(unittest.TestCase):
+
+    def setUp(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(7)
+
+    def test_copied_normalizer_matches_wrapper_and_does_not_follow_updates(self):
+        env = NormalizeObservation(make_pendulum_env('balance'))
+        try:
+            env.reset(seed=7)
+            for _ in range(5):
+                (obs, _, _, _, _) = env.step(np.array([0.2], dtype=np.float32))
+            stats = pendulum_rms_state(env)
+            raw = env.unwrapped._get_obs()
+            np.testing.assert_allclose(normalize_pendulum(raw, stats), obs, rtol=1e-06)
+            saved = copy.deepcopy(stats)
+            env.step(np.array([1.0], dtype=np.float32))
+            for key in stats:
+                np.testing.assert_array_equal(stats[key], saved[key])
+            self.assertGreater(pendulum_rms_state(env)['count'], stats['count'])
+        finally:
+            env.close()
+
+    def test_evaluation_is_repeatable_and_preserves_training_state(self):
+        env = NormalizeObservation(make_pendulum_env('balance'))
+        try:
+            env.reset(seed=7)
+            agent = TinyAVG(AVGConfig(obs_dim=3, action_dim=1, hidden_units=8))
+            stats = pendulum_rms_state(env)
+            before = copy.deepcopy(agent.actor.state_dict())
+            rng = torch.get_rng_state().clone()
+            first = evaluate_pendulum(agent.actor, stats, [40000, 40001], task='balance')
+            self.assertEqual(first, evaluate_pendulum(agent.actor, stats, [40000, 40001], task='balance'))
+            self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+            for (key, value) in before.items():
+                self.assertTrue(torch.equal(value, agent.actor.state_dict()[key]))
+            for key in stats:
+                np.testing.assert_array_equal(stats[key], pendulum_rms_state(env)[key])
+            self.assertFalse(agent.actor_optimizer.state)
+        finally:
+            env.close()
+
+    def test_gate_requires_retention_and_fresh_evaluations(self):
+        history = [{'step': step, 'evaluation': {'mean': score}} for (step, score) in [(0, 5), (10000, 195), (20000, 196), (30000, 197)]]
+        self.assertTrue(pendulum_seed_gate(history, {'mean': 198}, 'balance'))
+        self.assertFalse(pendulum_seed_gate(history, {'mean': 100}, 'balance'))
+        history[1]['evaluation']['mean'] = 10
+        self.assertFalse(pendulum_seed_gate(history, {'mean': 198}, 'balance'))
+        self.assertFalse(pendulum_seed_gate(history[-2:], {'mean': 198}, 'balance'))
+
+    def test_short_run_saves_normalizer_but_cannot_claim_robustness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = run_pendulum(tmp, seeds=[7], steps=2, eval_every=1, hidden=8, eval_episodes=1, fresh_episodes=1, task='balance', lr_decay=0.5, lr_decay_every=1)
+            self.assertTrue(report['integration_passed'])
+            self.assertFalse(report['passed'])
+            saved = torch.load(Path(tmp) / 'seed_7/step_2.pt', weights_only=True)
+            self.assertGreater(float(saved['normalization']['count']), 2)
+            self.assertEqual(saved['actor_optimizer']['param_groups'][0]['lr'], 0.5 * saved['config']['actor_lr'])
+            self.assertEqual(saved['critic_optimizer']['param_groups'][0]['lr'], 0.5 * saved['config']['critic_lr'])
+            protocol = json.loads((Path(tmp) / 'protocol.json').read_text())
+            self.assertEqual(protocol['gate']['minimum_seeds'], 5)
+            with self.assertRaises(FileExistsError):
+                run_pendulum(tmp, steps=2)
+
+    def test_deployment_requires_consecutive_full_episodes_not_just_a_high_mean(self):
+        history = [{'step': i * 2000, 'evaluation': {'mean': 190.0, 'lengths': [200, 200]}} for i in (1, 2, 3)]
+        self.assertTrue(pendulum_deployment_gate(history))
+        history[1]['evaluation']['lengths'] = [200, 199]
+        self.assertFalse(pendulum_deployment_gate(history))
+        self.assertFalse(pendulum_deployment_gate(history[-2:]))
+        history[1]['evaluation']['lengths'] = [200, 200]
+        history[1]['evaluation']['terminations'] = [False, True]
+        self.assertFalse(pendulum_deployment_gate(history))
+
+def test_avg_tile_bridge_parameters():
+    return {'features.0.weight': torch.tensor([[0.2, -0.1], [0.3, 0.4]], dtype=torch.float64), 'features.0.bias': torch.tensor([0.1, -0.2], dtype=torch.float64), 'features.2.weight': torch.tensor([[0.4, -0.2], [-0.3, 0.1]], dtype=torch.float64), 'features.2.bias': torch.tensor([0.1, 0.2], dtype=torch.float64)}
+
+class test_avg_tile_bridge_TileBridgeTests(unittest.TestCase):
+
+    def test_signed_rounding_division_saturation_and_overflow(self):
+        q = avg_tile_bridge_Fixed(32)
+        half = q.one // 2
+        self.assertEqual(q.rounded(half), 1)
+        self.assertEqual(q.rounded(-half), -1)
+        self.assertEqual(q.div(-1, 3), -(q.one // 3))
+        self.assertEqual(q.sat(1 << 70), (1 << 63) - 1)
+        self.assertEqual(q.saturations, 1)
+        with self.assertRaises(ZeroDivisionError):
+            q.div(1, 0)
+        with self.assertRaises(OverflowError):
+            q.rounded(1 << 127)
+
+    def test_unrepresentable_epsilon_is_rejected(self):
+        with self.assertRaises(ValueError):
+            avg_tile_bridge_FeatureModel(test_avg_tile_bridge_parameters(), avg_tile_bridge_Fixed(16), 1.1e-05)
+
+    def test_tiny_gradient_keeps_second_moment_and_bounded_adam_update(self):
+        q = avg_tile_bridge_Fixed()
+        model = avg_tile_bridge_FeatureModel(test_avg_tile_bridge_parameters(), q, 1.1e-05)
+        model.forward([0.2, -0.3], [0.0, 0.0])
+        model.ez = [[q.encode(1e-08)] * 2 for _ in range(2)]
+        old = model.w[0][0][-1]
+        model.learn()
+        self.assertGreater(model.v[0][0][-1], 0)
+        change = q.decode(old - model.w[0][0][-1])
+        self.assertGreater(change, 0)
+        self.assertLessEqual(change, 1.1e-05)
+
+    def test_error_propagation_uses_old_bank(self):
+        model = avg_tile_bridge_FeatureModel(test_avg_tile_bridge_parameters(), avg_tile_bridge_Fixed(), 1.1e-05)
+        model.forward([0.2, -0.3], [0.1, -0.2])
+        model.tick()
+        self.assertTrue(any(model.eh[1]))
+        self.assertEqual(model.ez, [[0, 0], [0, 0]])
+        self.assertEqual(model.eh[0], [0, 0])
+
+    def test_zero_norm_has_no_division_by_zero(self):
+        p = {k: torch.zeros_like(v) for (k, v) in test_avg_tile_bridge_parameters().items()}
+        model = avg_tile_bridge_FeatureModel(p, avg_tile_bridge_Fixed(), 1.1e-05)
+        model.forward([0.0, 0.0], [1e-08, -1e-08])
+        self.assertEqual(model.norm, 0)
+        self.assertEqual(model.y, [0, 0])
+        for _ in range(8):
+            model.tick()
+        self.assertEqual(model.en, 0)
+        model.learn()
+        self.assertEqual(model.q.saturations, 0)
+
+    def test_repeated_two_role_float_comparison_and_evidence_protection(self):
+        with tempfile.TemporaryDirectory() as d:
+            report = avg_tile_bridge_run(Path(d), hidden=3, obs=3, action=2, updates=12, verilate=False)
+            self.assertTrue(report['passed'])
+            self.assertEqual(report['neuron_tiles'], 12)
+            self.assertEqual(report['rtl']['status'], 'not_run')
+            self.assertEqual(len(report['history']), 24)
+            with self.assertRaises(FileExistsError):
+                avg_tile_bridge_run(Path(d), verilate=False)
+
+def test_avg_transition_bridge_initial(seed=7):
+    torch.manual_seed(seed)
+    a = AVG(AVGConfig(obs_dim=3, action_dim=2, hidden_units=3))
+    return (a, a.actor.state_dict(), a.critic.state_dict())
+
+class test_avg_transition_bridge_TransitionTests(unittest.TestCase):
+
+    def test_float32_statistics_sample_rounding_including_ties(self):
+        q = avg_tile_bridge_Fixed(40)
+        for x in (0.0, -1.0, 0.99, 0.0001, 9999.123, 2 ** 20 + 0.25, 2 ** 20 + 0.1875, -2 ** 20 - 0.1875):
+            raw = q.encode(x)
+            self.assertEqual(avg_transition_bridge_sample32(raw) / q.one, float(np.float32(raw / q.one)))
+
+    def test_scaler_matches_original_and_terminal_sigma_floor(self):
+        q = avg_tile_bridge_Fixed(40)
+        s = avg_transition_bridge_Scaler(q)
+        r = TDErrorScaler()
+        er = 0.0
+        for (i, (reward, lp, term)) in enumerate([(1.0, 0.0, False), (1.0, 0.0, False), (1.0, 0.0, True), (-0.2, -2.0, False), (2.0, 1.0, True)]):
+            s.update(q.encode(reward), q.encode(lp), q.encode(0.3), q.encode(0.99), term)
+            adjusted = reward - 0.3 * lp
+            er += adjusted
+            r.update(adjusted, 0.0 if term else 0.99, er if term else None)
+            if term:
+                er = 0.0
+            self.assertAlmostEqual(s.sigma / q.one, r.sigma, places=7)
+            self.assertEqual(s.count, [r.reward.count, r.discount.count, r.return_squared.count])
+        first = avg_transition_bridge_Scaler(q)
+        first.update(q.encode(1.0), 0, q.encode(0.3), q.encode(0.99), True)
+        self.assertAlmostEqual(first.sigma / q.one, 0.01, places=7)
+
+    def test_log_probability_and_entropy_gradients_match_native_distribution(self):
+        (_, p, _) = test_avg_transition_bridge_initial()
+        params = {k: v.double().clone().requires_grad_() for (k, v) in p.items()}
+        x = torch.tensor([0.2, -0.3, 0.4], dtype=torch.float64)
+        noise = torch.tensor([0.7, -1.2], dtype=torch.float64)
+        float_graph = avg_head_bridge_float_graph
+        (heads, _) = float_graph(params, 'actor', x)
+        (mean, lv) = (heads[:2], heads[2:])
+        dist = MultivariateNormal(mean, covariance_matrix=torch.diag(lv.exp()))
+        z = mean + dist.scale_tril @ noise
+        native = dist.log_prob(z) - (2 * (math.log(2) - z - torch.nn.functional.softplus(-2 * z))).sum()
+        (_, actual) = avg_transition_bridge_float_sample(params, x, noise)
+        torch.testing.assert_close(actual, native, atol=1e-12, rtol=1e-12)
+        g1 = torch.autograd.grad(actual, tuple(params.values()), retain_graph=True)
+        g2 = torch.autograd.grad(native, tuple(params.values()))
+        for (a, b) in zip(g1, g2):
+            torch.testing.assert_close(a, b, atol=1e-10, rtol=1e-09)
+
+    def test_first_update_matches_original_float32_avg(self):
+        (source, actor, critic) = test_avg_transition_bridge_initial()
+        model = avg_transition_bridge_Learner(actor, critic, avg_tile_bridge_Fixed(40))
+        x = np.array([0.2, -0.3, 0.4], dtype=np.float32)
+        nx = np.array([-0.1, 0.5, 0.2], dtype=np.float32)
+        noises = [np.array([0.7, -1.2], dtype=np.float32), np.array([-0.4, 0.3], dtype=np.float32)]
+        calls = []
+
+        def sample(distribution, sample_shape=torch.Size()):
+            eps = torch.tensor(noises[len(calls)]).reshape(1, -1)
+            calls.append(1)
+            return distribution.loc + (distribution.scale_tril @ eps.unsqueeze(-1)).squeeze(-1)
+        with patch.object(MultivariateNormal, 'rsample', sample):
+            (action, lp) = source.act(x)
+            source.update(x, action, nx, 0.8, False, lp)
+        model.act(x, noises[0])
+        model.update(nx, noises[1], 0.8, False)
+        self.assertEqual(len(calls), 2)
+        for role in ('actor', 'critic'):
+            for (key, value) in getattr(model, role).tensors().items():
+                torch.testing.assert_close(value, getattr(source, role).state_dict()[key].double(), atol=1e-06, rtol=1e-05)
+            for (key, value) in getattr(model, role).tensors('g').items():
+                expected = dict(getattr(source, role).named_parameters())[key].grad.double()
+                torch.testing.assert_close(value, expected, atol=1e-06, rtol=1e-05)
+
+    def test_termination_stops_target_bootstrap_and_updates_both_networks(self):
+        (_, a, c) = test_avg_transition_bridge_initial()
+        q = avg_tile_bridge_Fixed(40)
+        m = avg_transition_bridge_Learner(a, c, q)
+        m.act([0.2, -0.3, 0.4], [0.7, -1.2])
+        m.update([-0.1, 0.5, 0.2], [-0.4, 0.3], 0.8, True)
+        self.assertEqual(m.target, q.encode(0.8))
+        self.assertEqual(m.scaler.episode_return, 0)
+        self.assertEqual(m.actor.features.updates, 1)
+        self.assertEqual(m.critic.features.updates, 1)
+        self.assertEqual(m.scaler.count, [1, 1, 1])
+
+    def test_candidate_never_uses_autograd_and_consumes_context(self):
+        (_, a, c) = test_avg_transition_bridge_initial()
+        m = avg_transition_bridge_Learner(a, c, avg_tile_bridge_Fixed(40))
+        with self.assertRaises(ValueError):
+            m.update([0.0, 0.0, 0.0], [0.0, 0.0], 1.0, False)
+        with patch('torch.autograd.grad', side_effect=AssertionError('autograd')), patch.object(torch.Tensor, 'backward', side_effect=AssertionError('backward')):
+            m.act([0.2, -0.3, 0.4], [0.7, -1.2])
+            with self.assertRaises(ValueError):
+                m.act([0.2, -0.3, 0.4], [0.7, -1.2])
+            m.update([-0.1, 0.5, 0.2], [-0.4, 0.3], 0.8, False)
+            with self.assertRaises(ValueError):
+                m.update([0.0, 0.0, 0.0], [0.0, 0.0], 1.0, False)
+
+    def test_repeated_full_transition_reference_and_evidence_protection(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = avg_transition_bridge_run(Path(d), h=2, obs=3, actions=2, steps=32, verilate=False)
+            self.assertTrue(a['passed'])
+            self.assertTrue(any((h['terminated'] for h in a['history'])))
+            self.assertTrue(any((h['truncated'] for h in a['history'])))
+            with self.assertRaises(FileExistsError):
+                avg_transition_bridge_run(Path(d), verilate=False)
+
+
+def normalized_pendulum_evaluate(model, stats, seeds, session=None, record=False):
+    """Frozen host statistics; RTL owns actions whenever a session is supplied."""
+    before = avg_rtl_session_bindings(model)
+    rng = torch.get_rng_state().clone()
+    if session: session.check_state(model)
+    env = make_pendulum_env('balance')
+    returns, lengths, terminations, trajectory = [], [], [], []
+    try:
+        for seed in seeds:
+            raw, _ = env.reset(seed=int(seed)); total = 0.
+            for step in range(200):
+                obs = normalize_pendulum(raw, stats)
+                if session: action, lp = session.act(obs, 0., evaluate=True)
+                model.actor.forward(obs); model.sample.forward(model.actor.output, [0])
+                expected = [model.sample.action[0], model.sample.log_prob]
+                if session:
+                    if [action, lp] != expected: raise AssertionError('Evaluation RTL action mismatch')
+                    session.checks += 2
+                else: action = expected[0]
+                nxt, reward, term, trunc, _ = env.step(np.array([2*model.q.decode(action)], dtype=np.float32))
+                total += float(reward)
+                if record: trajectory.append({'episode_seed':int(seed), 'step':step, 'observation':raw.tolist(),
+                    'action':model.q.decode(action), 'reward':float(reward), 'next_observation':nxt.tolist(),
+                    'terminated':bool(term), 'truncated':bool(trunc)})
+                raw = nxt
+                if term or trunc: break
+            returns.append(total); lengths.append(step+1); terminations.append(bool(term))
+        if model.q.saturations or (session and session.q.saturations): raise FloatingPointError('Evaluation saturation')
+        if before != avg_rtl_session_bindings(model): raise AssertionError('Evaluation changed adaptive state')
+        if not torch.equal(rng, torch.get_rng_state()): raise AssertionError('Evaluation changed training RNG')
+        if session: session.check_state(model)
+    finally: env.close()
+    return {'mean':float(np.mean(returns)), 'std':float(np.std(returns)), 'returns':returns,
+            'lengths':lengths, 'terminations':terminations, 'adaptive_state_unchanged':True,
+            **({'trajectory':trajectory} if record else {})}
+
+
+def normalized_pendulum_checkpoint(path, model, env, step, session=None):
+    if session: session.check_state(model)
+    state = {key:f'{value & ((1<<128)-1):032x}' for key,value in avg_rtl_session_bindings(model)}
+    stats = {key:np.asarray(value).tolist() for key,value in pendulum_rms_state(env).items()}
+    payload = {'step':step, 'state':state, 'normalization':stats}
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    payload['state_and_normalization_sha256'] = digest
+    path.write_text(json.dumps(payload, indent=2)+'\n')
+    return digest
+
+
+def normalized_pendulum_run(output, *, backend='integer', reference_protocol=None, seeds=None,
+                            build_dir=None, max_steps=None, state_every=100):
+    from contextlib import nullcontext
+    reference_protocol = Path(reference_protocol or ROOT/'runs/avg_balance_normalized_h8_deployment_confirmed/protocol.json').resolve()
+    reference = json.loads(reference_protocol.read_text())
+    config = reference['config']
+    required={'obs_dim':3,'action_dim':1,'hidden_units':8,'actor_lr':.0003,'critic_lr':.001,'alpha':.001,'gamma':.99,'beta1':0.,'beta2':.999,'device':'cpu'}
+    if (reference['task']!='balance' or any(config.get(k)!=v for k,v in required.items()) or not reference['deployment']['stop_when_balanced']
+        or reference['learning_rate_schedule']['factor']!=1.):
+        raise ValueError('Expected the confirmed eight-unit normalized train-and-deploy protocol')
+    if backend not in ('integer','rtl'): raise ValueError('Unknown backend')
+    if backend=='rtl':
+        if build_dir is None: raise ValueError('RTL needs --build-dir')
+        manifest = json.loads((Path(build_dir)/'manifest.json').read_text())
+        if manifest['config'] != config or manifest['frac'] != 40: raise ValueError('RTL build differs from confirmed protocol')
+    selected = list(reference['training_seeds'] if seeds is None else seeds)
+    if not selected or len(set(selected))!=len(selected) or not set(selected)<=set(reference['training_seeds']):
+        raise ValueError('Use unique training seeds from the reference protocol')
+    steps = reference['steps_per_seed'] if max_steps is None else max_steps
+    if not 0 < steps <= reference['steps_per_seed'] or state_every<1: raise ValueError('Invalid step budget')
+    output = Path(output).resolve(); output.mkdir(parents=True, exist_ok=True)
+    if (output/'protocol.json').exists(): raise FileExistsError('Choose a fresh output directory')
+    protocol = {**reference, 'schema':'avg-normalized-hardware-pendulum-v1', 'backend':backend,
+        'training_seeds':selected, 'steps_per_seed':steps, 'reference_protocol':str(reference_protocol),
+        'reference_protocol_sha256':hashlib.sha256(reference_protocol.read_bytes()).hexdigest(),
+        'frac':40, 'state_check_every':state_every, 'initialization':'Untrained random weights only; zero adaptive state',
+        'host_services':['Gymnasium physics', 'online observation normalization', 'Gaussian noise', 'validation stop decision'],
+        'scope':'Autonomous integer-model learning' if backend=='integer' else 'Live RTL owns every action and learning update; integer model only checks'}
+    sources=output/'sources'; sources.mkdir()
+    for name in ('main_flow.py','avg_replication.py'): shutil.copyfile(ROOT/'scripts'/name,sources/name)
+    import inspect
+    from gymnasium.envs.classic_control.pendulum import PendulumEnv
+    for cls,name in ((PendulumEnv,'gymnasium_pendulum.py'),(NormalizeObservation,'gymnasium_normalize_observation.py')):
+        shutil.copyfile(inspect.getfile(cls),sources/name)
+    protocol['source_sha256']={str(p.relative_to(output)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sources.iterdir()}
+    (output/'protocol.json').write_text(json.dumps(protocol,indent=2)+'\n')
+    torch.set_num_threads(1); start=time.monotonic(); results=[]; failure=None
+    try:
+        for seed in selected:
+            torch.manual_seed(seed); initial=TinyAVG(AVGConfig(**config)); q=avg_tile_bridge_Fixed(40)
+            model=avg_transition_bridge_Learner(initial.actor.state_dict(),initial.critic.state_dict(),q)
+            avg_rtl_session_set_controls(model,config)
+            env=NormalizeObservation(make_pendulum_env('balance')); directory=output/f'seed_{seed}'; directory.mkdir()
+            history=[]; digest=hashlib.sha256(); checkpoints={}; completed=0
+            try:
+                with (avg_rtl_session_RTLSession(build_dir) if backend=='rtl' else nullcontext()) as session:
+                    if session: session.configure(model)
+                    checkpoints['0']=normalized_pendulum_checkpoint(directory/'initial_state.json',model,env,0,session)
+                    baseline=normalized_pendulum_evaluate(model,pendulum_rms_state(env),reference['evaluation_seeds'],session)
+                    history.append({'step':0,'evaluation':baseline})
+                    print(json.dumps({'backend':backend,'seed':seed,'step':0,'mean':baseline['mean']}),flush=True)
+                    obs,_=env.reset(seed=seed)
+                    with (directory/'transitions.jsonl').open('w') as log:
+                        for step in range(1,steps+1):
+                            noise=float(torch.randn(1,1)[0,0]); next_noise=float(torch.randn(1,1)[0,0])
+                            if session: action,lp=session.act(obs,noise)
+                            else: model.act(obs,[noise]); action,lp=model.action[0],model.log_prob
+                            nxt,reward,term,trunc,_=env.step(np.array([2*q.decode(action)],dtype=np.float32))
+                            if session:
+                                model.act(obs,[noise])
+                                if [action,lp]!=[model.action[0],model.log_prob]: raise AssertionError(f'RTL action mismatch at {step}')
+                                session.checks+=2
+                            actual=session.update(nxt,next_noise,float(reward),term) if session else None
+                            model.update(nxt,[next_noise],float(reward),term); completed=step
+                            if session:
+                                expected=[model.td_error,model.scaler.sigma,model.policy_loss,model.critic_loss]
+                                if [int(v,16) for v in actual]!=[v&((1<<(128 if i==3 else 64))-1) for i,v in enumerate(expected)]:
+                                    raise AssertionError(f'RTL update mismatch at {step}')
+                                session.checks+=4
+                                if step<=10 or step%state_every==0: session.check_state(model)
+                            if q.saturations or (session and session.q.saturations): raise FloatingPointError('Fixed-point saturation')
+                            row=[step,obs.tolist(),noise,action,nxt.tolist(),next_noise,float(reward),bool(term),bool(trunc)]
+                            line=json.dumps(row)+'\n'; digest.update(line.encode()); log.write(line)
+                            if term or trunc: obs,_=env.reset()
+                            else: obs=nxt
+                            if step%reference['evaluation_every']==0 or step==steps:
+                                checkpoints[str(step)]=normalized_pendulum_checkpoint(directory/f'state_{step}.json',model,env,step,session)
+                                evaluation=normalized_pendulum_evaluate(model,pendulum_rms_state(env),reference['evaluation_seeds'],session)
+                                history.append({'step':step,'evaluation':evaluation})
+                                (directory/'evaluations.json').write_text(json.dumps(history,indent=2)+'\n'); log.flush()
+                                print(json.dumps({'backend':backend,'seed':seed,'step':step,'mean':evaluation['mean'],
+                                    'exact_checks':session.checks if session else 0,'elapsed_seconds':round(time.monotonic()-start,1)}),flush=True)
+                                if pendulum_deployment_gate(history): break
+                    final=normalized_pendulum_evaluate(model,pendulum_rms_state(env),reference['fresh_final_evaluation_seeds'],session,record=True)
+                    (directory/'fresh_final.json').write_text(json.dumps(final)+'\n')
+                    final_digest=normalized_pendulum_checkpoint(directory/'deployed_state.json',model,env,completed,session)
+                    checks=session.checks if session else 0
+                passed=pendulum_deployment_gate(history) and final['mean']>=180. and all(n==200 for n in final['lengths']) and not any(final['terminations'])
+                results.append({'seed':seed,'steps':completed,'passed':passed,'initial':baseline,'final':history[-1]['evaluation'],
+                    'fresh_final':{k:v for k,v in final.items() if k!='trajectory'},'history':history,'zero_saturations':True,
+                    'trajectory_sha256':digest.hexdigest(),'checkpoint_sha256':checkpoints,'deployed_state_sha256':final_digest,'exact_checks':checks})
+            finally: env.close()
+    except Exception as error: failure={'type':type(error).__name__,'message':str(error),'traceback':traceback.format_exc()}
+    audit={'schema':'avg-normalized-hardware-pendulum-result-v1','backend':backend,
+        'passed':failure is None and len(results)>=5 and all(r['passed'] for r in results),
+        'integration_passed':failure is None,'failure':failure,'seeds':results,'elapsed_seconds':time.monotonic()-start,
+        'mean_fresh_return':float(np.mean([r['fresh_final']['mean'] for r in results])) if results else None,
+        'protocol_sha256':hashlib.sha256((output/'protocol.json').read_bytes()).hexdigest()}
+    (output/'audit.json').write_text(json.dumps(audit,indent=2)+'\n'); return audit
+
+
+def normalized_pendulum_cli():
+    parser=argparse.ArgumentParser(description='Confirmed normalized eight-unit pendulum protocol in integer model or live RTL')
+    parser.add_argument('--output',type=Path,required=True); parser.add_argument('--backend',choices=['integer','rtl'],default='integer')
+    parser.add_argument('--reference-protocol',type=Path); parser.add_argument('--build-dir',type=Path)
+    parser.add_argument('--seeds',type=int,nargs='+'); parser.add_argument('--max-steps',type=int)
+    parser.add_argument('--state-every',type=int,default=100); args=parser.parse_args()
+    report=normalized_pendulum_run(**vars(args))
+    print(json.dumps({k:v for k,v in report.items() if k!='seeds'},indent=2))
+    return 0 if report['passed'] else 1
+
+
+
+class test_avg_normalized_hardware_Tests(unittest.TestCase):
+    def test_normalized_environment_boundary_and_incomplete_gate(self):
+        config=asdict(AVGConfig(obs_dim=3,action_dim=1,hidden_units=8,actor_lr=.0003,critic_lr=.001,alpha=.001))
+        reference={'task':'balance','config':config,'deployment':{'stop_when_balanced':True},
+            'learning_rate_schedule':{'factor':1.},'training_seeds':[307],'steps_per_seed':40000,
+            'evaluation_every':5,'evaluation_seeds':[80000],'fresh_final_evaluation_seeds':[100000]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); path=root/'reference.json';path.write_text(json.dumps(reference))
+            result=normalized_pendulum_run(root/'run',reference_protocol=path,max_steps=5)
+            self.assertTrue(result['integration_passed'],result['failure']);self.assertFalse(result['passed'])
+            self.assertEqual(result['seeds'][0]['steps'],5)
+            rows=[json.loads(line) for line in (root/'run/seed_307/transitions.jsonl').read_text().splitlines()]
+            env=NormalizeObservation(make_pendulum_env('balance'));obs,_=env.reset(seed=307)
+            try:
+                for row in rows:
+                    np.testing.assert_array_equal(obs,row[1])
+                    nxt,reward,term,trunc,_=env.step(np.array([2*row[3]/2**40],dtype=np.float32))
+                    np.testing.assert_array_equal(nxt,row[4]);self.assertEqual(float(reward),row[6])
+                    self.assertEqual((bool(term),bool(trunc)),tuple(row[7:9]))
+                    if term or trunc:obs,_=env.reset()
+                    else:obs=nxt
+                saved=json.loads((root/'run/seed_307/deployed_state.json').read_text())['normalization']
+                for key,value in pendulum_rms_state(env).items():np.testing.assert_array_equal(saved[key],value)
+            finally:env.close()
+            with self.assertRaises(FileExistsError):normalized_pendulum_run(root/'run',reference_protocol=path,max_steps=5)
+
+
+
+def normalized_pendulum_replay(directory, config, seeds):
+    """Cold-load only deployed actor weights and frozen host normalization."""
+    saved=json.loads((Path(directory)/'deployed_state.json').read_text()); state=saved['state']
+    initial=TinyAVG(AVGConfig(**config)); q=avg_tile_bridge_Fixed(40)
+    model=avg_transition_bridge_Learner(initial.actor.state_dict(),initial.critic.state_dict(),q)
+    for role in ('actor','critic'):
+        net=getattr(model,role)
+        for layer,rows in enumerate(net.features.w):
+            for n,row in enumerate(rows):
+                for i in range(len(row)):row[i]=avg_demo_numerics_signed(state[f'dut.{role}.features.w{layer}[{n}][{i}]'])
+        for n,row in enumerate(net.w):
+            for i in range(len(row)):row[i]=avg_demo_numerics_signed(state[f'dut.{role}.hw[{n}][{i}]'])
+    stats={key:(np.asarray(value,dtype=np.float32) if key in ('mean','var') else value) for key,value in saved['normalization'].items()}
+    return normalized_pendulum_evaluate(model,stats,seeds)
+
+
+def normalized_pendulum_equivalence(integer, rtl):
+    roots=[Path(integer).resolve(),Path(rtl).resolve()]
+    audits=[json.loads((p/'audit.json').read_text()) for p in roots]
+    if [a['backend'] for a in audits]!=['integer','rtl']:raise ValueError('Expected integer and RTL runs')
+    for root,audit in zip(roots,audits):
+        if not audit['integration_passed']:raise AssertionError('Incomplete integration run')
+        for name,digest in audit.get('child_audit_sha256',{}).items():
+            if hashlib.sha256((root/name).read_bytes()).hexdigest()!=digest:raise AssertionError('Child audit hash mismatch')
+    torch.set_num_threads(1)
+    protocol=json.loads((roots[1]/'protocol.json').read_text())
+    reference={r['seed']:r for r in audits[0]['seeds']}; rows=[]
+    if set(reference)!={r['seed'] for r in audits[1]['seeds']}:raise AssertionError('Training seeds differ')
+    for actual in audits[1]['seeds']:
+        expected=reference[actual['seed']]
+        for field in ('steps','trajectory_sha256','checkpoint_sha256','deployed_state_sha256','history','fresh_final','passed'):
+            if actual[field]!=expected[field]:raise AssertionError(f"Seed {actual['seed']} differs: {field}")
+        for root in roots:
+            directory=root/f"seed_{actual['seed']}"
+            path=directory/'transitions.jsonl'
+            if hashlib.sha256(path.read_bytes()).hexdigest()!=actual['trajectory_sha256']:raise AssertionError('Transition log hash mismatch')
+            for step,wanted in actual['checkpoint_sha256'].items():
+                path=directory/('initial_state.json' if step=='0' else f'state_{step}.json')
+                payload=json.loads(path.read_text());saved=payload.pop('state_and_normalization_sha256')
+                if saved!=wanted or hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()!=wanted:
+                    raise AssertionError('State/normalization checkpoint hash mismatch')
+            payload=json.loads((directory/'deployed_state.json').read_text());saved=payload.pop('state_and_normalization_sha256')
+            if saved!=actual['deployed_state_sha256'] or hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()!=saved:
+                raise AssertionError('Deployed checkpoint hash mismatch')
+        replay=normalized_pendulum_replay(roots[1]/f"seed_{actual['seed']}",protocol['config'],protocol['fresh_final_evaluation_seeds'])
+        if replay['returns']!=actual['fresh_final']['returns'] or replay['terminations']!=actual['fresh_final']['terminations']:raise AssertionError('Deployed policy replay differs')
+        rows.append({'seed':actual['seed'],'steps':actual['steps'],'checkpoints':len(actual['checkpoint_sha256']),
+                     'fresh_episodes':len(actual['fresh_final']['returns'])})
+    result={'passed':True,'seeds':rows,'matched_training_transitions':sum(r['steps'] for r in rows),
+        'matched_checkpoints':sum(r['checkpoints'] for r in rows),'matched_fresh_episodes':sum(r['fresh_episodes'] for r in rows),
+        'audit_sha256':[hashlib.sha256((p/'audit.json').read_bytes()).hexdigest() for p in roots],
+        'scope':'Independent autonomous integer and RTL loops, identical normalized trajectories, complete state checkpoints and evaluation results'}
+    (roots[1]/'integer_equivalence.json').write_text(json.dumps(result,indent=2)+'\n');return result
+
+
+def run_avg_flow():
+    """AVG RTL generation, verification and closed-loop tools in this flow."""
+    index = sys.argv.index('--avg')
+    if len(sys.argv) <= index + 1:
+        raise SystemExit('--avg requires one of: tests, tile, heads, action, transition, session, integer, rtl, numerics, equivalence, presentation, pendulum')
+    mode = sys.argv.pop(index + 1)
+    sys.argv.pop(index)
+    emit_avg_rtl()
+    if mode == 'tests':
+        torch.set_num_threads(1)
+        suite = unittest.TestSuite()
+        classes = [value for key, value in globals().items() if key.startswith('test_avg') and isinstance(value, type) and issubclass(value, unittest.TestCase)]
+        for cls in classes:
+            suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(cls))
+        return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    commands = {'tile': 'avg_tile_bridge_main', 'heads': 'avg_head_bridge_main', 'action': 'avg_action_bridge_main', 'transition': 'avg_transition_bridge_main', 'session': 'avg_rtl_session_cli', 'integer': 'avg_pendulum_fixed_demo_cli', 'rtl': 'avg_pendulum_rtl_demo_cli', 'numerics': 'avg_demo_numerics_cli', 'equivalence': 'avg_demo_equivalence_cli', 'presentation': 'avg_demo_presentation_cli', 'pendulum':'normalized_pendulum_cli'}
+    if mode not in commands:
+        raise SystemExit('Unknown AVG flow mode: ' + mode)
+    return globals()[commands[mode]]()
 
 if __name__ == "__main__":
     raise SystemExit(main())

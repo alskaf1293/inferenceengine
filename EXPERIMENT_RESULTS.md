@@ -5398,3 +5398,1191 @@ NOT:  full 3000-tick physical trajectory parity, internal role-state/error/updat
       parity, from-neutral hardware-faithful acquisition, post-layout replay,
       DRC/LVS, extracted timing, or GDS signoff.
 ```
+
+## AVG Single-Transition Reference Capture (2026-10-23)
+
+Added `scripts/avg_replication.py --avg-tool capture` and optional observational traces in the existing
+AVG runner. Captured the first real `Walker2d-v4` transition from seed 7 with
+17 observation dimensions, 6 actions, and the default 256-unit networks.
+This is random-initialization diagnostic evidence, not gait acquisition,
+PC-gradient equivalence, hardware learning, or physical signoff.
+
+Environment: CPU, one PyTorch thread, PyTorch 2.4.1, NumPy 1.26.4,
+Gymnasium 0.29.1, MuJoCo 3.3.7. Dependencies were installed in the isolated
+`/tmp/avg-capture-venv` environment; system packages were not replaced.
+
+Generated local evidence (ignored and reproducible):
+
+- `runs/avg_capture_walker_seed7/transition.pt`
+- `runs/avg_capture_walker_seed7/audit.json`
+- Fixture SHA256: `192d3716444c801f01ae09aa4ece467d9470a637543f56d5e48d46623fec092a`
+
+Verification passed exact replay of 907,098 tensor elements/scalar leaves,
+traced-versus-untraced update parity, and reconstruction of both sampled
+pre-tanh actions from saved Gaussian noise. An independent comparison against
+`git show HEAD:scripts/avg_replication.py` from baseline commit `646fc9f`
+passed exact action, log-probability, gradient, parameter, optimizer/scaler,
+and RNG-state parity. The four reusable regression tests cover serialization,
+gradient-stop boundaries, the synthetic terminal branch, replay with populated
+optimizer state, and corrupted-gradient rejection.
+
+Reproduce with `scripts/avg_replication.py --avg-tool capture` and run the commands in
+`PROJECT_GUIDE.md`. Replay consumes the stored transition and does not rerun
+the simulator. Exact replay is verified on this CPU/software stack; cross-stack
+bitwise portability and agreement with the authors' external implementation
+have not been established.
+
+## Explicit AVG Update Graph (2026-10-23)
+
+Added `scripts/avg_replication.py --avg-tool graph`, an explicit 92-node floating-point computation
+specification evaluated against the saved real Walker seed-7 fixture. The
+nodes declare operation dependencies, shapes, dtypes, shared parameter sources,
+gradient stops, and captured references. The graph preserves the shared
+MultivariateNormal Cholesky path used by sampling and log probability; making
+independent equivalent Cholesky computations changed gradient rounding in the
+initial implementation, so the reference sharing was restored.
+
+On the same CPU stack as the capture:
+
+- 57 captured intermediate comparisons: exact (maximum absolute error 0).
+- 14 actor/critic parameter-gradient comparisons: exact (maximum absolute error 0).
+- Eight capture/graph regression tests: PASS, including detached action versus
+  differentiable policy paths, shared parameters, the terminal branch,
+  populated optimizer-state replay, and corrupted-reference rejection.
+
+Generated report: `runs/avg_graph_walker_seed7/graph.json`. It includes hashes,
+the update schedule, role-mapping limitations, and a source-scoped PC capability
+inventory. Reproduce using the commands in `PROJECT_GUIDE.md`.
+
+Completed boundary: explicit AVG forward/loss graph and PyTorch-autograd
+parameter-gradient reference parity on one real captured transition. TD scaling
+remains an explicitly named composite reference operation; Gaussian probability
+and tanh-correction internals also require further decomposition for PC.
+Optimizer updates remain in the original reference software. This is not a PC
+inference/gradient implementation, an AVG-to-five-role mapping, gait evidence,
+fixed-point parity, RTL equivalence, or physical signoff.
+
+## AVG Fixed-Prediction PC Feature Subgraph (2026-10-23)
+
+Implemented `scripts/avg_replication.py --avg-tool pc-features`: floating-point fixed-prediction PC
+error relaxation for both affine feature layers, LeakyReLU, and branched
+norm/clamp/division. The runtime uses explicit derivatives and synchronous
+previous-tick error banks, without autograd or a dense Jacobian. Local weight
+signals are outer products of affine output errors and frozen presynaptic
+activities. Inputs and weights come from the real Walker seed-7 capture;
+only the downstream normalized-feature error is supplied from its autograd
+trace. Existing learner and RTL update rules were not changed.
+
+This is an explicit fixed-prediction modification, not a claim that the
+existing nonlinear PC implementation produces AVG gradients. References:
+https://arxiv.org/abs/2006.04182 and
+https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0266102 .
+Unit-step fixed-prediction error computation is functionally equivalent to
+reverse-mode differentiation; no speed advantage is inferred.
+
+Observed on the step-one CPU/software stack, with declared relative-L2 and
+scaled-max discrepancy thresholds both 1e-5:
+
+- All three differentiable calls (current actor, critic-loss critic, policy
+  critic) reproduce the captured forward feature values exactly.
+- At eta=0.5, signal parity first occurs at tick 34 for all three calls. At tick
+  64 the maximum signal relative-L2 error is 1.955e-7; maximum captured feature
+  parameter-gradient relative-L2 error is 1.955e-7.
+- At eta=1.0, signal parity first occurs at tick 6 for all three calls. At tick
+  64 the maximum signal relative-L2 error is 1.001e-7; maximum captured feature
+  parameter-gradient relative-L2 error is 1.022e-7. Actor feature gradients are
+  exact in this unit-step case.
+- Parameter comparisons cover four feature tensors for the actor and four
+  for the critic-loss path. Policy-critic gradients are discarded by AVG and
+  are not miscompared against the critic-loss parameter gradients.
+- Fifteen capture/graph/PC regression tests PASS. PC tests include an
+  independent float64 autograd oracle and directional finite differences,
+  zero/below-floor/equality norm cases, radial-error cancellation through the
+  norm route, no-autograd execution, synchronous propagation timing and
+  insufficient-settling rejection.
+
+Reproduce with `python3 scripts/avg_replication.py --avg-tool pc-features`; see `PROJECT_GUIDE.md`.
+Generated ignored evidence: `runs/avg_pc_features_walker_seed7/{audit.json,states.pt}`.
+The audit binds the source, input fixture, and output states by SHA256 and
+records full convergence histories and a limited logical arithmetic cost model.
+
+Completed boundary: autograd-free fixed-prediction feature error/gradient
+calculation matching the captured reference within declared tolerances. Not
+complete PC actor/critic learning: the downstream boundary is still supplied
+from autograd. No online learning, gait acquisition, new fixed-point mapping,
+physical locality, RTL equivalence, post-layout parity or speedup established.
+
+## Complete AVG Fixed-Prediction PC Gradient Audit (2026-10-23)
+
+Added `scripts/avg_replication.py --avg-tool pc-update` and six regression tests. The candidate computes
+both forward objectives and all actor/critic parameter gradients using a
+75-node frozen-prediction graph, synchronous error banks and explicit derivative
+products. Only scalar loss errors are seeded, at one. It does not call autograd
+or read captured activations/gradients/losses/after-update state. Its allowlist
+contains pre-update weights/scaler/return state, configuration, the transition,
+and both Gaussian noise samples. The audit verifies the stored reference with
+autograd outside the candidate and uses reference results only for comparison.
+
+The candidate includes normalized features, critic outputs, actor mean and
+variance heads, clamp/exp/sqrt, reparameterized Gaussian sampling, tanh and
+log-density correction, diagonal Gaussian likelihood derivatives, TD loss,
+policy loss, and scalar TD scaling. Gaussian forward likelihood uses the
+reference MultivariateNormal under no_grad; its VJP is explicit. Current-action
+and target stop boundaries are preserved. Policy-critic input errors propagate
+to the actor while policy-critic parameter signals are excluded from the critic
+update. The existing learner, optimizer implementation and RTL were not changed.
+
+Real Walker seed-7 fixture results on the existing CPU/software stack:
+
+- 53 checked intermediate/loss/scaler values match exactly.
+- All 14 parameter-gradient tensors pass the unchanged 1e-5 relative-L2 and
+  scaled-max discrepancy thresholds.
+- Eta 0.5: first gradient parity at tick 67; after 128 ticks the worst tensor
+  relative-L2 error is 2.253e-7 and maximum absolute element error is 1.145e-5.
+- Eta 1.0: first gradient parity at tick 23; after 128 ticks the worst tensor
+  relative-L2 error is 1.761e-7 and maximum absolute element error is 7.630e-6.
+  Absolute errors are reported separately; the declared maximum-error criterion
+  is scaled by max(1, max_abs(reference)), not an absolute 1e-5 threshold.
+- All 21 combined regression tests PASS. New checks include execution with
+  autograd forbidden and captured reference fields removed; directional finite
+  differences for both complete objectives (with detached target fixed);
+  terminal/populated scalar state; saturated actions and inactive variance
+  clamp derivatives; and insufficient-settling failure.
+
+Reproduce with `python3 scripts/avg_replication.py --avg-tool pc-update` and the test command in
+`PROJECT_GUIDE.md`. Generated ignored evidence:
+`runs/avg_pc_update_walker_seed7/{audit.json,states.pt}`. The audit hash-binds
+sources, fixture and final states and declares the graph and limitations.
+
+Completed boundary: complete one-transition AVG gradient computation through
+explicit fixed-prediction PC error relaxation, without captured downstream
+error inputs. Adam remains reference software and is not yet applied by this
+candidate. Fixed-prediction inference remains distinct from the existing
+nonlinear PC update; no speed advantage is established. No consecutive learning,
+closed-loop gait, fixed-point implementation, physical locality, RTL parity or
+physical signoff is claimed.
+
+## AVG Controlled-Stream Independent-Adam Audit (2026-10-23)
+
+Implemented `scripts/avg_replication.py --avg-tool pc-stream`: two learners retain independent weights,
+Adam instances/moments, scalar statistics, and return state. The reference AVG
+learner drives Walker2d-v4. Both receive the same observation/reward/next-state/
+termination inputs and Gaussian noise samples; each computes its own current
+and target actions. Candidate gradients are computed by PCUpdate without
+reference-gradient or activation inputs and applied through its own PyTorch
+Adam, actor before critic. No reference state is loaded after initialization.
+This is a reference-driven numerical diagnostic, not a closed-loop PC gait or
+continuous perturbation-recovery experiment. Five episode ends were recorded.
+
+Protocol written before running, retained unchanged after observing results:
+
+- 32 unit-step synchronous fixed-prediction PC inference ticks per transition.
+- Per-element atol 1e-6 and rtol 1e-5 for parameters, gradients, outputs,
+  scalar state and Adam first moments.
+- Adam second moments: per-element atol 1e-10, rtol 1e-5.
+- Integer counts and optimizer steps: exact.
+- Complete 100 updates, recording first divergence. Extend to 1,000 only if
+  every check in the 100-update stage passes.
+
+Result: strict 100-update audit FAILS. First divergence is update 1 in actor
+Adam second-moment state (features.0.bias and features.2.bias). At that update,
+three elements of the first bias moment tensor and one of the second exceed
+the bound. The worst-ratio first-bias element is index 182: reference moment
+1.723237437545322e-5, candidate 1.723296554700937e-5, 2.17084 times its allowed
+discrepancy. Its underlying gradients are -0.13127213716506958 and
+-0.13127438724040985, respectively; those gradients pass the separately declared
+gradient bound. The first-step second-bias worst ratio is 1.01510.
+
+All parameter, gradient, output, and scalar-state category checks pass at every
+update through 100. The largest absolute parameter discrepancy across the run
+is 1.4901161193847656e-8. Second-moment discrepancies remain the failed gate;
+the 1,000-update stage was not attempted. Tolerances were not widened and the
+result is not called full stream parity.
+
+The first harness trial also reported scalar dtype mismatches and was retained
+under `runs/avg_pc_stream_walker_seed7_initial_harness/`. Investigation found
+that populated RunningStats mean/M2 values, promoted to float64 by NumPy 1.x,
+were restored through float32. `avg_capture.restore_scaler` now preserves the
+runtime's promotion rule and is shared by capture restoration, graph, PC update
+and stream candidate. Scalar comparison also avoids torch's default float32
+conversion for Python double values. A continuous-versus-restored reference
+update test passes exactly after this correction. The corrected same-tolerance
+trial retains the genuine second-moment failure while all scalar checks pass.
+
+Retained corrected real-stream evidence:
+`runs/avg_pc_stream_walker_seed7/{protocol.json,stream.pt,audit.json,first_divergence.pt,final_states.pt}`.
+A replay under the final harness is retained at
+`runs/avg_pc_stream_walker_seed7_replay/`. Every numerical comparison and the
+first failure reproduce exactly across all 100 updates. Audit files bind source
+and evidence hashes. Completed result directories cannot be overwritten by the
+runner. Reproduce with the commands in PROJECT_GUIDE.md; an expected gate FAIL
+returns exit status 1.
+
+All 26 regression tests PASS. New tests cover persistent independent state,
+no-autograd execution including Adam, exact replay of all stream comparisons,
+terminal/truncation records, failure preventing stage extension, evidence
+preservation, and correct numeric scalar comparison. Test-suite success is not
+experiment success.
+
+Completed boundary: implemented and reproducible 100-transition independent
+update comparison, with bounded observed parameter/output drift under the
+specified checks but failed strict Adam-state parity. No 1,000-update parity,
+closed-loop PC learning/gait, fixed-point implementation, hardware locality,
+RTL equivalence, physical signoff or speedup established. Next unresolved issue
+is to account for the second-moment discrepancy and its precision requirements
+before advancing the strict gate.
+
+## Adam-State Discrepancy Resolved: Exact 1,000-Update Stream (2026-10-23)
+
+The earlier strict moment-state failure is resolved without changing the
+reference learner, Adam, protocol, initial state, or shared input stream.
+The issue was numerical execution fidelity in the candidate, not an Adam
+implementation difference:
+
+- Division's denominator VJP now retains the reference nested-division order.
+- Sampling and Gaussian likelihood now share one explicit Cholesky node.
+  Likelihood is decomposed into whitening solve, square/sum, and diagonal
+  log/sum. The Cholesky VJP retains its two triangular solves.
+- The two tanh log-density correction paths remain separate into their shared
+  parent. Incoming errors accumulate in reverse creation order, reproducing
+  reference branch ordering while every contribution still reads the old error
+  bank. This does not convert synchronous settling into an in-place reverse sweep.
+- Explicit native ATen tanh/softplus derivative kernels preserve CPU rounding;
+  no autograd engine or captured gradients are used by the candidate. They are
+  software arithmetic kernels, not an implementation claim for hardware.
+
+Arithmetic sources: PyTorch v2.4.1 FunctionsManual.cpp and
+aten/src/ATen/native/cpu/Activation.cpp (linked in PROJECT_GUIDE.md).
+The division-only and partial stochastic-path corrections did not pass and
+remain retained as diagnostics under `runs/avg_pc_stream_div_order/`,
+`runs/avg_pc_stream_div_softplus_order/`, and
+`runs/avg_pc_stream_shared_cholesky/`. The complete correction passes the
+original 100-transition stream under `runs/avg_pc_stream_reference_order/`.
+
+Final fresh Walker seed-7 run:
+`runs/avg_pc_stream_walker_seed7_corrected_1000/audit.json`.
+
+- 100-update stage PASS, then 1,000-update stage PASS.
+- Zero discrepancy in every checked parameter, gradient, Adam moment/step,
+  output, and scalar-state value at every update through 1,000.
+- No first divergence. The original tolerance protocol is identical by direct
+  dictionary comparison, including the 1e-10 absolute second-moment bound.
+- Initial state and first 100 reference transitions/actions/noise match the
+  original failed stream exactly, checked from the saved stream artifacts.
+- Final independent states match across 582,768 tensor elements/scalar leaves.
+- Fifty episode ends logged. The reference drives Walker; candidate actions
+  remain counterfactual on this shared stream. This is not an uninterrupted
+  recovery or independently embodied PC learner result.
+
+The corrected single-update audit is retained at
+`runs/avg_pc_update_walker_seed7_corrected/audit.json`: 93 nodes, all 57 checked
+forward values exact, all 14 gradients exact with eta=1, and first gradient
+parity at tick 24. Eta=0.5 reaches the declared tolerance at tick 72; final worst
+relative-L2 error after 128 ticks is 2.320e-7. Both modes pass.
+
+All 28 regression tests PASS, including two new checks for exact gradients
+and Adam moments with small feature norms, shared sampling/likelihood Cholesky
+identity, and synchronous error transport. Existing no-autograd/no-reference-
+gradient, finite-difference, clamp/saturation, scalar restoration, state
+independence, replay and failure-gating tests continue to pass.
+
+Completed boundary: strict 1,000-transition controlled-stream update parity on
+the measured CPU/software stack and seed, including independent Adam/scalar
+state. The prior unresolved numerical mismatch is closed for this gate.
+Unproven: independent closed-loop PC gait acquisition, broader seeds or numeric
+backends, fixed-point arithmetic, PRNG/optimizer hardware, physical locality,
+RTL equivalence, post-layout signoff, and speed advantage.
+
+## Autonomous PC/AVG Walker 10,000-Step Stability Run (2026-10-23)
+
+Added `scripts/avg_replication.py --avg-tool pc-closed-loop` and an action-only phase in PCUpdate.
+The learner generates its own Gaussian noise and executes its own PC forward
+actor graph, drives Walker2d-v4, then computes PC gradients from the resulting
+transition. It applies them through its own reference PyTorch Adam. AVG is
+used only to initialize random parameter/optimizer containers; its action and
+update methods are never called. There is no reference trajectory, transferred
+gait, teacher, replay, target network, autograd gradient computation, controller
+switch, or weight/state reload during the run.
+
+Protocol: seed 7, 17 observations, 6 actions, default 256-unit actor/critic,
+32 unit-step synchronous fixed-prediction PC inference ticks per update,
+FlattenObservation/NormalizeObservation and existing ClipAction. The same
+learner passes the 100-step integration gate then continues to 10,000 steps.
+Environment resets only on termination/truncation, retaining all learner,
+optimizer, sampler and TD state. This is an episodic stability smoke, not a
+continuous Moravec recovery experiment or strict Algorithm 1 result.
+
+Result under `runs/avg_pc_closed_loop_walker_seed7_10k/`:
+
+- PASS: both integration and stability gates; all 10,000 action/log-probability
+  recomputations exactly reproduce the action actually executed before learning.
+- PASS: all parameters, gradients, losses, and optimizer/scaler states remain
+  finite. Both Adam optimizers and TD reward count finish at exactly 10,000.
+- Runtime 538.5247 seconds (8m59s), 18.5693 control/update steps per second.
+- 487 completed episodes; longest 62 steps, best return 36.1425. Mean return of
+  first ten episodes 3.6168; last ten -1.1585. No behavioral improvement or gait
+  acquisition is established by this run.
+- First/last 100-step mean critic loss 3.324744 / 0.0410822. Lower critic loss
+  must not be presented as successful motor learning.
+- Actor/critic parameter L2 change from initialization: 0.678293 / 9.136113.
+  Mean first/last 100-step gradient norms: actor 4.52506 / 1.97712; critic
+  9.02623 / 0.193620. Updates remained nonzero and finite.
+- Autonomous checkpoints at steps 100 and 1,000 exactly match the prior
+  reference-driven audit's corresponding learner state, each across 582,768
+  compared values. These are read-only post-run comparisons; no reference
+  state or controller was used during the autonomous rollout.
+
+Audit verification passes source/artifact hashes, both stage results, all
+10,000 trajectory row counts, finite observations/rewards/actions/noise,
+bounded actions, exact continuity at every nonterminal/nontruncated transition,
+and final learner/optimizer/scaler counters. Observation normalization count
+is 10,488.0001, accounting for steps and episode resets.
+
+Retained outputs: protocol.json, initial.pt, steps.csv, episodes.csv,
+trajectory.npz, audit.json, checkpoint_000100.pt and checkpoints every 1,000
+steps through checkpoint_010000.pt. Checkpoints include parameter/Adam/scaler
+state, own sampler RNG, normalization statistics and partial physics snapshots
+at post-update/pre-reset boundaries. They are for inspection; exact simulator
+resume is not implemented. diagnostics.png plots completed-episode return and
+length and a 100-step mean critic-loss trace, labeled as smoke evidence.
+
+All 31 regression tests PASS. Three new tests forbid AVG.act/AVG.update and
+both autograd entry points during an action-driven fake-environment rollout;
+verify action causality, persistent state across termination/truncation resets,
+independent sampler/act-update handshake behavior; and reject nonfinite
+transitions with preserved failure evidence. Prior gradient, Adam-state,
+operation-order, finite-difference and controlled-stream tests remain passing.
+
+Environment: PyTorch 2.4.1, NumPy 1.26.4, Gymnasium 0.29.1, MuJoCo 3.3.7;
+CPU with one PyTorch thread. Reproduce with scripts/avg_replication.py --avg-tool pc-closed-loop and
+the commands in PROJECT_GUIDE.md, using a fresh output directory.
+
+Completed boundary: autonomous PC-gradient/Adam action-interaction-update loop
+executes stably for 10,000 steps on one seed from random initialization. Not
+accepted gait acquisition, multi-seed behavioral learning, full five-role PC/AIF
+mapping, fixed-point hardware, local physical compute, RTL parity, GDS/signoff,
+or an energy/speed advantage.
+
+## Two-Network AVG Feature-Tile Bridge (2026-10-23)
+
+The active hardware path now uses actor and critic identities directly. It
+does not instantiate the earlier five-role wrapper. Sources are
+`generated AVG RTL under runs/avg_rtl_sources/avg_fixed_pkg.sv`, `generated AVG RTL under runs/avg_rtl_sources/avg_neuron_tile.sv`,
+`generated AVG RTL under runs/avg_rtl_sources/avg_feature_block.sv`, and `scripts/main_flow.py --avg tile`.
+
+The bounded block comprises two affine/LeakyReLU layers and feature
+normalization. Neurons own incoming weights/biases, first/second moments,
+gradients, saved forward values and synchronous error state. A selected edge
+product datapath processes each neuron's local slots; additional local
+activation/optimizer arithmetic is not yet optimized or synthesis-counted.
+Backward products are reduced at full width with one receiving-neuron rounding
+point. Explicit balanced trees implement norm/error reductions. Physical
+ownership and routed cost of these auxiliary trees remain unverified.
+
+The normalized-feature loss derivative is supplied as an explicit block-test
+boundary. Parameter gradients and Adam updates are computed inside the RTL.
+This is not a complete AVG learner: actor/critic heads, sampling/likelihood,
+TD scaling, full losses, multiple-call contexts, branch accumulation and the
+required parameter-gradient stops still require integration.
+
+An initial numerical audit, `runs/avg_tiles_initial/audit.json`, failed with
+64-bit/Q*.48 second moments: quantizing squared tiny gradients to the weight
+format erased their second moments and caused oversized Adam steps. Actor
+weight error reached approximately 0.00137 after the first update. The format
+was corrected rather than relaxing the predeclared acceptance tolerances:
+weights/errors use 64 bits with 48 fractional bits, while second moments use
+128 bits with 96 fractional bits and mixing/correction uses 256-bit
+intermediates. AVG beta1=0 is explicit. This is conservative functional
+arithmetic, not an area/power optimum.
+
+A 32-fractional-bit diagnostic with the corrected moment format still failed
+the fixed tolerances, first at actor update 11 (`runs/avg_tiles_precision32/`).
+A 40-bit/seed-17 diagnostic passed 32 updates per role
+(`runs/avg_tiles_precision40/`). Neither is an RTL or universal precision claim.
+
+The 48-bit numerical audit also used the actual retained Walker capture's
+initial weights, dimensions and first boundaries, then 15 further seeded
+diagnostic transitions/boundaries per role. Actor input width is 17, critic
+input width 23, hidden width 256. All 16 updates per role passed against an
+independently evolving float64 PC/PyTorch-Adam reference with zero saturation:
+
+```text
+report: runs/avg_tiles_fullwidth_numeric/audit.json
+maximum PC-error absolute difference:       6.24247320502036e-11
+maximum gradient relative-L2 difference:    5.4658763770806424e-11
+maximum weight absolute difference:         1.3206914728502994e-11
+maximum moment absolute difference:         6.24247320502036e-11
+RTL status:                                NOT RUN at full width
+```
+
+The first connected RTL gate used hidden width 3 (12 neuron instances), three
+updates per role and eight synchronous PC ticks per update. Verilator passed
+2,610 exact forward/error/gradient/moment/weight comparisons in 995 clocks:
+`runs/avg_tiles_reset_checked/audit.json`. A pre-reset combinational divide-by-
+zero was found and fixed before this gate passed. Replacing the flat reduction
+array with explicit recursive tree branches also removed the simulator's
+false combinational-cycle warning; strict lint passes without warning waivers.
+
+The larger connected gate passed with hidden width 8: 32 neuron tiles and 480
+parameters across the actor/critic feature blocks. Each network retained its
+own weights and optimizer state across 16 updates, with eight PC ticks per
+update and no resets between updates:
+
+```text
+report: runs/avg_two_network_tiles_checked/audit.json
+RTL comparisons:          41,280 exact
+simulation clocks:        6,405
+saturations:              0
+RTL status:               PASS
+numeric float comparison: PASS, all 32 role/update records
+```
+
+All forward outputs, each tick's error banks, local parameter gradients,
+first/second moments, beta powers and updated weights matched the independently
+implemented integer model exactly. The report binds copied RTL sources,
+generator source, testbench, expected-state memory and owner manifest by
+SHA-256; the current source files match the tested snapshots. The build uses
+strict Verilator diagnostics with no warning waivers. The first full build took
+approximately 496 seconds; simulated execution took approximately 1.1 seconds.
+These host timings are not circuit speed or hardware-efficiency measurements.
+All 37 AVG software regression tests pass, including six new tests covering
+signed rounding/saturation/overflow, unrepresentable epsilon, tiny-gradient
+moment retention, synchronous error propagation, zero norm and repeated
+independent actor/critic updates. PROJECT_GUIDE.md records commands and the
+block interface contract.
+
+These are feature-block arithmetic/integration results. They do not establish
+full-width Walker RTL, embodied acquisition, complete AVG updates, physical
+neuron placement, synthesis multiplier count, timing/area/power, OpenLane/GDS,
+or gait preservation.
+
+## AVG Actor/Critic Head Integration (2026-10-23)
+
+`generated AVG RTL under runs/avg_rtl_sources/avg_network_heads.sv` connects actor mean/clamped-log-variance heads
+and a critic value head to the existing learning feature blocks. Heads use
+linear neuron tiles; negative outputs and their derivatives are preserved.
+The actor's `log_std` field is the log covariance diagonal in this reference,
+so hardware outputs are explicitly named log variance. Clamp derivatives match
+the reference at both equality boundaries (-20 and 2) and are zero outside.
+
+Actor head branches share one normalized-feature computation. Their full-width
+weighted error contributions reduce before one rounding at each receiving
+feature neuron. The testbench now supplies dL/d(network outputs); feature-error
+signals, all parameter gradients and local Adam updates are calculated in RTL.
+The phased schedule settles linear-head errors in two commits, transports head
+errors, then performs eight synchronous feature ticks with frozen weights and
+forward values. It is a settled-gradient equivalence test, not global full-graph
+PC tick equivalence.
+
+Forward, propagate and learn are separate commands. Every fourth critic
+diagnostic omits learning after propagation. Its nonzero weights, gradients,
+moments and beta powers remain unchanged, while its error state is allowed to
+change. This supports backward-only use; critic action-input error export and
+the complete AVG loss scheduling are not implemented by this milestone.
+
+The first bounded gate uses hidden width 3, observation width 3 and action width
+2: 17 permanent neuron tiles and 74 parameters. Twelve diagnostic steps per
+network include 12 actor updates, 9 critic updates and 3 backward-only critic
+calls. Three independent reset cases test variance biases [-21,-20], [2,3]
+and [-19.5,1.5], including negative linear mean outputs. The integrated RTL
+passed 5,418 exact forward/error/gradient/moment/weight/power comparisons over
+3,126 clocks with zero saturation:
+`runs/avg_heads_rtl_verified/audit.json`.
+
+The full-width integer software model also passed with the captured Walker
+network: 17 observation inputs, 6 action dimensions, 256 hidden neurons, 1,037
+logical neuron owners and 145,677 parameters. The fixture supplies all initial
+weights and the first output-error/input boundaries; later stimuli are seeded
+diagnostics. The two candidates evolve independently against an autograd
+float64/PyTorch-Adam reference over 16 actor updates, 12 critic updates and 4
+backward-only critic calls, plus the separate reset/clamp cases:
+
+```text
+report: runs/avg_heads_fullwidth_numeric/audit.json
+maximum output absolute difference:         1.0483981738307335e-11
+maximum feature-error absolute difference:  6.368416904933838e-11
+maximum gradient relative-L2 difference:    7.155238951109028e-11
+maximum weight absolute difference:         2.289436695779301e-11
+saturations:                               0
+full-width RTL:                            NOT RUN
+```
+
+The original standalone feature interface remains unchanged by default.
+Integrated heads enable an explicit stable dynamic error boundary. A bounded
+standalone RTL regression passed 2,304 exact comparisons over four updates per
+role with eight neuron tiles (`runs/avg_features_heads_regression/audit.json`).
+All 44 software regression tests pass. Seven new head tests cover independent
+autograd gradients, negative linear outputs, inclusive clamp edges, cancelling
+actor branches, backward-only preservation of nonzero optimizer state,
+no-autograd candidate execution/context guards and repeated complete-network
+numerical checks. An initial test-only float32 seed mismatch was corrected by
+using float64 reference seeds; tolerances were not relaxed.
+
+The Walker-I/O-width RTL gate then passed with 17 observations, six action
+dimensions, hidden width 3, 25 physical-neuron RTL instances and 202 parameters.
+Actor outputs are six means plus six clamped log variances; the critic has one
+value output. The main diagnostic keeps its adaptive state throughout twelve
+steps per role (12 actor updates, 9 critic updates, 3 critic backward-only
+calls). The three additional clamp cases are explicitly independent resets:
+
+```text
+report:                 runs/avg_heads_walker_io_rtl/audit.json
+exact RTL comparisons:  13,050
+simulation clocks:      4,646
+saturations:            0
+RTL and numeric gates:  PASS
+```
+
+The driver, reference sources, RTL snapshots, testbench, expected-state memory
+and ownership manifest are SHA-256 bound. The current head driver and RTL match
+the tested snapshots. Verilator 5.038 compiles without warning waivers. No
+hardware weights or internal errors are overwritten from the floating-point
+reference during these repeated main diagnostics. Separate networks evolve
+from their own state. The testbench supplies observations, output-error
+boundaries, initialization and fixed command phases only.
+
+Completed boundary: connected feature-plus-head forward/error/update arithmetic.
+Loss derivatives at network outputs are still supplied by the testbench. No
+Gaussian sampling, tanh, likelihood, TD scaler, complete AVG losses, embodied
+agent, full-width RTL, synthesis/physical signoff or efficiency claim is made.
+
+## Actor Action Path And Critic-To-Actor Error Return (2026-10-23)
+
+`generated AVG RTL under runs/avg_rtl_sources/avg_action_path.sv` implements reparameterized sampling and tanh:
+scale=exp(log_variance/2), z=mean+scale*noise, action=tanh(z). The noise is supplied
+and retained for the corresponding backward calculation. Its VJP returns
+g_mean=g_action*(1-action^2) and
+g_log_variance=g_mean*(0.5*scale*noise). The 1/2 factor preserves the actual AVG
+covariance convention, despite the reference parameter name `log_std`.
+
+`avg_feature_block.sv` now optionally exports errors through its first-layer
+weights to every observation/action input. Full-width local edge products
+reduce before one rounding at each input receiver. Existing tests retain the
+default no-export mode. The export phase uses settled errors after eight PC
+ticks and does not apply learning updates.
+
+`generated AVG RTL under runs/avg_rtl_sources/avg_actor_critic_action.sv` connects actor, sampled bounded action and
+critic in hardware. A constant -1 seed at Q produces the -Q actor objective
+component. Critic input errors drive sample/tanh VJPs and the resulting actor
+head/feature propagation, followed by local actor Adam updates. No host action,
+action derivative or actor-head derivative is supplied. Critic learning is
+disabled throughout this subpath; its adaptive state remains exactly unchanged.
+It is not the entropy-augmented actor loss or a complete AVG update.
+
+The exp uses ln(2) range reduction and a degree-12 integer Horner polynomial;
+tanh uses exp(-2*abs(z)) and saturates explicitly at abs(z)>=16. No real-valued
+SV math tasks implement the candidate. Independent 4,097-point float grids over
+exp [-32,1] and tanh [-20,20] observed maximum absolute errors of
+1.2496670365180762e-12 and 2.6539881403664367e-13. VJPs approximate the ideal
+floating-point equations; no exact float or quantized-function derivative
+claim is made. The arithmetic has not been physically optimized.
+
+The connected RTL gate uses 17 observations, 6 actions, hidden width 3, 25
+neuron tiles and 202 parameters, plus six sample/action lanes. It passed:
+
+```text
+report: runs/avg_action_rtl_initial/audit.json
+actor updates:            12, same continuing local optimizer state
+critic adaptive changes:  0, checked exactly after every update
+exact RTL comparisons:   12,078 (includes 258 direct exp/tanh checks)
+simulation clocks:        3,810
+saturations:              0
+RTL + numeric audits:    PASS
+```
+
+Comparisons cover both networks' forward state, sample scales/pre-tanh/actions,
+critic observation/action errors, sample VJPs, actor head/feature errors,
+gradients, moments, weights and beta powers. Against an independently evolving
+float64/autograd/PyTorch-Adam reference, maximum action error was
+2.4274915411126585e-11, critic-input error 2.8723912137706975e-11, actor-gradient
+relative L2 error 9.968206229665957e-10, and actor-weight error
+8.827105713038463e-13. Tolerances were declared before evaluation and unchanged.
+
+A separate full-width integer-model audit uses the captured original actor and
+critic weights, first observation and recorded standard-normal noise, then
+15 further seeded diagnostic observations/noise vectors:
+
+```text
+report: runs/avg_action_fullwidth_numeric_v2/audit.json
+hidden width / neurons / parameters: 256 / 1,037 / 145,677
+actor updates:                      16
+maximum action absolute error:      4.729105995693317e-12
+maximum critic-input error:         1.155880946512866e-13
+maximum actor-gradient relative L2: 2.394875382716694e-11
+maximum actor-weight error:         5.624160859252214e-12
+critic adaptive state unchanged:    exact throughout
+saturations:                        0
+full-width RTL:                     NOT RUN
+```
+
+The initial fixture loader incorrectly assumed the recorded noise was a trace
+dictionary; the retained fixture stores it directly as a tensor. The loader
+was corrected and the full-width audit rerun; no arithmetic or tolerance was
+changed. Prior reports and incomplete output directories are preserved.
+
+All 52 software tests pass. Eight new tests cover nonlinear grids/symmetry,
+log-variance reparameterization, zero noise/saturation, all actor gradients and
+critic input errors against autograd, directional finite differences with
+identical noise, preservation of nonzero critic optimizer state, no-autograd
+candidate/context guards, and repeated-update/evidence protection. RTL sources,
+reference/candidate source snapshots, testbench, expected-state memory and local
+ownership manifest are SHA-256 bound in the reports.
+
+The original standalone feature path also passed a fresh RTL regression with
+input export disabled: 2,304 exact comparisons across four updates per role
+(`runs/avg_action_feature_regression/audit.json`). The current generator
+reproduces the connected RTL gate's testbench and expected-state memory exactly
+after normalizing its output path, including after the fixture-loading fix.
+All current RTL source bytes match that gate's archived source snapshots.
+
+Completed boundary: bounded action production and frozen-critic action-error
+return into local actor learning for the -Q component. Noise generation,
+entropy/log probability, TD targets/scaler, critic learning, full AVG multi-call
+scheduling, embodied behavior, full-width RTL and physical signoff remain open.
+
+
+## Complete two-network AVG hardware transition (2026-10-24)
+
+This stage supersedes the preceding -Q-only boundary. New sources are
+`generated AVG RTL under runs/avg_rtl_sources/avg_transition.sv`, `generated AVG RTL under runs/avg_rtl_sources/avg_td_scaler.sv`,
+`scripts/main_flow.py --avg transition` and `scripts/test_main_flow.py --avg transition`.
+The action path now includes stable squashed-Gaussian log probability and its
+entropy derivative. The actor's second head remains **log variance**, so the
+reparameterized log-variance derivative includes the one-half factor. Supplying
+alpha=0 preserves the earlier -Q-only component interface.
+
+The integrated controller evaluates a next-state action/value with frozen
+parameters, forms `target = reward + discount * (Q_next - alpha * logp_next)`,
+and stops gradients through that target. It reconstructs the current actor
+context with the saved observation and identical supplied noise, then evaluates
+`alpha * logp - Q`. It propagates the critic's action derivative and entropy
+term into local actor learning, updates the actor, reconstructs the unchanged
+current critic context, and updates the critic from
+`((target - Q_current) / sigma)^2`. The executed action stays saved throughout;
+next-state evaluation and the updated actor cannot replace it. Assertions check
+recomputed actions/log probabilities and unchanged current critic value.
+
+`avg_td_scaler.sv` implements the original entropy-adjusted episode return,
+three Welford statistics, termination-only return samples/reset, variance floor
+and sigma fallback. Statistics samples round to the original float32
+significand (nearest, ties even); statistics themselves use wide fixed point.
+Only terminated suppresses target bootstrapping. Truncation metadata in the
+synthetic stream does not alter that original update API.
+
+The complete bridge declares signed 64-bit Q*.40 values, signed 128-bit
+Q*.80 Adam moments, and signed 128-bit Q*.40 statistics. This is a distinct
+precision contract from earlier Q*.48 component gates. Its acceptance criterion
+was declared before evaluation: every numeric element must satisfy
+`abs(candidate-reference) <= 1e-6 + 1e-5 * abs(reference)`. The independent
+reference has its own float64/autograd graph, original float32-sampled scaler,
+and independent PyTorch Adam instances. The candidate uses explicit integer
+operations and local PC propagation, without autograd or reference gradients.
+A separate regression compares a full update to the original float32 AVG
+implementation with a supplied identical random draw.
+
+Completed evidence:
+
+| Report | Scope | Outcome |
+| --- | --- | --- |
+| `runs/avg_transition_numeric_initial/audit.json` | H=3, obs=17, actions=6, 100 full integer updates | PASS; zero saturations; maximum tolerance ratio 0.064469 |
+| `runs/avg_transition_rtl_100/audit.json` | H=3, obs=17, actions=6, 100 full RTL updates; 25 neuron tiles / 202 parameters | PASS; 87,100 exact RTL checks; 60,509 cycles; zero saturations |
+| `runs/avg_transition_rtl_v2/audit.json` | H=2, obs=3, actions=2, 16 full RTL updates | PASS; 3,632 exact RTL checks; 5,942 cycles; zero saturations |
+| `runs/avg_transition_fullwidth_numeric/audit.json` | Captured original H=256 actor/critic, obs=17, actions=6, 16 full integer updates | PASS; zero saturations; maximum tolerance ratio 0.352669; RTL not run |
+
+Checks include actions/log probabilities, target and current/next values,
+policy/critic losses, sigma, episode return, all statistic counts/means/M2,
+head errors, both networks' weights/gradients/moments and optimizer powers.
+The first numeric audit predates adding loss-output comparisons; the RTL and
+full-width gates include them. Sources, transitions, generated testbench and
+expected-state memory are archived and SHA-256 bound in each report. All
+recorded hashes in all four completed reports were rechecked successfully.
+Later synthesis-only assertion guards and a neuron hierarchy-preservation
+attribute do not change arithmetic; archived source hashes identify each gate.
+
+All **59 AVG tests pass**. The seven new regressions cover native distribution
+log probability and entropy gradients, the original float32 full update,
+float32 statistic sample rounding/ties, terminal sigma-floor behavior,
+termination-only bootstrapping and both optimizer updates, context consumption,
+absence of candidate autograd, and repeated-update/evidence protection.
+The first RTL build stopped on explicit-width conversion warnings in the
+scaler; those casts were corrected without changing the numerical criterion.
+Its failure remains recorded in `runs/avg_transition_rtl_initial/audit.json`.
+
+Physical work targets the complete computation, not the old standalone MAC.
+`runs/avg_full_physical/structural_audit.json` confirms **seven neuron instances**
+for the minimum OBS=1, ACTIONS=1, HIDDEN=1 learner. Native sv2v/Yosys import,
+process lowering and structural checks passed. The coarse hierarchy contains
+21,263 operators, including 51 divisions and 234 multiplications, before
+technology mapping. These are operator counts, not standard-cell counts,
+area or timing. Full-width RTL, embodied gait acquisition, external-noise
+replacement and post-layout signoff remain unestablished.
+
+The 100-update RTL gate took 868.6 seconds including compilation; actual
+simulation took 18.5 seconds. Its maximum numeric tolerance ratio was 0.064469.
+This is functional cycle-count evidence, not a clock-frequency or throughput
+measurement. The testbench compilation cost should be reduced before scaling
+these audits much further.
+
+
+OpenLane physical attempts (cached ARM64 v1.0.2, local sky130A, four CPU / 8 GiB
+container bounds):
+
+- `runs/avg_full_openlane/attempt.json`: initial invocation failed because this
+  cached flow does not support the newer `-to` command option. The runner now
+  uses an interactive Tcl script with explicit stage commands.
+- `runs/avg_full_openlane_v2/attempt.json`: synthesis exited abnormally after
+  591.2 seconds, before mapping. The final Yosys log was in SAT-based `SHARE`;
+  the flow's error handler itself raised a missing `PWD` exception, so the
+  underlying Yosys exit cause is not established. This is not an area result
+  or proof of an out-of-memory failure.
+- `runs/avg_full_openlane_no_sat/attempt.json`: a separately hashed synthesis
+  override skips only the unconditional SAT sharing pass. With a 180-second
+  limit, the attempt reached structural CHECK (zero problems) and OPT_EXPR,
+  then timed out before mapping. It therefore does not establish whether
+  skipping SHARE resolves the original failure. The container was stopped.
+
+The current physical runner also sets the actual container working directory
+and `PWD`, preserves completed attempts, and returns nonzero on failure/timeout.
+The earlier attempts retain their original command records. No synthesis job
+is left running. **Mapped cell area, timing, floorplan, placement/routing and
+physical signoff remain open.** The immediate physical work is to obtain a
+bounded mapped result from the coarse netlist, diagnose arithmetic cost and
+then evaluate clocked local arithmetic reuse if needed. The functional parity
+gates above must remain intact through those changes.
+
+
+## Small closed-loop AVG learning demonstration (2026-10-24)
+
+The complete learner is now connected to a real Gymnasium environment through
+an interactive clocked RTL simulator, rather than a precomputed replay
+trajectory. The demonstration topology is **15 neuron tiles / 63 parameters**:
+actor has two three-neuron feature layers and two scalar heads (8 neurons / 32
+parameters); critic has two three-neuron feature layers and a scalar value head
+(7 neurons / 31 parameters). The existing local PC/Adam tiles and complete
+`avg_transition.sv` controller are retained without arithmetic changes.
+
+Task definitions and acceptance criteria are written before each experiment.
+Standard Pendulum-v1 swing-up was tested first. Seed-7 float32 development
+runs did not meet the declared -500 final-return threshold: the initial
+20,000-step run ended at -1404.57 from -1435.41; a longer 100,000-step run
+ended at -965.32; a higher-rate alternative ended at -1597.02. Those failures
+are preserved in `runs/avg_pendulum_initial`,
+`runs/avg_pendulum_development_long` and
+`runs/avg_pendulum_development_fast`. No standard swing-up success is claimed.
+
+The smaller **UprightBalance** variant is explicitly different. Pendulum
+physics are unchanged, initial angle/velocity are uniform in [-0.1, 0.1],
+falling beyond 0.5 radians terminates the episode, and the horizon is 200
+steps. Reward is -5 on falling, otherwise
+`1 - angle^2 - .05*velocity^2 - .001*torque^2`. Observations use fixed
+`[cos(angle), sin(angle), velocity/8]` scaling; torque is `2*tanh_output`;
+learning reward is raw reward times 0.1. Only termination suppresses
+bootstrapping; time-limit truncation resets the environment while retaining it.
+
+`avg_replication.py --pendulum-legacy` preserves the original AVG update and replaces generic
+MultivariateNormal factorization with an analytic diagonal-Gaussian actor.
+Native-distribution tests check actions, log probability, every actor gradient,
+a full update and optimizer state against the original implementation. The
+log-variance convention, Adam betas (0, .999), per-transition updates and both
+network identities are preserved. Pendulum-specific hyperparameters are
+explicit, distinct from the Walker configuration; there is no replay, target
+network, transferred trained policy or teacher gradient.
+
+The first balancing development seed reached nearly 200 but later collapsed.
+The initial float32 confirmation (`runs/avg_balance_heldout_initial`) used
+training seeds 31/43/59, ten evaluation resets 20000..20009 and a fixed
+40,000-update endpoint. Final mean return was **199.806663**, versus
+**8.780261** for frozen initial policies. Its final-checkpoint gate passed;
+intermediate failures remain in the curves. This is not long-term training
+stability evidence.
+
+### First complete live RTL behavioral result
+
+`runs/avg_balance_live_rtl_initial/audit.json` contains **120,000 live
+interactions**, 40,000 per seed, **1,089,514 exact checks**, no saturation and
+no integration failure. Actor learning rate .001, critic .007, alpha .001,
+gamma .99, signed 64-bit Q*.40 values and the existing wide Adam/scaler state.
+The initial live smoke test (`runs/avg_balance_rtl_smoke/audit.json`) also
+passed integration, with 58,852 checks across 200 updates; its behavioral gate
+correctly remained false.
+
+The persistent Verilator process takes initial configuration and then live
+observation/noise/reward/termination commands. The environment is stepped
+using the **action actually read from RTL**, before the integer checker is
+advanced. RTL computes all gradients and adaptive updates. Every action/log
+probability and transition output is checked; complete weights, gradients,
+moments, powers and scaler state are checked for the first ten updates and
+every 100 updates thereafter. Evaluation uses zero-noise RTL actions, discards
+pending context by an idempotent write of an existing bias through the existing
+configuration interface, and verifies complete adaptive-state equality before
+and after. Neither evaluation nor the checker writes learned values into RTL.
+
+Despite exact arithmetic agreement, this run **failed its behavioral gate**:
+
+| Training seed | Frozen initial return | Final RTL return |
+| --- | ---: | ---: |
+| 31 | 7.589878 | 0.430636 |
+| 43 | 5.226129 | 4.358215 |
+| 59 | 13.524775 | 9.452226 |
+
+Seed 31 reached 199.818459 at 10,000 updates, and seed 59 reached 199.663088
+at 20,000, but both deteriorated with further learning. Mean final return was
+4.747026. There is positive evidence of learning at those checkpoints, but
+no retained three-seed success at the declared endpoint. The differing
+float32 and fixed-point trajectories are not substituted for one another.
+
+`main_flow.py --avg numerics` reconstructed the exact pre-update weights from the
+saved gradients, second moments and Adam powers, then evaluated independent
+float64 gradients at those same parameter/input states. All **12 recorded
+10,000-update checkpoints** passed the preexisting per-element numeric
+criterion (atol=1e-6, rtol=1e-5). This isolates tested arithmetic accuracy from
+divergence between autonomously evolving control trajectories.
+`gradient_numerics.json` is a companion diagnostic; original audited files
+remain unchanged. `runs/avg_balance_presentation_initial_v2/demo.html` includes
+the full curves and selectable recorded checkpoints, including failures.
+
+### Smaller learning rates and process-launcher repair
+
+Seed-7 integer-model development compared actor/critic rates .0003/.0021,
+.0001/.0007, and .0001/.0007 with higher entropy alpha .01. The .0001/.0007,
+alpha .001 candidate retained returns 197.09, 199.98, 199.71 and 199.97 at
+30k/40k/50k/60k updates. These are one-seed development results, not held-out
+confirmation. The .0003/.0021 alternative again deteriorated by 60k.
+
+The first concurrent confirmations aborted during PyTorch/OpenMP initialization
+with `OMP: Error #179: Function Can't open SHM failed` (SIGABRT / return -6),
+before training. The launcher imported PyTorch indirectly merely to obtain
+ROOT. Replacing that import with a standard-library Path expression kept the
+parent free of OpenMP initialization; all three two-step worker smoke tests
+then completed normally (`runs/avg_batch_crash_fix_smoke`). The launcher now
+also rejects programmatic use after PyTorch initialization. Two regression
+tests enforce the clean import and fail-fast guard. Aborted experiment reports
+are preserved in `runs/avg_balance_integer_heldout_slow` and
+`runs/avg_balance_software_heldout_slow`.
+
+Corrected confirmations use new training seeds **61/73/89**, separate evaluation
+resets **30000..30009**, a fixed **60,000-update** budget, actor/critic rates
+**.0001/.0007**, alpha **.001**, and gamma **.99**. The declared gate requires
+mean final return >=150, mean paired improvement >=75, at least two thirds of
+seeds improving by >=50, and mean return >=150 at **each of the final three**
+evaluation checkpoints (40k/50k/60k). Independent workers have separate RNGs,
+environments and learner state; concurrent seeds are not training minibatches.
+One-seed worker reports remain below the minimum seed count; only the parent
+report evaluates the aggregate behavioral gate.
+
+| Training seed | Frozen initial | Float32 final | Integer-model final |
+| --- | ---: | ---: | ---: |
+| 61 | 2.643614 | 196.096176 | 197.567462 |
+| 73 | 3.213120 | 199.454222 | 197.221064 |
+| 89 | 3.737311 | 199.250368 | 10.028470 |
+
+`runs/avg_balance_software_heldout_slow_v2/audit.json`: **PASS**, final mean
+198.266922; last-three aggregate means 199.007628, 198.350717, 198.266922.
+`runs/avg_balance_integer_heldout_slow_v2/audit.json`: **FAIL behavioral gate**,
+final mean 134.938998; last-three aggregate means 134.732942, 135.560988,
+134.938998. Two seeds retained useful behavior at all three checkpoints; the
+third did not learn sufficiently. No runtime aborts occurred in either corrected
+confirmation. This candidate has useful small-network behavior but is not a
+reliable all-seed success. The matching live RTL confirmation is recorded below.
+
+All **69 tests pass**, including the live simulator regression, native actor
+and full-update parity, evaluation-state preservation, real failure termination,
+short-run rejection, source-hash protection, saved-Adam pre-weight
+reconstruction, last-checkpoint retention gate and launcher crash regressions
+(`runs/avg_balance_tests_v2.log`). This is simulation evidence, not FPGA/silicon
+operation, full-size AVG gait acquisition, or measured area/power/frequency.
+
+
+### Completed smaller-rate live RTL confirmation and shareable artifact
+
+`runs/avg_balance_live_rtl_slow/audit.json` completed without runtime crashes:
+**180,000 live transitions**, 60,000 per seed, **1,641,578 exact RTL checks**,
+zero saturations and no integration failure. Three concurrent independent
+workers completed in 369.9 seconds including checking and evaluations; this
+is simulator runtime, not a measured hardware clock or throughput. Final RTL
+returns exactly matched the autonomous integer-model predictions:
+
+| Seed | Initial RTL return | Final RTL return | Last 40k/50k/60k evaluation returns |
+| --- | ---: | ---: | --- |
+| 61 | 2.643614 | 197.567462 | 196.528623 / 197.775681 / 197.567462 |
+| 73 | 3.213120 | 197.221064 | 199.895723 / 199.623364 / 197.221064 |
+| 89 | 3.737311 | 10.028470 | 7.774480 / 9.283919 / 10.028470 |
+
+**Two seeds retained useful control; the aggregate behavioral gate FAILED.**
+Mean final return was 134.938998, below the predeclared 150 threshold; it was
+not relabeled as a three-seed success. The unreliable seed remains part of the
+plots and reported aggregate. The floating-point/integer behavior difference
+shows sensitivity of autonomous learning under these configurations; it does
+not by itself establish a single numerical cause for the weak seed.
+
+`integer_equivalence.json` verifies identical autonomous transitions across
+all **180,000 steps**, all **18 saved complete adaptive-state checkpoints**,
+and every evaluation-history value between the independently run integer and
+live RTL experiments. `gradient_numerics.json` independently checks all 18
+recorded gradients against float64 at the same reconstructed pre-update state;
+all pass the unchanged per-element numerical criterion. Every hash recorded
+in the three worker evidence manifests and parent child-audit manifest was
+rechecked successfully. Companion diagnostics do not replace or modify the
+original audit files. The six-transition concurrent smoke also passed exact
+independent-loop equivalence (`runs/avg_balance_rtl_batch_smoke`).
+
+The completed presentation is:
+
+- `runs/avg_balance_presentation_slow/demo.html`: standalone offline HTML,
+  actual RTL-recorded before/after trajectories, play/pause, time seek and
+  selection of all six recorded checkpoints, complete three-seed curves,
+  final scores and neuron-owned weight changes. It explicitly says the
+  aggregate gate did not pass. Default visualization uses the first
+  predeclared training seed (61) and first evaluation reset (30000).
+- `before_after.gif`: 100-frame, 900x470 before/after animation from those
+  recorded RTL trajectories; not a reconstructed software controller.
+- `learning_curves.png`, `before_after.png`, `weight_changes.png`:
+  standalone plots; manifest binds the artifacts, generator and input audits.
+
+The curves were visually inspected. The HTML JavaScript passed Node syntax
+checking and an interaction check for playback, seeking, checkpoint selection
+and recorded trajectory rendering. GIF dimensions/frame count and all
+presentation hashes were verified. All experiment workers stopped normally;
+no training or RTL simulator process is intentionally left running.
+The Python crash repair is complete; reliable learning across seeds remains
+an open algorithm/precision/task-capacity question. Physical implementation
+and full-size gait acquisition remain separate open gates.
+
+### Normalized AVG balance acquisition and frozen deployment
+
+The next behavioral investigation restored online observation normalization
+and tested more capacity before demanding another tiny RTL demonstration.
+These are task-specific software experiments, not reproductions of a published
+Pendulum benchmark. All preserve the original AVG.update and separate Adam
+betas (0,.999); no replay, target network, teacher policy or LQR controller was
+introduced.
+
+The successful protocol is recorded before training in
+`runs/avg_balance_normalized_h8_deployment_confirmed/protocol.json`:
+
+- Local UprightBalance physics/reward/reset/fall conditions remain explicit.
+  Raw balance reward is used; the earlier 0.1 reward multiplier is removed.
+- Gymnasium NormalizeObservation updates only during training. Evaluation
+  applies frozen copied running statistics to raw observations.
+- Actor and critic each use two eight-unit hidden layers. Initial actor and
+  critic learning rates are .0003/.001, alpha .001, gamma .99, no rate decay.
+- Evaluate 20 resets, seeds 80000–80019, every 2,000 updates. End acquisition
+  at the first three consecutive evaluations with all episodes lasting 200
+  steps and mean return >=180. Maximum acquisition budget is 40,000 updates.
+- Deploy the frozen actor and observation statistics on 100 previously unseen
+  resets, seeds 100000–100099. Every training seed must complete all episodes
+  and attain mean return >=180. This acquisition/deployment criterion differs
+  explicitly from the earlier constant-training 190-point score criterion.
+
+All five independently initialized learners passed:
+
+| Training seed | Acquisition updates | Fresh mean return | Full fresh episodes | Falls |
+| --- | ---: | ---: | ---: | ---: |
+| 307 | 12,000 | 191.306191 | 100/100 | 0 |
+| 311 | 24,000 | 198.832378 | 100/100 | 0 |
+| 313 | 12,000 | 183.885218 | 100/100 | 0 |
+| 317 | 8,000 | 199.507678 | 100/100 | 0 |
+| 331 | 8,000 | 197.167811 | 100/100 | 0 |
+
+Fresh mean across seeds: **194.139855/200**. All 500 episodes lasted 200 steps;
+raw recorded next-state angles independently confirm zero crossings of the
+0.5-radian fall boundary, including on the final step. Frozen initial actors
+through the same final normalizers average **6.530600/200**. Thus the new
+normalizer alone does not account for the successful deployed controllers.
+The local confirmation completed in 70.975 seconds, including training and
+evaluations. This is software runtime, not measured hardware throughput.
+`checkpoint_replay.json` separately verifies all archived source hashes and
+reloads each final checkpoint: all 500 fresh episode returns reproduce exactly,
+with no terminations and 243 actor/critic parameters per learner.
+
+`avg_replication.py --pendulum-report` generates `behavior_summary.json` and the
+visually inspected `learning_summary.png`, including all seeds, every declared
+checkpoint, frozen initial comparisons, worst returns and episode lengths.
+Training sources and Gymnasium environment/normalizer sources are archived
+and hashed. Saved checkpoints preserve actor, critic, optimizer, TD scaler,
+normalizer and RNG state; they are not exact environment-resume checkpoints.
+Five focused tests verify normalization, copied/frozen statistics, evaluation
+state preservation, rejection of inadequate retention/fresh evaluations,
+checkpoint contents and deployment criteria, including final-step failure.
+
+The first acquisition/deployment development run used the same five training
+seeds and fresh resets 90000–90099; its 500 episodes also had no falls. That
+run predates a correction to generic gate metadata: its explicit deployment
+rule specified 180, but an unused generic fresh-score field still said 190.
+Use the **confirmed** directory above, whose metadata agrees with the actual
+deployment rule and which uses a separate fresh reset set. The 32-unit
+deployment comparison `avg_balance_normalized_h32_deployment_validation`
+also passed all five seeds and 500 fresh episodes, mean fresh return 196.713384.
+
+Failed and limited results remain separate:
+
+- `avg_balance_normalized_h8_validation`: fixed 40k update budget, no stopping,
+  failed score/retention gate. Seed 113 learned then collapsed; seed 139
+  remained upright but scored about 185, below the declared 190 target.
+- `avg_balance_normalized_h32_validation`: all five final controllers survived
+  all 500 fresh episodes (mean 198.178489), but the continued-training retention
+  gate FAILED because seed 127 collapsed at 30k and recovered at 40k.
+- `avg_balance_normalized_h8_decay_dev` retained the formerly collapsing seed
+  for all 100 fresh episodes, but scored about 186 and failed the 190 target.
+  The independent five-seed `avg_balance_normalized_h8_decay_validation` also
+  failed. A preset decay alone is not a demonstrated solution.
+- Standard, unmodified Pendulum-v1 swing-up development at widths 64/256,
+  including a 200k-update run, did not meet its score criterion. These outcomes
+  are not relabeled as balancing or as successful paper reproductions.
+
+The result establishes **learned local balance followed by frozen deployment**,
+not indefinite stability while updating. It is software evidence. The new
+eight-unit protocol requires 35 neuron tiles/243 parameters if mapped directly;
+integer/RTL behavioral confirmation with the same normalization and stopping
+rule remains to be done. Existing RTL arithmetic and older closed-loop
+evidence are preserved separately. No FPGA, silicon, physical area/timing or
+full-size gait-learning claim follows from this run.
+
+Reproduce the successful experiment in a fresh directory:
+
+```sh
+PYTHONPYCACHEPREFIX=/tmp/avg-pycache /usr/bin/python3 scripts/avg_replication.py --pendulum \
+  --output runs/avg_balance_normalized_h8_reproduction --task balance \
+  --seeds 307 311 313 317 331 --steps 40000 --eval-every 2000 --hidden 8 \
+  --actor-lr .0003 --critic-lr .001 --alpha .001 \
+  --eval-seed-start 80000 --eval-episodes 20 \
+  --fresh-seed-start 100000 --fresh-episodes 100 --stop-when-balanced
+```
+
+
+### Confirmed normalized eight-unit learning in the integer model and RTL
+
+The successful software acquisition/deployment protocol was carried into the
+existing integer model and RTL without changing its equations, hyperparameters,
+training seeds, validation resets, fresh evaluation resets or stopping rule.
+All changes stay in the four maintained Python files. `main_flow.py --avg
+pendulum` shares one environment/protocol runner between the two backends;
+`openlane_flow.py --avg-pendulum-batch` launches independent seed workers from
+a stdlib-only parent, preserving the earlier Python/OpenMP crash repair.
+
+Both experiments PASSED:
+
+- `runs/avg_normalized_h8_integer_confirmation`: all five learners and all 500
+  fresh episodes passed, mean return 195.579396/200; 117.07 seconds locally.
+- `runs/avg_normalized_h8_live_rtl_confirmation`: all five learners and all 500
+  fresh episodes passed, **64,000 learning updates**, **1,597,938 exact checks**,
+  mean return 195.579396/200; 540.87 seconds locally, excluding the simulator
+  build. No worker integration failure occurred.
+
+| Seed | Integer/RTL acquisition updates | Fresh return, both backends | Full fresh episodes | RTL exact checks |
+| --- | ---: | ---: | ---: | ---: |
+| 307 | 10,000 | 198.500179 | 100/100 | 259,246 |
+| 311 | 26,000 | 196.986279 | 100/100 | 596,674 |
+| 313 | 12,000 | 185.771614 | 100/100 | 295,976 |
+| 317 | 8,000 | 199.116065 | 100/100 | 223,100 |
+| 331 | 8,000 | 197.522843 | 100/100 | 222,942 |
+
+The simulator in `runs/avg_normalized_h8_rtl_build` instantiates 35 neuron tiles
+and 243 weights/biases, using signed 64-bit values with 40 fractional bits and
+the existing wide moment/scaler arithmetic. Every experiment starts with
+untrained random weights and zero adaptive state. RTL actions determine the
+next environment transition before the independent checker runs; the checker
+never supplies trained weights, gradients or updates. Observation running
+statistics, Gaussian samples, simulated physics and the stopping decision are
+host services. Every evaluation freezes host observation statistics and checks
+that complete learner adaptive state is unchanged.
+
+Integer and RTL trajectories are compared independently, including logged
+transitions, complete adaptive-state/normalization checkpoints, evaluation
+histories, fresh returns and cold replay of deployed actor weights. The final
+`integer_equivalence.json` PASSED all 64,000 transitions, all 37 initial/update
+checkpoints and all 500 fresh episodes; deployed policy replay reproduced every
+return exactly. `gradient_numerics.json` PASSED at all 32 update checkpoints.
+`source_verification.json` verified every worker audit/protocol and all 20
+archived worker source files in each backend. The fresh
+recordings also retain termination flags and raw states, allowing a separate
+fall-boundary check including the final step. Saved gradients are compared
+against float64 at identical reconstructed pre-update fixed-point states;
+these checks do not assert identical autonomous float32/software trajectories.
+
+The repeated float32 software and fixed-point runs can acquire at different
+steps; their configuration and acceptance rule are the same. Seed 311's
+fixed-point run includes a validation fall at 20k, so the original three-clean-
+checkpoint rule correctly continues learning until 26k. No failed checkpoint
+or seed is dropped. This establishes learned local upright balance followed
+by frozen deployment; it does not establish standard swing-up, indefinite
+online stability, FPGA/silicon operation or physical timing/area.
+
+The consolidated suite ran 75 checks (one live-session test initially skipped);
+that live-session test was then run separately against the new eight-unit
+simulator and passed. A new environment-boundary regression independently
+replays normalized observations/rewards and rejects an incomplete run. The
+20-transition integer/RTL smoke also matched exactly before the full runs.
+
+To reproduce in fresh run directories using the recorded software protocol:
+
+```sh
+python3 scripts/main_flow.py --avg session \
+  --output runs/avg_normalized_h8_reproduction_build --hidden 8 \
+  --actor-lr .0003 --critic-lr .001 --alpha .001 --gamma .99
+python3 scripts/openlane_flow.py --avg-pendulum-batch --backend integer \
+  --output runs/avg_normalized_h8_integer_reproduction
+python3 scripts/openlane_flow.py --avg-pendulum-batch --backend rtl \
+  --build-dir runs/avg_normalized_h8_reproduction_build \
+  --output runs/avg_normalized_h8_rtl_reproduction
+```
+
+The default reference protocol is
+`runs/avg_balance_normalized_h8_deployment_confirmed/protocol.json`; an explicit
+`--reference-protocol` can supply that recorded file elsewhere. The physical
+preparation below now targets the actual 35-tile topology.
+
+### Verified Pendulum learner: synthesis preparation
+
+The default `openlane_flow.py --avg-physical` wrapper now instantiates the
+successful OBS=3, ACTIONS=1, HIDDEN=8 learner, with matching Q40 constants,
+compact configuration ports and a source comparison against the successful
+learning simulator. Native Yosys hierarchy/procedure checks confirm **35 neuron
+instances and 243 weights/biases** in
+`runs/avg_pendulum_synthesis_signed/coarse_audit.json`.
+
+Checking the converted Verilog exposed a signedness loss in sv2v's packed-array
+lowering. Widening a negative bias or gradient array element zero-extended it;
+initial inference passed, but the first update corrupted subsequent actions.
+Both Icarus and Verilator reproduced the raw-conversion failure. Three explicit
+`$signed` casts repair the conversion without changing the learning RTL.
+`conversion.json` preserves the raw/fixed hashes and replacement count.
+The repaired converted wrapper passes **4,090 exact checks** across initial
+state and three complete updates, including all configured parameters,
+gradients, optimizer state, TD-scaler state and a terminal transition. The
+original eight SV sources remain identical to the successful learning build.
+
+The coarse audit counts 64,232 operators before optimization, including 126
+128-bit dividers and 35 256-bit dividers. These count elaborated operator
+instances, not mapped standard cells or physical area. The initial raw attempt
+in `runs/avg_pendulum_synthesis` was deliberately stopped after the conversion
+regression failed; its return code 137 is not evidence of an out-of-memory kill.
+
+The corrected cached OpenLane attempt stopped at its 360-second limit during
+coarse synthesis, before technology mapping. Current native Yosys rejected a
+packed output port in `opt_hier`, so a separate flattened retry preserves that
+failure and uses ordinary constant propagation. Its first optimization reduces
+the design to **41,215 word-level operators**, with 108 128-bit and 35 256-bit
+divider operators remaining. The flattened checkpoint and statistics are in
+`runs/avg_pendulum_synthesis_native_flat/optimized.il` and
+`optimized_stats.json`. Neither those counts nor the 10,000 ns input constraint
+establish mapped area or an achieved clock frequency.
+
+That first flattened native attempt was manually stopped after inspection
+showed `synth -run coarse:fine` excluded the fine stage in the installed tool;
+ABC had extracted zero gates. It is not a mapping result. The runner now uses
+`fine:check` after word optimization, requires `check -mapped -assert`, and
+supports `--resume-optimized`. The corrected attempt resumes the checkpoint in
+`runs/avg_pendulum_synthesis_native_map` with a 180-second limit and a monitored
+2 GiB process-tree RSS limit. Its script, input hashes and attempt record retain
+the actual outcome.
+
+The corrected resume reached **TECHMAP gate lowering** and timed out after
+180.57 seconds, before standard-cell mapping. Peak monitored process-tree RSS
+was 1,564,213,248 bytes (1.46 GiB), below its 2 GiB cap; this was a timeout,
+not a memory-limit termination. No mapped cell count, area, achieved clock or
+physical timing result is available. All synthesis jobs were stopped.
+`runs/avg_pendulum_synthesis_signed/synthesis_summary.json` binds the valid
+conversion/structural checks, optimization statistics and bounded attempts by
+hash. The next hardware work is profiling and scheduling the wide division
+and square-root arithmetic across cycles while preserving fixed-point results.

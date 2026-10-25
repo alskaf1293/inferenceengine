@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""OpenLane/signoff helpers for main_flow.py."""
+"""Physical-flow helpers and stdlib-only experiment launcher for main_flow.py."""
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
-import math
-import os
-import re
-import shutil
-import subprocess
-import csv
 from pathlib import Path
+import subprocess
+import time
+import os
+import shutil
+import sys
+
+import math
+import re
+import csv
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1584,3 +1589,547 @@ def run_orfs_direct_droute_parent(
     if not gds.exists():
         raise SystemExit(f"ORFS stream-out did not produce GDS: {gds}")
     return gds
+
+
+# Consolidated AVG tools.
+avg_physical_flow_IMAGE = 'ghcr.io/the-openroad-project/openlane:ff5509f65b17bfa4068d5336495ab1718987ff69-arm64v8'
+
+def avg_physical_signed_arrays(text):
+    """Restore signed q_t array-element widening after sv2v packs array ports."""
+    pattern=r'sv2v_cast_128_signed\(((?:gradients_o|weights_o)\[[^\]]+\])\)'
+    fixed,count=re.subn(pattern,lambda match:'sv2v_cast_128_signed($signed('+match.group(1)+'))',text)
+    if count!=3:raise ValueError(f'Unexpected sv2v signed-array cast pattern count: {count}')
+    return fixed,count
+
+
+def avg_physical_flow_prepare(output, *, topology='pendulum', clock_period_ns=10000.):
+    from main_flow import emit_avg_rtl, avg_transition_bridge_SOURCES, avg_tile_bridge_Fixed
+    emit_avg_rtl()
+    output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True)
+    if (output/'preparation.json').exists():raise FileExistsError('Choose a fresh physical output directory')
+    if topology=='pendulum':
+        evidence=ROOT/'runs/avg_normalized_h8_live_rtl_confirmation'
+        audit=json.loads((evidence/'audit.json').read_text());protocol=json.loads((evidence/'protocol.json').read_text())
+        if not audit['passed'] or audit['backend']!='rtl':raise ValueError('Expected the passed normalized RTL learning evidence')
+        config=protocol['config'];obs=config['obs_dim'];actions=config['action_dim'];hidden=config['hidden_units']
+        if (obs,actions,hidden)!=(3,1,8):raise ValueError('Expected the verified 35-tile topology')
+        top='avg_pendulum_learner'
+        build=ROOT/'runs/avg_normalized_h8_rtl_build'
+        for source in avg_transition_bridge_SOURCES:
+            if source.read_bytes()!=(build/'sources'/source.name).read_bytes():raise ValueError('RTL differs from verified simulator sources')
+    elif topology=='minimal':
+        config={'obs_dim':1,'action_dim':1,'hidden_units':1,'alpha':.3,'gamma':.99,'beta2':.999,'actor_lr':1.1e-5,'critic_lr':7.7e-5}
+        obs=actions=hidden=1;top='avg_transition_minimal';evidence=None
+    else:raise ValueError('Unknown physical topology')
+    if clock_period_ns<=0:raise ValueError('Clock period must be positive')
+    q=avg_tile_bridge_Fixed(40);neuron_bits=max(1,(max(hidden,2*actions)-1).bit_length());index_bits=max(1,max(hidden,obs+actions).bit_length())
+    ports=['input logic clk,rst_n,cfg_we,cfg_role,act_i,update_i,terminated_i',
+        'input logic [1:0] cfg_layer',f'input logic [{neuron_bits-1}:0] cfg_neuron',f'input logic [{index_bits-1}:0] cfg_index',
+        'input avg_fixed_pkg::q_t cfg_value,noise,next_noise,reward']
+    ports += ['input avg_fixed_pkg::q_t '+','.join(f'{prefix}_{i}' for i in range(obs)) for prefix in ('observation','next_observation')]
+    ports += ['output logic busy_o,done_o','output avg_fixed_pkg::q_t action_o,log_prob_o,td_error_o,sigma_o,policy_loss_o','output avg_fixed_pkg::wide_t critic_loss_o']
+    lines=['`timescale 1ns/1ps',f'module {top}(\n '+',\n '.join(ports)+'\n);','import avg_fixed_pkg::*;',
+        f'q_t obs[{obs}],xi[1],nobs[{obs}],nxi[1],action[1];',
+        'assign xi[0]=noise;assign nxi[0]=next_noise;assign action_o=action[0];']
+    for i in range(obs):lines += [f'assign obs[{i}]=observation_{i};assign nobs[{i}]=next_observation_{i};']
+    lines += [f'avg_transition #(.OBS({obs}),.ACTIONS({actions}),.HIDDEN({hidden})) engine(',
+        '.clk,.rst_n,.cfg_we,.cfg_role,.cfg_layer(integer\'(cfg_layer)),.cfg_neuron(integer\'(cfg_neuron)),.cfg_index(integer\'(cfg_index)),.cfg_value,',
+        '.act_i,.update_i,.terminated_i,.observation_i(obs),.noise_i(xi),.next_observation_i(nobs),.next_noise_i(nxi),.reward_i(reward),']
+    constants={'alpha':config['alpha'],'gamma':config['gamma'],'slope':.01,'floor':1e-8,'beta2':config['beta2'],
+        'actor_lr':config['actor_lr'],'critic_lr':config['critic_lr'],'epsilon':1e-8}
+    lines += [','.join(f'.{key}_i(64\'sd{q.encode(value)})' for key,value in constants.items())+',',
+        '.busy_o,.done_o,.action_o(action),.log_prob_o,.td_error_o,.sigma_o,.policy_loss_o,.critic_loss_o);','endmodule']
+    wrapper=output/(top+'.sv');wrapper.write_text('\n'.join(lines)+'\n')
+    sources=output/'sources';sources.mkdir()
+    for source in [*avg_transition_bridge_SOURCES,Path(__file__).resolve(),ROOT/'scripts/main_flow.py',ROOT/'scripts/avg_replication.py']:
+        shutil.copyfile(source,sources/source.name)
+    converted=output/(top+'.v')
+    command=['sv2v','--define=SYNTHESIS','--define=AVG_FRAC=40','--top='+top,*[str(sources/p.name) for p in avg_transition_bridge_SOURCES],str(wrapper)]
+    start=time.monotonic()
+    with converted.open('w') as dest,(output/'sv2v.log').open('w') as log:
+        subprocess.run(command,stdout=dest,stderr=log,check=True,timeout=120)
+    raw=converted.read_text();fixed,signed_fixes=avg_physical_signed_arrays(raw)
+    (output/(top+'.raw.v')).write_text(raw);converted.write_text(fixed)
+    conversion={'raw_sha256':hashlib.sha256(raw.encode()).hexdigest(),'fixed_sha256':hashlib.sha256(fixed.encode()).hexdigest(),
+        'signed_array_widening_fixes':signed_fixes,'reason':'Preserve signed 64-bit bias/gradient array elements when widening after port packing'}
+    (output/'conversion.json').write_text(json.dumps(conversion,indent=2)+'\n')
+    flow_config={'DESIGN_NAME':top,'VERILOG_FILES':[str(converted)],'CLOCK_PORT':'clk','CLOCK_PERIOD':clock_period_ns,
+        'FP_CORE_UTIL':20,'PL_TARGET_DENSITY':.25,'SYNTH_STRATEGY':'AREA 3','SYNTH_SHARE_RESOURCES':False,
+        'RUN_CVC':False,'RUN_LINTER':False,'RUN_IRDROP_REPORT':False,'QUIT_ON_TIMING_VIOLATIONS':True,
+        'QUIT_ON_SETUP_VIOLATIONS':True,'QUIT_ON_HOLD_VIOLATIONS':True,'QUIT_ON_TR_DRC':True,
+        'QUIT_ON_MAGIC_DRC':True,'QUIT_ON_LVS_ERROR':True}
+    (output/'config.json').write_text(json.dumps(flow_config,indent=2)+'\n')
+    parameters=hidden*(obs+1)+hidden*(hidden+1)+2*actions*(hidden+1)+hidden*(obs+actions+1)+hidden*(hidden+1)+(hidden+1)
+    manifest={'schema':'avg-physical-preparation-v2','top':top,'topology':topology,'config':config,
+        'neuron_instances':4*hidden+2*actions+1,'parameters':parameters,'fraction_bits':40,
+        'cfg_neuron_bits':neuron_bits,'cfg_index_bits':index_bits,'clock_period_ns':clock_period_ns,
+        'clock_note':'Profiling constraint, not measured frequency or timing closure',
+        'learning_evidence':str(evidence) if evidence else None,
+        'learning_audit_sha256':hashlib.sha256((evidence/'audit.json').read_bytes()).hexdigest() if evidence else None,
+        'converted_sha256':hashlib.sha256(converted.read_bytes()).hexdigest(),'conversion_seconds':time.monotonic()-start,
+        'conversion_command':command,'source_sha256':{str(p.relative_to(output)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [wrapper,*sources.iterdir()]}}
+    (output/'preparation.json').write_text(json.dumps(manifest,indent=2)+'\n');return output
+
+
+def avg_physical_coarse_audit(output, timeout=120):
+    output=Path(output).resolve();manifest=json.loads((output/'preparation.json').read_text());top=manifest['top']
+    script=output/'coarse.ys';script.write_text('\n'.join([
+        f'read_verilog "{output/(top+".v")}"',f'hierarchy -check -top {top}','proc','opt_expr','opt_clean','check -assert',
+        f'tee -o "{output/"coarse_stats.json"}" stat -json -width',f'write_json "{output/"coarse_netlist.json"}"',
+        f'write_rtlil "{output/"coarse.il"}"'])+'\n')
+    start=time.monotonic();result={'stage':'coarse','command':['yosys','-Q','-T','-s',str(script)]}
+    try:
+        with (output/'coarse.log').open('w') as log:
+            process=subprocess.run(result['command'],stdout=log,stderr=subprocess.STDOUT,timeout=timeout)
+        result['returncode']=process.returncode
+        if process.returncode==0:
+            netlist=json.loads((output/'coarse_netlist.json').read_text());modules=netlist['modules'];counts={};widths={};tiles=[]
+            def walk(module,path):
+                for name,cell in modules[module].get('cells',{}).items():
+                    kind=cell['type'];where=path+'.'+name
+                    if kind in modules:
+                        if 'avg_neuron_tile' in kind:
+                            parameters=modules[kind]['parameter_default_values'];fanin=int(parameters['FANIN'],2)
+                            tiles.append({'path':where,'fanin':fanin,'weights_and_bias':fanin+1})
+                        walk(kind,where)
+                    else:
+                        counts[kind]=counts.get(kind,0)+1
+                        if kind in ('$mul','$div','$mod'):
+                            key=kind+':'+','.join(k+'='+str(int(v,2)) for k,v in sorted(cell.get('parameters',{}).items()) if k.endswith('_WIDTH'))
+                            widths[key]=widths.get(key,0)+1
+            walk(top,top)
+            result.update({'neuron_instances':len(tiles),'logical_parameters':sum(t['weights_and_bias'] for t in tiles),
+                'operators':counts,'arithmetic_widths':widths,'tiles':tiles,
+                'topology_matches':len(tiles)==manifest['neuron_instances'] and sum(t['weights_and_bias'] for t in tiles)==manifest['parameters']})
+    except subprocess.TimeoutExpired:result['timeout']=timeout
+    result['elapsed_seconds']=time.monotonic()-start;result['scope']='Pre-mapping operators only; no standard-cell area or timing claim'
+    (output/'coarse_audit.json').write_text(json.dumps(result,indent=2)+'\n');return result
+
+
+
+def avg_physical_wrapper_check(output, timeout=60):
+    from main_flow import TinyAVG,AVGConfig,avg_tile_bridge_Fixed,avg_transition_bridge_Learner,avg_rtl_session_set_controls,avg_rtl_session_bindings
+    import torch
+    output=Path(output).resolve();manifest=json.loads((output/'preparation.json').read_text());config=manifest['config']
+    if manifest['topology']!='pendulum':raise ValueError('Wrapper regression targets the verified Pendulum dimensions')
+    torch.set_num_threads(1);torch.manual_seed(307);initial=TinyAVG(AVGConfig(**config));q=avg_tile_bridge_Fixed(40)
+    model=avg_transition_bridge_Learner(initial.actor.state_dict(),initial.critic.state_dict(),q);avg_rtl_session_set_controls(model,config)
+    ports=['clk','rst_n','cfg_we','cfg_role','act_i','update_i','terminated_i','cfg_layer','cfg_neuron','cfg_index','cfg_value','noise','next_noise','reward',
+        'observation_0','observation_1','observation_2','next_observation_0','next_observation_1','next_observation_2',
+        'busy_o','done_o','action_o','log_prob_o','td_error_o','sigma_o','policy_loss_o','critic_loss_o']
+    lines=['module tb;reg clk=0;always #5 clk=~clk;',
+        'reg rst_n=0,cfg_we=0,cfg_role=0,act_i=0,update_i=0,terminated_i=0;',
+        'reg[1:0]cfg_layer=0;reg[2:0]cfg_neuron=0;reg[3:0]cfg_index=0;',
+        'reg signed[63:0]cfg_value=0,noise=0,next_noise=0,reward=0,observation_0=0,observation_1=0,observation_2=0,next_observation_0=0,next_observation_1=0,next_observation_2=0;',
+        'wire busy_o,done_o;wire signed[63:0]action_o,log_prob_o,td_error_o,sigma_o,policy_loss_o;wire signed[127:0]critic_loss_o;',
+        manifest['top']+' dut('+','.join('.'+name+'('+name+')' for name in ports)+');',
+        'initial begin #1000000;$fatal(1,"timeout");end','initial begin repeat(3)@(negedge clk);rst_n=1;']
+    literal=lambda value,width=64:f"{width}'h{value&((1<<width)-1):0{width//4}x}"
+    state_checks=0
+    def check_state():
+        nonlocal state_checks
+        for path,value in avg_rtl_session_bindings(model):
+            if path=='sigma':expression='sigma_o';width=64
+            else:
+                expression=path.replace('dut.','dut.engine.',1);width=128
+                match=re.fullmatch(r'dut\.(actor|critic)\.features\.([wmvg])([01])\[(\d+)\]\[(\d+)\]',path)
+                head=re.fullmatch(r'dut\.(actor|critic)\.h([wmvg])\[(\d+)\]\[(\d+)\]',path)
+                if match:
+                    role,bank,layer,n,i=match.groups();width=128 if bank=='v' else 64
+                    fan=(3 if role=='actor' else 4) if layer=='0' else 8
+                    expression=f'dut.engine.{role}.features.{bank}{layer}[{n}][{(fan-int(i))*width}+:{width}]'
+                elif head:
+                    role,bank,n,i=head.groups();width=128 if bank=='v' else 64
+                    expression=f'dut.engine.{role}.h{bank}[{n}][{(8-int(i))*width}+:{width}]'
+                elif '.bp' in path or '.hbp' in path:width=64
+                elif '.count[' in path:width=32
+            lines.append(f'if({expression}!=={literal(value,width)})$fatal(1,"state mismatch {path}");')
+            state_checks+=1
+    for role_id,role in enumerate(('actor','critic')):
+        net=getattr(model,role)
+        for layer,rows in [*enumerate(net.features.w),(2,net.w)]:
+            for n,row in enumerate(rows):
+                for i,value in enumerate(row):lines.append(f'@(negedge clk);cfg_we=1;cfg_role={role_id};cfg_layer={layer};cfg_neuron={n};cfg_index={i};cfg_value={literal(value)};@(negedge clk);cfg_we=0;')
+    check_state()
+    for step in range(3):
+        obs=[.95,.1,.02*step];nobs=[.96,.11,.03*step];noise=.7;next_noise=-.3;reward=.9;term=step==1
+        action,lp=model.act(obs,[noise])
+        for i,value in enumerate(obs):lines.append(f'observation_{i}={literal(q.encode(value))};')
+        lines += [f'noise={literal(q.encode(noise))};@(negedge clk);act_i=1;@(negedge clk);act_i=0;while(!done_o)@(negedge clk);',
+            f'if(action_o!=={literal(action[0])} || log_prob_o!=={literal(lp)})$fatal(1,"action mismatch step {step}");']
+        model.update(nobs,[next_noise],reward,term)
+        for i,value in enumerate(nobs):lines.append(f'next_observation_{i}={literal(q.encode(value))};')
+        lines += [f'next_noise={literal(q.encode(next_noise))};reward={literal(q.encode(reward))};terminated_i={int(term)};',
+            '@(negedge clk);update_i=1;@(negedge clk);update_i=0;while(!done_o)@(negedge clk);']
+        for name,value,width in [('td_error_o',model.td_error,64),('sigma_o',model.scaler.sigma,64),('policy_loss_o',model.policy_loss,64),('critic_loss_o',model.critic_loss,128)]:
+            lines.append(f'if({name}!=={literal(value,width)})$fatal(1,"{name} mismatch step {step}");')
+        check_state()
+    lines += [f'$display("PASS physical wrapper 243 weights 3 complete updates {state_checks+18} exact checks");$finish;end endmodule']
+    bench=output/'wrapper_tb.sv';bench.write_text('\n'.join(lines)+'\n');exe=output/'wrapper_sim'
+    command=['iverilog','-g2012','-s','tb','-o',str(exe),str(output/(manifest['top']+'.v')),str(bench)]
+    start=time.monotonic();result={'compile_command':command}
+    try:
+        built=subprocess.run(command,capture_output=True,text=True,timeout=timeout)
+        (output/'wrapper_compile.log').write_text(built.stdout+built.stderr);result['compile_returncode']=built.returncode
+        if not built.returncode:
+            sim=subprocess.run(['vvp',str(exe)],capture_output=True,text=True,timeout=timeout)
+            (output/'wrapper_simulation.log').write_text(sim.stdout+sim.stderr)
+            result.update({'simulation_returncode':sim.returncode,'passed':sim.returncode==0 and 'PASS physical wrapper' in sim.stdout,'output':sim.stdout})
+    except subprocess.TimeoutExpired:result['timeout']=timeout
+    result['elapsed_seconds']=time.monotonic()-start
+    (output/'wrapper_check.json').write_text(json.dumps(result,indent=2)+'\n');return result
+
+
+
+def avg_physical_native_map(output, liberty, timeout=360, memory_gb=2, resume_optimized=False):
+    """Profile a flattened mapping of the checked coarse design with native Yosys."""
+    import psutil
+    import signal
+    output=Path(output).resolve();liberty=Path(liberty).resolve();manifest=json.loads((output/'preparation.json').read_text());top=manifest['top']
+    if (output/'native_attempt.json').exists():raise FileExistsError('Preserve completed native mapping attempt')
+    constraint=output/'native_abc.constr';constraint.write_text('set_driving_cell sky130_fd_sc_hd__buf_1\nset_load 10\n')
+    checkpoint=output/('optimized.il' if resume_optimized else 'coarse.il')
+    prefix=[f'read_rtlil "{checkpoint}"',f'hierarchy -check -top {top}']
+    if not resume_optimized:prefix += [
+        # opt_hier in the installed version rejects a packed, partially unused
+        # array output. Flatten explicitly so constant propagation needs no
+        # hierarchy port rewriting. The structural audit retains tile ownership.
+        'setattr -mod -unset keep_hierarchy','flatten','opt','wreduce','opt',
+        f'tee -o "{output/"optimized_stats.json"}" stat -json -width',
+        f'write_rtlil "{output/"optimized.il"}"']
+    script=output/'native_map.ys';script.write_text('\n'.join(prefix+[
+        # Procedures and word-level optimization are already complete above.
+        # Start at fine lowering instead of repeating the coarse pipeline.
+        'memory_collect',f'synth -top {top} -noshare -noabc -run fine:check',
+        f'read_liberty -lib -ignore_miss_dir -setattr blackbox "{liberty}"',
+        f'dfflibmap -liberty "{liberty}"',
+        f'abc -fast -liberty "{liberty}" -constr "{constraint}" -D {manifest["clock_period_ns"]*1000:g}',
+        'setundef -zero','hilomap -hicell sky130_fd_sc_hd__conb_1 HI -locell sky130_fd_sc_hd__conb_1 LO',
+        'clean','check -mapped -assert',f'tee -o "{output/"mapped_stats.json"}" stat -json -liberty "{liberty}" -top {top}',
+        f'write_verilog -noattr -noexpr "{output/"mapped.v"}"'])+'\n')
+    yosys=['yosys','-Q','-T','-s',str(script)]
+    # macOS does not support the intended ulimit -v. Monitor the whole tool tree
+    # instead, and stop if monitoring becomes unavailable.
+    psutil.Process().children(recursive=True)
+    command=yosys
+    result={'command':command,'timeout_seconds':timeout,'resident_memory_limit_gb':memory_gb,'peak_resident_bytes':0,'liberty':str(liberty),
+        'driver_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        'script_sha256':hashlib.sha256(script.read_bytes()).hexdigest(),
+        'coarse_rtlil_sha256':hashlib.sha256((output/'coarse.il').read_bytes()).hexdigest(),
+        'input_checkpoint_sha256':hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        'resumed_optimized':resume_optimized,
+        'converted_sha256':manifest['converted_sha256'],
+        'liberty_sha256':hashlib.sha256(liberty.read_bytes()).hexdigest(),'clock_period_ns':manifest['clock_period_ns'],
+        'output_load_ff':10,'driving_cell':'sky130_fd_sc_hd__buf_1'}
+    start=time.monotonic()
+    with (output/'native_map.log').open('w') as log:
+        process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+        try:
+            while process.poll() is None:
+                resident=0
+                for child in [psutil.Process(process.pid)]+psutil.Process(process.pid).children(recursive=True):
+                    try:resident+=child.memory_info().rss
+                    except psutil.NoSuchProcess:pass
+                result['peak_resident_bytes']=max(resident,result['peak_resident_bytes'])
+                if resident>memory_gb*1024**3:
+                    result['memory_limit_exceeded']=True
+                    break
+                if time.monotonic()-start>timeout:
+                    result['timed_out']=True
+                    break
+                time.sleep(.25)
+        except psutil.NoSuchProcess:pass
+        except Exception as error:result['monitor_error']=str(error)
+        finally:
+            if process.poll() is None:
+                try:os.killpg(process.pid,signal.SIGTERM)
+                except ProcessLookupError:pass
+                try:process.wait(timeout=5)
+                except subprocess.TimeoutExpired:os.killpg(process.pid,signal.SIGKILL);process.wait(timeout=5)
+            result['returncode']=process.wait()
+    result['elapsed_seconds']=time.monotonic()-start
+    result['mapped']=result['returncode']==0 and (output/'mapped.v').exists() and (output/'mapped_stats.json').exists()
+    result['scope']='Technology-mapped synthesis profiling; no placement/routing or physical timing signoff'
+    (output/'native_attempt.json').write_text(json.dumps(result,indent=2)+'\n');return result
+
+
+def avg_physical_flow_main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output', type=Path, default=ROOT / 'runs/avg_full_openlane')
+    p.add_argument('--pdk-root', type=Path, default=Path('/Users/timoh/.ciel'))
+    p.add_argument('--image', default=avg_physical_flow_IMAGE)
+    p.add_argument('--run', action='store_true')
+    p.add_argument('--topology',choices=['pendulum','minimal'],default='pendulum')
+    p.add_argument('--clock-period-ns',type=float,default=10000.)
+    p.add_argument('--coarse-audit',action='store_true')
+    p.add_argument('--prepared',action='store_true',help='Reuse and hash-check an existing preparation')
+    p.add_argument('--check-wrapper',action='store_true')
+    p.add_argument('--native-map',action='store_true')
+    p.add_argument('--resume-optimized',action='store_true',help='Start native mapping from the saved optimized.il checkpoint')
+    p.add_argument('--liberty',type=Path,default=Path('/Users/timoh/.ciel/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib'))
+    p.add_argument('--to', default='synthesis')
+    p.add_argument('--timeout', type=int, default=600)
+    p.add_argument('--skip-sat-sharing', action='store_true', help="Skip the cached flow's unconditional SAT sharing pass; preserve all checks")
+    a = p.parse_args()
+    if a.timeout <= 0:
+        p.error('--timeout must be positive')
+    if (a.output.resolve() / 'attempt.json').exists() and not a.native_map:
+        raise FileExistsError('Use a fresh output directory; completed physical evidence is preserved')
+    if a.prepared:
+        output=a.output.resolve();manifest=json.loads((output/'preparation.json').read_text())
+        if manifest['topology']!=a.topology:raise ValueError('Prepared topology differs')
+        if hashlib.sha256((output/(manifest['top']+'.v')).read_bytes()).hexdigest()!=manifest['converted_sha256']:
+            raise ValueError('Prepared Verilog hash differs')
+        for name,digest in manifest['source_sha256'].items():
+            if hashlib.sha256((output/name).read_bytes()).hexdigest()!=digest:raise ValueError('Prepared source hash differs')
+    else:
+        output = avg_physical_flow_prepare(a.output,topology=a.topology,clock_period_ns=a.clock_period_ns)
+    if a.coarse_audit:
+        coarse=avg_physical_coarse_audit(output,min(a.timeout,180))
+        print(json.dumps({k:v for k,v in coarse.items() if k not in ('tiles','operators','arithmetic_widths')},indent=2),flush=True)
+        if coarse.get('returncode')!=0 or not coarse.get('topology_matches'):return 1
+    if a.check_wrapper or ((a.run or a.native_map) and a.topology=='pendulum'):
+        checked=avg_physical_wrapper_check(output)
+        print(json.dumps(checked,indent=2),flush=True)
+        if not checked.get('passed'):return 1
+    if a.native_map:
+        native=avg_physical_native_map(output,a.liberty,a.timeout,resume_optimized=a.resume_optimized)
+        print(json.dumps(native,indent=2),flush=True)
+        return 0 if native['mapped'] else 1
+    if a.run:
+        if a.skip_sat_sharing:
+            original = subprocess.run(['docker', 'run', '--rm', '--entrypoint', 'cat', a.image, '/openlane/scripts/yosys/synth.tcl'], capture_output=True, text=True, check=True).stdout
+            if original.count('\nshare\n') != 1:
+                raise ValueError('Unexpected cached synthesis script; refusing to patch')
+            script = output / 'synth_no_sat_share.tcl'
+            script.write_text(original.replace('\nshare\n', '\n# Bounded feasibility: skip unconditional SAT resource sharing.\n'))
+            config = json.loads((output / 'config.json').read_text())
+            config['SYNTH_SCRIPT'] = str(script)
+            (output / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
+            (output / 'synthesis_override.json').write_text(json.dumps({'original_sha256': hashlib.sha256(original.encode()).hexdigest(), 'modified_sha256': hashlib.sha256(script.read_bytes()).hexdigest(), 'change': 'Skip unconditional SAT share pass only; retain downstream mapping and signoff checks'}, indent=2) + '\n')
+        phases = ['synthesis', 'floorplan', 'placement', 'cts', 'routing']
+        if a.to not in phases:
+            raise ValueError('Supported stopping stages: ' + ', '.join(phases))
+        flow = output / 'run.tcl'
+        commands = ['package require openlane', f'prep -design {{{output}}} -tag avg_full -overwrite']
+        commands += ['run_' + name for name in phases[:phases.index(a.to) + 1]]
+        flow.write_text('\n'.join(commands) + '\n')
+        command = ['docker', 'run', '--rm', '--name', 'avg-full-physical', '--cpus', '4', '--memory', '8g', '-v', f'{ROOT}:{ROOT}', '-v', f'{a.pdk_root}:{a.pdk_root}:ro', '--workdir', str(ROOT), '-e', f'PWD={ROOT}', '-e', f'PDK_ROOT={a.pdk_root}', '-e', 'PDK=sky130A', a.image, '/openlane/flow.tcl', '-interactive', '-file', str(flow)]
+        start = time.monotonic()
+        result = {'command': command, 'phase': a.to}
+        try:
+            with (output / 'flow.log').open('w') as log:
+                run = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=a.timeout)
+            result['returncode'] = run.returncode
+        except subprocess.TimeoutExpired:
+            subprocess.run(['docker', 'stop', '-t', '5', 'avg-full-physical'], capture_output=True)
+            result['timeout'] = a.timeout
+        result['elapsed_seconds'] = time.monotonic() - start
+        result['scope'] = 'Physical feasibility attempt; inspect reports for actual stage and signoff status'
+        (output / 'attempt.json').write_text(json.dumps(result, indent=2) + '\n')
+        print(json.dumps(result, indent=2))
+        return 0 if result.get('returncode') == 0 else 1
+    else:
+        print(output)
+    return 0
+
+def avg_demo_batch_gate_summary(results, expected_seed_count, final_checkpoints, failures=()):
+    means = [sum((r['history'][i]['mean'] for r in results)) / len(results) for i in range(len(results[0]['history']))] if results else []
+    retained = means[-final_checkpoints:] if final_checkpoints else []
+    final_mean = sum((r['final_mean'] for r in results)) / len(results) if results else None
+    improvement = sum((r['final_mean'] - r['initial_mean'] for r in results)) / len(results) if results else None
+    fraction = sum((r['final_mean'] - r['initial_mean'] >= 50 for r in results)) / len(results) if results else 0.0
+    passed = not failures and len(results) == expected_seed_count and (len(results) >= 3) and (fraction >= 2 / 3) and (improvement >= 75) and (final_mean >= 150) and (len(retained) == final_checkpoints) and all((v >= 150 for v in retained))
+    return {'passed': passed, 'mean_final_return': final_mean, 'mean_paired_improvement': improvement, 'fraction_improved': fraction, 'last_checkpoint_means': retained}
+
+def avg_demo_batch_run(output, *, backend='integer', seeds=(61, 73, 89), steps=60000, eval_every=10000, final_checkpoints=3, actor_lr=0.0001, critic_lr=0.0007, alpha=0.001, eval_seed_start=30000, build_dir=None):
+    if 'torch' in sys.modules:
+        raise RuntimeError('Launch openlane_flow.py in a fresh Python process; the batch parent must not initialize PyTorch/OpenMP')
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / 'protocol.json').exists():
+        raise FileExistsError('Choose a fresh output directory')
+    if backend == 'rtl' and build_dir is None:
+        raise ValueError('RTL needs --build-dir')
+    if backend == 'rtl':
+        actual = json.loads((Path(build_dir) / 'manifest.json').read_text())['config']
+        for (key, value) in [('actor_lr', actor_lr), ('critic_lr', critic_lr), ('alpha', alpha)]:
+            if actual[key] != value:
+                raise ValueError(f'RTL build {key} differs from declared protocol')
+    protocol = {'schema': 'avg-demo-concurrent-gate-v1', 'backend': backend, 'training_seeds': list(seeds), 'steps_per_seed': steps, 'evaluation_every': eval_every, 'evaluation_seeds': list(range(eval_seed_start, eval_seed_start + 10)), 'task': 'balance', 'actor_lr': actor_lr, 'critic_lr': critic_lr, 'alpha': alpha, 'gate': {'minimum_seed_count': 3, 'fraction_improved_by_50': 2 / 3, 'mean_improvement': 75.0, 'mean_final_return': 150.0, 'last_checkpoints_each_mean_at_least_150': final_checkpoints}, 'workers': 'Independent processes, separate RNGs, environments and learner states; no cross-seed training batches', 'scope': backend + ' behavioral evidence; explicit upright-balancing variant, not standard swing-up'}
+    sources = output / 'sources'
+    sources.mkdir()
+    for name in ('openlane_flow.py', 'main_flow.py', 'avg_replication.py', 'main_flow.py', 'main_flow.py'):
+        shutil.copyfile(ROOT / 'scripts' / name, sources / name)
+    protocol['source_sha256'] = {str(p.relative_to(output)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources.iterdir()}
+    (output / 'protocol.json').write_text(json.dumps(protocol, indent=2) + '\n')
+    jobs = []
+    start = time.monotonic()
+    try:
+        for seed in seeds:
+            worker = output / f'worker_{seed}'
+            script = {'integer': 'main_flow.py', 'software': 'avg_replication.py', 'rtl': 'main_flow.py'}[backend]
+            cmd = [sys.executable, str(ROOT / 'scripts' / script), '--output', str(worker), '--seeds', str(seed), '--steps', str(steps), '--eval-every', str(eval_every)]
+            if backend in ('integer', 'rtl'):
+                cmd += ['--avg', backend]
+            if backend == 'rtl':
+                cmd += ['--build-dir', str(Path(build_dir).resolve()), '--eval-seed-start', str(eval_seed_start)]
+            else:
+                cmd += ['--actor-lr', str(actor_lr), '--critic-lr', str(critic_lr), '--alpha', str(alpha), '--eval-seed-start', str(eval_seed_start)]
+            if backend == 'software':
+                cmd += ['--pendulum-legacy', '--task', 'balance']
+            log = (output / f'worker_{seed}.log').open('w')
+            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, 'LC_ALL': 'C', 'LANG': 'C'})
+            jobs.append({'seed': seed, 'process': proc, 'log': log, 'path': worker, 'command': cmd, 'done': False})
+        (output / 'jobs.json').write_text(json.dumps([{'seed': j['seed'], 'pid': j['process'].pid, 'command': j['command']} for j in jobs], indent=2) + '\n')
+        while not all((j['done'] for j in jobs)):
+            for job in jobs:
+                if not job['done'] and job['process'].poll() is not None:
+                    job['done'] = True
+                    job['log'].close()
+                    print(json.dumps({'seed': job['seed'], 'worker_finished': True, 'returncode': job['process'].returncode, 'elapsed_seconds': round(time.monotonic() - start, 1)}), flush=True)
+            time.sleep(0.25)
+    finally:
+        for job in jobs:
+            if job['process'].poll() is None:
+                job['process'].terminate()
+        for job in jobs:
+            try:
+                job['process'].wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                job['process'].kill()
+                job['process'].wait(timeout=5)
+            if not job['log'].closed:
+                job['log'].close()
+    results = []
+    failures = []
+    child_hashes = {}
+    for job in jobs:
+        path = job['path'] / 'audit.json'
+        if not path.exists():
+            failures.append({'seed': job['seed'], 'error': 'Missing worker audit', 'returncode': job['process'].returncode})
+            continue
+        child = json.loads(path.read_text())
+        child_hashes[str(path.relative_to(output))] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if child.get('failure'):
+            failures.append({'seed': job['seed'], 'failure': child['failure']})
+        if len(child['seeds']) != 1 or child['seeds'][0]['history'][-1]['step'] != steps:
+            failures.append({'seed': job['seed'], 'error': 'Worker did not complete its declared training budget'})
+        for row in child['seeds']:
+            if 'initial' in row:
+                row = {**row, 'initial_mean': row['initial']['mean'], 'final_mean': row['final']['mean']}
+            row['history'] = [{**h, 'mean': h['evaluation']['mean'] if 'evaluation' in h else h['mean']} for h in row['history']]
+            results.append(row)
+        target = job['path'] / f"seed_{job['seed']}"
+        if target.exists():
+            (output / f"seed_{job['seed']}").symlink_to(target.relative_to(output), target_is_directory=True)
+    report = {'schema': 'avg-demo-concurrent-result-v1', **avg_demo_batch_gate_summary(results, len(seeds), final_checkpoints, failures), 'integration_passed': not failures, 'failure': failures or None, 'backend': backend, 'seeds': results, 'elapsed_seconds': time.monotonic() - start, 'scope': protocol['scope'], 'child_audit_sha256': child_hashes, 'protocol_sha256': hashlib.sha256((output / 'protocol.json').read_bytes()).hexdigest()}
+    (output / 'audit.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report
+
+def avg_demo_batch_cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--backend', choices=['software', 'integer', 'rtl'], default='integer')
+    p.add_argument('--build-dir', type=Path)
+    p.add_argument('--seeds', type=int, nargs='+', default=[61, 73, 89])
+    p.add_argument('--steps', type=int, default=60000)
+    p.add_argument('--eval-every', type=int, default=10000)
+    p.add_argument('--final-checkpoints', type=int, default=3)
+    p.add_argument('--actor-lr', type=float, default=0.0001)
+    p.add_argument('--critic-lr', type=float, default=0.0007)
+    p.add_argument('--alpha', type=float, default=0.001)
+    p.add_argument('--eval-seed-start', type=int, default=30000)
+    a = p.parse_args()
+    if len(set(a.seeds)) != len(a.seeds):
+        p.error('Seeds must be unique')
+    if min(a.steps, a.eval_every, a.final_checkpoints) < 1:
+        p.error('Steps and intervals must be positive')
+    r = avg_demo_batch_run(a.output, backend=a.backend, seeds=a.seeds, steps=a.steps, eval_every=a.eval_every, final_checkpoints=a.final_checkpoints, actor_lr=a.actor_lr, critic_lr=a.critic_lr, alpha=a.alpha, eval_seed_start=a.eval_seed_start, build_dir=a.build_dir)
+    print(json.dumps({k: v for (k, v) in r.items() if k not in ('seeds', 'child_audit_sha256')}, indent=2))
+    raise SystemExit(0 if r['passed'] else 1)
+
+
+
+def normalized_pendulum_batch(output, *, backend='integer', build_dir=None, reference_protocol=None, max_steps=None):
+    """Independent seed workers; parent never imports NumPy or PyTorch."""
+    if 'torch' in sys.modules: raise RuntimeError('Batch requires a fresh stdlib-only parent')
+    reference_protocol=Path(reference_protocol or ROOT/'runs/avg_balance_normalized_h8_deployment_confirmed/protocol.json').resolve()
+    reference=json.loads(reference_protocol.read_text()); seeds=reference['training_seeds']
+    if backend=='rtl' and build_dir is None: raise ValueError('RTL requires --build-dir')
+    output=Path(output).resolve(); output.mkdir(parents=True,exist_ok=True)
+    if (output/'protocol.json').exists(): raise FileExistsError('Choose a fresh output directory')
+    protocol={**reference,'schema':'avg-normalized-pendulum-concurrent-v1','backend':backend,
+        'reference_protocol':str(reference_protocol),'reference_protocol_sha256':hashlib.sha256(reference_protocol.read_bytes()).hexdigest(),
+        'workers':'Separate learner, environment and RNG per seed; all seeds must pass',
+        'max_steps_override':max_steps,'launcher_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+    protocol['reference_source_sha256']=protocol.pop('source_sha256',{})
+    protocol['scope']='Independent autonomous integer learning' if backend=='integer' else 'Clocked RTL owns actions and updates; host physics, normalization and noise'
+    (output/'protocol.json').write_text(json.dumps(protocol,indent=2)+'\n')
+    jobs=[]; start=time.monotonic()
+    try:
+        for seed in seeds:
+            worker=output/f'worker_{seed}'
+            command=[sys.executable,str(ROOT/'scripts/main_flow.py'),'--avg','pendulum','--backend',backend,
+                '--reference-protocol',str(reference_protocol),'--seeds',str(seed),'--output',str(worker)]
+            if build_dir is not None: command+=['--build-dir',str(Path(build_dir).resolve())]
+            if max_steps is not None: command+=['--max-steps',str(max_steps)]
+            log=(output/f'worker_{seed}.log').open('w')
+            process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env={**os.environ,'LC_ALL':'C','LANG':'C'})
+            jobs.append({'seed':seed,'process':process,'log':log,'worker':worker,'command':command,'done':False})
+        (output/'jobs.json').write_text(json.dumps([{'seed':j['seed'],'pid':j['process'].pid,'command':j['command']} for j in jobs],indent=2)+'\n')
+        while not all(j['done'] for j in jobs):
+            for job in jobs:
+                if not job['done'] and job['process'].poll() is not None:
+                    job['done']=True;job['log'].close()
+                    print(json.dumps({'seed':job['seed'],'finished':True,'returncode':job['process'].returncode,
+                        'elapsed_seconds':round(time.monotonic()-start,1)}),flush=True)
+            time.sleep(.25)
+    finally:
+        for job in jobs:
+            if job['process'].poll() is None: job['process'].terminate()
+        for job in jobs:
+            try: job['process'].wait(timeout=10)
+            except subprocess.TimeoutExpired: job['process'].kill();job['process'].wait(timeout=5)
+            if not job['log'].closed: job['log'].close()
+    results=[];failures=[];hashes={}
+    for job in jobs:
+        path=job['worker']/'audit.json'
+        if not path.exists(): failures.append({'seed':job['seed'],'reason':'Missing worker audit'});continue
+        child=json.loads(path.read_text());hashes[str(path.relative_to(output))]=hashlib.sha256(path.read_bytes()).hexdigest()
+        if not child['integration_passed'] or [r['seed'] for r in child['seeds']]!=[job['seed']] or child['backend']!=backend:
+            failures.append({'seed':job['seed'],'failure':child.get('failure')})
+        results.extend(child['seeds'])
+        target=job['worker']/f"seed_{job['seed']}"
+        if target.exists(): (output/target.name).symlink_to(target.relative_to(output),target_is_directory=True)
+    report={'schema':'avg-normalized-pendulum-concurrent-result-v1','backend':backend,
+        'passed':not failures and len(results)==len(seeds) and len(seeds)>=5 and all(r['passed'] for r in results),
+        'integration_passed':not failures,'failure':failures or None,'seeds':results,
+        'elapsed_seconds':time.monotonic()-start,'exact_checks':sum(r['exact_checks'] for r in results),
+        'mean_fresh_return':sum(r['fresh_final']['mean'] for r in results)/len(results) if results else None,
+        'child_audit_sha256':hashes,'protocol_sha256':hashlib.sha256((output/'protocol.json').read_bytes()).hexdigest()}
+    (output/'audit.json').write_text(json.dumps(report,indent=2)+'\n');return report
+
+
+def normalized_pendulum_batch_cli():
+    parser=argparse.ArgumentParser(description='Run the confirmed normalized Pendulum protocol across five independent workers')
+    parser.add_argument('--output',type=Path,required=True);parser.add_argument('--backend',choices=['integer','rtl'],default='integer')
+    parser.add_argument('--reference-protocol',type=Path);parser.add_argument('--build-dir',type=Path);parser.add_argument('--max-steps',type=int)
+    args=parser.parse_args();report=normalized_pendulum_batch(**vars(args))
+    print(json.dumps({k:v for k,v in report.items() if k!='seeds'},indent=2));return 0 if report['passed'] else 1
+
+
+def avg_flow_main():
+    if '--avg-pendulum-batch' in sys.argv:
+        sys.argv.remove('--avg-pendulum-batch')
+        return normalized_pendulum_batch_cli()
+    if '--avg-batch' in sys.argv:
+        sys.argv.remove('--avg-batch')
+        return avg_demo_batch_cli()
+    if '--avg-physical' in sys.argv:
+        sys.argv.remove('--avg-physical')
+        return avg_physical_flow_main()
+    raise SystemExit('Use --avg-pendulum-batch, --avg-physical or --avg-batch; this file also supplies physical-flow helpers.')
+
+if __name__ == '__main__':
+    raise SystemExit(avg_flow_main())
