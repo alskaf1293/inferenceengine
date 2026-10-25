@@ -4,17 +4,50 @@
 
 Maintain exactly four Python source files: `scripts/inference_engine.py` (SAC
 trainer), `scripts/main_flow.py`, `scripts/openlane_flow.py`, and
-`scripts/avg_replication.py`. Add functionality to these files; do not add
-separate runners, helper modules or test files. AVG software and PC experiments
-live in `avg_replication.py`; embedded AVG RTL, hardware checks and inline tests
-live in `main_flow.py`; physical feasibility and the stdlib-only concurrent
-launcher live in `openlane_flow.py`. Generated RTL belongs under `runs/`, not
-in a separate maintained source folder.
+`scripts/avg_replication.py`.
 
-Use `python3 scripts/main_flow.py --avg tests` for the consolidated checks.
-Software tools use `avg_replication.py --avg-tool MODE`; hardware tools use
-`main_flow.py --avg MODE`; physical attempts and concurrent runs use
-`openlane_flow.py --avg-physical` and `openlane_flow.py --avg-batch` respectively.
+`avg_replication.py` is now a byte-for-byte copy of the authors' 306-line
+[`avg.py`](https://github.com/gauthamvasan/avg/blob/0746f9327519865568ebe10355222dea1cf9ecbc/avg.py),
+pinned to upstream revision `0746f9327519865568ebe10355222dea1cf9ecbc`.
+Keep it unchanged. Its original flags use underscores, `--N` for transitions,
+and `--results_dir` for outputs. Its defaults are for Humanoid, so supply the
+published Walker parameters explicitly. PC/hardware reference helpers and
+existing hardware tests live in `main_flow.py`; they no longer import the
+replication script. Generated RTL and external dependency checkouts belong
+under ignored `runs/`. The earlier software-tool commands documented below
+are historical; `avg_replication.py --avg-tool` and its custom Pendulum CLI
+were removed. The hardware CLI and inline checks remain available.
+
+On a fresh checkout, install the upstream utilities as an external dependency:
+
+```bash
+git clone https://github.com/gauthamvasan/avg.git runs/avg_upstream_reference
+git -C runs/avg_upstream_reference checkout 0746f9327519865568ebe10355222dea1cf9ecbc
+python3 -m venv --system-site-packages runs/avg_upstream_env
+runs/avg_upstream_env/bin/python -m pip install 'numpy==1.26.4' 'torch==2.4.1' 'gymnasium[mujoco]==0.29.1' 'mujoco==3.3.7' matplotlib opencv-python
+```
+
+Run Walker2d with the published configuration (the small `--N` below is an
+execution check, not a learning-performance reproduction):
+
+```bash
+mkdir -p runs/avg_upstream_walker
+PYTHONPATH=runs/avg_upstream_reference MPLBACKEND=Agg \
+  runs/avg_upstream_env/bin/python scripts/avg_replication.py \
+  --env Walker2d-v4 --seed 7 --N 1000 \
+  --actor_lr 0.000011 --critic_lr 0.000077 --alpha_lr 0.3 \
+  --results_dir runs/avg_upstream_walker --save_model
+```
+
+Create the output directory before using `--save_model`: the unmodified
+upstream script saves its first checkpoint before creating that directory.
+It also catches training exceptions, so inspect logs and optimizer-step counts
+rather than treating exit code zero alone as success. Optional upstream video
+recording is outside the verified Walker path.
+
+Use `python3 scripts/main_flow.py --avg tests` for hardware/reference checks.
+The legacy software batch worker now uses `main_flow.py --avg software`.
+Physical attempts and concurrent runs remain in `openlane_flow.py`.
 
 The active bridge targets **two AVG networks: actor and critic**, implemented
 with local predictive-coding error propagation and neuron-owned learning state:
@@ -123,10 +156,9 @@ Implementations should match the paper's equations, state, and update timing;
 the name alone is not a sufficient algorithm specification.
 
 [`scripts/avg_replication.py`](./scripts/avg_replication.py) is the separate
-Walker2d-v4 reproduction runner. Its defaults match the paper's selected
-Walker2d hyperparameters and 30-run, 10-million-step-scale protocol. Short
-smoke runs are useful for checking the implementation, but do not reproduce
-the reported result.
+unmodified upstream AVG runner. Supply the published Walker2d hyperparameters
+shown above; the upstream defaults target Humanoid. Each invocation runs one
+seed. Short execution checks do not reproduce the reported learning result.
 
 ### Local PC hardware
 
@@ -1049,3 +1081,32 @@ the hardware mapping.
   RTL, testbench, and physical-flow entry point.
 - [`scripts/openlane_flow.py`](./scripts/openlane_flow.py): OpenLane and
   physical-flow helpers.
+
+## Upstream AVG license
+
+The copied `scripts/avg_replication.py` is distributed under the authors' MIT
+license. The following notice applies to that file and its upstream utilities.
+
+```text
+MIT License
+
+Copyright (c) 2024 Gautham Vasan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

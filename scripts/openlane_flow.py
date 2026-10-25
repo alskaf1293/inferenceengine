@@ -2203,16 +2203,15 @@ def avg_demo_batch_run(output, *, backend='integer', seeds=(61, 73, 89), steps=6
     try:
         for seed in seeds:
             worker = output / f'worker_{seed}'
-            script = {'integer': 'main_flow.py', 'software': 'avg_replication.py', 'rtl': 'main_flow.py'}[backend]
+            script = 'main_flow.py'
             cmd = [sys.executable, str(ROOT / 'scripts' / script), '--output', str(worker), '--seeds', str(seed), '--steps', str(steps), '--eval-every', str(eval_every)]
-            if backend in ('integer', 'rtl'):
-                cmd += ['--avg', backend]
+            cmd += ['--avg', backend]
             if backend == 'rtl':
                 cmd += ['--build-dir', str(Path(build_dir).resolve()), '--eval-seed-start', str(eval_seed_start)]
             else:
                 cmd += ['--actor-lr', str(actor_lr), '--critic-lr', str(critic_lr), '--alpha', str(alpha), '--eval-seed-start', str(eval_seed_start)]
             if backend == 'software':
-                cmd += ['--pendulum-legacy', '--task', 'balance']
+                cmd += ['--task', 'balance']
             log = (output / f'worker_{seed}.log').open('w')
             proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, 'LC_ALL': 'C', 'LANG': 'C'})
             jobs.append({'seed': seed, 'process': proc, 'log': log, 'path': worker, 'command': cmd, 'done': False})

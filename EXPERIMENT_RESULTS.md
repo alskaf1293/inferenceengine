@@ -6674,3 +6674,25 @@ their 100 fresh episodes each, with mean returns 199.11606457519076 and
 the new five-seed protocol remains incomplete. These snapshots do not store
 everything required for exact interrupted-run resumption. The handoff starts
 fresh Linux builds/runs and preserves the local partial evidence separately.
+
+
+## Unmodified upstream AVG runner (2026-10-25)
+
+Replaced the 2,331-line `scripts/avg_replication.py` with the authors' exact
+306-line `avg.py` at revision `0746f9327519865568ebe10355222dea1cf9ecbc`.
+The copied bytes match upstream Git blob `84ae16d9233e8b6f893b3f1f97481ca285a56ac9`.
+Required upstream utilities are an external dependency under ignored `runs/`;
+setup, original CLI flags, and the MIT notice are in `PROJECT_GUIDE.md`.
+PC/hardware helper dependencies were moved into `main_flow.py`, and the legacy
+software batch now invokes that flow. There are still four maintained Python
+source files. Superseded standalone software CLIs were removed.
+
+The unmodified runner completed 1,000 real Walker2d-v4 transitions at seed 7
+with published Walker actor/critic rates and entropy coefficient, using
+PyTorch 2.4.1, NumPy 1.26.4, Gymnasium 0.29.1 and MuJoCo 3.3.7. Saved episode
+lengths sum to 1,000; both saved optimizers have exactly 1,000 steps for every
+parameter; both networks changed; all weights and optimizer tensors are finite.
+Evidence: `runs/avg_upstream_replacement/audit.json` and `walker_smoke/`.
+This is execution/update evidence, not learned gait or a paper-scale result.
+The preserved hardware/reference suite passes all 76 tests with the live RTL
+build enabled, with no skips (`hardware_tests_live.log`).
