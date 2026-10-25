@@ -1598,23 +1598,99 @@ def avg_physical_signed_arrays(text):
     """Restore signed q_t array-element widening after sv2v packs array ports."""
     pattern=r'sv2v_cast_128_signed\(((?:gradients_o|weights_o)\[[^\]]+\])\)'
     fixed,count=re.subn(pattern,lambda match:'sv2v_cast_128_signed($signed('+match.group(1)+'))',text)
-    if count!=3:raise ValueError(f'Unexpected sv2v signed-array cast pattern count: {count}')
+    if count not in (0,3):raise ValueError(f'Unexpected sv2v signed-array cast pattern count: {count}')
     return fixed,count
 
 
-def avg_physical_flow_prepare(output, *, topology='pendulum', clock_period_ns=10000.):
+def avg_physical_neuron_prepare(output,clock_period_ns=400.,proof_root=None):
+    from main_flow import emit_avg_rtl,avg_tile_bridge_Fixed
+    generated=emit_avg_rtl();output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True)
+    if (output/'preparation.json').exists():raise FileExistsError('Preserve completed preparation')
+    proof_root=Path(proof_root or ROOT/'runs/avg_serial_verification').resolve()
+    proofs=[proof_root/'tile/tile_audit.json',proof_root/'converted_tile/tile_audit.json']
+    for path in proofs:
+        proof=json.loads(path.read_text())
+        if not proof['passed'] or proof['fanin']!=8:raise ValueError('Expected verified eight-input serialized tile')
+        for name in ('avg_fixed_pkg.sv','avg_neuron_tile.sv'):
+            if proof['source_sha256'][name]!=hashlib.sha256((generated/name).read_bytes()).hexdigest():raise ValueError('Tile differs from verification')
+    sources=output/'sources';sources.mkdir()
+    for source in [generated/'avg_fixed_pkg.sv',generated/'avg_neuron_tile.sv',Path(__file__).resolve(),ROOT/'scripts/main_flow.py']:
+        shutil.copyfile(source,sources/source.name)
+    top='avg_serial_neuron';q=avg_tile_bridge_Fixed(40)
+    wrapper=output/(top+'.sv')
+    wrapper.write_text('''module avg_serial_neuron(
+  input logic clk,rst_n,cfg_we,pre_we,forward_i,backward_i,error_i,learn_i,
+  input logic[3:0]cfg_index,read_field,
+  input avg_fixed_pkg::q_t cfg_value,error_target_i,slope_i,beta2_i,lr_i,epsilon_i,
+  output logic done_o,output avg_fixed_pkg::wide_t read_data
+);
+  import avg_fixed_pkg::*;
+  q_t pre[8],w[9],m[9],g[9],z,h,eh,ez,bp;wide_t v[9],back[8];
+  always_ff @(posedge clk)begin
+    if(!rst_n)begin for(integer i=0;i<8;i=i+1)pre[i]<=0;end
+    else if(pre_we && cfg_index<8)pre[cfg_index]<=cfg_value;
+  end
+  avg_neuron_tile #(.FANIN(8)) neuron(.clk,.rst_n,.cfg_we,.cfg_index(integer'(cfg_index)),.cfg_value,
+    .forward_i,.backward_i,.error_i,.learn_i,.pre_i(pre),.error_target_i,.slope_i,.beta2_i,.lr_i,.epsilon_i,
+    .done_o,.z_o(z),.h_o(h),.eh_o(eh),.ez_o(ez),.back_o(back),.weights_o(w),.first_o(m),
+    .second_o(v),.gradients_o(g),.beta_power_o(bp));
+  always_comb begin
+    read_data=0;
+    case(read_field)
+      0:if(cfg_index<9)read_data=wide_t'($signed(w[cfg_index]));
+      1:if(cfg_index<9)read_data=wide_t'($signed(m[cfg_index]));
+      2:if(cfg_index<9)read_data=v[cfg_index];
+      3:if(cfg_index<9)read_data=wide_t'($signed(g[cfg_index]));
+      4:if(cfg_index<8)read_data=back[cfg_index];
+      5:read_data=wide_t'(z);6:read_data=wide_t'(h);
+      7:read_data=wide_t'(eh);8:read_data=wide_t'(ez);9:read_data=wide_t'(bp);
+      default:begin end
+    endcase
+  end
+endmodule
+''')
+    converted=output/(top+'.v')
+    command=['sv2v','--define=SYNTHESIS','--define=AVG_FRAC=40','--top='+top,str(sources/'avg_fixed_pkg.sv'),str(sources/'avg_neuron_tile.sv'),str(wrapper)]
+    converted_run=subprocess.run(command,capture_output=True,text=True,timeout=60)
+    (output/'sv2v.log').write_text(converted_run.stderr)
+    if converted_run.returncode:raise RuntimeError('Tile sv2v conversion failed')
+    converted.write_text(converted_run.stdout)
+    manifest={'schema':'avg-serialized-neuron-preparation-v1','top':top,'topology':'neuron','neuron_instances':1,'parameters':9,
+        'fanin':8,'fraction_bits':40,'clock_period_ns':clock_period_ns,'clock_note':'Input target; no measured timing closure',
+        'converted_sha256':hashlib.sha256(converted.read_bytes()).hexdigest(),
+        'source_sha256':{str(p.relative_to(output)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [wrapper,*sources.iterdir()]},
+        'tile_verification_sha256':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in proofs},
+        'wrapper_note':'Serial input loading and multiplexed state readout; area includes wrapper registers/muxes; runtime learning controls'}
+    (output/'preparation.json').write_text(json.dumps(manifest,indent=2)+'\n')
+    config={'DESIGN_NAME':top,'VERILOG_FILES':[str(converted)],'CLOCK_PORT':'clk','CLOCK_PERIOD':clock_period_ns,
+        'FP_CORE_UTIL':20,'PL_TARGET_DENSITY':.25,'SYNTH_STRATEGY':'AREA 3','SYNTH_SHARE_RESOURCES':False,
+        'RUN_CVC':False,'RUN_LINTER':False,'RUN_IRDROP_REPORT':False,'QUIT_ON_TIMING_VIOLATIONS':True,
+        'QUIT_ON_SETUP_VIOLATIONS':True,'QUIT_ON_HOLD_VIOLATIONS':True,'QUIT_ON_TR_DRC':True,'QUIT_ON_MAGIC_DRC':True,'QUIT_ON_LVS_ERROR':True}
+    (output/'config.json').write_text(json.dumps(config,indent=2)+'\n');return output
+
+
+def avg_physical_flow_prepare(output, *, topology='pendulum', clock_period_ns=10000.,tile_verification=None):
+    if topology=='neuron':return avg_physical_neuron_prepare(output,clock_period_ns,tile_verification)
     from main_flow import emit_avg_rtl, avg_transition_bridge_SOURCES, avg_tile_bridge_Fixed
     emit_avg_rtl()
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True)
     if (output/'preparation.json').exists():raise FileExistsError('Choose a fresh physical output directory')
     if topology=='pendulum':
-        evidence=ROOT/'runs/avg_normalized_h8_live_rtl_confirmation'
+        candidates=[(ROOT/'runs/avg_serial_normalized_h8_rtl_confirmation',ROOT/'runs/avg_serial_gated_h8_rtl_build'),
+                    (ROOT/'runs/avg_normalized_h8_live_rtl_confirmation',ROOT/'runs/avg_normalized_h8_rtl_build')]
+        evidence=build=None
+        for candidate,simulator in candidates:
+            audit_path=candidate/'audit.json'
+            if not audit_path.exists():continue
+            audit=json.loads(audit_path.read_text())
+            if audit.get('passed') and audit.get('backend')=='rtl' and all(source.read_bytes()==(simulator/'sources'/source.name).read_bytes() for source in avg_transition_bridge_SOURCES):
+                evidence,build=candidate,simulator;break
+        if evidence is None:raise ValueError('No passed complete learning evidence matches the current RTL sources')
         audit=json.loads((evidence/'audit.json').read_text());protocol=json.loads((evidence/'protocol.json').read_text())
         if not audit['passed'] or audit['backend']!='rtl':raise ValueError('Expected the passed normalized RTL learning evidence')
         config=protocol['config'];obs=config['obs_dim'];actions=config['action_dim'];hidden=config['hidden_units']
         if (obs,actions,hidden)!=(3,1,8):raise ValueError('Expected the verified 35-tile topology')
         top='avg_pendulum_learner'
-        build=ROOT/'runs/avg_normalized_h8_rtl_build'
         for source in avg_transition_bridge_SOURCES:
             if source.read_bytes()!=(build/'sources'/source.name).read_bytes():raise ValueError('RTL differs from verified simulator sources')
     elif topology=='minimal':
@@ -1781,13 +1857,29 @@ def avg_physical_wrapper_check(output, timeout=60):
 
 
 
-def avg_physical_native_map(output, liberty, timeout=360, memory_gb=2, resume_optimized=False):
+def avg_physical_native_map(output, liberty, timeout=360, memory_gb=2, resume_optimized=False,buffered=False):
     """Profile a flattened mapping of the checked coarse design with native Yosys."""
     import psutil
     import signal
+    import fnmatch
     output=Path(output).resolve();liberty=Path(liberty).resolve();manifest=json.loads((output/'preparation.json').read_text());top=manifest['top']
     if (output/'native_attempt.json').exists():raise FileExistsError('Preserve completed native mapping attempt')
+    # Match the local OpenLane PDK's synthesis and DRC exclusions. Loading the
+    # full Liberty alone would permit cells rejected by the downstream flow.
+    pdk=liberty.parents[3];excluded=set();exclusion_hashes={}
+    for name in ('no_synth.cells','drc_exclude.cells'):
+        path=pdk/'libs.tech/openlane/sky130_fd_sc_hd'/name
+        if path.exists():
+            exclusion_hashes[str(path)]=hashlib.sha256(path.read_bytes()).hexdigest()
+            excluded.update(line.split('#',1)[0].strip() for line in path.read_text().splitlines() if line.split('#',1)[0].strip())
+    if any(not re.fullmatch(r'[A-Za-z0-9_*?]+',name) for name in excluded):raise ValueError('Unexpected PDK cell exclusion syntax')
+    exclusions=' '.join('-dont_use '+name for name in sorted(excluded))
     constraint=output/'native_abc.constr';constraint.write_text('set_driving_cell sky130_fd_sc_hd__buf_1\nset_load 10\n')
+    abc=f'abc -fast -liberty "{liberty}" {exclusions}'
+    if buffered:
+        abc_script=output/'native_abc.script';delay=manifest['clock_period_ns']*1000
+        abc_script.write_text(f'strash\ndretime\nmap -D {delay:g}\ncleanup -i -o\nbuffer -N 16\nupsize -D {delay:g}\ndnsize -D {delay:g}\nstime -p\n')
+        abc=f'abc -liberty "{liberty}" {exclusions} -constr "{constraint}" -script "{abc_script}"'
     checkpoint=output/('optimized.il' if resume_optimized else 'coarse.il')
     prefix=[f'read_rtlil "{checkpoint}"',f'hierarchy -check -top {top}']
     if not resume_optimized:prefix += [
@@ -1802,10 +1894,14 @@ def avg_physical_native_map(output, liberty, timeout=360, memory_gb=2, resume_op
         # Start at fine lowering instead of repeating the coarse pipeline.
         'memory_collect',f'synth -top {top} -noshare -noabc -run fine:check',
         f'read_liberty -lib -ignore_miss_dir -setattr blackbox "{liberty}"',
-        f'dfflibmap -liberty "{liberty}"',
-        f'abc -fast -liberty "{liberty}" -constr "{constraint}" -D {manifest["clock_period_ns"]*1000:g}',
+        f'dfflibmap -liberty "{liberty}" {exclusions}',
+        # The local ABC buffer pass aborts on a dangling node with -constr.
+        # Use unconstrained area mapping; timing is measured separately by STA.
+        abc,
         'setundef -zero','hilomap -hicell sky130_fd_sc_hd__conb_1 HI -locell sky130_fd_sc_hd__conb_1 LO',
-        'clean','check -mapped -assert',f'tee -o "{output/"mapped_stats.json"}" stat -json -liberty "{liberty}" -top {top}',
+        # Modern flatten emits scope metadata as $scopeinfo cells. These carry
+        # names, not hardware; remove them before the strict mapped-cell check.
+        'clean','delete t:$scopeinfo','check -mapped -assert',f'tee -o "{output/"mapped_stats.json"}" stat -json -liberty "{liberty}" -top {top}',
         f'write_verilog -noattr -noexpr "{output/"mapped.v"}"'])+'\n')
     yosys=['yosys','-Q','-T','-s',str(script)]
     # macOS does not support the intended ulimit -v. Monitor the whole tool tree
@@ -1819,8 +1915,10 @@ def avg_physical_native_map(output, liberty, timeout=360, memory_gb=2, resume_op
         'input_checkpoint_sha256':hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
         'resumed_optimized':resume_optimized,
         'converted_sha256':manifest['converted_sha256'],
+        'excluded_cell_patterns':sorted(excluded),'exclusion_file_sha256':exclusion_hashes,
         'liberty_sha256':hashlib.sha256(liberty.read_bytes()).hexdigest(),'clock_period_ns':manifest['clock_period_ns'],
-        'output_load_ff':10,'driving_cell':'sky130_fd_sc_hd__buf_1'}
+        'mapping_constraints':'Constrained mapping, dangling-node cleanup, fanout buffering and sizing' if buffered else 'Unconstrained area mapping; no ABC buffer pass or frequency claim',
+        'buffered':buffered}
     start=time.monotonic()
     with (output/'native_map.log').open('w') as log:
         process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
@@ -1849,8 +1947,100 @@ def avg_physical_native_map(output, liberty, timeout=360, memory_gb=2, resume_op
             result['returncode']=process.wait()
     result['elapsed_seconds']=time.monotonic()-start
     result['mapped']=result['returncode']==0 and (output/'mapped.v').exists() and (output/'mapped_stats.json').exists()
+    if result['mapped']:
+        statistics=json.loads((output/'mapped_stats.json').read_text())
+        kinds={kind for module in statistics['modules'].values() for kind in module.get('num_cells_by_type',{})}
+        violations=sorted(kind for kind in kinds if any(fnmatch.fnmatchcase(kind,pattern) for pattern in excluded))
+        result['excluded_cell_violations']=violations;result['mapped']=not violations
     result['scope']='Technology-mapped synthesis profiling; no placement/routing or physical timing signoff'
     (output/'native_attempt.json').write_text(json.dumps(result,indent=2)+'\n');return result
+
+
+def avg_physical_sta(output,pdk_root,image,timeout=120,period_ns=None):
+    """Ideal-wire, single-corner setup estimate; deliberately not physical signoff."""
+    output=Path(output).resolve();pdk_root=Path(pdk_root).resolve()
+    manifest=json.loads((output/'preparation.json').read_text());attempt=json.loads((output/'native_attempt.json').read_text())
+    if not attempt['mapped']:raise ValueError('STA requires a complete mapped netlist')
+    period=manifest['clock_period_ns'] if period_ns is None else period_ns
+    if period<=0:raise ValueError('STA period must be positive')
+    report_dir=output if period_ns is None else output/f'timing_{period:g}ns'
+    report_dir.mkdir(exist_ok=True)
+    if (report_dir/'timing_audit.json').exists():raise FileExistsError('Preserve completed timing evidence')
+    if manifest['topology']!='neuron':raise ValueError('This constraint set targets the neuron wrapper')
+    script=report_dir/'timing.tcl'
+    script.write_text('\n'.join([
+        f'read_liberty {{{attempt["liberty"]}}}',f'read_verilog {{{output/"mapped.v"}}}',f'link_design {manifest["top"]}',
+        f'create_clock -name core_clk -period {period} [get_ports clk]',
+        'set data_inputs [get_ports {rst_n cfg_we pre_we forward_i backward_i error_i learn_i cfg_index* read_field* cfg_value* error_target_i* slope_i* beta2_i* lr_i* epsilon_i*}]',
+        'set_input_delay -clock core_clk 0 $data_inputs','set_output_delay -clock core_clk 0 [all_outputs]',
+        'set_driving_cell -lib_cell sky130_fd_sc_hd__buf_1 $data_inputs',
+        'set_load 0.01 [all_outputs]',
+        'report_checks -path_delay max -group_count 5 -digits 4 -fields {slew cap fanout}',
+        'report_worst_slack -max -digits 4','report_tns -digits 4','exit'])+'\n')
+    container='avg-sta-'+hashlib.sha256(str(report_dir).encode()).hexdigest()[:12]
+    command=['docker','run','--rm','--name',container,'--cpus','2','--memory','2g','-v',f'{ROOT}:{ROOT}:ro','-v',f'{pdk_root}:{pdk_root}:ro',
+        '--entrypoint','sta',image,'-exit',str(script)]
+    start=time.monotonic();result={'command':command,'scope':'Pre-layout ideal-wire setup estimate at TT 25 C 1.8 V; no hold or physical signoff',
+        'clock_period_ns':period,'output_load_pf':.01,'io_delay_ns':0,'driving_cell':'sky130_fd_sc_hd__buf_1',
+        'mapped_sha256':hashlib.sha256((output/'mapped.v').read_bytes()).hexdigest(),
+        'script_sha256':hashlib.sha256(script.read_bytes()).hexdigest()}
+    try:
+        run=subprocess.run(command,capture_output=True,text=True,timeout=timeout)
+        log=run.stdout+run.stderr;(report_dir/'timing.log').write_text(log)
+        match=re.search(r'worst slack\s+(-?[0-9.]+)',log,re.I)
+        result.update({'returncode':run.returncode,'completed':run.returncode==0 and 'Error:' not in log and match is not None,
+            'worst_setup_slack_ns':float(match.group(1)) if match else None})
+    except subprocess.TimeoutExpired:
+        subprocess.run(['docker','stop','-t','5',container],capture_output=True)
+        result.update({'timed_out':True,'completed':False})
+    result['elapsed_seconds']=time.monotonic()-start
+    (report_dir/'timing_audit.json').write_text(json.dumps(result,indent=2)+'\n');return result
+
+
+def avg_physical_neuron_gls(output,pdk_root,timeout=180,tag='gate_simulation'):
+    """Exercise the mapped cells through the public serial wrapper interface."""
+    from main_flow import avg_serial_tile_verify
+    if Path(tag).name!=tag:raise ValueError('Gate simulation tag must be a directory name')
+    output=Path(output).resolve();proof=output/tag;proof.mkdir(exist_ok=True)
+    if (proof/'audit.json').exists():raise FileExistsError('Preserve completed gate simulation')
+    reference=avg_serial_tile_verify(proof/'reference',updates=3,converted=True)
+    if not reference['passed']:raise ValueError('Reference tile regression failed')
+    lines=(proof/'reference/tile_tb.sv').read_text().splitlines();fixed=[];skip=0
+    for line in lines:
+        if line.startswith('avg_neuron_tile #'):
+            skip=2
+            fixed += ['reg pre_we=0;reg[3:0]read_field=0;wire[127:0]read_data;',
+                'avg_serial_neuron dut(.clk,.rst_n,.cfg_we,.pre_we,.cfg_index(cfg_index[3:0]),.read_field,.cfg_value,',
+                '.forward_i,.backward_i,.error_i,.learn_i,.error_target_i,',
+                ".slope_i(64'sd10995116278),.beta2_i(64'sd1098412116148),.lr_i(64'sd329853488),.epsilon_i(64'sd10995),.done_o,.read_data);"]
+            continue
+        if skip:skip-=1;continue
+        if line.startswith('@(negedge clk);forward_i=1;'):
+            for i in range(8):fixed.append(f'@(negedge clk);pre_we=1;cfg_index={i};cfg_value=pre_i[{i}];@(negedge clk);pre_we=0;')
+        match=re.match(r"if\((\w+)(?:\[(\d+)\])?!==(\d+)'h([0-9a-f]+)\)",line)
+        if match:
+            name,index,width,value=match.groups();width=int(width);value=int(value,16)
+            fields={'weights_o':0,'first_o':1,'second_o':2,'gradients_o':3,'back_o':4,'z_o':5,'h_o':6,'eh_o':7,'ez_o':8,'beta_power_o':9}
+            if width==64 and value&(1<<63):value|=((1<<64)-1)<<64
+            fixed += [f'@(negedge clk);read_field={fields[name]};cfg_index={index or 0};#1;',
+                f'if(read_data!==128\'h{value:032x})$fatal(1,"mapped {name}[{index}] mismatch");']
+        else:fixed.append(line)
+    tb=proof/'tb.sv';tb.write_text('\n'.join(fixed)+'\n')
+    library=Path(pdk_root).resolve()/'sky130A/libs.ref/sky130_fd_sc_hd/verilog'
+    command=['iverilog','-g2012','-DFUNCTIONAL','-DUNIT_DELAY=','-s','tb','-o',str(proof/'sim'),str(proof/'reference/avg_fixed_pkg.sv'),
+        str(library/'primitives.v'),str(library/'sky130_fd_sc_hd.v'),str(output/'mapped.v'),str(tb)]
+    start=time.monotonic();result={'scope':'Zero-delay mapped-cell functional simulation; no extracted delays',
+        'mapped_sha256':hashlib.sha256((output/'mapped.v').read_bytes()).hexdigest(),'command':command,'updates':3,'exact_checks':reference['exact_checks']}
+    try:
+        compiled=subprocess.run(command,capture_output=True,text=True,timeout=timeout)
+        (proof/'compile.log').write_text(compiled.stdout+compiled.stderr);result['compile_returncode']=compiled.returncode
+        if not compiled.returncode:
+            with (proof/'simulation.log').open('w') as log:
+                run=subprocess.run(['vvp',str(proof/'sim')],stdout=log,stderr=subprocess.STDOUT,timeout=timeout)
+            result.update({'simulation_returncode':run.returncode,'passed':run.returncode==0 and 'PASS serialized tile' in (proof/'simulation.log').read_text()})
+    except subprocess.TimeoutExpired:result.update({'timed_out':True,'passed':False})
+    result['elapsed_seconds']=time.monotonic()-start
+    (proof/'audit.json').write_text(json.dumps(result,indent=2)+'\n');return result
 
 
 def avg_physical_flow_main():
@@ -1859,12 +2049,20 @@ def avg_physical_flow_main():
     p.add_argument('--pdk-root', type=Path, default=Path('/Users/timoh/.ciel'))
     p.add_argument('--image', default=avg_physical_flow_IMAGE)
     p.add_argument('--run', action='store_true')
-    p.add_argument('--topology',choices=['pendulum','minimal'],default='pendulum')
+    p.add_argument('--topology',choices=['pendulum','minimal','neuron'],default='pendulum')
+    p.add_argument('--tile-verification',type=Path,help='Directory from main_flow.py --avg serial --tile')
     p.add_argument('--clock-period-ns',type=float,default=10000.)
     p.add_argument('--coarse-audit',action='store_true')
     p.add_argument('--prepared',action='store_true',help='Reuse and hash-check an existing preparation')
     p.add_argument('--check-wrapper',action='store_true')
     p.add_argument('--native-map',action='store_true')
+    p.add_argument('--buffer-map',action='store_true',help='Use constrained native mapping with cleanup, fanout buffering and sizing')
+    p.add_argument('--import-mapped',type=Path,help='Use a matching successful native mapping as the OpenLane synthesis input')
+    p.add_argument('--from-mapped',action='store_true',help='Start physical stages directly from --import-mapped using OpenLane set_netlist')
+    p.add_argument('--sta',action='store_true',help='Estimate mapped neuron setup timing using ideal wires and explicit IO assumptions')
+    p.add_argument('--sta-period-ns',type=float,help='Run a separate timing estimate at this period, preserving previous reports')
+    p.add_argument('--gate-sim',action='store_true',help='Verify three neuron updates through mapped Sky130 cells')
+    p.add_argument('--gate-sim-tag',default='gate_simulation',help='Fresh report directory for a gate simulation attempt')
     p.add_argument('--resume-optimized',action='store_true',help='Start native mapping from the saved optimized.il checkpoint')
     p.add_argument('--liberty',type=Path,default=Path('/Users/timoh/.ciel/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib'))
     p.add_argument('--to', default='synthesis')
@@ -1883,7 +2081,7 @@ def avg_physical_flow_main():
         for name,digest in manifest['source_sha256'].items():
             if hashlib.sha256((output/name).read_bytes()).hexdigest()!=digest:raise ValueError('Prepared source hash differs')
     else:
-        output = avg_physical_flow_prepare(a.output,topology=a.topology,clock_period_ns=a.clock_period_ns)
+        output = avg_physical_flow_prepare(a.output,topology=a.topology,clock_period_ns=a.clock_period_ns,tile_verification=a.tile_verification)
     if a.coarse_audit:
         coarse=avg_physical_coarse_audit(output,min(a.timeout,180))
         print(json.dumps({k:v for k,v in coarse.items() if k not in ('tiles','operators','arithmetic_widths')},indent=2),flush=True)
@@ -1893,10 +2091,42 @@ def avg_physical_flow_main():
         print(json.dumps(checked,indent=2),flush=True)
         if not checked.get('passed'):return 1
     if a.native_map:
-        native=avg_physical_native_map(output,a.liberty,a.timeout,resume_optimized=a.resume_optimized)
-        print(json.dumps(native,indent=2),flush=True)
+        native=avg_physical_native_map(output,a.liberty,a.timeout,resume_optimized=a.resume_optimized,buffered=a.buffer_map)
+        print(json.dumps({k:v for k,v in native.items() if k!='excluded_cell_patterns'},indent=2),flush=True)
+        if native['mapped'] and a.sta:
+            timing=avg_physical_sta(output,a.pdk_root,a.image,min(a.timeout,120),a.sta_period_ns)
+            print(json.dumps(timing,indent=2),flush=True)
+            if not timing['completed']:return 1
         return 0 if native['mapped'] else 1
+    if a.gate_sim:
+        checked=avg_physical_neuron_gls(output,a.pdk_root,a.timeout,a.gate_sim_tag)
+        print(json.dumps(checked,indent=2),flush=True);return 0 if checked.get('passed') else 1
+    if a.sta:
+        timing=avg_physical_sta(output,a.pdk_root,a.image,min(a.timeout,120),a.sta_period_ns)
+        print(json.dumps(timing,indent=2),flush=True);return 0 if timing['completed'] else 1
     if a.run:
+        if a.import_mapped:
+            import fnmatch
+            mapped_dir=a.import_mapped.resolve()
+            mapped_manifest=json.loads((mapped_dir/'preparation.json').read_text())
+            mapped_attempt=json.loads((mapped_dir/'native_attempt.json').read_text())
+            manifest=json.loads((output/'preparation.json').read_text())
+            if not mapped_attempt['mapped'] or mapped_manifest['top']!=manifest['top'] or mapped_manifest['converted_sha256']!=manifest['converted_sha256']:
+                raise ValueError('Imported mapping must match the verified converted RTL')
+            statistics=json.loads((mapped_dir/'mapped_stats.json').read_text())
+            kinds={kind for module in statistics['modules'].values() for kind in module.get('num_cells_by_type',{})}
+            for name in ('no_synth.cells','drc_exclude.cells'):
+                cell_list=a.pdk_root/'sky130A/libs.tech/openlane/sky130_fd_sc_hd'/name
+                patterns=[line.split('#',1)[0].strip() for line in cell_list.read_text().splitlines() if line.split('#',1)[0].strip()]
+                if any(fnmatch.fnmatchcase(kind,pattern) for kind in kinds for pattern in patterns):
+                    raise ValueError('Imported mapping contains cells excluded by the downstream PDK')
+            imported=output/'imported_mapped.v';shutil.copyfile(mapped_dir/'mapped.v',imported)
+            config=json.loads((output/'config.json').read_text())
+            config.update({'VERILOG_FILES':[str(imported)],'SYNTH_READ_BLACKBOX_LIB':True})
+            (output/'config.json').write_text(json.dumps(config,indent=2)+'\n')
+            (output/'mapped_import.json').write_text(json.dumps({'source':str(mapped_dir),'mapped_sha256':hashlib.sha256(imported.read_bytes()).hexdigest(),
+                'converted_sha256':manifest['converted_sha256'],'native_attempt_sha256':hashlib.sha256((mapped_dir/'native_attempt.json').read_bytes()).hexdigest(),
+                'scope':'OpenLane starts from technology-mapped gates; source RTL, native mapping and downstream checks remain bound'},indent=2)+'\n')
         if a.skip_sat_sharing:
             original = subprocess.run(['docker', 'run', '--rm', '--entrypoint', 'cat', a.image, '/openlane/scripts/yosys/synth.tcl'], capture_output=True, text=True, check=True).stdout
             if original.count('\nshare\n') != 1:
@@ -1912,7 +2142,12 @@ def avg_physical_flow_main():
             raise ValueError('Supported stopping stages: ' + ', '.join(phases))
         flow = output / 'run.tcl'
         commands = ['package require openlane', f'prep -design {{{output}}} -tag avg_full -overwrite']
-        commands += ['run_' + name for name in phases[:phases.index(a.to) + 1]]
+        first=0
+        if a.from_mapped:
+            if not a.import_mapped or a.to=='synthesis':raise ValueError('--from-mapped needs --import-mapped and a physical stopping stage')
+            commands += [f'set_netlist {{{output/"imported_mapped.v"}}}','set_sdc $::env(BASE_SDC_FILE)']
+            first=1
+        commands += ['run_' + name for name in phases[first:phases.index(a.to) + 1]]
         flow.write_text('\n'.join(commands) + '\n')
         command = ['docker', 'run', '--rm', '--name', 'avg-full-physical', '--cpus', '4', '--memory', '8g', '-v', f'{ROOT}:{ROOT}', '-v', f'{a.pdk_root}:{a.pdk_root}:ro', '--workdir', str(ROOT), '-e', f'PWD={ROOT}', '-e', f'PDK_ROOT={a.pdk_root}', '-e', 'PDK=sky130A', a.image, '/openlane/flow.tcl', '-interactive', '-file', str(flow)]
         start = time.monotonic()
@@ -2119,7 +2354,46 @@ def normalized_pendulum_batch_cli():
     print(json.dumps({k:v for k,v in report.items() if k!='seeds'},indent=2));return 0 if report['passed'] else 1
 
 
+def avg_serial_learning_compare(output,baseline,build_dir):
+    """Require complete behavior, stream/state parity and exact RTL provenance."""
+    output=Path(output).resolve();baseline=Path(baseline).resolve();build_dir=Path(build_dir).resolve()
+    destination=output/'serialization_equivalence.json'
+    if destination.exists():raise FileExistsError('Preserve completed serialization comparison')
+    current=json.loads((output/'audit.json').read_text());reference=json.loads((baseline/'audit.json').read_text())
+    manifest=json.loads((build_dir/'manifest.json').read_text());checks=[];hashes={}
+    def same(left,right):
+        a=hashlib.sha256(left.read_bytes()).hexdigest();b=hashlib.sha256(right.read_bytes()).hexdigest()
+        hashes[str(left)]=a;hashes[str(right)]=b;checks.append({'current':str(left),'baseline':str(right),'equal':a==b})
+    for name,digest in manifest['hashes'].items():
+        path=build_dir/name;checks.append({'source':str(path),'equal':hashlib.sha256(path.read_bytes()).hexdigest()==digest})
+        if path.suffix=='.sv' and path.parent.name=='sources':
+            same(path,ROOT/'runs/avg_rtl_sources'/path.name)
+    old={r['seed']:r for r in reference['seeds']};new={r['seed']:r for r in current['seeds']}
+    seeds=[307,311,313,317,331]
+    for seed in seeds:
+        rel=Path(f'worker_{seed}/seed_{seed}')
+        a=baseline/rel;b=output/rel
+        for name in ['initial_state.json','deployed_state.json','evaluations.json','fresh_final.json','transitions.jsonl']:
+            same(b/name,a/name)
+        for path in sorted(a.glob('state_*.json')):same(b/path.name,path)
+        checks.append({'seed':seed,'equal':new[seed]['passed'] and old[seed]['passed'] and new[seed]['steps']==old[seed]['steps']})
+    passed=current['passed'] and reference['passed'] and sorted(new)==sorted(old)==sorted(seeds) and all(r['equal'] for r in checks)
+    report={'schema':'avg-serialized-learning-equivalence-v1','passed':passed,'training_updates':sum(r['steps'] for r in new.values()),
+        'exact_checks':current['exact_checks'],'fresh_episodes':sum(len(r['fresh_final']['returns']) for r in new.values()),
+        'baseline':str(baseline),'build_dir':str(build_dir),'checks':checks,'evidence_sha256':hashes,
+        'scope':'Complete independent serialized RTL learning; all action/reward streams, saved adaptive states, validation histories and fresh episodes match the prior learner'}
+    destination.write_text(json.dumps(report,indent=2)+'\n');return report
+
+
 def avg_flow_main():
+    if '--avg-serial-compare' in sys.argv:
+        sys.argv.remove('--avg-serial-compare')
+        parser=argparse.ArgumentParser(description='Compare complete serialized RTL learning against the original confirmed learner')
+        parser.add_argument('--output',type=Path,required=True)
+        parser.add_argument('--baseline',type=Path,default=ROOT/'runs/avg_normalized_h8_live_rtl_confirmation')
+        parser.add_argument('--build-dir',type=Path,default=ROOT/'runs/avg_serial_gated_h8_rtl_build')
+        result=avg_serial_learning_compare(**vars(parser.parse_args()))
+        print(json.dumps({k:v for k,v in result.items() if k not in ('checks','evidence_sha256')},indent=2));return 0 if result['passed'] else 1
     if '--avg-pendulum-batch' in sys.argv:
         sys.argv.remove('--avg-pendulum-batch')
         return normalized_pendulum_batch_cli()

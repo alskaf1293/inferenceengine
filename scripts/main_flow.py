@@ -3970,14 +3970,14 @@ module avg_action_path #(parameter integer ACTIONS=6)(
   localparam q_t LN2PI=64'sd517316404464619 >>> (48-F);
   logic context_valid,backward_valid;
   for(genvar i=0;i<ACTIONS;i=i+1)begin: lanes
-    assign scale_next[i]=expq(heads_i[ACTIONS+i]/2);
+    assign scale_next[i]=forward_i?expq(heads_i[ACTIONS+i]/2):64'sd0;
     assign offset_next[i]=mulq(scale_next[i],noise_i[i]);
     assign z_next[i]=addq(heads_i[i],offset_next[i]);
-    assign gz[i]=addq(mulq(action_error_i[i],ONE-mulq(action_o[i],action_o[i])),
-                     mulq(2*entropy_alpha_i,action_o[i]));
+    assign gz[i]=backward_i?addq(mulq(action_error_i[i],ONE-mulq(action_o[i],action_o[i])),
+                     mulq(2*entropy_alpha_i,action_o[i])):64'sd0;
     assign absz[i]=(z_next[i]<0)?-z_next[i]:z_next[i];
-    assign e[i]=(absz[i]>=16*ONE)?64'sd0:expq(-2*absz[i]);
-    assign correction[i]=2*addq(LN2-absz[i],-logq(ONE+e[i]));
+    assign e[i]=(!forward_i || absz[i]>=16*ONE)?64'sd0:expq(-2*absz[i]);
+    assign correction[i]=forward_i?2*addq(LN2-absz[i],-logq(ONE+e[i])):64'sd0;
     assign log_terms[i]=addq(-mulq(ONE/2,addq(addq(mulq(noise_i[i],noise_i[i]),heads_i[ACTIONS+i]),LN2PI)),-correction[i]);
   end
   always_comb begin
@@ -4190,10 +4190,10 @@ module avg_feature_block #(
       .gradients_o(g1[n]),.beta_power_o(bp1[n]));
     assign squares[n]=wide_t'(h1[n])*wide_t'(h1[n]);
     assign effective_boundary[n]=DYNAMIC_BOUNDARY?boundary_i[n]:boundary[n];
-    assign normalized_o[n]=divq(h1[n],safe_denom);
-    assign ed_terms[n]=-wide_t'(divq(mulq(effective_boundary[n],divq(h1[n],safe_denom)),safe_denom));
-    assign target1[n]=addq(divq(effective_boundary[n],safe_denom),
-                              mulq(en_q,(norm_q==0)?64'sd0:divq(h1[n],norm_q)));
+    assign normalized_o[n]=(phase==STARTLEARN || phase==WAITLEARN)?64'sd0:divq(h1[n],safe_denom);
+    assign ed_terms[n]=(phase==COMMIT)?-wide_t'(divq(mulq(effective_boundary[n],divq(h1[n],safe_denom)),safe_denom)):128'sd0;
+    assign target1[n]=(phase==COMMIT)?addq(divq(effective_boundary[n],safe_denom),
+                              mulq(en_q,(norm_q==0)?64'sd0:divq(h1[n],norm_q))):64'sd0;
     for(genvar j=0;j<HIDDEN;j=j+1) begin: incoming_edges
       assign incoming[n][j]=back1[j][n];
     end
@@ -4456,7 +4456,7 @@ endmodule
 ''',
     'avg_neuron_tile.sv': r'''// One permanent logical neuron. All incoming weights/moments are private.
 // A single selected edge-product datapath serves forward/backward/gradient
-// phases. Adam arithmetic is also private, and is not yet area optimized.
+// phases. One private iterative engine serializes Adam multiply/divide/sqrt.
 `timescale 1ns/1ps
 (* keep_hierarchy = "yes" *)
 module avg_neuron_tile #(
@@ -4480,15 +4480,22 @@ module avg_neuron_tile #(
   output avg_fixed_pkg::q_t beta_power_o
 );
   import avg_fixed_pkg::*;
-  typedef enum logic[2:0] {IDLE, FWD, BACK, GRAD, ADAM} phase_t;
+  typedef enum logic[4:0] {IDLE,FWD,BACK,GRAD,BETA,M0_START,M0_WAIT,
+    M1_START,M1_WAIT,C_START,C_WAIT,R_START,R_WAIT,D_START,D_WAIT,COMMIT} phase_t;
   phase_t phase;
   integer slot;
   wide_t accumulator, product, total;
   q_t multiplicand_a, multiplicand_b;
   q_t saved_pre [FANIN];
-  wide_t vn, vhat;
-  logic [255:0] moment_mix, corrected_moment;
-  q_t denominator, delta;
+  wide_t vn;
+  logic [255:0] moment_mix, math_a, math_b, math_result, next_mix;
+  logic math_start,math_done,math_busy,math_fault;
+  logic [1:0] math_op;
+  typedef logic signed[255:0] math_signed_t;
+  q_t denominator,ratio;
+  avg_serial_math arithmetic(.clk,.rst_n,.start_i(math_start),.op_i(math_op),
+    .a_i(math_a),.b_i(math_b),.busy_o(math_busy),.done_o(math_done),
+    .fault_o(math_fault),.result_o(math_result));
   always_comb begin
     multiplicand_a=0; multiplicand_b=0;
     case (phase)
@@ -4498,28 +4505,35 @@ module avg_neuron_tile #(
         multiplicand_a=ez_o;
         multiplicand_b=(slot==FANIN) ? ONE : saved_pre[slot];
       end
+      BETA:begin multiplicand_a=beta_power_o;multiplicand_b=beta2_i;end
+      M1_START:begin multiplicand_a=gradients_o[slot];multiplicand_b=gradients_o[slot];end
+      COMMIT:begin multiplicand_a=lr_i;multiplicand_b=ratio;end
       default: begin end
     endcase
     product=wide_t'(multiplicand_a)*wide_t'(multiplicand_b);
     total=accumulator+product;
     // Second moment keeps 2*F fractional bits. Squaring then narrowing to
     // the weight format would erase small gradients before averaging.
-    moment_mix=256'(second_o[slot])*256'(beta2_i)
-      +256'(wide_t'(gradients_o[slot])*wide_t'(gradients_o[slot]))*256'(ONE-beta2_i);
-    vn=128'((moment_mix+(256'd1<<(F-1)))>>F);
-    corrected_moment=0;
-    vhat=0; denominator=ONE; delta=0;
-    if (phase==ADAM) begin
-      corrected_moment=(256'(vn)<<F)/256'(ONE-beta_power_o);
-      vhat=128'(corrected_moment);
-      denominator=addq(rootq(128'(vhat)),epsilon_i);
-      delta=mulq(lr_i,divq(gradients_o[slot],denominator));
-    end
+    next_mix=moment_mix+math_result+(256'd1<<(F-1));
+    math_start=0;math_op=0;math_a=0;math_b=0;
+    case(phase)
+      M0_START:begin math_start=1;math_a=256'($signed(second_o[slot]));math_b=256'(beta2_i);end
+      M1_START:begin math_start=1;math_a=256'(product);math_b=256'(ONE-beta2_i);end
+      C_START:begin math_start=1;math_op=1;math_a=256'(vn)<<F;math_b=256'(ONE-beta_power_o);end
+      R_START:begin math_start=1;math_op=2;math_a={128'd0,math_result[127:0]};end
+      D_START:begin
+        math_start=1;math_op=1;
+        math_a=256'(($signed(gradients_o[slot])<0)?-math_signed_t'($signed(gradients_o[slot])):math_signed_t'($signed(gradients_o[slot])))<<F;
+        math_b=256'((denominator<0)?-math_signed_t'(denominator):math_signed_t'(denominator));
+      end
+      default:begin end
+    endcase
   end
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       phase<=IDLE; slot<=0; accumulator<=0; done_o<=0;
       z_o<=0; h_o<=0; eh_o<=0; ez_o<=0; beta_power_o<=ONE;
+      vn<=0;moment_mix<=0;denominator<=ONE;ratio<=0;
       for (integer i=0;i<=FANIN;i=i+1) begin
         weights_o[i]<=0; first_o[i]<=0; second_o[i]<=0; gradients_o[i]<=0;
       end
@@ -4531,7 +4545,7 @@ module avg_neuron_tile #(
           if (cfg_we) weights_o[cfg_index]<=cfg_value;
           if (forward_i) begin
             for (integer i=0;i<FANIN;i=i+1) saved_pre[i]<=pre_i[i];
-            accumulator<=wide_t'(weights_o[FANIN])<<<F;
+            accumulator<=wide_t'($signed(weights_o[FANIN]))<<<F;
             slot<=0; phase<=FWD; eh_o<=0; ez_o<=0;
           end else if (backward_i) begin slot<=0; phase<=BACK; end
           else if (error_i) begin
@@ -4540,8 +4554,7 @@ module avg_neuron_tile #(
             ez_o<=mulq(eh_o,LINEAR?ONE:((z_o>0)?ONE:slope_i));
             done_o<=1;
           end else if (learn_i) begin
-            beta_power_o<=mulq(beta_power_o,beta2_i);
-            slot<=0; phase<=GRAD;
+            slot<=0; phase<=BETA;
           end
         end
         FWD: begin
@@ -4558,18 +4571,95 @@ module avg_neuron_tile #(
         end
         GRAD: begin
           gradients_o[slot]<=rounded(product);
-          if (slot==FANIN) begin slot<=0; phase<=ADAM; end
+          if (slot==FANIN) begin slot<=0; phase<=M0_START; end
           else slot<=slot+1;
         end
-        ADAM: begin
+        BETA:begin beta_power_o<=rounded(product);phase<=GRAD;end
+        M0_START:phase<=M0_WAIT;
+        M0_WAIT:if(math_done)begin moment_mix<=math_result;phase<=M1_START;end
+        M1_START:phase<=M1_WAIT;
+        M1_WAIT:if(math_done)begin vn<=128'(next_mix>>F);phase<=C_START;end
+        C_START:phase<=C_WAIT;
+        C_WAIT:if(math_done)phase<=R_START;
+        R_START:phase<=R_WAIT;
+        R_WAIT:if(math_done)begin denominator<=addq(sat(wide_t'(math_result[127:0])),epsilon_i);phase<=D_START;end
+        D_START:phase<=D_WAIT;
+        D_WAIT:if(math_done)begin
+          ratio<=sat((($signed(gradients_o[slot])<0)!=(denominator<0))?-wide_t'(math_result[127:0]):wide_t'(math_result[127:0]));
+          phase<=COMMIT;
+        end
+        COMMIT: begin
           first_o[slot]<=gradients_o[slot]; // AVG beta1=0 only.
           second_o[slot]<=vn;
-          weights_o[slot]<=addq(weights_o[slot],-delta);
+          weights_o[slot]<=addq(weights_o[slot],-rounded(product));
           if (slot==FANIN) begin phase<=IDLE; done_o<=1; end
-          else slot<=slot+1;
+          else begin slot<=slot+1;phase<=M0_START;end
         end
         default: phase<=IDLE;
       endcase
+    end
+  end
+endmodule
+
+// Unsigned modulo-2^256 multiply, exact unsigned division, and floor sqrt of
+// a 128-bit radicand. All operands are captured; result holds until completion.
+// No combinational multiply, divide, or unrolled root exists in this engine.
+module avg_serial_math(
+  input logic clk,rst_n,start_i,
+  input logic[1:0] op_i,
+  input logic[255:0] a_i,b_i,
+  output logic busy_o,done_o,fault_o,
+  output logic[255:0] result_o
+);
+  logic[1:0] operation;
+  logic[255:0] left,right,work;
+  logic[256:0] remainder,shifted_remainder;
+  logic[255:0] trial,product_next,quotient_next;
+  logic[8:0] remaining;
+  always_comb begin
+    shifted_remainder={remainder[255:0],left[255]};
+    quotient_next={work[254:0],1'b0};
+    if(shifted_remainder>={1'b0,right})quotient_next[0]=1;
+    trial=work+right;
+    product_next=work+(right[0]?left:256'd0);
+  end
+  always_ff @(posedge clk)begin
+    if(!rst_n)begin
+      busy_o<=0;done_o<=0;fault_o<=0;result_o<=0;operation<=0;
+      left<=0;right<=0;work<=0;remainder<=0;remaining<=0;
+    end else begin
+      done_o<=0;
+      if(start_i&&!busy_o)begin
+        operation<=op_i;busy_o<=1;fault_o<=0;work<=0;remainder<=0;
+        left<=a_i;right<=b_i;remaining<=256;
+        if(op_i==2)begin remainder<={129'd0,a_i[127:0]};right<=256'd1<<126;remaining<=64;end
+        if(op_i==3 || (op_i==1 && b_i==0))begin
+          busy_o<=0;done_o<=1;fault_o<=1;result_o<=0;
+        end
+      end else if(busy_o)begin
+        remaining<=remaining-1;
+        case(operation)
+          0:begin
+            work<=product_next;left<=left<<1;right<=right>>1;
+            if(remaining==1 || (right>>1)==0)begin result_o<=product_next;busy_o<=0;done_o<=1;end
+          end
+          1:begin
+            left<=left<<1;work<=quotient_next;
+            remainder<=shifted_remainder>={1'b0,right}?shifted_remainder-{1'b0,right}:shifted_remainder;
+            if(remaining==1)begin result_o<=quotient_next;busy_o<=0;done_o<=1;end
+          end
+          2:begin
+            if(remainder>={1'b0,trial})begin remainder<=remainder-{1'b0,trial};work<=(work>>1)+right;end
+            else work<=work>>1;
+            right<=right>>2;
+            if(remaining==1)begin
+              result_o<=(remainder>={1'b0,trial})?(work>>1)+right:work>>1;
+              busy_o<=0;done_o<=1;
+            end
+          end
+          default:begin busy_o<=0;done_o<=1;fault_o<=1;end
+        endcase
+      end
     end
   end
 endmodule
@@ -4614,6 +4704,11 @@ module avg_td_scaler(
   wide_t episode_return,episode_next,variance;
   q_t entropy_reward,sigma_next;
   always_comb begin
+    entropy_reward=0;episode_next=episode_return;variance=0;sigma_next=sigma_o;
+    for(integer i=0;i<3;i=i+1)begin
+      count_next[i]=count[i];mean_next[i]=mean[i];m2_next[i]=m2[i];sample[i]=0;delta[i]=0;
+    end
+    if(update_i)begin
     entropy_reward=addq(reward_i,-mulq(alpha_i,log_prob_i));
     episode_next=episode_return+wide_t'(entropy_reward);
     sample[0]=sample32(wide_t'(entropy_reward));
@@ -4633,6 +4728,7 @@ module avg_td_scaler(
     if(variance<(wide_t'(ONE)+128'sd5000)/128'sd10000)variance=(wide_t'(ONE)+128'sd5000)/128'sd10000;
     if(variance<=(wide_t'(ONE)+128'sd50)/128'sd100 && count_next[2]==0)sigma_next=ONE;
     else sigma_next=rootq(128'(variance)<<F);
+    end
   end
   always_ff @(posedge clk)begin
     if(!rst_n)begin
@@ -4801,6 +4897,161 @@ def emit_avg_rtl():
         if not path.exists() or path.read_text() != source:
             path.write_text(source)
     return directory
+
+
+def avg_serial_math_verify(output, *, seed=307, random_cases=160):
+    """Exercise the actual iterative RTL against Python integer arithmetic."""
+    import random
+    output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True)
+    if (output/'arithmetic_audit.json').exists():raise FileExistsError('Preserve completed arithmetic evidence')
+    rng=random.Random(seed);mask=(1<<256)-1
+    cases=[]
+    edges=[0,1,2,3,(1<<63)-1,1<<63,(1<<64)-1,1<<127,(1<<128)-1,1<<255,mask]
+    for a in edges:
+        for b in edges:
+            cases.extend([(0,a,b,(a*b)&mask,0),(1,a,b,a//b if b else 0,int(b==0))])
+    for bit in range(128):
+        for offset in (-1,0,1):
+            a=max(0,min((1<<128)-1,(1<<bit)+offset));cases.append((2,a,0,math.isqrt(a),0))
+    for root in (0,1,2,3,(1<<32)-1,1<<32,(1<<63)-1,1<<63,(1<<64)-1):
+        for offset in (-1,0,1):
+            a=max(0,min((1<<128)-1,root*root+offset));cases.append((2,a,0,math.isqrt(a),0))
+    for _ in range(random_cases):
+        a=rng.getrandbits(256);b=rng.getrandbits(256)
+        cases.extend([(0,a,b,(a*b)&mask,0),(1,a,b,a//b if b else 0,int(b==0))])
+        a=rng.getrandbits(128);cases.append((2,a,0,math.isqrt(a),0))
+    literal=lambda x:f"256'h{x:064x}"
+    lines=['module tb;reg clk=0;always #5 clk=~clk;',
+        'reg rst_n=0,start_i=0;reg[1:0]op_i=0;reg[255:0]a_i=0,b_i=0;',
+        'wire busy_o,done_o,fault_o;wire[255:0]result_o;integer cycles,checks=0;',
+        'avg_serial_math dut(.*);',
+        'task automatic run(input[1:0]op,input[255:0]a,b,want,input bad);begin',
+        '@(negedge clk);start_i=1;op_i=op;a_i=a;b_i=b;@(negedge clk);start_i=0;',
+        # Change the input bus during work to check operand capture.
+        'a_i=~a;b_i=~b;op_i=3;cycles=0;',
+        'while(!done_o)begin @(negedge clk);cycles=cycles+1;if(cycles>257)$fatal(1,"arithmetic timeout");end',
+        'if(result_o!==want || fault_o!==bad || busy_o)$fatal(1,"arithmetic mismatch op=%d a=%h b=%h got=%h want=%h",op,a,b,result_o,want);',
+        'if(op==1 && !bad && cycles!=256)$fatal(1,"divider cycle count");',
+        'if(op==2 && cycles!=64)$fatal(1,"root cycle count");',
+        '@(negedge clk);if(done_o || result_o!==want)$fatal(1,"result hold/done pulse");checks=checks+1;end endtask',
+        'initial begin repeat(3)@(negedge clk);rst_n=1;']
+    for op,a,b,want,bad in cases:lines.append(f'run(2\'d{op},{literal(a)},{literal(b)},{literal(want)},1\'b{bad});')
+    # Reset during active arithmetic must cancel it without a late completion.
+    lines += ['@(negedge clk);op_i=1;a_i=123;b_i=7;start_i=1;@(negedge clk);start_i=0;',
+        'repeat(17)@(negedge clk);rst_n=0;@(negedge clk);rst_n=1;',
+        'repeat(260)begin @(negedge clk);if(busy_o || done_o)$fatal(1,"reset cancellation");end',
+        'run(1,123,7,17,0);run(3,0,0,0,1);',
+        '$display("PASS serialized arithmetic %0d vectors",checks);$finish;end endmodule']
+    tb=output/'arithmetic_tb.sv';tb.write_text('\n'.join(lines)+'\n')
+    source=output/'avg_neuron_tile.sv';shutil.copyfile(emit_avg_rtl()/'avg_neuron_tile.sv',source)
+    pkg=output/'avg_fixed_pkg.sv';shutil.copyfile(emit_avg_rtl()/'avg_fixed_pkg.sv',pkg)
+    command=['iverilog','-g2012','-s','tb','-o',str(output/'arithmetic_sim'),str(pkg),str(source),str(tb)]
+    start=time.monotonic();compiled=subprocess.run(command,capture_output=True,text=True,timeout=60)
+    (output/'arithmetic_compile.log').write_text(compiled.stdout+compiled.stderr)
+    if compiled.returncode:raise RuntimeError('Arithmetic compile failed: '+str(output/'arithmetic_compile.log'))
+    simulated=subprocess.run(['vvp',str(output/'arithmetic_sim')],capture_output=True,text=True,timeout=60)
+    (output/'arithmetic_simulation.log').write_text(simulated.stdout+simulated.stderr)
+    report={'passed':simulated.returncode==0 and 'PASS serialized arithmetic' in simulated.stdout,
+        'vectors':len(cases)+2,'seed':seed,'elapsed_seconds':time.monotonic()-start,
+        'division_cycles':256,'sqrt_cycles':64,'multiply_cycles':'1 to 256, ends when multiplier shifts to zero',
+        'reset_cancellation_checked':True,'command':command,
+        'source_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in [pkg,source,tb]}}
+    (output/'arithmetic_audit.json').write_text(json.dumps(report,indent=2)+'\n');return report
+
+
+def avg_serial_math_cli():
+    parser=argparse.ArgumentParser(description='Verify iterative neuron arithmetic against Python integers')
+    parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--tile',action='store_true',help='Also verify complete native and converted eight-input neuron updates')
+    args=parser.parse_args();report=avg_serial_math_verify(args.output)
+    if args.tile:
+        report['tile']=avg_serial_tile_verify(args.output/'tile')
+        report['converted_tile']=avg_serial_tile_verify(args.output/'converted_tile',converted=True)
+        report['passed']=report['passed'] and report['tile']['passed'] and report['converted_tile']['passed']
+    (args.output/'serial_audit.json').write_text(json.dumps(report,indent=2)+'\n')
+    print(json.dumps(report,indent=2));return 0 if report['passed'] else 1
+
+
+def avg_serial_tile_verify(output, *, fanin=8, updates=12, converted=False):
+    """Check one tile, including tiny gradients, sign changes, state and latency."""
+    output=Path(output).resolve();output.mkdir(parents=True,exist_ok=True)
+    if (output/'tile_audit.json').exists():raise FileExistsError('Preserve completed tile evidence')
+    q=avg_tile_bridge_Fixed(40);rng=np.random.default_rng(307)
+    w=[q.encode(float(x)) for x in rng.normal(0,.1,fanin+1)];v=[0]*(fanin+1);bp=q.one
+    beta=q.encode(.999);lr=q.encode(.0003);eps=q.encode(1e-8);slope=q.encode(.01)
+    lit=avg_tile_bridge_literal;checks=0
+    lines=['module tb;import avg_fixed_pkg::*;logic clk=0,rst_n=0;always #5 clk=~clk;',
+        'logic cfg_we=0,forward_i=0,backward_i=0,error_i=0,learn_i=0,done_o;integer cfg_index=0,cycles=0,learn_start;',
+        f'q_t cfg_value=0,pre_i[{fanin}],error_target_i=0,z_o,h_o,eh_o,ez_o,beta_power_o;',
+        f'q_t weights_o[{fanin+1}],first_o[{fanin+1}],gradients_o[{fanin+1}];wide_t second_o[{fanin+1}],back_o[{fanin}];',
+        f'avg_neuron_tile #(.FANIN({fanin})) dut(.clk,.rst_n,.cfg_we,.cfg_index,.cfg_value,.forward_i,.backward_i,.error_i,.learn_i,.pre_i,.error_target_i,',
+        f'.slope_i({lit(slope)}),.beta2_i({lit(beta)}),.lr_i({lit(lr)}),.epsilon_i({lit(eps)}),',
+        '.done_o,.z_o,.h_o,.eh_o,.ez_o,.back_o,.weights_o,.first_o,.second_o,.gradients_o,.beta_power_o);',
+        'always @(posedge clk)begin cycles<=cycles+1;if(cycles>200000)$fatal(1,"tile timeout");end',
+        'initial begin repeat(3)@(negedge clk);rst_n=1;']
+    def check(expr,value,width=64):
+        nonlocal checks
+        lines.append(f'if({expr}!=={width}\'h{value&((1<<width)-1):0{width//4}x})$fatal(1,"{expr} mismatch");');checks+=1
+    for i,value in enumerate(w):lines.append(f'@(negedge clk);cfg_we=1;cfg_index={i};cfg_value={lit(value)};@(negedge clk);cfg_we=0;')
+    learn_cycles=[]
+    for step in range(updates):
+        pre=[q.encode(float(x)) for x in rng.normal(0,.5,fanin)]
+        for i,value in enumerate(pre):lines.append(f'pre_i[{i}]={lit(value)};')
+        lines += ['@(negedge clk);forward_i=1;@(negedge clk);forward_i=0;while(!done_o)@(negedge clk);']
+        z=q.rounded((w[-1]<<q.frac)+sum(a*b for a,b in zip(w[:-1],pre)))
+        check('z_o',z);check('h_o',z if z>0 else q.mul(z,slope))
+        # Two error ticks exercise the old-bank synchronous propagation rule.
+        error=q.encode(((-1)**step)*(1e-7 if step<2 else .15+.03*step));ez=q.mul(error,q.one if z>0 else slope)
+        lines += [f'error_target_i={lit(error)};',
+            '@(negedge clk);error_i=1;@(negedge clk);error_i=0;@(negedge clk);error_i=1;@(negedge clk);error_i=0;']
+        check('ez_o',ez)
+        lines += ['@(negedge clk);backward_i=1;@(negedge clk);backward_i=0;while(!done_o)@(negedge clk);']
+        for i in range(fanin):check(f'back_o[{i}]',w[i]*ez,128)
+        bp=q.mul(bp,beta);grad=[q.mul(ez,x) for x in [*pre,q.one]]
+        for i,g in enumerate(grad):
+            v[i]=(beta*v[i]+(q.one-beta)*g*g+(1<<(q.frac-1)))>>q.frac
+            den=q.add(q.root((v[i]<<q.frac)//(q.one-bp)),eps)
+            w[i]=q.add(w[i],-q.mul(lr,q.div(g,den)))
+        lines += ['@(negedge clk);learn_start=cycles;learn_i=1;@(negedge clk);learn_i=0;while(!done_o)@(negedge clk);',
+            f'$display("LEARN_CYCLES {step} %0d",cycles-learn_start);']
+        for i in range(fanin+1):
+            check(f'weights_o[{i}]',w[i]);check(f'first_o[{i}]',grad[i]);check(f'gradients_o[{i}]',grad[i]);check(f'second_o[{i}]',v[i],128)
+        check('beta_power_o',bp)
+    lines += [f'$display("PASS serialized tile {checks} checks {updates} updates");$finish;end endmodule']
+    tb=output/'tile_tb.sv';tb.write_text('\n'.join(lines)+'\n')
+    sources=[]
+    for name in ('avg_fixed_pkg.sv','avg_neuron_tile.sv'):
+        dest=output/name;shutil.copyfile(emit_avg_rtl()/name,dest);sources.append(dest)
+    if converted:
+        # sv2v also converts the testbench array connections and assertions.
+        verilog=output/'tile_converted.v'
+        conversion=subprocess.run(['sv2v','--define=AVG_FRAC=40','--top=tb',*[str(p) for p in sources],str(tb)],capture_output=True,text=True,timeout=60)
+        (output/'conversion.log').write_text(conversion.stderr)
+        if conversion.returncode:raise RuntimeError('Tile conversion failed')
+        verilog.write_text(conversion.stdout)
+        command=['iverilog','-g2012','-s','tb','-o',str(output/'tile_sim'),str(verilog)]
+        execute=['vvp',str(output/'tile_sim')]
+    else:
+        command=['verilator','--binary','--timing','--assert','--top-module','tb','-j','4','-DAVG_FRAC=40','--Mdir',str(output/'obj'),*[str(p) for p in sources],str(tb)]
+        execute=[str(output/'obj/Vtb')]
+    start=time.monotonic();compiled=subprocess.run(command,capture_output=True,text=True,timeout=120,env={**os.environ,'LC_ALL':'C','LANG':'C'})
+    (output/'tile_compile.log').write_text(compiled.stdout+compiled.stderr)
+    if compiled.returncode:raise RuntimeError('Tile compile failed: '+str(output/'tile_compile.log'))
+    simulated=subprocess.run(execute,capture_output=True,text=True,timeout=60)
+    (output/'tile_simulation.log').write_text(simulated.stdout+simulated.stderr)
+    learn_cycles=[int(line.split()[-1]) for line in simulated.stdout.splitlines() if line.startswith('LEARN_CYCLES')]
+    report={'passed':simulated.returncode==0 and 'PASS serialized tile' in simulated.stdout,'fanin':fanin,'parameters':fanin+1,
+        'updates':updates,'exact_checks':checks,'learn_cycles':learn_cycles,'converted':converted,'elapsed_seconds':time.monotonic()-start,
+        'source_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in [*sources,tb]},'command':command}
+    (output/'tile_audit.json').write_text(json.dumps(report,indent=2)+'\n');return report
+
+
+class test_avg_serial_math_Tests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('iverilog') and shutil.which('vvp'),'Icarus is required for iterative RTL verification')
+    def test_integer_boundaries_operand_capture_and_reset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report=avg_serial_math_verify(Path(directory))
+            self.assertTrue(report['passed'])
 
 
 
@@ -8302,6 +8553,7 @@ def run_avg_flow():
         for cls in classes:
             suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(cls))
         return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    if mode == 'serial':return avg_serial_math_cli()
     commands = {'tile': 'avg_tile_bridge_main', 'heads': 'avg_head_bridge_main', 'action': 'avg_action_bridge_main', 'transition': 'avg_transition_bridge_main', 'session': 'avg_rtl_session_cli', 'integer': 'avg_pendulum_fixed_demo_cli', 'rtl': 'avg_pendulum_rtl_demo_cli', 'numerics': 'avg_demo_numerics_cli', 'equivalence': 'avg_demo_equivalence_cli', 'presentation': 'avg_demo_presentation_cli', 'pendulum':'normalized_pendulum_cli'}
     if mode not in commands:
         raise SystemExit('Unknown AVG flow mode: ' + mode)

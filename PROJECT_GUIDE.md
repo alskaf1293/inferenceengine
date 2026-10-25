@@ -853,6 +853,78 @@ The cached script has an unconditional SAT sharing pass even with
 skips only that pass; it does not change RTL arithmetic or waive downstream
 checks. Failed/timeout attempts return a nonzero status and preserve their logs.
 
+The neuron optimizer now uses a private iterative arithmetic engine instead of
+combinational wide moment multiplication, division and square root. It retains
+64-bit Q40 weights/gradients, 128-bit second moments and 256-bit intermediate
+arithmetic. Neurons own their state and run concurrently; each neuron updates
+its incoming parameters sequentially. AVG's beta1=0 contract is unchanged.
+
+The engine's unsigned division takes 256 cycles, its 128-bit integer square
+root takes 64, and multiplication ends after the multiplier shifts to zero.
+Signed division, rounding and saturation remain in the neuron controller.
+The measured eight-input neuron updates its nine weights/biases in 5,933
+cycles for the confirmed controls. Its two activation/error multiplications
+remain combinational in addition to the reused edge-product datapath.
+Inactive sampling, feature-error and TD-scaler arithmetic is gated during
+the serialized waits; normalized features are valid again when learning ends.
+
+```bash
+python3 scripts/main_flow.py --avg serial --tile \
+  --output runs/avg_serial_verification
+python3 scripts/openlane_flow.py --avg-physical --topology neuron \
+  --clock-period-ns 400 --tile-verification runs/avg_serial_verification \
+  --output runs/avg_serial_neuron_new --coarse-audit
+python3 scripts/openlane_flow.py --avg-physical --topology neuron --prepared \
+  --output runs/avg_serial_neuron_new --native-map --sta --timeout 180
+```
+
+Use fresh output directories for reproduction. The arithmetic verification has
+1,135 independent integer vectors, including square boundaries, divide-by-zero,
+operand capture and reset cancellation. Both native and sv2v-converted tile
+tests pass 576 exact checks over 12 updates, including tiny/negative gradients.
+The full inline suite passes 76 tests with the live simulator enabled.
+
+`runs/avg_serial_neuron_mapped` contains a strict native Sky130 mapping:
+211,126 standard cells, cell area 1,218,260.908802 um^2 (1.218261 mm^2), including
+the serial-input/state-readout wrapper and programmable learning controls.
+The unbuffered area mapping fails a 100 ns setup target by 182.3471 ns and has
++117.6529 ns setup slack at 400 ns. These are single-corner, ideal-wire setup
+estimates, not placement/routing, hold, slew/capacitance or signoff results.
+At a 400 ns clock the measured tile update corresponds to 2.3732 ms; the
+complete learner latency and clock still require their own timing analysis.
+
+`--import-mapped PATH --run` starts OpenLane from a matching successful native
+mapping with standard-cell blackboxes loaded. This avoids repeating arithmetic
+lowering in the older cached Yosys. Input hashes must match the verified RTL;
+downstream flow checks remain enabled. `--gate-sim` checks mapped Sky130 cells
+through the public tile interface, separately from RTL simulation.
+
+The serialized 35-neuron simulator is
+`runs/avg_serial_gated_h8_rtl_build`. The complete five-seed learning rerun is
+tracked in `runs/avg_serial_normalized_h8_rtl_confirmation`; it was stopped at
+the user's request for RunPod handoff. Seeds 317 and 331 completed training and
+all 100 fresh episodes each. Seeds 307, 311 and 313 have verified 8,000-update
+checkpoints but did not finish their protocols. This is not a completed new
+five-seed result. A short 100-update
+closed-loop regression already passed 18,928 exact checks. Full acceptance
+requires all five learners and their fresh evaluation episodes to pass. After
+completion, compare every saved state, action/reward stream and evaluation
+against the prior learner with:
+
+```bash
+python3 scripts/openlane_flow.py --avg-serial-compare \
+  --output runs/avg_serial_normalized_h8_rtl_confirmation
+```
+
+The final PDK-compliant, buffered native map is
+`runs/avg_serial_neuron_buffered`: 164,266 cells, 1,573,327.696003 um^2 cell area,
+and +352.5656 ns ideal-wire setup slack at 400 ns. Both PDK exclusion lists
+are applied and no excluded cells remain. It is a setup estimate, not physical
+signoff; this final map's gate-level simulation has not been run. The earlier
+unrestricted map passed three mapped-cell updates. The compliant unbuffered
+precursor reached OpenLane floorplanning, IO/tap insertion and power-grid
+generation in `runs/avg_serial_neuron_floorplan`; placement/routing remain open.
+
 ## Small closed-loop learning demonstration
 
 The small behavioral path uses **15 neuron tiles / 63 parameters**: three

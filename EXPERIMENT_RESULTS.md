@@ -6586,3 +6586,91 @@ physical timing result is available. All synthesis jobs were stopped.
 conversion/structural checks, optimization statistics and bounded attempts by
 hash. The next hardware work is profiling and scheduling the wide division
 and square-root arithmetic across cycles while preserving fixed-point results.
+
+### Serialized neuron optimizer and physical profiling
+
+`avg_neuron_tile` now owns one iterative arithmetic engine for its optimizer.
+Two wide moment multiplications, bias-correction division, integer square root
+and gradient division run as separate requests. The existing edge-product MAC
+also computes the gradient square, beta power and final learning-rate product.
+Weights, gradients, first state and second moments remain private to each tile.
+The two activation/error products remain combinational. The precision and
+rounding contract is unchanged: Q40 data, Q80 second moments and 256-bit moment
+intermediates, with beta1=0, truncation toward zero and the prior saturation.
+Learning controls must remain valid/stable until completion, as in the prior
+interface. The engine captures each arithmetic request's operands.
+
+Verification in `runs/avg_serial_verification`:
+
+- 1,135 integer vectors pass against independent Python multiplication,
+  division and `math.isqrt`, including full-width values, exact-square
+  boundaries, divide-by-zero faults, operand capture and reset cancellation.
+- The eight-input tile passes 576 exact checks across 12 updates in both
+  Verilator and sv2v/Icarus, including tiny and negative gradients, all weight,
+  gradient and optimizer values, backward products and beta powers.
+- The nine-parameter update takes 5,933 clock cycles with the confirmed
+  controls. Division takes 256 cycles; square root takes 64. Multiplication
+  terminates when the multiplier shifts to zero, at most 256 cycles.
+- All 76 inline regression tests pass with the live serialized simulator
+  enabled; no tests are skipped in that run.
+
+The first complete-learner smoke in
+`runs/avg_serial_gated_pendulum_smoke` passes 100 real closed-loop updates and
+18,928 exact comparisons. The short run correctly does not claim learned
+behavior. Inactive sampling, feature-error and scaler arithmetic is gated
+while neurons execute their serialized optimizer; it retains the completed
+command results and synchronous error-bank behavior.
+
+The full original five-seed protocol is being rerun in
+`runs/avg_serial_normalized_h8_rtl_confirmation`, using
+`runs/avg_serial_gated_h8_rtl_build`. Its first 6,000-update state snapshots
+match the earlier learner exactly for all five seeds, including normalization.
+The final acceptance and stream/checkpoint comparison are recorded separately;
+partial checkpoints do not substitute for completing the deployment protocol.
+
+The first unrestricted native Sky130 profile in
+`runs/avg_serial_neuron_mapped` maps 211,126 cells and 1,218,260.908802 um^2 of
+cell area, including the serial-loading/readout wrapper. OpenSTA gives
+-182.3471 ns setup slack at 100 ns and +117.6529 ns at 400 ns with ideal wires,
+zero IO delays and 10 fF output loads at TT/25 C/1.8 V. This unbuffered profile
+uses cells excluded by the downstream PDK lists and is retained as a profile,
+not a compliant physical implementation. Its zero-delay mapped-cell simulation
+passes 144 comparisons over three complete updates in 583.63 seconds, using
+the public wrapper ports and Sky130 functional models. The first shorter
+180-second simulation attempt timed out and is preserved separately.
+
+Native synthesis now applies both `no_synth.cells` and `drc_exclude.cells` from
+the actual local PDK to flop and combinational mapping and checks the resulting
+cell types. OpenLane import rejects a mapping that violates those exclusions.
+The corrected physical-target mapping is recorded in `runs/avg_serial_neuron_pdk`.
+No PDK files or downstream signoff requirements are changed.
+
+Two cached OpenLane synthesis attempts reached their 360-second limit: direct
+serialized RTL lowering and a native-mapped input. The mapped-input attempt
+retains all 211,126 cells, but its filtered-library area subtotal omits excluded
+cells and must not be reported as the design area. `--from-mapped` uses the
+installed OpenLane `set_netlist`/`set_sdc` interface to start physical stages
+from a source-matched, PDK-compliant native mapping without repeating synthesis.
+
+At the user's RunPod handoff request, the remaining local jobs were stopped.
+The final buffered PDK-compliant mapping in `runs/avg_serial_neuron_buffered`
+has **164,266 cells, 1,573,327.696003 um^2 of cell area**, and no cells matching
+either exclusion list. ABC dangling-node cleanup allows buffering/sizing;
+OpenSTA reports **+352.5656 ns setup slack at 400 ns** under the same ideal-wire,
+single-corner assumptions. This is not routed timing/signoff. Final buffered
+gate-level simulation is outstanding; the unbuffered compliant simulation was
+interrupted for handoff. The earlier unrestricted mapped-cell test passed.
+
+The unbuffered compliant precursor completed OpenLane floorplanning, IO
+placement, tap insertion and PDN generation in 64.80 seconds via `set_netlist`;
+its core is approximately 3050.26 x 3049.12 um at 20% utilization. No placement,
+clock tree, routing or signoff is claimed.
+
+Serialized seeds 317 and 331 completed 8,000 training updates each and passed
+their 100 fresh episodes each, with mean returns 199.11606457519076 and
+197.52284311718464. The other three were stopped after their latest complete
+8,000-update checkpoints, at logged transitions 9476 (307), 9437 (311) and
+9476 (313). All available saved learning checkpoints match the earlier learner;
+the new five-seed protocol remains incomplete. These snapshots do not store
+everything required for exact interrupted-run resumption. The handoff starts
+fresh Linux builds/runs and preserves the local partial evidence separately.
