@@ -6696,3 +6696,35 @@ Evidence: `runs/avg_upstream_replacement/audit.json` and `walker_smoke/`.
 This is execution/update evidence, not learned gait or a paper-scale result.
 The preserved hardware/reference suite passes all 76 tests with the live RTL
 build enabled, with no skips (`hardware_tests_live.log`).
+
+
+## Q4.10 restoration (2026-10-26)
+
+Restored the original and lite Q4.10 neuron RTL from `2037093` byte-for-byte
+inside `scripts/main_flow.py`. Restored neuron/layer physical generators in
+`scripts/openlane_flow.py`. Removed the active AVG integer model, RTL learner
+and experiment runners. Kept the four-source layout; SAC and the unmodified
+upstream AVG script remain separate and unchanged. Earlier AVG results above
+are historical and their commands no longer describe the hardware flow.
+
+Fresh Verilator checks:
+- Original historical lite/original neuron regression: PASS (`x=23`, `back0=-7`).
+- Two-neuron composition: PASS, 16 ticks, 480 exact checks.
+- Eight-neuron composition: PASS, 16 ticks, 1,824 exact checks.
+- Composition checks cover neuron states, both backward-matrix layouts and all
+  local weights/biases against original reference neurons.
+
+The restored N4/M2 linear lite neuron also prepares successfully through
+SystemVerilog-to-Verilog conversion. Generated artifacts for these checks are
+under `/tmp/q410_restored_*`; they are not maintained source files. No new GDS
+or physical signoff is claimed by the simulation results.
+
+Fresh OpenLane synthesis completed for the N4/M2 linear lite neuron using
+Sky130 HD and the pinned arm64 OpenLane image, limited to two CPUs and 4 GB.
+Yosys reported 5,284 cells and 41,952.736 square micrometers of cell area.
+This is synthesized cell area, not die area. The flow also ran single-corner
+STA. No placement, routing or GDS run was performed in this restoration.
+Yosys emitted 73 warnings, including output-driver warnings after cell mapping;
+the exported netlist contains cell connections driving those outputs, but
+these warnings have not been cleared or validated with gate-level simulation.
+Therefore this records synthesis execution, not a clean physical verification.
