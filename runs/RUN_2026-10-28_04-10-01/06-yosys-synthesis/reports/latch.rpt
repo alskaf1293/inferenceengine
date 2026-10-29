@@ -1,0 +1,16 @@
+
+14. Executing PROC_DLATCH pass (convert process syncs to latches).
+No latch inferred for signal `\neuron_core_single_back.\theta_preset_rec[0]' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1112'.
+No latch inferred for signal `\neuron_core_single_back.\theta_preset_rec[1]' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1112'.
+No latch inferred for signal `\neuron_core_single_back.\x_col_rec[0]' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1112'.
+No latch inferred for signal `\neuron_core_single_back.\x_col_rec[1]' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1112'.
+No latch inferred for signal `\neuron_core_single_back.\back_in_rec[0]' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1112'.
+No latch inferred for signal `\neuron_core_single_back.\back_in_rec[1]' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1112'.
+No latch inferred for signal `\neuron_core_single_back.\back_in_rec[2]' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1112'.
+No latch inferred for signal `\neuron_core_single_back.$mem2reg_rd$\theta$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:301$1016_DATA' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1106'.
+No latch inferred for signal `\neuron_core_single_back.$mem2reg_rd$\theta$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:291$1015_DATA' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1103'.
+No latch inferred for signal `\neuron_core_single_back.$mem2reg_rd$\theta$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:239$1014_DATA' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1100'.
+No latch inferred for signal `\neuron_core_single_back.$mem2reg_rd$\back_in_rec$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:221$1013_DATA' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1097'.
+No latch inferred for signal `\neuron_core_single_back.$mem2reg_rd$\x_col_rec$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:191$1008_DATA' from process `\neuron_core_single_back.$proc$/Users/timoh/Documents/inferenceengine/rtl/nc_neuralcomputer.sv:0$1091'.
+No latch inferred for signal `$paramod$40c4a4a0b76855bb333129221c49960d82852483\activation_relu32.\f_ieee' from process `$paramod$40c4a4a0b76855bb333129221c49960d82852483\activation_relu32.$proc$/Users/timoh/Documents/inferenceengine/rtl/activation_relu32.sv:82$921'.
+No latch inferred for signal `$paramod$40c4a4a0b76855bb333129221c49960d82852483\activation_relu32.\fp_ieee' from process `$paramod$40c4a4a0b76855bb333129221c49960d82852483\activation_relu32.$proc$/Users/timoh/Documents/inferenceengine/rtl/activation_relu32.sv:82$921'.

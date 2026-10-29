@@ -1,0 +1,40 @@
+158. Printing statistics.
+
+=== neuron_core_single_back ===
+
+   Number of wires:              40721
+   Number of wire bits:          41648
+   Number of public wires:          47
+   Number of public wire bits:     973
+   Number of ports:                 15
+   Number of port bits:            423
+   Number of memories:               0
+   Number of memory bits:            0
+   Number of processes:              0
+   Number of cells:              41310
+     $_ANDNOT_                   11015
+     $_AND_                        759
+     $_MUX_                       6882
+     $_NAND_                      1295
+     $_NOR_                       3390
+     $_NOT_                       2561
+     $_ORNOT_                     1738
+     $_OR_                        5430
+     $_XNOR_                      3021
+     $_XOR_                       4777
+     sky130_fd_sc_hd__dfxtp_2      442
+
+   Area for cell type $_NOT_ is unknown!
+   Area for cell type $_AND_ is unknown!
+   Area for cell type $_NAND_ is unknown!
+   Area for cell type $_OR_ is unknown!
+   Area for cell type $_NOR_ is unknown!
+   Area for cell type $_XOR_ is unknown!
+   Area for cell type $_XNOR_ is unknown!
+   Area for cell type $_ANDNOT_ is unknown!
+   Area for cell type $_ORNOT_ is unknown!
+   Area for cell type $_MUX_ is unknown!
+
+   Chip area for module '\neuron_core_single_back': 9401.516800
+     of which used for sequential elements: 9401.516800 (100.00%)
+

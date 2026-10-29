@@ -1,0 +1,14 @@
+Subprocess had a non-zero exit.
+Last 10 line(s):
+Parsing SystemVerilog input from `/Users/timoh/Documents/inferenceengine/rtl/hf_mac32.sv' to AST representation.
+Storing AST representation for module `$abstract\hf_f2rec32'.
+Storing AST representation for module `$abstract\hf_rec2f32'.
+Storing AST representation for module `$abstract\hf_add32'.
+Storing AST representation for module `$abstract\hf_mul32'.
+Storing AST representation for module `$abstract\hf_fma32'.
+Successfully finished Verilog frontend.
+
+17. Executing Verilog-2005 frontend: /Users/timoh/Documents/inferenceengine/rtl/activation_relu32.sv
+/Users/timoh/Documents/inferenceengine/rtl/activation_relu32.sv:131: ERROR: syntax error, unexpected '[', expecting ',' or '=' or ';'
+
+Full log file: 'runs/RUN_2026-10-28_03-52-17/05-yosys-jsonheader/yosys-jsonheader.log'

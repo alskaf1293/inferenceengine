@@ -1,0 +1,65 @@
+{
+   "creator": "Yosys 0.46 (git sha1 e97731b9dda91fa5fa53ed87df7c34163ba59a41, clang++ 17.0.6 -fPIC -O3)",
+   "invocation": "stat -json -liberty /Users/timoh/Documents/inferenceengine/runs/RUN_2026-10-28_04-10-01/tmp/a97a2b9de29e4af786f42e515a5c676e.lib ",
+   "modules": {
+      "\\neuron_core_single_back": {
+         "num_wires":         40642,
+         "num_wire_bits":     41698,
+         "num_pub_wires":     50,
+         "num_pub_wire_bits": 1040,
+         "num_ports":         15,
+         "num_port_bits":     423,
+         "num_memories":      0,
+         "num_memory_bits":   0,
+         "num_processes":     0,
+         "num_cells":         41357,
+         "num_cells_by_type": {
+            "$_ALDFFE_PNP_": 66,
+            "$_ANDNOT_": 11260,
+            "$_AND_": 866,
+            "$_DFFE_PN0P_": 296,
+            "$_DFFE_PN1P_": 37,
+            "$_DFF_PN0_": 9,
+            "$_DFF_PN1_": 1,
+            "$_MUX_": 6302,
+            "$_NAND_": 1236,
+            "$_NOR_": 3450,
+            "$_NOT_": 2684,
+            "$_ORNOT_": 1832,
+            "$_OR_": 5551,
+            "$_XNOR_": 2946,
+            "$_XOR_": 4821
+         }
+      }
+   },
+      "design": {
+         "num_wires":         40642,
+         "num_wire_bits":     41698,
+         "num_pub_wires":     50,
+         "num_pub_wire_bits": 1040,
+         "num_ports":         15,
+         "num_port_bits":     423,
+         "num_memories":      0,
+         "num_memory_bits":   0,
+         "num_processes":     0,
+         "num_cells":         41357,
+         "num_cells_by_type": {
+            "$_ALDFFE_PNP_": 66,
+            "$_ANDNOT_": 11260,
+            "$_AND_": 866,
+            "$_DFFE_PN0P_": 296,
+            "$_DFFE_PN1P_": 37,
+            "$_DFF_PN0_": 9,
+            "$_DFF_PN1_": 1,
+            "$_MUX_": 6302,
+            "$_NAND_": 1236,
+            "$_NOR_": 3450,
+            "$_NOT_": 2684,
+            "$_ORNOT_": 1832,
+            "$_OR_": 5551,
+            "$_XNOR_": 2946,
+            "$_XOR_": 4821
+         }
+      }
+}
+

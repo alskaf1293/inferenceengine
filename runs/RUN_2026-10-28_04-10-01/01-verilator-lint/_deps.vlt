@@ -1,0 +1,5 @@
+`verilator_config
+lint_off -rule DECLFILENAME
+lint_off -rule EOFNEWLINE
+lint_off -rule UNDRIVEN -file "/Users/timoh/Documents/inferenceengine/runs/RUN_2026-10-28_04-10-01/tmp/01904efa40dc481a8e8be890e5dcfe89.bb.v"
+lint_off -rule UNUSEDSIGNAL -file "/Users/timoh/Documents/inferenceengine/runs/RUN_2026-10-28_04-10-01/tmp/01904efa40dc481a8e8be890e5dcfe89.bb.v"
