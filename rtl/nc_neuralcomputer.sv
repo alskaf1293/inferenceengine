@@ -1,3 +1,6 @@
+`timescale 1ns/1ps
+`default_nettype none
+
 typedef enum logic [2:0] {
   ACT_LINEAR = 3'd0,
   ACT_RELU   = 3'd1,
@@ -57,9 +60,6 @@ module activation32 #(
     end
   endgenerate
 endmodule
-
-`timescale 1ns/1ps
-`default_nettype none
 
 module neuron_core #(
     parameter bit CLAMP_HARD = 1'b0,
@@ -439,23 +439,12 @@ module neuron_core #(
 
           S_LEARN: begin
             m_i      <= mac_out;
+            j        <= '0;
             r        <= '0;
             back_sum <= rec_zero;
-            st       <= S_BACKSUM;
+            st       <= S_BACKVEC;
           end
 
-          // sum M back inputs
-          S_BACKSUM: begin
-            back_sum <= mac_out;
-            if (r == K-1) begin
-              j  <= '0;
-              st <= S_BACKVEC;
-            end else begin
-              r <= r + 1;
-            end
-          end
-
-          // build full back vector for true lanes only
           S_BACKVEC: begin
             if (j < J) begin
               back_vec_rec[j] <= mac_out; // θ_j * ε
@@ -463,9 +452,19 @@ module neuron_core #(
             if (j == J-1) begin
               back_vec_valid_o <= 1'b1; // full vector is ready
               j  <= '0;
-              st <= S_BIAS_SCALE;
+              st <= S_BACKSUM;
             end else begin
               j <= j + 1;
+            end
+          end
+          
+          S_BACKSUM: begin
+            back_sum <= mac_out;
+            if (r == K-1) begin
+              j  <= '0;
+              st <= S_BIAS_SCALE;
+            end else begin
+              r <= r + 1;
             end
           end
 
@@ -692,7 +691,6 @@ endmodule
 // - Per-layer activation types via ACT_PRESYN_LUT and ACT_STATE_LUT
 // ======================================================================
 
-`default_nettype none
 `include "rtl/includes/theta_init_pkg.sv"
 import theta_init_pkg::*;
 
