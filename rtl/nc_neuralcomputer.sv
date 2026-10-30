@@ -84,7 +84,10 @@ module neuron_core #(
 
     // safe sizes for $clog2
     parameter int J_SAFE = (J > 1) ? J : 2,
-    parameter int K_SAFE = (K > 1) ? K : 2
+    parameter int K_SAFE = (K > 1) ? K : 2,
+
+    // theta init
+    parameter logic [31:0] THETA_PRESET_IEEE [J] = '{default:32'h00000000}
 )(
     input  logic                     clk,
     input  logic                     rst_n,
@@ -100,8 +103,6 @@ module neuron_core #(
     // Back contributions from layer l-1 (length M), will be summed
     input  logic [31:0]              back_in_ieee [K],
 
-    // -- don't need beyond this line
-
     // State output
     output logic [31:0]               x_i_ieee,
 
@@ -109,13 +110,13 @@ module neuron_core #(
     output logic                      back_vec_valid_o,
     output logic [31:0]               back_vec_ieee [J],
 
+    // -- don't need beyond this line
+
     // Learning rate and optional external clamp
     input  logic [31:0]              alpha_ieee,
     input  logic [31:0]              gamma_ieee,
     input  logic                     x_set_en,
-    input  logic [31:0]              x_obs_ieee,
-
-    input logic [31:0] theta_preset_ieee [J]
+    input  logic [31:0]              x_obs_ieee
 );
     // ----------------- widths and constants -----------------
     localparam int   RECW   = EXP + SIG + 1;
@@ -169,7 +170,7 @@ module neuron_core #(
     generate
       for (preset_idx = 0; preset_idx < J; preset_idx = preset_idx + 1) begin : G_THETA_PRESET
         hf_f2rec32 u_p (
-          .in_ieee(theta_preset_ieee[preset_idx]),
+          .in_ieee(THETA_PRESET_IEEE[preset_idx]),
           .out_rec(theta_preset_rec[preset_idx])
         );
       end
@@ -609,6 +610,13 @@ module pc_layer #(
   end
   assign back_up_valid_o = &back_valid_latched;
 
+  typedef logic [31:0] theta_row_t [N];
+
+  function automatic theta_row_t preset_row(input int row_index);
+    for (int column=0; column<N; column++)
+      preset_row[column] = THETA_PRESET_IEEE_PER_NEURON[row_index][column];
+  endfunction
+
   // ---- Instantiate K neuron cores ----
   genvar gi, gj, gr;
   generate
@@ -622,17 +630,15 @@ module pc_layer #(
       // Back vector out of this neuron (length N)
       logic [31:0] back_vec_ieee_i [N];
 
-      logic [31:0] theta_row_ieee [N];
-      for (genvar tj=0; tj<N; tj++) begin : G_THETA_ROW
-        assign theta_row_ieee[tj] = THETA_PRESET_IEEE_PER_NEURON[gi][tj];
-      end
+      localparam theta_row_t THETA_ROW = preset_row(gi);
 
       neuron_core #(
         .CLAMP_HARD(CLAMP_HARD_THIS_LAYER),
         .ACT_KIND(ACT_THIS_LAYER),
         .J(N), .K(M), .EXP(EXP), .SIG(SIG),
         .X_I_INIT_IEEE(X_INIT_IEEE_THIS_LAYER),
-        .FREEZE_BIAS(1'b0)
+        .FREEZE_BIAS(1'b0),
+        .THETA_PRESET_IEEE(THETA_ROW)
       ) u_core (
         .clk(clk), .rst_n(rst_n),
         .start_tick(start_tick),
@@ -646,8 +652,6 @@ module pc_layer #(
 
         .x_vec_ieee(x_up_ieee),
         .back_in_ieee(back_in_ieee_i),
-
-        .theta_preset_ieee(theta_row_ieee),
 
         .x_i_ieee(x_i_ieee[gi]),
         .back_vec_valid_o(back_valid_vec[gi]),
