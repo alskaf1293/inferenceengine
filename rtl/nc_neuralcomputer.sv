@@ -514,13 +514,6 @@ endmodule
 
 `default_nettype wire
 
-// ============================================================
-// pc_layer  - K neurons, consumes N presynaptic, M back-in
-// Emits KxN back matrix (and its transpose), exposes x_state.
-// - Robust done_o: one-shot when all cores finish within a tick
-// - Sticky back_up_valid_o across the tick (no cycle alignment req)
-// - Activation type per layer via ACT_PRESYN_THIS_LAYER / ACT_STATE_THIS_LAYER
-// ============================================================
 module pc_layer #(
   parameter int K   = 256,
   parameter int N   = 256,
@@ -685,16 +678,6 @@ module pc_layer #(
   end
 
 endmodule
-
-// ======================================================================
-// pc_network_nlayer.sv
-// Generic N-layer predictive-coding stack
-// - Arbitrary NUM_LAYERS
-// - Arbitrary K per layer (via K_LUT)
-// - Ports use MAX_K for TB-facing buses
-// - Each layer has local, exactly-sized arrays for pc_layer ports
-// - Per-layer activation types via ACT_PRESYN_LUT and ACT_STATE_LUT
-// ======================================================================
 
 `include "rtl/includes/theta_init_pkg.sv"
 import theta_init_pkg::*;
