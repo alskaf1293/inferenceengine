@@ -23,7 +23,7 @@ module tb_final_function;
   localparam int K_LUT[NUM_LAYERS] = '{K0, K1, K2};
   localparam int MAX_K = 8;
 
-  localparam real ALPHA_R = 0.05;
+  localparam real ALPHA_R = 0.00454545;
   localparam real GAMMA_R = 0.10;
 
   localparam int INFER_TICKS_PER_SAMPLE = 200;
@@ -49,6 +49,7 @@ module tb_final_function;
   logic start_tick;
   logic busy_o, done_o;
   logic [31:0] alpha_ieee, gamma_ieee;
+  logic learn_en;
 
   logic [NUM_LAYERS-1:0][MAX_K-1:0]    x_set_en_all;
   logic [NUM_LAYERS-1:0][32*MAX_K-1:0] x_obs_flat_all;
@@ -66,12 +67,12 @@ module tb_final_function;
     .clk(clk),
     .rst_n(rst_n),
     .start_tick(start_tick),
-    .alpha_ieee(alpha_ieee),
-    .gamma_ieee(gamma_ieee),
     .x_set_en_all(x_set_en_all),
     .x_obs_flat_all(x_obs_flat_all),
     .busy_o(busy_o),
-    .done_o(done_o)
+    .done_o(done_o),
+
+    .learn_en(learn_en)
   );
 
   // DPI helpers
@@ -217,18 +218,15 @@ module tb_final_function;
 
   // rates
   task automatic set_rates_infer();
-    alpha_ieee = f2b(0.0);
-    gamma_ieee = f2b(GAMMA_R);
+    learn_en = 1'b0;
   endtask
 
   task automatic set_rates_learn();
-    alpha_ieee = f2b(ALPHA_R);
-    gamma_ieee = f2b(GAMMA_R);   // keep ON (stable, matches your working RTL behavior)
+    learn_en = 1'b1;
   endtask
 
   task automatic set_rates_eval();
-    alpha_ieee = f2b(0.0);
-    gamma_ieee = f2b(GAMMA_R);
+    learn_en = 1'b0;
   endtask
 
   // mse
@@ -276,11 +274,10 @@ module tb_final_function;
       for (int s=0; s<NUM_SAMPLES; s++) begin
         clamp_top_bottom(s);
 
-        set_rates_infer();
-        for (int t=0;t<INFER_TICKS_PER_SAMPLE;t++) do_tick();
-
         set_rates_learn();
-        for (int t=0;t<LEARN_TICKS_PER_SAMPLE;t++) do_tick();
+        for (int t=0;
+            t<INFER_TICKS_PER_SAMPLE + LEARN_TICKS_PER_SAMPLE;
+            t++) do_tick();
       end
 
       msep = mse_dataset();

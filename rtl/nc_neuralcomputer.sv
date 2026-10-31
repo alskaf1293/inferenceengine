@@ -74,6 +74,9 @@ module neuron_core #(
     parameter int EXP = 8,
     parameter int SIG = 24,
 
+    parameter logic [31:0] ALPHA_IEEE = 32'h3B94F200, // 0.00454545
+    parameter logic [31:0] GAMMA_IEEE = 32'h3DCCCCCD, // 0.10
+
     // Initial θ for the N true presynaptic lanes (no bias index here)
     parameter logic [31:0] X_I_INIT_IEEE         = 32'h0000_0000,
 
@@ -113,10 +116,10 @@ module neuron_core #(
     // -- don't need beyond this line
 
     // Learning rate and optional external clamp
-    input  logic [31:0]              alpha_ieee,
-    input  logic [31:0]              gamma_ieee,
     input  logic                     x_set_en,
-    input  logic [31:0]              x_obs_ieee
+    input  logic [31:0]              x_obs_ieee,
+
+    input logic learn_en
 );
     // ----------------- widths and constants -----------------
     localparam int   RECW   = EXP + SIG + 1;
@@ -135,8 +138,8 @@ module neuron_core #(
 
     // ------------- IEEE->recFN params -----------------------
     logic [RECW-1:0] alpha, gamma, x_obs;
-    hf_f2rec32 U_A    (.in_ieee(alpha_ieee), .out_rec(alpha));
-    hf_f2rec32 U_G    (.in_ieee(gamma_ieee), .out_rec(gamma));
+    hf_f2rec32 U_A (.in_ieee(ALPHA_IEEE), .out_rec(alpha));
+    hf_f2rec32 U_G (.in_ieee(GAMMA_IEEE), .out_rec(gamma));
     hf_f2rec32 U_XOBS (.in_ieee(x_obs_ieee), .out_rec(x_obs));
 
     // ------------- pre-activation state and clamp -------------
@@ -476,9 +479,7 @@ module neuron_core #(
 
           // weight updates over j in [0..N] (includes bias lane; optional freeze)
           S_WUP: begin
-            if (FREEZE_BIAS && (j == J)) begin
-              theta[j] <= theta[j];     // keep bias fixed
-            end else begin
+            if (learn_en && !(FREEZE_BIAS && (j == J))) begin
               theta[j] <= weight_out;
             end
             if (j == J_EFF-1) begin
@@ -543,8 +544,6 @@ module pc_layer #(
   output logic                     done_o,       // one-shot when all cores done (per tick)
 
   // Learning rates and optional clamps (vectorized per neuron i)
-  input  logic [31:0]              alpha_ieee,
-  input  logic [31:0]              gamma_ieee,
   input  logic [K-1:0]             x_set_en_vec,
   input  logic [31:0]              x_obs_ieee_vec [K],
 
@@ -560,7 +559,9 @@ module pc_layer #(
   output logic [31:0]              back_matrix_nk_ieee [N][K],
 
   // Per-neuron current states (IEEE)
-  output logic [31:0]              x_state_ieee [K]
+  output logic [31:0]              x_state_ieee [K],
+
+  input logic learn_en
 );
 
   // ---- Internal fanouts and collectors ----
@@ -645,8 +646,6 @@ module pc_layer #(
         .busy_o(busy_vec[gi]),
         .done_o(done_vec[gi]),
 
-        .alpha_ieee(alpha_ieee),
-        .gamma_ieee(gamma_ieee),
         .x_set_en(x_set_en_vec[gi]),
         .x_obs_ieee(x_obs_ieee_vec[gi]),
 
@@ -655,7 +654,9 @@ module pc_layer #(
 
         .x_i_ieee(x_i_ieee[gi]),
         .back_vec_valid_o(back_valid_vec[gi]),
-        .back_vec_ieee(back_vec_ieee_i)
+        .back_vec_ieee(back_vec_ieee_i),
+
+        .learn_en(learn_en)
       );
 
       // Row gi of KxN back matrix
@@ -724,15 +725,14 @@ module pc_network_nlayer #(
     input  logic rst_n,
     input  logic start_tick,
 
-    input  logic [31:0] alpha_ieee,
-    input  logic [31:0] gamma_ieee,
-
     // Per-layer clamps from TB: [layer][neuron]
     input  logic [NUM_LAYERS-1:0][MAX_K-1:0]    x_set_en_all,
     input  logic [NUM_LAYERS-1:0][32*MAX_K-1:0] x_obs_flat_all,
 
     output logic busy_o,
-    output logic done_o
+    output logic done_o,
+
+    input logic learn_en
 );
 
     // ------------------------------------------------------------------
@@ -848,9 +848,6 @@ module pc_network_nlayer #(
             .busy_o(busy_vec[ul]),
             .done_o(done_vec[ul]),
 
-            .alpha_ieee(alpha_ieee),
-            .gamma_ieee(gamma_ieee),
-
             .x_set_en_vec(x_set_en_vec_l),
             .x_obs_ieee_vec(x_obs_ieee_vec_l),
 
@@ -861,7 +858,8 @@ module pc_network_nlayer #(
             .back_matrix_kn_ieee(back_kn_l),
             .back_matrix_nk_ieee(back_nk_l),
 
-            .x_state_ieee(x_state_l)
+            .x_state_ieee(x_state_l),
+            .learn_en(learn_en)
           );
 
         end else if (ul == 1) begin : G_LAYER_INST_L1
@@ -884,9 +882,6 @@ module pc_network_nlayer #(
             .busy_o(busy_vec[ul]),
             .done_o(done_vec[ul]),
 
-            .alpha_ieee(alpha_ieee),
-            .gamma_ieee(gamma_ieee),
-
             .x_set_en_vec(x_set_en_vec_l),
             .x_obs_ieee_vec(x_obs_ieee_vec_l),
 
@@ -897,7 +892,9 @@ module pc_network_nlayer #(
             .back_matrix_kn_ieee(back_kn_l),
             .back_matrix_nk_ieee(back_nk_l),
 
-            .x_state_ieee(x_state_l)
+            .x_state_ieee(x_state_l),
+
+            .learn_en(learn_en)
           );
 
         end else begin : G_LAYER_INST_LX
@@ -923,9 +920,6 @@ module pc_network_nlayer #(
             .busy_o(busy_vec[ul]),
             .done_o(done_vec[ul]),
 
-            .alpha_ieee(alpha_ieee),
-            .gamma_ieee(gamma_ieee),
-
             .x_set_en_vec(x_set_en_vec_l),
             .x_obs_ieee_vec(x_obs_ieee_vec_l),
 
@@ -936,7 +930,9 @@ module pc_network_nlayer #(
             .back_matrix_kn_ieee(back_kn_l),
             .back_matrix_nk_ieee(back_nk_l),
 
-            .x_state_ieee(x_state_l)
+            .x_state_ieee(x_state_l),
+
+            .learn_en(learn_en)
           );
         end
 
