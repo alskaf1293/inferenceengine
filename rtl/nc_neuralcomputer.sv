@@ -113,13 +113,13 @@ module neuron_core #(
     output logic                      back_vec_valid_o,
     output logic [31:0]               back_vec_ieee [J],
 
+    input logic learn_en,
+
     // -- don't need beyond this line
 
     // Learning rate and optional external clamp
     input  logic                     x_set_en,
-    input  logic [31:0]              x_obs_ieee,
-
-    input logic learn_en
+    input  logic [31:0]              x_obs_ieee
 );
     // ----------------- widths and constants -----------------
     localparam int   RECW   = EXP + SIG + 1;
@@ -511,8 +511,6 @@ module neuron_core #(
       end
     end
 endmodule
-
-`default_nettype wire
 
 module pc_layer #(
   parameter int K   = 256,
@@ -1008,5 +1006,3 @@ module pc_network_nlayer #(
     assign busy_o = |busy_vec;
     assign done_o = done_net_pulse;
 endmodule
-
-`default_nettype wire
