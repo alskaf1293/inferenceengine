@@ -61,6 +61,7 @@ module activation32 #(
   endgenerate
 endmodule
 
+`ifndef USE_HARDENED_NEURON
 module neuron_core #(
     parameter bit CLAMP_HARD = 1'b0,
 
@@ -511,6 +512,7 @@ module neuron_core #(
       end
     end
 endmodule
+`endif
 
 module pc_layer #(
   parameter int K   = 256,
@@ -523,7 +525,8 @@ module pc_layer #(
   // Activation choices for this layer
   parameter act_kind_e ACT_THIS_LAYER = ACT_RELU,
 
-  parameter logic [31:0] THETA_PRESET_IEEE_PER_NEURON [K][N] = '{default:'{default:32'h0000_0000}},
+  parameter logic [31:0] THETA_PRESET_IEEE_PER_NEURON [K][N] =
+    '{K{'{N{32'h00000000}}}},
   parameter logic [31:0] X_INIT_IEEE_THIS_LAYER = 32'h0000_0000
 )(
   input  logic                     clk,
@@ -624,31 +627,71 @@ module pc_layer #(
 
       localparam theta_row_t THETA_ROW = preset_row(gi);
 
-      neuron_core #(
-        .CLAMP_HARD(CLAMP_HARD_THIS_LAYER),
-        .ACT_KIND(ACT_THIS_LAYER),
-        .J(N), .K(M), .EXP(EXP), .SIG(SIG),
-        .X_I_INIT_IEEE(X_INIT_IEEE_THIS_LAYER),
-        .FREEZE_BIAS(1'b0),
-        .THETA_PRESET_IEEE(THETA_ROW)
-      ) u_core (
-        .clk(clk), .rst_n(rst_n),
-        .start_tick(start_tick),
-        .busy_o(busy_vec[gi]),
-        .done_o(done_vec[gi]),
+      `ifdef USE_HARDENED_NEURON
+        wire [63:0] macro_x;
+        wire [95:0] macro_back_in;
+        wire [63:0] macro_back_out;
 
-        .x_set_en(x_set_en_vec[gi]),
-        .x_obs_ieee(x_obs_ieee_vec[gi]),
+        // Forward inputs: two 32-bit lanes.
+        assign macro_x[63:32] = x_up_ieee[0];
+        assign macro_x[31:0]  = x_up_ieee[1];
 
-        .x_vec_ieee(x_up_ieee),
-        .back_in_ieee(back_in_ieee_i),
+        // Backward inputs: pad unused lanes with FP32 zero.
+        for (genvar mb = 0; mb < 3; mb++) begin : G_MACRO_BACK
+          if (mb < M) begin : G_CONNECTED
+            assign macro_back_in[32*(2-mb) +: 32] =
+                back_in_ieee_i[mb];
+          end else begin : G_ZERO
+            assign macro_back_in[32*(2-mb) +: 32] =
+                32'h00000000;
+          end
+        end
 
-        .x_i_ieee(x_i_ieee[gi]),
-        .back_vec_valid_o(back_valid_vec[gi]),
-        .back_vec_ieee(back_vec_ieee_i),
+        assign back_vec_ieee_i[0] = macro_back_out[63:32];
+        assign back_vec_ieee_i[1] = macro_back_out[31:0];
 
-        .learn_en(learn_en)
-      );
+        neuron_core u_core (
+          .clk(clk),
+          .rst_n(rst_n),
+          .start_tick(start_tick),
+          .busy_o(busy_vec[gi]),
+          .done_o(done_vec[gi]),
+          .x_set_en(x_set_en_vec[gi]),
+          .x_obs_ieee(x_obs_ieee_vec[gi]),
+          .x_vec_ieee(macro_x),
+          .back_in_ieee(macro_back_in),
+          .x_i_ieee(x_i_ieee[gi]),
+          .back_vec_valid_o(back_valid_vec[gi]),
+          .back_vec_ieee(macro_back_out),
+          .learn_en(learn_en)
+        );
+      `else
+        neuron_core #(
+          .CLAMP_HARD(CLAMP_HARD_THIS_LAYER),
+          .ACT_KIND(ACT_THIS_LAYER),
+          .J(N), .K(M), .EXP(EXP), .SIG(SIG),
+          .X_I_INIT_IEEE(X_INIT_IEEE_THIS_LAYER),
+          .FREEZE_BIAS(1'b0),
+          .THETA_PRESET_IEEE(THETA_ROW)
+        ) u_core (
+          .clk(clk), .rst_n(rst_n),
+          .start_tick(start_tick),
+          .busy_o(busy_vec[gi]),
+          .done_o(done_vec[gi]),
+
+          .x_set_en(x_set_en_vec[gi]),
+          .x_obs_ieee(x_obs_ieee_vec[gi]),
+
+          .x_vec_ieee(x_up_ieee),
+          .back_in_ieee(back_in_ieee_i),
+
+          .x_i_ieee(x_i_ieee[gi]),
+          .back_vec_valid_o(back_valid_vec[gi]),
+          .back_vec_ieee(back_vec_ieee_i),
+
+          .learn_en(learn_en)
+        );
+      `endif
 
       // Row gi of KxN back matrix
       for (gj=0; gj<N; gj++) begin : G_ROW_ASSIGN
@@ -819,7 +862,9 @@ module pc_network_nlayer #(
             .SIG(SIG),
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
             .ACT_THIS_LAYER(ACT_THIS),
-            .THETA_PRESET_IEEE_PER_NEURON(THETA_L0),
+            `ifndef USE_HARDENED_NEURON
+              .THETA_PRESET_IEEE_PER_NEURON(THETA_L0),
+            `endif
             .X_INIT_IEEE_THIS_LAYER(X_INIT_SEED)
           ) L (
             .clk(clk),
@@ -853,7 +898,9 @@ module pc_network_nlayer #(
             .SIG(SIG),
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
             .ACT_THIS_LAYER(ACT_THIS),
-            .THETA_PRESET_IEEE_PER_NEURON(THETA_L1),
+            `ifndef USE_HARDENED_NEURON
+                .THETA_PRESET_IEEE_PER_NEURON(THETA_L1),
+            `endif
             .X_INIT_IEEE_THIS_LAYER(X_INIT_SEED)
           ) L (
             .clk(clk),
@@ -887,10 +934,6 @@ module pc_network_nlayer #(
             .SIG(SIG),
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
             .ACT_THIS_LAYER(ACT_THIS),
-
-            // For ul==2 (top), N_CUR is likely 0, so this param won’t be used.
-            // For safety, pass zeros. You can later add THETA_L2 if you ever need it.
-            .THETA_PRESET_IEEE_PER_NEURON('{default:'{default:32'h0000_0000}}),
 
             .X_INIT_IEEE_THIS_LAYER(X_INIT_SEED)
           ) L (

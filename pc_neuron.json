@@ -31,7 +31,6 @@
     "dir::HardFloat/source/HardFloat_rawFN.v",
     "dir::HardFloat/source/addRecFN.v",
     "dir::HardFloat/source/compareRecFN.v",
-    "dir::HardFloat/source/divSqrtRecFN_small.v",
     "dir::HardFloat/source/fNToRecFN.v",
     "dir::HardFloat/source/iNToRecFN.v",
     "dir::HardFloat/source/isSigNaNRecFN.v",

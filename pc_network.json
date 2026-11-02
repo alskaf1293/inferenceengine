@@ -1,0 +1,89 @@
+{
+  "DESIGN_NAME": "pc_network_222",
+  "PDK": "sky130A",
+  "STD_CELL_LIBRARY": "sky130_fd_sc_hd",
+
+  "CLOCK_PORT": "clk",
+  "CLOCK_PERIOD": 150,
+  "USE_SLANG": true,
+  "DRT_ANTENNA_REPAIR_ITERS": 10,
+
+  "VERILOG_DEFINES": [
+    "USE_HARDENED_NEURON"
+  ],
+
+  "VERILOG_INCLUDE_DIRS": [
+    "dir::."
+  ],
+
+  "VERILOG_FILES": [
+    "dir::rtl/nc_neuralcomputer.sv",
+    "dir::rtl/pc_network_222.sv"
+  ],
+
+  "FP_SIZING": "absolute",
+  "DIE_AREA": [0, 0, 1900, 1300],
+  "FP_CORE_UTIL": 20,
+
+  "MACROS": {
+    "neuron_core": {
+      "gds": [
+        "dir::runs/RUN_2026-11-01_03-47-00/final/gds/neuron_core.gds"
+      ],
+      "lef": [
+        "dir::runs/RUN_2026-11-01_03-47-00/final/lef/neuron_core.lef"
+      ],
+      "vh": [
+        "dir::runs/RUN_2026-11-01_03-47-00/final/vh/neuron_core.vh"
+      ],
+      "nl": [
+        "dir::runs/RUN_2026-11-01_03-47-00/final/nl/neuron_core.nl.v"
+      ],
+      "pnl": [
+        "dir::runs/RUN_2026-11-01_03-47-00/final/pnl/neuron_core.pnl.v"
+      ],
+      "spef": {
+        "min_*": [
+          "dir::runs/RUN_2026-11-01_03-47-00/final/spef/min/neuron_core.min.spef"
+        ],
+        "nom_*": [
+          "dir::runs/RUN_2026-11-01_03-47-00/final/spef/nom/neuron_core.nom.spef"
+        ],
+        "max_*": [
+          "dir::runs/RUN_2026-11-01_03-47-00/final/spef/max/neuron_core.max.spef"
+        ]
+      },
+      "instances": {
+        "u_network.G_LAYER[0].G_LAYER_INST_L0.L.G_NEURON[0].u_core": {
+          "location": [78.2, 78.2],
+          "orientation": "N"
+        },
+        "u_network.G_LAYER[0].G_LAYER_INST_L0.L.G_NEURON[1].u_core": {
+          "location": [78.2, 703.8],
+          "orientation": "N"
+        },
+        "u_network.G_LAYER[1].G_LAYER_INST_L1.L.G_NEURON[0].u_core": {
+          "location": [703.8, 78.2],
+          "orientation": "N"
+        },
+        "u_network.G_LAYER[1].G_LAYER_INST_L1.L.G_NEURON[1].u_core": {
+          "location": [703.8, 703.8],
+          "orientation": "N"
+        },
+        "u_network.G_LAYER[2].G_LAYER_INST_LX.L.G_NEURON[0].u_core": {
+          "location": [1329.4, 78.2],
+          "orientation": "N"
+        },
+        "u_network.G_LAYER[2].G_LAYER_INST_LX.L.G_NEURON[1].u_core": {
+          "location": [1329.4, 703.8],
+          "orientation": "N"
+        }
+      }
+    }
+  },
+
+  "PDN_CONNECT_MACROS_TO_GRID": true,
+  "PDN_MACRO_CONNECTIONS": [
+    ".*u_core VPWR VGND VPWR VGND"
+  ]
+}
