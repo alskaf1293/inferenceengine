@@ -4,9 +4,285 @@
 typedef enum logic [2:0] {
   ACT_LINEAR = 3'd0,
   ACT_RELU   = 3'd1,
-  ACT_TANH   = 3'd2,
-  ACT_SIGMOID  = 3'd3
+  ACT_TANH   = 3'd2
 } act_kind_e;
+
+`timescale 1ns/1ps
+
+module hf_f2rec32 (
+    input logic [31:0] in_ieee,
+    output logic [32:0] out_rec
+);
+    // Parameters per HardFloat convention for fNToRecFN
+    localparam int EXP=8, SIG=24;
+    fNToRecFN #(.expWidth(EXP), .sigWidth(SIG)) u (.in(in_ieee), .out(out_rec));
+endmodule
+
+module hf_rec2f32 (
+    input logic [32:0] in_rec,
+    output logic [31:0] out_ieee
+);
+    localparam int EXP=8, SIG=24;
+    recFNToFN #(.expWidth(EXP), .sigWidth(SIG)) u (.in(in_rec), .out(out_ieee));
+endmodule
+
+module hf_add32 (
+    input logic subOp, // 0: a+b, 1: a-b
+    input logic [2:0] rnd_mode, // HardFloat rounding; 0=RNE typical
+    input logic [32:0] a_rec,
+    input logic [32:0] b_rec,
+    output logic [32:0] sum_rec,
+    output logic [4:0] flags
+);
+    localparam int EXP=8, SIG=24;
+    addRecFN #(.expWidth(EXP), .sigWidth(SIG)) u (
+    .control(1'b0), .subOp(subOp), .roundingMode(rnd_mode),
+    .a(a_rec), .b(b_rec), .out(sum_rec), .exceptionFlags(flags)
+    );
+endmodule
+
+module hf_mul32 (
+    input logic [2:0] rnd_mode,
+    input logic [32:0] a_rec,
+    input logic [32:0] b_rec,
+    output logic [32:0] prod_rec,
+    output logic [4:0] flags
+);
+    localparam int EXP=8, SIG=24;
+    mulRecFN #(.expWidth(EXP), .sigWidth(SIG)) u (
+        .control(1'b0), .roundingMode(rnd_mode), .a(a_rec), .b(b_rec), .out(prod_rec), .exceptionFlags(flags)
+    );
+endmodule
+
+module hf_fma32 (
+    input logic subOpMul, // if 1, do (-a)*b + c (via HardFloat conv.)
+    input logic subOpAdd, // if 1, do (a*b) - c
+    input logic [1:0] opSel, // 0: a*b + c, 1: a*b - c, 2: (-a)*b + c, 3: (-a)*b - c
+    input logic [2:0] rnd_mode,
+    input logic [32:0] a_rec,
+    input logic [32:0] b_rec,
+    input logic [32:0] c_rec,
+    output logic [32:0] out_rec,
+    output logic [4:0] flags
+);
+    localparam int EXP=8, SIG=24;
+    // HardFloat mulAddRecFN has control bits for sign of addend and multiplier
+    // Ports: control, op, ... in some drops; here we use subOp flags as typical simple interface.
+    // Use provided module with parameters; some trees expect (op) rather than separate subOps.
+    mulAddRecFN #(.expWidth(EXP), .sigWidth(SIG)) u (
+        .control(1'b0),
+        .op(opSel), // 2-bit {subMul, subAdd}
+        .roundingMode(rnd_mode),
+        .a(a_rec), .b(b_rec), .c(c_rec),
+        .out(out_rec), .exceptionFlags(flags)
+    );
+endmodule
+
+// ---- activations ----
+
+// activation_relu32.sv
+`default_nettype none
+module activation_relu32 #(
+  parameter int EXP = 8,
+  parameter int SIG = 24
+)(
+  input  logic [EXP+SIG:0] in_rec,  // recFN
+  output logic [EXP+SIG:0] f_rec,   // ReLU(x)
+  output logic [EXP+SIG:0] fp_rec   // ReLU'(x) in {0,1}
+);
+  // recFN <-> IEEE32 helpers (you already have these modules)
+  logic [31:0] in_ieee, f_ieee, fp_ieee;
+  hf_rec2f32 u_r2f (.in_rec(in_rec), .out_ieee(in_ieee));
+
+  // IEEE fields
+  logic        sign;
+  logic [7:0]  exp;
+  logic [22:0] man;
+  logic        is_zero, is_nan, is_pos;
+
+  assign sign    = in_ieee[31];
+  assign exp     = in_ieee[30:23];
+  assign man     = in_ieee[22:0];
+  assign is_zero = (exp == 8'h00) && (man == 23'h0);           // catches +0 and -0
+  assign is_nan  = (exp == 8'hFF) && (man != 23'h0);
+  assign is_pos  = (!sign) && (!is_zero) && (!is_nan);         // +Inf counts as "pos" here
+
+  localparam logic [31:0] ONE_IEEE  = 32'h3f800000; // 1.0
+  localparam logic [31:0] ZERO_IEEE = 32'h00000000; // 0.0
+
+  always_comb begin
+    if (is_pos) begin
+      f_ieee  = in_ieee;     // ReLU(x) = x
+      fp_ieee = ONE_IEEE;    // ReLU'(x) = 1
+    end else begin
+      f_ieee  = ZERO_IEEE;   // ReLU(x) = 0
+      fp_ieee = ZERO_IEEE;   // ReLU'(x) = 0  (at x<=0 and NaN)
+    end
+  end
+
+  hf_f2rec32 u_f2r  (.in_ieee(f_ieee),  .out_rec(f_rec));
+  hf_f2rec32 u_f2r2 (.in_ieee(fp_ieee), .out_rec(fp_rec));
+endmodule
+`default_nettype wire
+
+module activation_tanh32_pwl #(
+  parameter int EXP = 8,
+  parameter int SIG = 24
+)(
+  input  logic [EXP+SIG:0] in_rec,
+  output logic [EXP+SIG:0] f_rec,
+  output logic [EXP+SIG:0] fp_rec
+);
+  localparam int RECW = EXP + SIG + 1;
+  localparam [2:0] RM_RNE = 3'd0;
+
+  // ---- constants ----
+  logic [RECW-1:0] rec_zero, rec_clip;
+  hf_f2rec32 U0    (.in_ieee(32'h00000000), .out_rec(rec_zero));
+  hf_f2rec32 UCLIP (.in_ieee(32'h40400000), .out_rec(rec_clip)); // 3.0f
+
+  // ---- breakpoints: 0,0.25,0.5,0.75,1.0,1.25,1.5,2.0,3.0 ----
+  localparam int NB = 9;
+  logic [RECW-1:0] bp [NB];
+
+  hf_f2rec32 UBP0 (.in_ieee(32'h00000000), .out_rec(bp[0])); // 0.0
+  hf_f2rec32 UBP1 (.in_ieee(32'h3E800000), .out_rec(bp[1])); // 0.25
+  hf_f2rec32 UBP2 (.in_ieee(32'h3F000000), .out_rec(bp[2])); // 0.5
+  hf_f2rec32 UBP3 (.in_ieee(32'h3F400000), .out_rec(bp[3])); // 0.75
+  hf_f2rec32 UBP4 (.in_ieee(32'h3F800000), .out_rec(bp[4])); // 1.0
+  hf_f2rec32 UBP5 (.in_ieee(32'h3FA00000), .out_rec(bp[5])); // 1.25
+  hf_f2rec32 UBP6 (.in_ieee(32'h3FC00000), .out_rec(bp[6])); // 1.5
+  hf_f2rec32 UBP7 (.in_ieee(32'h40000000), .out_rec(bp[7])); // 2.0
+  hf_f2rec32 UBP8 (.in_ieee(32'h40400000), .out_rec(bp[8])); // 3.0
+
+  // ---- segment coefficients (secants), k=0..7 for [bp[k], bp[k+1]] ----
+  localparam int NS = 8;
+
+  // m IEEE32:
+  localparam logic [31:0] M_IEEE [NS] = '{
+    32'h3F7ACBF5, // [0.00,0.25]
+    32'h3F5E6948, // [0.25,0.50]
+    32'h3F312F3F, // [0.50,0.75]
+    32'h3F017ADA, // [0.75,1.00]
+    32'h3EB18A42, // [1.00,1.25]
+    32'h3E68EADF, // [1.25,1.50]
+    32'h3DF12B73, // [1.50,2.00]
+    32'h3CFE2CB3  // [2.00,3.00]
+  };
+
+  // b IEEE32:
+  localparam logic [31:0] B_IEEE [NS] = '{
+    32'h00000000,
+    32'h3CE31568,
+    32'h3DEDAD7E,
+    32'h3E82F9F7,
+    32'h3ED4656A,
+    32'h3F105FB8,
+    32'h3F3A7FA6,
+    32'h3F66E7B8
+  };
+
+  logic [RECW-1:0] m_rec [NS];
+  logic [RECW-1:0] b_rec [NS];
+
+  generate
+    for (genvar k=0; k<NS; k++) begin : G_MB
+      hf_f2rec32 UM (.in_ieee(M_IEEE[k]), .out_rec(m_rec[k]));
+      hf_f2rec32 UB (.in_ieee(B_IEEE[k]), .out_rec(b_rec[k]));
+    end
+  endgenerate
+
+  // ---- sign + abs (robust in recFN) ----
+  logic lt_zero, un_zero;
+  compareRecFN #(.expWidth(EXP), .sigWidth(SIG)) CMP_NEG (
+    .a(in_rec), .b(rec_zero),
+    .signaling(1'b0),
+    .lt(lt_zero), .eq(), .gt(), .unordered(un_zero),
+    .exceptionFlags()
+  );
+
+  logic [RECW-1:0] neg_in, x_abs;
+  addRecFN #(.expWidth(EXP), .sigWidth(SIG)) NEG_X (
+    .control('0), .subOp(1'b1),
+    .a(rec_zero), .b(in_rec),
+    .roundingMode(RM_RNE), .out(neg_in), .exceptionFlags()
+  );
+
+  assign x_abs = lt_zero ? neg_in : in_rec;
+
+  // ---- clip abs(x) to 3.0 ----
+  logic gt_clip, un_clip;
+  compareRecFN #(.expWidth(EXP), .sigWidth(SIG)) CMP_CLIP (
+    .a(x_abs), .b(rec_clip),
+    .signaling(1'b0),
+    .lt(), .eq(), .gt(gt_clip), .unordered(un_clip),
+    .exceptionFlags()
+  );
+
+  logic [RECW-1:0] x_clip;
+  assign x_clip = gt_clip ? rec_clip : x_abs;
+
+  // ---- select segment index seg in 0..7 by comparing to breakpoints ----
+  logic [2:0] seg;
+  logic ge_bp [NB];
+
+  generate
+    for (genvar i=0; i<NB; i++) begin : G_GE
+      logic lt_i, eq_i, gt_i, un_i;
+      compareRecFN #(.expWidth(EXP), .sigWidth(SIG)) C (
+        .a(x_clip), .b(bp[i]),
+        .signaling(1'b0),
+        .lt(lt_i), .eq(eq_i), .gt(gt_i), .unordered(un_i),
+        .exceptionFlags()
+      );
+      assign ge_bp[i] = (gt_i | eq_i) & ~un_i;
+    end
+  endgenerate
+
+  always_comb begin
+    seg = 3'd0;
+    if (ge_bp[7])      seg = 3'd7;  // x >= 2.0
+    else if (ge_bp[6]) seg = 3'd6;  // x >= 1.5
+    else if (ge_bp[5]) seg = 3'd5;  // x >= 1.25
+    else if (ge_bp[4]) seg = 3'd4;  // x >= 1.0
+    else if (ge_bp[3]) seg = 3'd3;  // x >= 0.75
+    else if (ge_bp[2]) seg = 3'd2;  // x >= 0.5
+    else if (ge_bp[1]) seg = 3'd1;  // x >= 0.25
+  end
+
+  // ---- y_abs = m*x + b ----
+  logic [RECW-1:0] y_abs;
+  mulAddRecFN #(.expWidth(EXP), .sigWidth(SIG)) FMA (
+    .control('0), .op(2'b00),
+    .a(m_rec[seg]), .b(x_clip), .c(b_rec[seg]),
+    .roundingMode(RM_RNE), .out(y_abs), .exceptionFlags()
+  );
+
+  // ---- restore sign (odd symmetry) ----
+  logic [RECW-1:0] y_neg;
+  addRecFN #(.expWidth(EXP), .sigWidth(SIG)) NEG_Y (
+    .control('0), .subOp(1'b1),
+    .a(rec_zero), .b(y_abs),
+    .roundingMode(RM_RNE), .out(y_neg), .exceptionFlags()
+  );
+
+  // ---- derivative: fp = segment slope (even function) ----
+  logic [RECW-1:0] fp_seg;
+  assign fp_seg = m_rec[seg];
+
+  // ---- final outputs; if unordered vs 0 compare, just pass-through safely ----
+  always_comb begin
+    if (un_zero) begin
+      // NaN-ish behavior: propagate input, derivative 0 (safer than 1)
+      f_rec  = in_rec;
+      fp_rec = rec_zero;
+    end else begin
+      f_rec  = lt_zero ? y_neg : y_abs;
+      fp_rec = fp_seg;
+    end
+  end
+
+endmodule
 
 module activation32 #(
     parameter act_kind_e KIND = ACT_RELU,
@@ -42,13 +318,6 @@ module activation32 #(
 
     end else if (KIND == ACT_TANH) begin : G_TANH
       activation_tanh32_pwl #(.EXP(EXP), .SIG(SIG)) U_TANH (
-        .in_rec(in_rec),
-        .f_rec(f_rec),
-        .fp_rec(fp_rec)
-      );
-
-    end else if (KIND == ACT_SIGMOID) begin : G_SIGMOID
-      activation_sigmoid32_synth #(.EXP(EXP), .SIG(SIG)) U_SIG (
         .in_rec(in_rec),
         .f_rec(f_rec),
         .fp_rec(fp_rec)
@@ -719,8 +988,42 @@ module pc_layer #(
   end
 
 endmodule
+package theta_init_pkg;
 
-`include "rtl/includes/theta_init_pkg.sv"
+  localparam logic [31:0] THETA_L0 [0:7][0:15] = '{
+    0: '{ 32'h3C4DFF13, 32'hBC5870CB, 32'h3D832897, 32'h3C2BDE4C, 32'hBD5B6902, 32'h3D141BFE, 32'h3E058794, 32'h3DC1F652, 32'hBD901FFF, 32'hBE019444, 32'hBD7F4B10, 32'h3B876ABF, 32'hBE6E154A, 32'hBCB33BF0, 32'hBDFF299F, 32'hBD95F7E7 },
+    1: '{ 32'hBD5EEDB2, 32'hBD018E7A, 32'h3D289A97, 32'h3DD581BA, 32'hBC529758, 32'h3E0BED05, 32'hBD883B5C, 32'h3D0FFA81, 32'h3DB907DB, 32'h3C1A079E, 32'hBD9844C7, 32'hBDBCC4F5, 32'hBD3B7C08, 32'h3CB46244, 32'hBDCEC512, 32'hBCAB5B4C },
+    2: '{ 32'hBC826FE8, 32'h3D5D87C5, 32'h3CAFD948, 32'h3D118F87, 32'hBD85E773, 32'hBC545BE7, 32'h3DA08EE5, 32'h3E18ED67, 32'hBE00EDA6, 32'h3E1B069B, 32'h3E09D151, 32'h3DA00338, 32'h3CD8A45D, 32'hBD009532, 32'h3E154D23, 32'h3E48BAFF },
+    3: '{ 32'h3E387CC7, 32'h3E06AAA8, 32'h3D12620E, 32'hBDF776B2, 32'hB9E9865D, 32'h3D867232, 32'hBE03ED9F, 32'h3D21D78D, 32'h3D30127A, 32'h3D8E8CAF, 32'hBDF281E2, 32'hBD878446, 32'hBD32C38E, 32'hBDEF9350, 32'h3E321C7C, 32'hBD4B2003 },
+    4: '{ 32'h3D06BEF7, 32'hBCD3D298, 32'h3E2225CB, 32'h3E073479, 32'h3D81B5EB, 32'hBE61A3B0, 32'h3BAA7D11, 32'h3D8C04D9, 32'h3DCD9C80, 32'hBD7D1840, 32'h3E3A92EF, 32'hBE07364F, 32'hBD877B1F, 32'h3DBF7F8D, 32'h3BA0BDFF, 32'h3E4D0B85 },
+    5: '{ 32'h3C9A6F57, 32'hBD81AD9B, 32'hBD1AA667, 32'hBDDF777B, 32'hBE02D59F, 32'h3D811BB8, 32'h3D6E0BA7, 32'h3E049015, 32'hBD9A8B13, 32'h3E2CF6F0, 32'hBCEB6D92, 32'h3E21382B, 32'hBD3144E3, 32'hBD96A082, 32'h3CCC9FCB, 32'h3DD33DDA },
+    6: '{ 32'h3C83E628, 32'hBD6FD527, 32'hBE095745, 32'hBE0F8403, 32'h3D4DE61F, 32'h3DCAB177, 32'hBC869713, 32'hBDDC07AA, 32'h3DB2CC8E, 32'hBE031CC3, 32'hBD92094E, 32'h3D7E5E72, 32'hBE666A1A, 32'h3D1E41CA, 32'hBD6E3D77, 32'h3C330B3B },
+    7: '{ 32'hBBF80F0B, 32'h3CA59276, 32'h3D8E2A9B, 32'hBD9B506B, 32'h3E118231, 32'h3D94B43A, 32'h3DACCBE4, 32'h3DEE906B, 32'h3DA14C4F, 32'h3DACDE08, 32'h3BF7B485, 32'hBE121A06, 32'hBC5D4205, 32'hBD9D98BB, 32'hBE11B053, 32'h3CD3B97B }
+  };
+
+
+  localparam logic [31:0] THETA_L1 [0:15][0:7] = '{
+    0: '{ 32'hBD68E0BB, 32'hBDD2E76A, 32'hBDD59B4B, 32'h3CDBE325, 32'h3D12E97B, 32'h3E076B6E, 32'hBAB661E2, 32'h3DD55E68 },
+    1: '{ 32'h3E0F9788, 32'h3DEB8DCF, 32'hBE723507, 32'h3DFBA26A, 32'h3D0B1BBD, 32'h3D2D93A6, 32'h3D180E04, 32'h3D1CC6FF },
+    2: '{ 32'h3D02D503, 32'hBD1302CA, 32'hBE42BA3B, 32'hBC327226, 32'hBDA49AB3, 32'h3DDD37AB, 32'hBCEC8EBA, 32'h3C08C41B },
+    3: '{ 32'hBDADFFD3, 32'hBD5126A5, 32'hBA972A89, 32'hBE181A38, 32'h3CF6523D, 32'hBC2DC9EE, 32'hBDF2D5DF, 32'hBE75943D },
+    4: '{ 32'h3D52256A, 32'hBCF3C7E5, 32'hBD59176A, 32'hBCC17537, 32'h3E3A01D4, 32'hBBA33015, 32'h3C0DEAC1, 32'hBE1846B9 },
+    5: '{ 32'h3E28B002, 32'h3DBBE6CB, 32'h3DDA821D, 32'h3B9C36C9, 32'h3DBBBB1C, 32'h3D17F098, 32'h3D7B298A, 32'hBC795A5B },
+    6: '{ 32'hBE16ED17, 32'h3DD2B59A, 32'hBE4623CF, 32'hBCC48E5E, 32'hBCA78B7A, 32'hBDD593E8, 32'h3D7B229F, 32'hBCA41C2F },
+    7: '{ 32'hBD32F0F7, 32'h3D54ED5B, 32'hBD4334EF, 32'h3E0E3B47, 32'h3D0FF4BC, 32'hBD42496B, 32'hBE4717BE, 32'hBE05E9F7 },
+    8: '{ 32'h3DDE953B, 32'hBBA5D1C4, 32'hBCE7EFA2, 32'h3E2844DB, 32'hBE0357E2, 32'hBD6FE2AB, 32'hBD419269, 32'h3D7029EB },
+    9: '{ 32'hBD87E45B, 32'hBD7B4187, 32'hBE245E07, 32'h3D955EEA, 32'h3DA518EB, 32'hBD431FB9, 32'h3C85CEDF, 32'hBE045DF2 },
+    10: '{ 32'hBD414132, 32'h3E0D1A28, 32'h3C5E6198, 32'h3E6C94CB, 32'hBDA13793, 32'h3D6DAF3B, 32'hBCA0288B, 32'h3D67C24D },
+    11: '{ 32'hBA3D0A9E, 32'hBD65DDE3, 32'hBDB1B01B, 32'h3E9CFB28, 32'hBBFD71BD, 32'hBE4E818D, 32'hBD84D55A, 32'h3D8ADCCF },
+    12: '{ 32'hBD4CCDAF, 32'h3E0B4F48, 32'h3DCD4A8A, 32'hBC799775, 32'hBD416B6F, 32'hBDCDC883, 32'hBD8F5A68, 32'hBE16D990 },
+    13: '{ 32'h3DF6A90D, 32'h3E22E344, 32'hBE00A0E8, 32'hBDF20238, 32'hBE35187B, 32'hBDC565B9, 32'hBE9F0B61, 32'hBDE9F050 },
+    14: '{ 32'h3E04CDDC, 32'hBD0D9664, 32'h3DAF04D3, 32'hBD48481F, 32'h3E344AD7, 32'h3CA3330B, 32'hBD1C77D8, 32'h3E82AF22 },
+    15: '{ 32'hBD04E757, 32'hBDFA1B47, 32'h3CA56799, 32'hBB7E8262, 32'h3DDA621F, 32'hBDBCC029, 32'h3DA4CE58, 32'h3DAEA494 }
+  };
+
+
+endpackage : theta_init_pkg
+
 import theta_init_pkg::*;
 
 module pc_network_nlayer #(

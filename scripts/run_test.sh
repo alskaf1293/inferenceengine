@@ -53,8 +53,6 @@ COMMON_SRCS=(
   "$ROOT/HardFloat/source/recFNToRecFN.v"
   "$ROOT/HardFloat/source/8086-SSE/HardFloat_specialize.v"
 
-  "$ROOT/rtl/hf_mac32.sv"
-  "$ROOT/rtl/activation_relu32.sv"
   "$ROOT/rtl/nc_neuralcomputer.sv"
 )
 
