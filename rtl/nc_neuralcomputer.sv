@@ -360,7 +360,9 @@ module neuron_core #(
     parameter int K_SAFE = (K > 1) ? K : 2,
 
     // theta init
-    parameter logic [31:0] THETA_PRESET_IEEE [J] = '{default:32'h00000000}
+    parameter logic [31:0] THETA_PRESET_IEEE [J] = '{default:32'h00000000},
+
+    parameter int SERIAL_MAX_J = J
 )(
     input  logic                     clk,
     input  logic                     rst_n,
@@ -370,13 +372,14 @@ module neuron_core #(
     output logic                     busy_o,
     output logic                     done_o,
 
-    input logic [EXP+SIG:0] x_vec [J],
-    input logic [EXP+SIG:0] back_in [K],
+    input logic x_vec [J],
+    input logic back_in [K],
 
     output logic [EXP+SIG:0] x_out,
+    output logic x_serial,
 
     output logic back_vec_valid_o,
-    output logic [EXP+SIG:0] back_vec [J],
+    output logic back_vec [J],
 
     input logic learn_en,
 
@@ -450,6 +453,21 @@ module neuron_core #(
 
     // ------------- presynaptic buffer + bias lane -----------
     logic [RECW-1:0] x_col [J];
+    logic [$clog2(RECW)-1:0] rx_bit;
+
+        logic [RECW-1:0] back_tx [J];
+    logic [RECW-1:0] back_rx [K];
+
+    logic [$clog2(RECW)-1:0] back_bit;
+
+    localparam int BACK_START_CYCLE =
+        RECW + 2*SERIAL_MAX_J + 4;
+
+    logic [$clog2(BACK_START_CYCLE+1)-1:0] tick_cycle;
+
+    for (genvar b=0; b<J; b++) begin : G_BACK_SERIAL
+      assign back_vec[b] = back_tx[b][back_bit];
+    end
 
     // Select activation for lane j (strict configurable φ for j<N; const 1 for bias lane j==N)
     wire is_bias_idx = (j == J);
@@ -494,15 +512,18 @@ module neuron_core #(
 
     // --------- back vector: back_vec[j] = θ_j * ε_i for j in [0..N-1] ----------
     assign x_out = x_i_eff;
+    assign x_serial = x_i_eff[rx_bit];
 
     // -------------------- FSM --------------------
     typedef enum logic [3:0] {
       S_IDLE,
+      S_RX,
       S_PRED,
       S_ERR,
       S_LEARN,
       S_BACKSUM,
       S_BACKVEC,
+      S_BACK_RX,
       S_BIAS_SCALE,
       S_WUP,
       S_BACK_GATE,
@@ -543,7 +564,7 @@ module neuron_core #(
         end
 
         S_BACKSUM: begin
-          mac_a = back_in[r];
+          mac_a = back_rx[r];
           mac_b = rec_one;
           mac_c = back_sum_c_in;
         end
@@ -626,6 +647,9 @@ module neuron_core #(
         st               <= S_IDLE;
         j                <= '0;
         r                <= '0;
+        rx_bit           <= '0;
+        tick_cycle <= '0;
+        back_bit   <= '0;
         busy_o           <= 1'b0;
         done_o           <= 1'b0;
         back_vec_valid_o <= 1'b0;
@@ -642,26 +666,43 @@ module neuron_core #(
         theta[J] <= theta_bias_init; // bias slot
 
         for (int k=0; k<J; k++) x_col[k] <= rec_zero;
-        for (int k=0; k<J; k++) back_vec[k] <= rec_zero;
+        for (int k=0; k<J; k++) back_tx[k] <= rec_zero;
+        for (int k=0; k<K; k++) back_rx[k] <= rec_zero;
 
         x_i <= x_i_init_rec;
       end else begin
         // per-cycle defaults
         done_o           <= 1'b0;
         back_vec_valid_o <= 1'b0;
-
+        if (busy_o && tick_cycle < BACK_START_CYCLE) begin
+          tick_cycle <= tick_cycle + 1'b1;
+        end
         unique case (st)
           S_IDLE: begin
             busy_o <= 1'b0;
+
             if (start_edge) begin
-              busy_o   <= 1'b1;
-              mu_acc   <= rec_zero;
-              back_sum <= rec_zero;
-              j        <= '0;
-              r        <= '0;
-              // snapshot presynaptic column once at start
-              for (int k=0; k<J; k++) x_col[k] <= x_vec[k];
-              st       <= S_PRED;
+              busy_o     <= 1'b1;
+              mu_acc     <= rec_zero;
+              back_sum   <= rec_zero;
+              j          <= '0;
+              r          <= '0;
+              rx_bit     <= '0;
+              tick_cycle <= '0;
+              back_bit   <= '0;
+              st         <= S_RX;
+            end
+          end
+
+          S_RX: begin
+            for (int k=0; k<J; k++) begin
+              x_col[k][rx_bit] <= x_vec[k];
+            end
+
+            if (rx_bit == RECW-1) begin
+              st <= S_PRED;
+            end else begin
+              rx_bit <= rx_bit + 1'b1;
             end
           end
 
@@ -691,14 +732,31 @@ module neuron_core #(
 
           S_BACKVEC: begin
             if (j < J) begin
-              back_vec[j] <= mac_out;
+              back_tx[j] <= mac_out;
             end
+
             if (j == J-1) begin
-              back_vec_valid_o <= 1'b1; // full vector is ready
-              j  <= '0;
-              st <= S_BACKSUM;
+              j        <= '0;
+              back_bit <= '0;
+              st       <= S_BACK_RX;
             end else begin
-              j <= j + 1;
+              j <= j + 1'b1;
+            end
+          end
+
+          S_BACK_RX: begin
+            if (tick_cycle == BACK_START_CYCLE) begin
+              for (int k=0; k<K; k++) begin
+                back_rx[k][back_bit] <= back_in[k];
+              end
+
+              if (back_bit == RECW-1) begin
+                back_vec_valid_o <= 1'b1;
+                r                <= '0;
+                st               <= S_BACKSUM;
+              end else begin
+                back_bit <= back_bit + 1'b1;
+              end
             end
           end
           
@@ -766,7 +824,8 @@ module pc_layer #(
 
   parameter logic [31:0] THETA_PRESET_IEEE_PER_NEURON [K][N] =
     '{K{'{N{32'h00000000}}}},
-  parameter logic [31:0] X_INIT_IEEE_THIS_LAYER = 32'h0000_0000
+  parameter logic [31:0] X_INIT_IEEE_THIS_LAYER = 32'h0000_0000,
+  parameter int SERIAL_MAX_J = N
 )(
   input  logic                     clk,
   input  logic                     rst_n,
@@ -780,14 +839,15 @@ module pc_layer #(
   input  logic [K-1:0]             x_set_en_vec,
   input  logic [31:0]              x_obs_ieee_vec [K],
 
-  input logic [EXP+SIG:0] x_up [N],
-  input logic [EXP+SIG:0] back_from_down [M][K],
+  input logic x_up [N],
+  input logic back_from_down [M][K],
 
   output logic back_up_valid_o,
-  output logic [EXP+SIG:0] back_matrix_kn [K][N],
-  output logic [EXP+SIG:0] back_matrix_nk [N][K],
+  output logic back_matrix_kn [K][N],
+  output logic back_matrix_nk [N][K],
 
   output logic [EXP+SIG:0] x_state [K],
+  output logic x_serial [K],
 
   input logic learn_en
 );
@@ -850,13 +910,13 @@ module pc_layer #(
   genvar gi, gj, gr;
   generate
     for (gi=0; gi<K; gi++) begin : G_NEURON
-      logic [EXP+SIG:0] back_in_i [M];
+      logic back_in_i [M];
 
       for (gr=0; gr<M; gr++) begin : G_FAN_DOWN_COL
         assign back_in_i[gr] = back_from_down[gr][gi];
       end
 
-      logic [EXP+SIG:0] back_vec_i [N];
+      logic back_vec_i [N];
 
       localparam theta_row_t THETA_ROW = preset_row(gi);
 
@@ -903,6 +963,7 @@ module pc_layer #(
           .CLAMP_HARD(CLAMP_HARD_THIS_LAYER),
           .ACT_KIND(ACT_THIS_LAYER),
           .J(N), .K(M), .EXP(EXP), .SIG(SIG),
+          .SERIAL_MAX_J(SERIAL_MAX_J),
           .X_I_INIT_IEEE(X_INIT_IEEE_THIS_LAYER),
           .FREEZE_BIAS(1'b0),
           .THETA_PRESET_IEEE(THETA_ROW)
@@ -919,6 +980,7 @@ module pc_layer #(
           .back_in(back_in_i),
 
           .x_out(x_out[gi]),
+          .x_serial(x_serial[gi]),
           .back_vec_valid_o(back_valid_vec[gi]),
           .back_vec(back_vec_i),
 
@@ -1035,8 +1097,9 @@ module pc_network_nlayer #(
 
     // Global state and back matrices, padded to MAX_K for cross-layer wiring
     logic [EXP+SIG:0] x_state_global [NUM_LAYERS][MAX_K];
-    logic [EXP+SIG:0] back_kn_global [NUM_LAYERS][MAX_K][MAX_K];
-    logic [EXP+SIG:0] back_nk_global [NUM_LAYERS][MAX_K][MAX_K];
+    logic x_serial_global [NUM_LAYERS][MAX_K];
+    logic back_kn_global [NUM_LAYERS][MAX_K][MAX_K];
+    logic back_nk_global [NUM_LAYERS][MAX_K][MAX_K];
 
     // Bottom back inputs: tied off
     localparam int M0_EFF = (M0 > 0) ? M0 : 1;
@@ -1066,13 +1129,13 @@ module pc_network_nlayer #(
         logic [K_CUR-1:0]           x_set_en_vec_l;
         logic [31:0]                x_obs_ieee_vec_l [K_CUR];
 
-        logic [EXP+SIG:0] x_up_l [N_CUR];
-        logic [EXP+SIG:0] back_from_down_l [M_CUR][K_CUR];
-
-        logic [EXP+SIG:0] back_kn_l [K_CUR][N_CUR];
-        logic [EXP+SIG:0] back_nk_l [N_CUR][K_CUR];
+        logic x_up_l [N_CUR];
+        logic back_from_down_l [M_CUR][K_CUR];
+        logic back_kn_l [K_CUR][N_CUR];
+        logic back_nk_l [N_CUR][K_CUR];
 
         logic [EXP+SIG:0] x_state_l [K_CUR];
+        logic x_serial_l [K_CUR];
 
         // ---- import clamp control from TB-wide buses ----
         for (genvar i = 0; i < K_CUR; i++) begin : G_CLAMP_IMPORT
@@ -1093,7 +1156,7 @@ module pc_network_nlayer #(
         end else begin : G_MID_PRESYN
           // layer ul: presyn from x_state_global[ul+1]
           for (genvar j = 0; j < N_CUR; j++) begin
-            assign x_up_l[j] = x_state_global[ul+1][j];
+            assign x_up_l[j] = x_serial_global[ul+1][j];
           end
         end
 
@@ -1125,6 +1188,7 @@ module pc_network_nlayer #(
             .K(K_CUR),
             .N(N_CUR),
             .M(M_CUR),
+            .SERIAL_MAX_J(MAX_K),
             .EXP(EXP),
             .SIG(SIG),
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
@@ -1151,6 +1215,7 @@ module pc_network_nlayer #(
             .back_matrix_kn(back_kn_l),
             .back_matrix_nk(back_nk_l),
 
+            .x_serial(x_serial_l),
             .x_state(x_state_l),
             .learn_en(learn_en)
           );
@@ -1161,6 +1226,7 @@ module pc_network_nlayer #(
             .K(K_CUR),
             .N(N_CUR),
             .M(M_CUR),
+            .SERIAL_MAX_J(MAX_K),
             .EXP(EXP),
             .SIG(SIG),
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
@@ -1187,6 +1253,7 @@ module pc_network_nlayer #(
             .back_matrix_kn(back_kn_l),
             .back_matrix_nk(back_nk_l),
 
+            .x_serial(x_serial_l),
             .x_state(x_state_l),
 
             .learn_en(learn_en)
@@ -1197,6 +1264,7 @@ module pc_network_nlayer #(
             .K(K_CUR),
             .N(N_CUR),
             .M(M_CUR),
+            .SERIAL_MAX_J(MAX_K),
             .EXP(EXP),
             .SIG(SIG),
             .CLAMP_HARD_THIS_LAYER(CLAMP_HARD_THIS),
@@ -1221,6 +1289,7 @@ module pc_network_nlayer #(
             .back_matrix_kn(back_kn_l),
             .back_matrix_nk(back_nk_l),
 
+            .x_serial(x_serial_l),
             .x_state(x_state_l),
 
             .learn_en(learn_en)
@@ -1230,8 +1299,9 @@ module pc_network_nlayer #(
         // ---- export to global padded arrays for other layers and TB ----
 
         // state
-        for (genvar i2 = 0; i2 < K_CUR; i2++) begin : G_STATE_EXPORT
+        for (genvar i2=0; i2<K_CUR; i2++) begin : G_STATE_EXPORT
           assign x_state_global[ul][i2] = x_state_l[i2];
+          assign x_serial_global[ul][i2] = x_serial_l[i2];
         end
 
         // back_kn: K_CUR x N_CUR -> padded
