@@ -75,6 +75,15 @@ module tb_final_function;
     .learn_en(learn_en)
   );
 
+  wire [31:0] output_state_ieee [K0];
+
+  for (genvar i=0; i<K0; i++) begin : G_OUTPUT_TO_IEEE
+    hf_rec2f32 u_convert (
+      .in_rec(uut.x_state_global[0][i]),
+      .out_ieee(output_state_ieee[i])
+    );
+  end
+
   // DPI helpers
   function automatic [31:0] f2b(input real r); f2b = real_to_f32(r); endfunction
   function automatic real   b2f(input [31:0] b); int unsigned u; u=b; return f32_to_real(u); endfunction
@@ -233,7 +242,7 @@ module tb_final_function;
   function automatic real mse_sample(input int sidx);
     real acc=0.0;
     for (int o=0;o<K0;o++) begin
-      real pred = b2f(uut.x_state_global[0][o]);
+      real pred = b2f(output_state_ieee[o]);
       real d = pred - y_targets[sidx][o];
       acc += d*d;
     end
