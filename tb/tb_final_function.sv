@@ -79,7 +79,9 @@ module tb_final_function;
 
   for (genvar i=0; i<K0; i++) begin : G_OUTPUT_TO_IEEE
     hf_rec2f32 u_convert (
-      .in_rec(uut.x_state_global[0][i]),
+      .in_rec(
+        uut.G_LAYER[0].G_LAYER_INST_L0.L.G_NEURON[i].u_core.x_i_eff
+      ),
       .out_ieee(output_state_ieee[i])
     );
   end

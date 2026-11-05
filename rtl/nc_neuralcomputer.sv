@@ -375,17 +375,15 @@ module neuron_core #(
     input logic x_vec [J],
     input logic back_in [K],
 
-    output logic [EXP+SIG:0] x_out,
-    output logic x_serial,
-
-    output logic back_vec_valid_o,
     output logic back_vec [J],
+    output logic x_out [K],
 
     input logic learn_en,
 
     // -- don't need beyond this line
 
-    // Learning rate and optional external clamp
+    output logic back_vec_valid_o,
+
     input  logic                     x_set_en,
     input  logic [31:0]              x_obs_ieee
 );
@@ -511,8 +509,9 @@ module neuron_core #(
     assign m_i_eff = (j == J) ? m_i_bias_scaled : m_i;
 
     // --------- back vector: back_vec[j] = θ_j * ε_i for j in [0..N-1] ----------
-    assign x_out = x_i_eff;
-    assign x_serial = x_i_eff[rx_bit];
+    for (genvar destination=0; destination<K; destination++) begin : G_STATE_FANOUT
+      assign x_out[destination] = x_i_eff[rx_bit];
+    end
 
     // -------------------- FSM --------------------
     typedef enum logic [3:0] {
@@ -839,23 +838,20 @@ module pc_layer #(
   input  logic [K-1:0]             x_set_en_vec,
   input  logic [31:0]              x_obs_ieee_vec [K],
 
-  input logic x_up [N],
+  input logic x_up [N][K],
   input logic back_from_down [M][K],
 
   output logic back_up_valid_o,
   output logic back_matrix_kn [K][N],
   output logic back_matrix_nk [N][K],
 
-  output logic [EXP+SIG:0] x_state [K],
-  output logic x_serial [K],
+  output logic x_state [K][M],
 
   input logic learn_en
 );
 
   // ---- Internal fanouts and collectors ----
   logic [K-1:0] busy_vec, done_vec, back_valid_vec;
-
-  logic [EXP+SIG:0] x_out [K];
 
   // ---------- Edge detect for this layer ----------
   logic start_q, start_edge;
@@ -910,6 +906,12 @@ module pc_layer #(
   genvar gi, gj, gr;
   generate
     for (gi=0; gi<K; gi++) begin : G_NEURON
+      logic x_vec_i [N];
+
+      for (genvar source=0; source<N; source++) begin : G_FORWARD_COL
+        assign x_vec_i[source] = x_up[source][gi];
+      end
+
       logic back_in_i [M];
 
       for (gr=0; gr<M; gr++) begin : G_FAN_DOWN_COL
@@ -976,11 +978,10 @@ module pc_layer #(
           .x_set_en(x_set_en_vec[gi]),
           .x_obs_ieee(x_obs_ieee_vec[gi]),
 
-          .x_vec(x_up),
+          .x_vec(x_vec_i),
           .back_in(back_in_i),
 
-          .x_out(x_out[gi]),
-          .x_serial(x_serial[gi]),
+          .x_out(x_state[gi]),
           .back_vec_valid_o(back_valid_vec[gi]),
           .back_vec(back_vec_i),
 
@@ -1008,10 +1009,6 @@ module pc_layer #(
   // ---- Status and outputs ----
   assign busy_o = |busy_vec;
   assign done_o = done_layer_pulse;
-
-    for (genvar gx=0; gx<K; gx++) begin
-    assign x_state[gx] = x_out[gx];
-  end
 
 endmodule
 package theta_init_pkg;
@@ -1096,8 +1093,7 @@ module pc_network_nlayer #(
     logic [NUM_LAYERS-1:0] back_valid_vec;
 
     // Global state and back matrices, padded to MAX_K for cross-layer wiring
-    logic [EXP+SIG:0] x_state_global [NUM_LAYERS][MAX_K];
-    logic x_serial_global [NUM_LAYERS][MAX_K];
+    logic x_state_global [NUM_LAYERS][MAX_K][MAX_K];
     logic back_kn_global [NUM_LAYERS][MAX_K][MAX_K];
     logic back_nk_global [NUM_LAYERS][MAX_K][MAX_K];
 
@@ -1129,13 +1125,11 @@ module pc_network_nlayer #(
         logic [K_CUR-1:0]           x_set_en_vec_l;
         logic [31:0]                x_obs_ieee_vec_l [K_CUR];
 
-        logic x_up_l [N_CUR];
+        logic x_up_l [N_CUR][K_CUR];
         logic back_from_down_l [M_CUR][K_CUR];
         logic back_kn_l [K_CUR][N_CUR];
         logic back_nk_l [N_CUR][K_CUR];
-
-        logic [EXP+SIG:0] x_state_l [K_CUR];
-        logic x_serial_l [K_CUR];
+        logic x_state_l [K_CUR][M_CUR];
 
         // ---- import clamp control from TB-wide buses ----
         for (genvar i = 0; i < K_CUR; i++) begin : G_CLAMP_IMPORT
@@ -1145,18 +1139,23 @@ module pc_network_nlayer #(
 
         // ---- presynaptic wiring from above (or zeros at top) ----
         if (NUM_LAYERS == 1) begin : G_SINGLE_PRESYN
-          for (genvar j = 0; j < N_CUR; j++) begin
-            assign x_up_l[j] = '0;
+          for (genvar source=0; source<N_CUR; source++) begin
+            for (genvar destination=0; destination<K_CUR; destination++) begin
+              assign x_up_l[source][destination] = 1'b0;
+            end
           end
         end else if (ul == NUM_LAYERS-1) begin : G_TOP_PRESYN
-          // top layer: N_CUR = K_{NUM_LAYERS-2}, drive zeros
-          for (genvar j = 0; j < N_CUR; j++) begin
-            assign x_up_l[j] = '0;
+          for (genvar source=0; source<N_CUR; source++) begin
+            for (genvar destination=0; destination<K_CUR; destination++) begin
+              assign x_up_l[source][destination] = 1'b0;
+            end
           end
         end else begin : G_MID_PRESYN
-          // layer ul: presyn from x_state_global[ul+1]
-          for (genvar j = 0; j < N_CUR; j++) begin
-            assign x_up_l[j] = x_serial_global[ul+1][j];
+          for (genvar source=0; source<N_CUR; source++) begin
+            for (genvar destination=0; destination<K_CUR; destination++) begin
+              assign x_up_l[source][destination] =
+                  x_state_global[ul+1][source][destination];
+            end
           end
         end
 
@@ -1215,7 +1214,6 @@ module pc_network_nlayer #(
             .back_matrix_kn(back_kn_l),
             .back_matrix_nk(back_nk_l),
 
-            .x_serial(x_serial_l),
             .x_state(x_state_l),
             .learn_en(learn_en)
           );
@@ -1253,7 +1251,6 @@ module pc_network_nlayer #(
             .back_matrix_kn(back_kn_l),
             .back_matrix_nk(back_nk_l),
 
-            .x_serial(x_serial_l),
             .x_state(x_state_l),
 
             .learn_en(learn_en)
@@ -1289,7 +1286,6 @@ module pc_network_nlayer #(
             .back_matrix_kn(back_kn_l),
             .back_matrix_nk(back_nk_l),
 
-            .x_serial(x_serial_l),
             .x_state(x_state_l),
 
             .learn_en(learn_en)
@@ -1299,9 +1295,11 @@ module pc_network_nlayer #(
         // ---- export to global padded arrays for other layers and TB ----
 
         // state
-        for (genvar i2=0; i2<K_CUR; i2++) begin : G_STATE_EXPORT
-          assign x_state_global[ul][i2] = x_state_l[i2];
-          assign x_serial_global[ul][i2] = x_serial_l[i2];
+        for (genvar source=0; source<K_CUR; source++) begin : G_STATE_EXPORT
+          for (genvar destination=0; destination<M_CUR; destination++) begin : G_DESTINATION
+            assign x_state_global[ul][source][destination] =
+                x_state_l[source][destination];
+          end
         end
 
         // back_kn: K_CUR x N_CUR -> padded
