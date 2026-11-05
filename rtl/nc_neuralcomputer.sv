@@ -382,8 +382,6 @@ module neuron_core #(
 
     // -- don't need beyond this line
 
-    output logic back_vec_valid_o,
-
     input  logic                     x_set_en,
     input  logic [31:0]              x_obs_ieee
 );
@@ -651,7 +649,6 @@ module neuron_core #(
         back_bit   <= '0;
         busy_o           <= 1'b0;
         done_o           <= 1'b0;
-        back_vec_valid_o <= 1'b0;
         mu_acc           <= rec_zero;
         eps_i            <= rec_zero;
         m_i              <= rec_zero;
@@ -672,7 +669,6 @@ module neuron_core #(
       end else begin
         // per-cycle defaults
         done_o           <= 1'b0;
-        back_vec_valid_o <= 1'b0;
         if (busy_o && tick_cycle < BACK_START_CYCLE) begin
           tick_cycle <= tick_cycle + 1'b1;
         end
@@ -750,7 +746,6 @@ module neuron_core #(
               end
 
               if (back_bit == RECW-1) begin
-                back_vec_valid_o <= 1'b1;
                 r                <= '0;
                 st               <= S_BACKSUM;
               end else begin
@@ -841,7 +836,6 @@ module pc_layer #(
   input logic x_up [N][K],
   input logic back_from_down [M][K],
 
-  output logic back_up_valid_o,
   output logic back_matrix_kn [K][N],
   output logic back_matrix_nk [N][K],
 
@@ -851,7 +845,7 @@ module pc_layer #(
 );
 
   // ---- Internal fanouts and collectors ----
-  logic [K-1:0] busy_vec, done_vec, back_valid_vec;
+  logic [K-1:0] busy_vec, done_vec;
 
   // ---------- Edge detect for this layer ----------
   logic start_q, start_edge;
@@ -881,19 +875,6 @@ module pc_layer #(
     else        done_all_q <= done_all_now;
   end
   wire done_layer_pulse = done_all_now & ~done_all_q;
-
-  // same mechanism as for done_latched, but for back_vec_valid
-  logic [K-1:0] back_valid_latched;
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      back_valid_latched <= '0;
-    end else if (start_edge) begin
-      back_valid_latched <= '0;
-    end else begin
-      back_valid_latched <= back_valid_latched | back_valid_vec;
-    end
-  end
-  assign back_up_valid_o = &back_valid_latched;
 
   typedef logic [31:0] theta_row_t [N];
 
@@ -956,7 +937,7 @@ module pc_layer #(
           .x_vec_ieee(macro_x),
           .back_in_ieee(macro_back_in),
           .x_i_ieee(x_i_ieee[gi]),
-          .back_vec_valid_o(back_valid_vec[gi]),
+          .back_vec_valid_o(),
           .back_vec_ieee(macro_back_out),
           .learn_en(learn_en)
         );
@@ -982,7 +963,6 @@ module pc_layer #(
           .back_in(back_in_i),
 
           .x_out(x_state[gi]),
-          .back_vec_valid_o(back_valid_vec[gi]),
           .back_vec(back_vec_i),
 
           .learn_en(learn_en)
@@ -1090,7 +1070,6 @@ module pc_network_nlayer #(
     // ------------------------------------------------------------------
     logic [NUM_LAYERS-1:0] busy_vec;
     logic [NUM_LAYERS-1:0] done_vec;
-    logic [NUM_LAYERS-1:0] back_valid_vec;
 
     // Global state and back matrices, padded to MAX_K for cross-layer wiring
     logic x_state_global [NUM_LAYERS][MAX_K][MAX_K];
@@ -1210,7 +1189,6 @@ module pc_network_nlayer #(
             .x_up(x_up_l),
             .back_from_down(back_from_down_l),
 
-            .back_up_valid_o(back_valid_vec[ul]),
             .back_matrix_kn(back_kn_l),
             .back_matrix_nk(back_nk_l),
 
@@ -1247,7 +1225,6 @@ module pc_network_nlayer #(
             .x_up(x_up_l),
             .back_from_down(back_from_down_l),
 
-            .back_up_valid_o(back_valid_vec[ul]),
             .back_matrix_kn(back_kn_l),
             .back_matrix_nk(back_nk_l),
 
@@ -1282,7 +1259,6 @@ module pc_network_nlayer #(
             .x_up(x_up_l),
             .back_from_down(back_from_down_l),
 
-            .back_up_valid_o(back_valid_vec[ul]),
             .back_matrix_kn(back_kn_l),
             .back_matrix_nk(back_nk_l),
 
