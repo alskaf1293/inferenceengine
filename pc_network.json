@@ -7,6 +7,8 @@
   "CLOCK_PERIOD": 150,
   "USE_SLANG": true,
   "DRT_ANTENNA_REPAIR_ITERS": 10,
+  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.2,
+  "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.2,
 
   "VERILOG_DEFINES": [
     "USE_HARDENED_NEURON"
@@ -28,29 +30,58 @@
   "MACROS": {
     "neuron_core": {
       "gds": [
-        "dir::runs/RUN_2026-11-01_03-47-00/final/gds/neuron_core.gds"
+        "dir::runs/neuron_serial/final/gds/neuron_core.gds"
       ],
       "lef": [
-        "dir::runs/RUN_2026-11-01_03-47-00/final/lef/neuron_core.lef"
+        "dir::runs/neuron_serial/final/lef/neuron_core.lef"
       ],
       "vh": [
-        "dir::runs/RUN_2026-11-01_03-47-00/final/vh/neuron_core.vh"
+        "dir::runs/neuron_serial/final/vh/neuron_core.vh"
       ],
       "nl": [
-        "dir::runs/RUN_2026-11-01_03-47-00/final/nl/neuron_core.nl.v"
+        "dir::runs/neuron_serial/final/nl/neuron_core.nl.v"
       ],
       "pnl": [
-        "dir::runs/RUN_2026-11-01_03-47-00/final/pnl/neuron_core.pnl.v"
+        "dir::runs/neuron_serial/final/pnl/neuron_core.pnl.v"
       ],
       "spef": {
         "min_*": [
-          "dir::runs/RUN_2026-11-01_03-47-00/final/spef/min/neuron_core.min.spef"
+          "dir::runs/neuron_serial/final/spef/min/neuron_core.min.spef"
         ],
         "nom_*": [
-          "dir::runs/RUN_2026-11-01_03-47-00/final/spef/nom/neuron_core.nom.spef"
+          "dir::runs/neuron_serial/final/spef/nom/neuron_core.nom.spef"
         ],
         "max_*": [
-          "dir::runs/RUN_2026-11-01_03-47-00/final/spef/max/neuron_core.max.spef"
+          "dir::runs/neuron_serial/final/spef/max/neuron_core.max.spef"
+        ]
+      },
+      "lib": {
+        "nom_tt_025C_1v80": [
+          "dir::runs/neuron_serial/final/lib/nom_tt_025C_1v80/neuron_core__nom_tt_025C_1v80.lib"
+        ],
+        "nom_ss_100C_1v60": [
+          "dir::runs/neuron_serial/final/lib/nom_ss_100C_1v60/neuron_core__nom_ss_100C_1v60.lib"
+        ],
+        "nom_ff_n40C_1v95": [
+          "dir::runs/neuron_serial/final/lib/nom_ff_n40C_1v95/neuron_core__nom_ff_n40C_1v95.lib"
+        ],
+        "min_tt_025C_1v80": [
+          "dir::runs/neuron_serial/final/lib/min_tt_025C_1v80/neuron_core__min_tt_025C_1v80.lib"
+        ],
+        "min_ss_100C_1v60": [
+          "dir::runs/neuron_serial/final/lib/min_ss_100C_1v60/neuron_core__min_ss_100C_1v60.lib"
+        ],
+        "min_ff_n40C_1v95": [
+          "dir::runs/neuron_serial/final/lib/min_ff_n40C_1v95/neuron_core__min_ff_n40C_1v95.lib"
+        ],
+        "max_tt_025C_1v80": [
+          "dir::runs/neuron_serial/final/lib/max_tt_025C_1v80/neuron_core__max_tt_025C_1v80.lib"
+        ],
+        "max_ss_100C_1v60": [
+          "dir::runs/neuron_serial/final/lib/max_ss_100C_1v60/neuron_core__max_ss_100C_1v60.lib"
+        ],
+        "max_ff_n40C_1v95": [
+          "dir::runs/neuron_serial/final/lib/max_ff_n40C_1v95/neuron_core__max_ff_n40C_1v95.lib"
         ]
       },
       "instances": {

@@ -819,7 +819,9 @@ module pc_layer #(
   parameter logic [31:0] THETA_PRESET_IEEE_PER_NEURON [K][N] =
     '{K{'{N{32'h00000000}}}},
   parameter logic [31:0] X_INIT_IEEE_THIS_LAYER = 32'h0000_0000,
-  parameter int SERIAL_MAX_J = N
+  parameter int SERIAL_MAX_J = N,
+  parameter int MACRO_J = 2,
+  parameter int MACRO_K = 3
 )(
   input  logic                     clk,
   input  logic                     rst_n,
@@ -904,27 +906,30 @@ module pc_layer #(
       localparam theta_row_t THETA_ROW = preset_row(gi);
 
       `ifdef USE_HARDENED_NEURON
-        wire [63:0] macro_x;
-        wire [95:0] macro_back_in;
-        wire [63:0] macro_back_out;
+        wire [MACRO_J-1:0] macro_x;
+        wire [MACRO_K-1:0] macro_back_in;
+        wire [MACRO_J-1:0] macro_back_out;
+        wire [MACRO_K-1:0] macro_state;
 
-        // Forward inputs: two 32-bit lanes.
-        assign macro_x[63:32] = x_up_ieee[0];
-        assign macro_x[31:0]  = x_up_ieee[1];
-
-        // Backward inputs: pad unused lanes with FP32 zero.
-        for (genvar mb = 0; mb < 3; mb++) begin : G_MACRO_BACK
-          if (mb < M) begin : G_CONNECTED
-            assign macro_back_in[32*(2-mb) +: 32] =
-                back_in_ieee_i[mb];
+        for (genvar lane=0; lane<MACRO_J; lane++) begin : G_MACRO_FORWARD
+          if (lane < N) begin : G_CONNECTED
+            assign macro_x[MACRO_J-1-lane] = x_vec_i[lane];
+            assign back_vec_i[lane] =
+                macro_back_out[MACRO_J-1-lane];
           end else begin : G_ZERO
-            assign macro_back_in[32*(2-mb) +: 32] =
-                32'h00000000;
+            assign macro_x[MACRO_J-1-lane] = 1'b0;
           end
         end
 
-        assign back_vec_ieee_i[0] = macro_back_out[63:32];
-        assign back_vec_ieee_i[1] = macro_back_out[31:0];
+        for (genvar lane=0; lane<MACRO_K; lane++) begin : G_MACRO_BACK
+          if (lane < M) begin : G_CONNECTED
+            assign macro_back_in[MACRO_K-1-lane] = back_in_i[lane];
+            assign x_state[gi][lane] =
+                macro_state[MACRO_K-1-lane];
+          end else begin : G_ZERO
+            assign macro_back_in[MACRO_K-1-lane] = 1'b0;
+          end
+        end
 
         neuron_core u_core (
           .clk(clk),
@@ -932,16 +937,17 @@ module pc_layer #(
           .start_tick(start_tick),
           .busy_o(busy_vec[gi]),
           .done_o(done_vec[gi]),
+
+          .x_vec(macro_x),
+          .back_in(macro_back_in),
+          .back_vec(macro_back_out),
+          .x_out(macro_state),
+
+          .learn_en(learn_en),
           .x_set_en(x_set_en_vec[gi]),
-          .x_obs_ieee(x_obs_ieee_vec[gi]),
-          .x_vec_ieee(macro_x),
-          .back_in_ieee(macro_back_in),
-          .x_i_ieee(x_i_ieee[gi]),
-          .back_vec_valid_o(),
-          .back_vec_ieee(macro_back_out),
-          .learn_en(learn_en)
+          .x_obs_ieee(x_obs_ieee_vec[gi])
         );
-      `else
+            `else
         neuron_core #(
           .CLAMP_HARD(CLAMP_HARD_THIS_LAYER),
           .ACT_KIND(ACT_THIS_LAYER),
@@ -951,21 +957,20 @@ module pc_layer #(
           .FREEZE_BIAS(1'b0),
           .THETA_PRESET_IEEE(THETA_ROW)
         ) u_core (
-          .clk(clk), .rst_n(rst_n),
+          .clk(clk),
+          .rst_n(rst_n),
           .start_tick(start_tick),
           .busy_o(busy_vec[gi]),
           .done_o(done_vec[gi]),
 
-          .x_set_en(x_set_en_vec[gi]),
-          .x_obs_ieee(x_obs_ieee_vec[gi]),
-
           .x_vec(x_vec_i),
           .back_in(back_in_i),
-
           .x_out(x_state[gi]),
           .back_vec(back_vec_i),
 
-          .learn_en(learn_en)
+          .learn_en(learn_en),
+          .x_set_en(x_set_en_vec[gi]),
+          .x_obs_ieee(x_obs_ieee_vec[gi])
         );
       `endif
 
@@ -1049,7 +1054,9 @@ module pc_network_nlayer #(
     parameter act_kind_e ACT_LUT[NUM_LAYERS] = '{default:ACT_RELU},
 
     parameter int EXP = 8,
-    parameter int SIG = 24
+    parameter int SIG = 24,
+    parameter int MACRO_J = 2,
+    parameter int MACRO_K = 3
 )(
     input  logic clk,
     input  logic rst_n,
@@ -1166,6 +1173,8 @@ module pc_network_nlayer #(
             .K(K_CUR),
             .N(N_CUR),
             .M(M_CUR),
+            .MACRO_J(MACRO_J),
+            .MACRO_K(MACRO_K),
             .SERIAL_MAX_J(MAX_K),
             .EXP(EXP),
             .SIG(SIG),
@@ -1202,6 +1211,8 @@ module pc_network_nlayer #(
             .K(K_CUR),
             .N(N_CUR),
             .M(M_CUR),
+            .MACRO_J(MACRO_J),
+            .MACRO_K(MACRO_K),
             .SERIAL_MAX_J(MAX_K),
             .EXP(EXP),
             .SIG(SIG),
@@ -1238,6 +1249,8 @@ module pc_network_nlayer #(
             .K(K_CUR),
             .N(N_CUR),
             .M(M_CUR),
+            .MACRO_J(MACRO_J),
+            .MACRO_K(MACRO_K),
             .SERIAL_MAX_J(MAX_K),
             .EXP(EXP),
             .SIG(SIG),

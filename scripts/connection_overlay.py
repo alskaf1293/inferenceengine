@@ -25,7 +25,7 @@ def main():
     args = parser.parse_args()
 
     def_path = Path(
-        "runs/antenna_fix/final/def/pc_network_222.def"
+        "runs/network_serial/final/def/pc_network_222.def"
     )
     output_path = Path("/tmp/pc_network_connections.lyrdb")
 
@@ -38,7 +38,7 @@ def main():
     selected_pin = re.compile(
         rf"G_LAYER\[{args.layer}\]\."
         rf"[^\s()]*G_NEURON\[{args.neuron}\]\.u_core\s+"
-        r"(x_i_ieee|x_vec_ieee|back_vec_ieee|back_in_ieee)\["
+        r"(x_out|x_vec|back_vec|back_in)\["
     )
 
     report = ET.Element("report-database")
@@ -81,16 +81,16 @@ def main():
 
         pin = selected.group(1)
 
-        if " x_i_ieee[" in net and " x_vec_ieee[" in net:
+        if " x_out[" in net and " x_vec[" in net:
             direction = {
-                "x_vec_ieee": "state_in",
-                "x_i_ieee": "state_out",
+                "x_vec": "state_in",
+                "x_out": "state_out",
             }.get(pin)
 
-        elif " back_vec_ieee[" in net and " back_in_ieee[" in net:
+        elif " back_vec[" in net and " back_in[" in net:
             direction = {
-                "back_in_ieee": "back_in",
-                "back_vec_ieee": "back_out",
+                "back_in": "back_in",
+                "back_vec": "back_out",
             }.get(pin)
 
         else:
