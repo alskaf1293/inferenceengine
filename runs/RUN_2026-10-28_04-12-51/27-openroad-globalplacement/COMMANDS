@@ -1,1 +1,0 @@
-openroad -exit -no_splash -metrics /Users/timoh/Documents/inferenceengine/runs/RUN_2026-10-28_04-12-51/27-openroad-globalplacement/or_metrics_out.json /nix/store/1w8cxw9z2056v40w7cbx5bi4f0mm4gn9-python3-3.11.9-env/lib/python3.11/site-packages/librelane/scripts/openroad/gpl.tcl
