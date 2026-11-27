@@ -5,7 +5,7 @@ obj_dir/
 __pycache__/
 *.pyc
 runs/
-scripts/avg_replication.py
+.venv/
 
 tmp/
 

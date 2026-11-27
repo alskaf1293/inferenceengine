@@ -1,0 +1,5 @@
+numpy==1.26.4
+gymnasium[mujoco]==1.1.1
+mujoco==3.3.7
+stable-baselines3==2.7.0
+torch==2.4.1

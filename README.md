@@ -1,20 +1,88 @@
+# inferenceengine
 
-As of November 2026, there is debate on whether predictive coding has computational advantages over backpropagation. The reality is that backpropagation has been extensively optimized on the CPU-GPU stack, and predictive coding requires simulating the inference phase which will always be less computationally efficient than backpropagation. It might be possible though, that the locality of predictive coding as well as other biologically plausible features could be exploited to produce computational advantages on neuromorphic hardware. Do such advantages exist?
+**Active inference and reinforcement learning benchmarks for simulated control**
 
-The answer is YES. Predictive coding can be made in a way to compute gradients with much lower latency than backpropagation on traditioanl hardware that would scale indefinitely to larger neural networks. This efficiency can be realized by making a few design choices, some of which differ from conventional hardware in many ways:
+This project studies how learned controllers acquire behavior, respond to perturbations, and adapt during interaction. The experiments use CartPole, Pendulum, and MuJoCo, with SAC and TD3 as replay-based baselines and Action Value Gradient (AVG) as a single-transition baseline.
 
-1. A neuron in the predictive coding algorithm represents a physical core. Every core connects locally to it's neighboring cores
+## Selected findings
 
-3. Every core owns its own finite state machine. The completion of a single cycle of all the FSM stages refers to a tick. A tick involves computing the delta x and delta theta for that neuron, which involves the inference and learning phases of predictive coding
+| Benchmark question | Historical result |
+| --- | --- |
+| **How much replay does gait acquisition need?** | In a Walker2d variational-policy ablation, replay minibatches of 16, 64, and 256 passed the gait threshold. Batches of 1, 4, and 8 missed it under the same tested seed and configuration. Even batch size 1 sampled from replay. |
+| **Does learned gait transfer to fallen poses?** | A Walker2d policy continued with fallen resets averaged 4,789 return in its training evaluation. It recovered from 3 of 6 poses in a separate deterministic evaluation. |
+| **What can live adaptation sustain?** | The M3 variant maintained a transferred Walker2d gait through 100,000 updates on individual current transitions. Two separate neutral-start trials missed the gait threshold. |
+| **Can uncertainty identify value errors?** | A five-head observer registered increased disagreement near two Walker2d collapse events. At the seed-42 collapse, action-level correlation with absolute value error was 0.066 versus 0.052 for a shuffled control. The observer failed the ranking test. |
 
-4. All cores operate in parallel. If a tick means that all the stages of the FSM complete in X cycles, then for every X cycles, all the neuron cores are updated with a step in the delta x and delta theta gradient direction. Because memory and compute are co-located, there is no memory movement like in von Neumann architectures. This is where the efficiency comes from.
+[Experiment evidence](evidence/README.md) links to checkpoints, run records, and historical ledger entries. The available runs support comparisons within individual protocols. A cross-algorithm comparison of sample efficiency or robustness would require a common interaction budget, seed set, and perturbation protocol.
 
-5. Online learning. This implementation uses the incremental predictive coding by Salvatori et al.: https://arxiv.org/pdf/2212.00720 which differs from the canonical implementation of predictive coding by merging the inference and the learning phase such that both can be executed in a loop, removing the need for a central controller that explicitly switches the network between inference and learning phases.
+## Implementations
 
-6. Every neuron owns it's own MAC unit. The efficiencies come from the layout of the neural network. Since the cycles a neuron would have to process per tick is a linear function of the numbers of neurons it is connected to, asymptotically the convergence rate for larger networks becomes much smaller. If the number of connections for a single neuron (referred to in the paper as fan-in for the connections to the layer below, and fan-out for the connections to the layer above) is held constant, then the time to convergence does not change with network size. It is an interesting question whether the brain implements something similar.
+| Entry point | Learning protocol |
+| --- | --- |
+| [Millidge CartPole](python_rtl/run_cartpole_millidge_bp.py) | PyTorch translation of the [Julia reference](DeepActiveInference/). Both use replay minibatches. The inspected policy loss, value backup, and update schedules agree at source level. Numerical equivalence remains unverified. [Paper](https://arxiv.org/abs/1907.03876) |
+| [Pendulum](scripts/pendulum_aif.py) and [replay variants](scripts/adaptive_aif_sim.py) | Experimental learned-G control. The online mode learns from the current transition. The memory-one preset takes several updates from a one-item buffer. |
+| [SAC and TD3](scripts/train_sb3_baseline.py) | Stable-Baselines3 replay baselines, a [standalone TD3 benchmark](python_rtl/run_mujoco_sb3_td3.py), and [custom TD3 ablations](python_rtl/run_mujoco_td3.py) with [per-seed curves](python_runs/). |
+| [AVG](scripts/avg_replication.py) and [local Walker runner](scripts/avg_walker_local.py) | Upstream reference and local Walker2d-v4 runner. AVG updates on individual transitions without replay or target networks. |
+| [Walker2d](scripts/walker_aif.py) | Replay-based gait and fall-reset training plus deterministic evaluation from six fallen poses. [Replay ablations](scripts/inference_engine.py) cover the actor objective, transition coupling, uncertainty, and gravity perturbations. [M3 adaptation](scripts/walker_m3.py) supports live updates from a supplied checkpoint and uses Adam and target-G weights. |
 
-## Future Directions
+## Reproducibility status
 
-This predictive coding hardware is one step towards a program I call the inference engine. The idea is that von Neumann intermediary can be removed from the computational system, thereby achieving a computer that has is fully local, online, and parallel. The grander hypothesis is that achieving this would lead to a resolution of tasks considered difficult by Moravec's Paradox, which I have written about here: https://x.com/alskaf1293/status/2113007930845143244
+The recovered HalfCheetah and Reacher TD3 aggregates regenerated byte-for-byte from the saved per-seed curves. Fixed-input Pendulum updates matched the historical source. All recovered Python scripts compiled and the saved artifacts passed integrity checks. Full MuJoCo reruns remain unverified, and the exact starting checkpoint for the historical M3 run is unavailable.
 
-I also strongly believe that this could be a step forward in a program that looks at alternative computing paradigms, including a reversion towards analog computing, active matter, or superconducting circuits. Analog circuits already seem much better suited for running predictive coding because PC is by nature a continuous time, energy-based dynamical system. I would not be surprised if a much more efficient way to run PC could be found on an analog circuit compared to digital CMOS. The problem is that the current computing ecosystem is built on digital CMOS, along with the software and EDA toolkits that currently exist. Analog can come in the future, but a first order proof of PC efficiencies would be much more feasible on digital hardware, hence this repository.
+## Run the software
+
+Use Python 3.11 or 3.12. The requirements specify a CPU-capable starting environment for the recovered v5 runners. The historical training runs may have used other dependency versions and devices.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+
+python python_rtl/run_cartpole_millidge_bp.py --episodes 2000 --seed 7 \
+  --out-csv runs/cartpole_seed7.csv
+
+python scripts/pendulum_aif.py --real-gym --strict-online-aif \
+  --online-planner learned --seed 42
+
+python scripts/train_sb3_baseline.py --algo sac --env-id Walker2d-v5 \
+  --device cpu --source-eval-freq 5000 --save-sb3 runs/sac/walker_seed42.zip
+
+python python_rtl/run_mujoco_sb3_td3.py --device cpu \
+  --out-csv runs/td3_inverted_pendulum.csv
+
+python scripts/inference_engine.py policy-ablation --device cpu \
+  --seed 7 --batch-size 16 --learning-starts 16 --timesteps 300000 \
+  --eval-every 100000 --transition-aux-mode model-target \
+  --transition-coupling-form blend --transition-model-weight 1.0 \
+  --transition-max-coupling 0.05 --transition-precision-scale 0.1 \
+  --transition-precision-ema-rate 0.99 --transition-precision-threshold 0.01 \
+  --output runs/walker_transition_blend
+
+python scripts/walker_aif.py --evaluate-fall-recovery \
+  --load-checkpoint evidence/rl_aif_equivalence/walker2d_five_role_fall_recovery_seed7_500k.zip \
+  --output runs/walker_fall_poses
+```
+
+The last command returns exit status 1 when any pose fails the recovery gate. The saved historical evaluation failed that gate. For M3 adaptation with a compatible starting checkpoint, use `walker_m3.py --live-transition-only --batch-size 1 --conversion-start 0 --conversion-end 0 --m0-checkpoint PATH --device cpu`. The exact M0 input referenced by the historical result is unavailable in the recovered software evidence.
+
+The HalfCheetah and Reacher aggregation scripts accept `--total-timesteps 100000 --device cpu`. Run them in a scratch directory containing a copy of `python_runs/` to regenerate the archived summaries. Training missing curves requires `--run-missing` and the repository-relative runner path.
+
+### AVG on Walker2d-v4
+
+Use a separate environment for the historical v4 smoke configuration. The upstream runner expects its supporting utilities on `PYTHONPATH`.
+
+```bash
+mkdir -p runs/avg_walker
+git clone https://github.com/gauthamvasan/avg.git runs/avg_upstream
+git -C runs/avg_upstream checkout 0746f9327519865568ebe10355222dea1cf9ecbc
+python3 -m venv runs/avg_env
+runs/avg_env/bin/python -m pip install 'numpy==1.26.4' 'torch==2.4.1' \
+  'gymnasium[mujoco]==0.29.1' 'mujoco==3.3.7' matplotlib opencv-python
+PYTHONPATH=runs/avg_upstream MPLBACKEND=Agg \
+  runs/avg_env/bin/python scripts/avg_replication.py \
+  --env Walker2d-v4 --seed 7 --N 1000 \
+  --actor_lr 0.000011 --critic_lr 0.000077 --alpha_lr 0.3 \
+  --results_dir runs/avg_walker --save_model
+```
+
+The 1,000-step command checks execution. Inspect the logs and saved state because the upstream script catches exceptions. [AVG paper](https://arxiv.org/abs/2411.15370) · [Pinned source](https://github.com/gauthamvasan/avg/tree/0746f9327519865568ebe10355222dea1cf9ecbc) · [MIT license](scripts/LICENSE-AVG)
