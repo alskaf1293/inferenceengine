@@ -2,9 +2,8 @@
 run_cartpole_millidge_bp.py — direct Python reproduction of Millidge's
 DeepActiveInference/active_inference.jl CartPole baseline.
 
-This is intentionally backprop-based. The goal is to mirror the Julia control
-loop as closely as possible so we have a trustworthy Python reference before
-swapping the substrate back to predictive coding.
+The controller uses raw observations. An optional autoencoder learns to
+reconstruct observations from the same minibatch as the value network.
 """
 from __future__ import annotations
 
@@ -14,15 +13,11 @@ import os
 import random
 from dataclasses import dataclass, field
 
+import gymnasium as gym
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-try:
-    import gymnasium as gym
-except ImportError:
-    import gym
 
 
 MEM_SIZE = 100000
@@ -84,15 +79,29 @@ def mean_history_policy_loss(histories: list[History], policynet: MLP, valuenet:
     return torch.stack(losses).mean()
 
 
-def replay_expectation(memory: list[tuple[np.ndarray, int, float, np.ndarray, bool]],
-                       valuenet: MLP,
-                       target_value_net: MLP,
-                       policynet: MLP,
-                       opt_v: torch.optim.Optimizer,
-                       discount: float,
-                       device: torch.device) -> float:
+class ObservationAutoencoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.encoder = MLP(STATE_SIZE, 128, STATE_SIZE)
+        self.decoder = MLP(STATE_SIZE, 128, STATE_SIZE)
+
+    def forward(self, observations):
+        return self.decoder(self.encoder(observations))
+
+
+def train_observer(observer, optimizer, observations, next_observations):
+    batch = torch.cat((observations, next_observations), dim=0)
+    loss = F.mse_loss(observer(batch), batch)
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+    return loss.item()
+
+
+def replay_expectation(memory, valuenet, target_value_net, policynet,
+                       opt_v, discount, device, observer=None, observer_optimizer=None):
     if not memory:
-        return 0.0
+        return 0.0, None
 
     batch_size = min(BATCH_SIZE, len(memory))
     minibatch = random.sample(memory, batch_size)
@@ -121,19 +130,23 @@ def replay_expectation(memory: list[tuple[np.ndarray, int, float, np.ndarray, bo
     opt_v.zero_grad()
     loss.backward()
     opt_v.step()
-    return float(loss.detach().cpu().item())
+    observer_loss = None
+    if observer is not None:
+        observer_loss = train_observer(observer, observer_optimizer, x, x_next)
+    return loss.item(), observer_loss
 
 
 def main(
-    episodes: int = 15000,
-    hidden: int = 100,
-    discount: float = 0.99,
-    lr_policy: float = 0.001,
-    lr_value: float = 0.001,
-    infotime: int = 50,
-    seed: int = 42,
-    out_csv: str = 'python_runs/cartpole_millidge_bp.csv',
-) -> tuple[list[int], list[float], list[float]]:
+    episodes=15000,
+    hidden=100,
+    discount=0.99,
+    lr_policy=0.001,
+    lr_value=0.001,
+    infotime=50,
+    seed=42,
+    out_csv='runs/cartpole_millidge_bp.csv',
+    autoencoder=False,
+):
     set_seed(seed)
     device = torch.device('cpu')
     env = gym.make('CartPole-v1')
@@ -147,6 +160,14 @@ def main(
     opt_p = torch.optim.Adam(list(valuenet.parameters()) + list(policynet.parameters()), lr=lr_policy)
     opt_v = torch.optim.Adam(valuenet.parameters(), lr=lr_value)
 
+    observer = None
+    observer_optimizer = None
+    if autoencoder:
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed + 800_000)
+            observer = ObservationAutoencoder().to(device)
+        observer_optimizer = torch.optim.Adam(observer.parameters(), lr=3e-4)
+
     avgreward = 0.0
     histories: list[History] = []
     ep_rewards: list[int] = []
@@ -157,7 +178,10 @@ def main(
     os.makedirs(os.path.dirname(out_csv) or '.', exist_ok=True)
     with open(out_csv, 'w', newline='') as f:
         writer = csv.writer(f)
-        writer.writerow(['episode', 'reward', 'avg_reward_ema', 'policy_loss', 'value_loss'])
+        columns = ['episode', 'reward', 'avg_reward_ema', 'policy_loss', 'value_loss']
+        if autoencoder:
+            columns.append('reconstruction_loss')
+        writer.writerow(columns)
 
         for episode in range(1, episodes + 1):
             obs, _ = env.reset()
@@ -205,18 +229,24 @@ def main(
             if episode % 50 == 0:
                 target_value_net.load_state_dict(valuenet.state_dict())
 
-            vloss = replay_expectation(memory, valuenet, target_value_net, policynet, opt_v, discount, device)
+            vloss, observer_loss = replay_expectation(
+                memory, valuenet, target_value_net, policynet, opt_v, discount, device,
+                observer, observer_optimizer,
+            )
 
             ep_rewards.append(int(episode_rewards))
             plosses.append(float(ploss.detach().cpu().item()))
             vlosses.append(vloss)
-            writer.writerow([episode, episode_rewards, avgreward, plosses[-1], vloss])
+            row = [episode, episode_rewards, avgreward, plosses[-1], vloss]
+            if autoencoder:
+                row.append(observer_loss)
+            writer.writerow(row)
 
     env.close()
     return ep_rewards, plosses, vlosses
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument('--episodes', type=int, default=15000)
     ap.add_argument('--hidden', type=int, default=100)
@@ -225,7 +255,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument('--lr-value', type=float, default=0.001)
     ap.add_argument('--infotime', type=int, default=50)
     ap.add_argument('--seed', type=int, default=42)
-    ap.add_argument('--out-csv', type=str, default='python_runs/cartpole_millidge_bp.csv')
+    ap.add_argument('--out-csv', default='runs/cartpole_millidge_bp.csv')
+    ap.add_argument('--autoencoder', action='store_true', help='Train the replay observation autoencoder')
     return ap.parse_args()
 
 
@@ -240,6 +271,7 @@ if __name__ == '__main__':
         infotime=args.infotime,
         seed=args.seed,
         out_csv=args.out_csv,
+        autoencoder=args.autoencoder,
     )
     print({
         'final_avg50': float(np.mean(rewards[-50:])) if len(rewards) >= 50 else float(np.mean(rewards)),
