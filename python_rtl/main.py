@@ -1,16 +1,10 @@
-"""
-run_cartpole_millidge_bp.py — direct Python reproduction of Millidge's
-DeepActiveInference/active_inference.jl CartPole baseline.
-
-The controller uses raw observations. An optional autoencoder learns to
-reconstruct observations from the same minibatch as the critic network.
-"""
 from __future__ import annotations
 
 import argparse
 import csv
 import os
 import random
+from diagnostics import *
 from dataclasses import dataclass, field
 from copy import deepcopy
 
@@ -25,6 +19,7 @@ BATCH_SIZE = 200
 STATE_SIZE = 4
 ACTION_SIZE = 2
 
+# history dataclass
 @dataclass
 class History:
     nS: int
@@ -34,7 +29,7 @@ class History:
     actions: list[int] = field(default_factory=list)
     rewards: list[float] = field(default_factory=list)
 
-
+# standard Pytorch multi-layer perceptron model; enough capacity for Cartpole
 class MLP(nn.Module):
     def __init__(self, in_dim: int, hidden: int, out_dim: int):
         super().__init__()
@@ -49,8 +44,9 @@ class MLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.fc2(F.relu(self.fc1(x)))
+        
 
-
+# seed function
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -62,9 +58,9 @@ def sample_action(probs: torch.Tensor) -> int:
 
 # computes D_KL(policynet(a | s) || p(a|s)) over training samples given by history
 # was previously a cross entropy term between policynet and p(a|s)
-def history_policy_loss(history, policynet, critic, device):
+def policy_loss(observations, policynet, critic, device):
     states = torch.as_tensor(
-        np.asarray(history.states, dtype=np.float32), device=device
+        np.asarray(observations, dtype=np.float32), device=device
     )
     log_policy = F.log_softmax(policynet(states), dim=1)
     policy = log_policy.exp()
@@ -75,35 +71,78 @@ def history_policy_loss(history, policynet, critic, device):
     return (policy * (log_policy - log_preference)).sum(dim=1).mean()
 
 
-def mean_history_policy_loss(histories: list[History], policynet: MLP, critic: MLP,
-                             device: torch.device) -> torch.Tensor:
-    losses = [history_policy_loss(hist, policynet, critic, device) for hist in histories if hist.states]
-    if not losses:
-        return torch.zeros((), device=device)
-    return torch.stack(losses).mean()
-
-
+# instantiates MLPs to create the observation model which is the combined encoder/decoder
 class ObservationAutoencoder(nn.Module):
     def __init__(self):
         super().__init__()
         self.encoder = MLP(STATE_SIZE, 128, STATE_SIZE)
         self.decoder = MLP(STATE_SIZE, 128, STATE_SIZE)
+        self.posterior_log_std = nn.Parameter(torch.zeros(STATE_SIZE))
 
     def forward(self, observations):
         return self.decoder(self.encoder(observations))
 
+def fixed_head(head, latent):
+    weights = {name: param.detach() for name, param in head.named_parameters()}
+    return torch.func.functional_call(head, weights, (latent,))
 
-def train_observer(observer, optimizer, observations, next_observations):
+# computes D_KL( prior || posterior ) over the transition model
+def latent_distributions(observer, transition, x, x_next, actions):
+    # encodes observation to latent
+    latent = observer.encoder(x)
+
+    # action input that's one hot
+    action_input = F.one_hot(actions, ACTION_SIZE).to(latent.dtype)
+
+    # distribution over the next latent
+    mean, log_std = transition(
+        torch.cat((latent, action_input), dim=1)
+    ).chunk(2, dim=1)
+
+    # p(s_{t+1} | s_t, a_t) : the current belief of the next latent given the current latent and action
+    prior = torch.distributions.Normal(mean, log_std.clamp(-5, 2).exp())
+
+    # Q_θ(s|o)(o_{t+1}) : feed the next observation through the encoder
+    posterior = torch.distributions.Normal(
+        observer.encoder(x_next),
+        observer.posterior_log_std.clamp(-5, 2).exp(),
+    )
+    return posterior, prior
+
+def train_observer(observer, optimizer, observations, next_observations,
+                   actions, transition=None, actor_head=None, critic_head=None):
     batch = torch.cat((observations, next_observations), dim=0)
-    loss = F.mse_loss(observer(batch), batch)
+    reconstruction_loss = F.mse_loss(observer(batch), batch)
+    loss = reconstruction_loss
+
+    if transition is not None:
+        posterior, prior = latent_distributions(
+            observer, transition, observations, next_observations, actions
+        )
+        transition_loss = torch.distributions.kl_divergence(
+            posterior, prior
+        ).sum(dim=1).mean()
+
+        next_latent = posterior.rsample()
+        reconstruction_loss = 0.5 * (
+            observer.decoder(next_latent) - next_observations
+        ).square().sum(dim=1).mean()
+        log_policy = F.log_softmax(fixed_head(actor_head, next_latent), dim=1)
+        log_preference = F.log_softmax(fixed_head(critic_head, next_latent), dim=1)
+        action_kl = (
+            log_policy.exp() * (log_policy - log_preference)
+        ).sum(dim=1).mean()
+
+        loss = reconstruction_loss + transition_loss + action_kl
+
     optimizer.zero_grad()
     loss.backward()
     optimizer.step()
-    return loss.item()
+    return reconstruction_loss.item()
 
-
-def replay_expectation(memory, critic, target_critic, policynet,
-                       critic_optimizer, discount, device, observer=None, observer_optimizer=None):
+def train_from_replay(memory, critic, target_critic, policynet,
+                       critic_optimizer, discount, device, observer=None,
+                       observer_optimizer=None, transition=None):
     if not memory:
         return 0.0, None
 
@@ -116,6 +155,7 @@ def replay_expectation(memory, critic, target_critic, policynet,
     rewards = np.asarray([item[2] for item in minibatch], dtype=np.float32)
     dones = np.asarray([item[4] for item in minibatch], dtype=np.bool_)
 
+    # converts previous np arrays to torch tensors
     x = torch.as_tensor(states, device=device)
     x_next = torch.as_tensor(next_states, device=device)
     rewards_t = torch.as_tensor(rewards, device=device)
@@ -123,16 +163,28 @@ def replay_expectation(memory, critic, target_critic, policynet,
     dones_t = torch.as_tensor(dones, device=device)
 
     with torch.no_grad():
-        log_next_policy = F.log_softmax(policynet(x_next), dim=1)
-        next_policy = log_next_policy.exp()
+        # computes Q(a | s)
+        next_policy = F.softmax(policynet(x_next), dim=1)
+
+        # computes G(s_{t+1}, a)
         next_action_scores = target_critic(x_next)
 
-        next_soft_score = (
-            next_policy * (next_action_scores - log_next_policy)
-        ).sum(dim=1)
-        targets = rewards_t + (~dones_t).float() * discount * next_soft_score
+        # computes E_{Q(a | s)}[G(s_{t+1}, a)]
+        next_score = (next_policy * next_action_scores).sum(dim=1)
 
-        y = critic(x).detach().clone()
+        # \hat{G} = r_t + (1-done) \gamma E_{Q(a | s)}[G(s_{t+1}, a)]
+        targets = rewards_t + (~dones_t).float() * discount * next_score
+
+        # information gain term
+        posterior, prior = latent_distributions(
+            observer, transition, x, x_next, actions_t
+        )
+        information_gain = torch.distributions.kl_divergence(
+            posterior, prior
+        ).sum(dim=1)
+        # targets = targets + information_gain 
+
+        y = critic(x).clone()
         y[torch.arange(batch_size, device=device), actions_t] = targets
 
     qhats = critic(x)
@@ -141,10 +193,20 @@ def replay_expectation(memory, critic, target_critic, policynet,
     loss.backward()
     critic_optimizer.step()
     observer_loss = None
+
+    # trains encoder/decoder, through vae, transition kl, action kl loss
     if observer is not None:
-        observer_loss = train_observer(observer, observer_optimizer, x, x_next)
+        observer_loss = train_observer(
+            observer, observer_optimizer, x, x_next, actions_t, transition,
+            actor_head=policynet[1] if transition is not None else None,
+            critic_head=critic[1] if transition is not None else None,
+        )
     return loss.item(), observer_loss
 
+@torch.no_grad()
+def update_target(live, target, rate):
+    for live_weight, target_weight in zip(live.parameters(), target.parameters()):
+        target_weight.lerp_(live_weight, rate)
 
 def main(
     episodes=15000,
@@ -155,20 +217,21 @@ def main(
     infotime=50,
     seed=42,
     out_csv='runs/cartpole_millidge_bp.csv',
-    autoencoder=False,
-    encoder_checkpoint=None,
+    train_autoencoder=False,
+    load_autoencoder=None,
 ):
     set_seed(seed)
     device = torch.device('cpu')
-    env = gym.make('CartPole-v1')
+    env = gym.make("CartPole-v1")
     env.reset(seed=seed)
+    actor_replay_rng = random.Random(seed)
 
     critic = MLP(STATE_SIZE, hidden, ACTION_SIZE).to(device)
     policynet = MLP(STATE_SIZE, hidden, ACTION_SIZE).to(device)
     target_critic = MLP(STATE_SIZE, hidden, ACTION_SIZE).to(device)
     target_critic.load_state_dict(critic.state_dict())
 
-    opt_p = torch.optim.Adam(
+    actor_optimizer = torch.optim.Adam(
         list(critic.parameters()) + list(policynet.parameters()), lr=lr_policy
     )
     critic_optimizer = torch.optim.Adam(critic.parameters(), lr=lr_critic)
@@ -176,13 +239,11 @@ def main(
     observer = None
     observer_optimizer = None
 
-    if encoder_checkpoint is not None:
+    if load_autoencoder is not None:
         reconstructor = ObservationAutoencoder().to(device)
-        reconstructor.load_state_dict(
-            torch.load(encoder_checkpoint, map_location=device, weights_only=True)
-        )
-        reconstructor.train(autoencoder)
-        reconstructor.requires_grad_(autoencoder)
+        checkpoint = load_autoencoder_checkpoint(load_autoencoder, reconstructor, device)
+        reconstructor.train(train_autoencoder)
+        reconstructor.requires_grad_(train_autoencoder)
 
         encoder = reconstructor.encoder
         target_encoder = deepcopy(encoder).eval().requires_grad_(False)
@@ -190,10 +251,10 @@ def main(
         critic = nn.Sequential(encoder, critic)
         target_critic = nn.Sequential(target_encoder, target_critic)
 
-        if autoencoder:
+        if train_autoencoder:
             observer = reconstructor
             critic_optimizer.add_param_group({"params": encoder.parameters()})
-    elif autoencoder:
+    elif train_autoencoder:
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed + 800_000)
             observer = ObservationAutoencoder().to(device)
@@ -201,25 +262,41 @@ def main(
     if observer is not None:
         observer_optimizer = torch.optim.Adam(observer.parameters(), lr=3e-4)
 
+    transition = None
+    if load_autoencoder is not None and train_autoencoder:
+        with torch.random.fork_rng(devices=[]):
+            transition = MLP(STATE_SIZE + ACTION_SIZE, 128, 2 * STATE_SIZE).to(device)
+        observer_optimizer.add_param_group({"params": transition.parameters()})
+        restore_training_models(checkpoint, policynet, critic, transition, target_critic)
+            
     avgreward = 0.0
-    histories: list[History] = []
     ep_rewards: list[int] = []
     plosses: list[float] = []
     critic_losses: list[float] = []
     memory: list[tuple[np.ndarray, int, float, np.ndarray, bool]] = []
 
+    diagnostics = None
+    if transition is not None:
+        diagnostics = TrainingDiagnostics(out_csv, latent_distributions)
+
     os.makedirs(os.path.dirname(out_csv) or '.', exist_ok=True)
+
+    if diagnostics is not None:
+        diagnostics.trace_updates(
+            out_csv, policynet, critic, device,
+            actor=actor_optimizer, critic=critic_optimizer,
+            observer=observer_optimizer,
+        )
     with open(out_csv, 'w', newline='') as f:
         writer = csv.writer(f)
         columns = ['episode', 'reward', 'avg_reward_ema', 'policy_loss', 'critic_loss']
-        if autoencoder:
+        if train_autoencoder:
             columns.append('reconstruction_loss')
         writer.writerow(columns)
 
         ordinary_errors = []
         before_fall_errors = []
-        probe_states = None
-        previous_latents = None
+
         # episode loop
         for episode in range(1, episodes + 1):
             obs, _ = env.reset()
@@ -227,6 +304,9 @@ def main(
             episode_rewards = 0
             history = History(STATE_SIZE, ACTION_SIZE, discount)
 
+            capture_episode = diagnostics is not None and diagnostics.start_episode(episode)
+
+            # environment loop (just experience collecting under the current policy, no training happens here)
             for _ in range(10000):
                 state_t = torch.as_tensor(state, device=device).unsqueeze(0)
                 probs = F.softmax(policynet(state_t), dim=1).squeeze(0)
@@ -234,7 +314,15 @@ def main(
 
                 obs, reward, terminated, truncated, _ = env.step(action)
                 next_state = np.asarray(obs, dtype=np.float32)
+                # reward = max(0.0, float(np.cos(next_state[2])))
+
                 done = bool(terminated or truncated)
+
+                if capture_episode:
+                    diagnostics.capture_step(
+                        observer, transition, critic, state_t, next_state,
+                        probs, action, terminated,
+                    )                
 
                 history.states.append(state.copy())
                 history.actions.append(action)
@@ -242,92 +330,71 @@ def main(
 
                 if len(memory) == MEM_SIZE:
                     del memory[0]
-                memory.append((state.copy(), action, float(reward), next_state.copy(), done))
+                memory.append(
+                    (state.copy(), action, float(reward), next_state.copy(), bool(terminated))
+                )
 
                 state = next_state
                 episode_rewards += reward
                 if done:
                     break
 
-            if encoder_checkpoint is not None:
-                states = torch.as_tensor(
-                    np.asarray(history.states, dtype=np.float32), device=device
-                )
-                with torch.no_grad():
-                    errors = (reconstructor(states) - states).abs().cpu().numpy()
-
-                if terminated:
-                    ordinary_errors.extend(errors[:-5])
-                    before_fall_errors.extend(errors[-5:])
-                else:
-                    ordinary_errors.extend(errors)
-
-            histories.append(history)
             avgreward = 0.1 * episode_rewards + 0.9 * avgreward
 
             if episode % infotime == 0:
                 print(f'(episode:{episode}, avgreward:{avgreward})')
 
+            # updates policy
             if episode % 5 == 0:
-                ploss = mean_history_policy_loss(histories, policynet, critic, device)
-                opt_p.zero_grad()
+                batch = actor_replay_rng.sample(memory, min(BATCH_SIZE, len(memory)))
+                observations = [transition[0] for transition in batch]
+                ploss = policy_loss(observations, policynet, critic, device)
+                actor_optimizer.zero_grad()
                 ploss.backward()
-                opt_p.step()
-                histories = []
+                actor_optimizer.step()
             else:
-                ploss = history_policy_loss(history, policynet, critic, device)
+                ploss = policy_loss(history.states, policynet, critic, device)
 
-            if episode % 50 == 0:
-                target_critic.load_state_dict(critic.state_dict())
-
-            critic_loss, observer_loss = replay_expectation(
-                memory, critic, target_critic, policynet, critic_optimizer, discount, device,
-                observer, observer_optimizer,
+            # updates critic, encoder/decoder, transition
+            critic_loss, observer_loss = train_from_replay(
+                memory, critic, target_critic, policynet, critic_optimizer,
+                discount, device, observer, observer_optimizer, transition,
             )
 
+            # if transition asks if we're running the five network setup
+            if transition is not None:
+                update_target(critic[0], target_critic[0], 0.05)
+                update_target(critic[1], target_critic[1], 0.02)
+
             # prints how much encoder changes
-            if encoder_checkpoint is not None and autoencoder:
-                if probe_states is None:
-                    probe_states = torch.as_tensor(
-                        np.asarray(history.states, dtype=np.float32), device=device
-                    )
+            if diagnostics is not None:
+                diagnostics.record_probes(
+                    episode, history.states, encoder, policynet, critic, device
+                )
 
-                if episode == 1 or episode % 50 == 0:
-                    with torch.no_grad():
-                        latents = encoder(probe_states)
-
-                    if previous_latents is not None:
-                        drift = (latents - previous_latents).abs().mean().item()
-                        print(f"Episode {episode}, encoder drift: {drift:.6f}")
-
-                    previous_latents = latents
-
-            ep_rewards.append(int(episode_rewards))
+            ep_rewards.append(episode_rewards)
             plosses.append(float(ploss.detach().cpu().item()))
             critic_losses.append(critic_loss)
             row = [episode, episode_rewards, avgreward, plosses[-1], critic_loss]
-            if autoencoder:
+            if train_autoencoder:
                 row.append(observer_loss)
             writer.writerow(row)
 
-    # saves checkpoint files for encoder/decoder
-    if observer is not None:
-        if encoder_checkpoint is not None:
-            torch.save(observer.state_dict(), "cartpole_autoencoder_adapted.pt")
-        else:
-            torch.save(observer.encoder.state_dict(), "cartpole_encoder.pt")
-            torch.save(observer.state_dict(), "cartpole_autoencoder.pt")
+            if capture_episode:
+                diagnostics.publish_episode(episode)
+    save_checkpoints(
+        out_csv, observer, policynet, critic, transition, target_critic,
+        loaded_autoencoder=load_autoencoder is not None,
+    )
 
     if ordinary_errors and before_fall_errors:
         print("Order: cart position, cart speed, pole angle, pole angular speed")
         print("Ordinary steps:", np.mean(ordinary_errors, axis=0))
         print("Last five steps before termination:", np.mean(before_fall_errors, axis=0))
 
-    if encoder_checkpoint is None:
-        torch.save(policynet.state_dict(), "cartpole_raw_policy.pt")
-
     env.close()
 
+    # these are all lists
     return ep_rewards, plosses, critic_losses
 
 
@@ -341,8 +408,8 @@ def parse_args():
     ap.add_argument('--infotime', type=int, default=50)
     ap.add_argument('--seed', type=int, default=42)
     ap.add_argument('--out-csv', default='runs/cartpole_millidge_bp.csv')
-    ap.add_argument('--autoencoder', action='store_true', help='Train the replay observation autoencoder')
-    ap.add_argument("--encoder-checkpoint")
+    ap.add_argument("--load-autoencoder", help="Load an autoencoder checkpoint or a full model bundle",)
+    ap.add_argument("--train-autoencoder", action="store_true", help="Train the encoder and decoder during the run",)
     return ap.parse_args()
 
 
@@ -357,12 +424,12 @@ if __name__ == '__main__':
         infotime=args.infotime,
         seed=args.seed,
         out_csv=args.out_csv,
-        autoencoder=args.autoencoder,
-        encoder_checkpoint=args.encoder_checkpoint,
+        train_autoencoder=args.train_autoencoder,
+        load_autoencoder=args.load_autoencoder,
     )
     print({
         'final_avg50': float(np.mean(rewards[-50:])) if len(rewards) >= 50 else float(np.mean(rewards)),
-        'best': int(max(rewards)) if rewards else 0,
+        'best': float(max(rewards)) if rewards else 0,
         'episodes': len(rewards),
         'csv': args.out_csv,
     })
