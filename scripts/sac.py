@@ -47,8 +47,9 @@ class WorldModel(nn.Module):
         state = self.lstm(torch.cat((obs, action, latent), dim=-1), state)
         return state, reconstruction + transition_kl
 
-    def unroll(self, obs, previous_actions, valid, deterministic=False):
-        state = self.initial(obs[:, 0])
+    def unroll(self, obs, previous_actions, valid, deterministic=False, state=None):
+        if state is None:
+            state = self.initial(obs[:, 0])
         losses = []
         for time in range(obs.shape[1]):
             state, loss = self.observe(
@@ -184,7 +185,7 @@ def train(steps, seed, alpha):
             if step >= 1000 and step % 4 == 0:
                 oldest = max(0, step - capacity)
                 endpoints = model_rng.integers(oldest, step, size=8)
-                positions = endpoints[:, None] - np.arange(15, -1, -1)
+                positions = endpoints[:, None] - np.arange(79, -1, -1)
                 indices = positions % capacity
                 last = endpoints % capacity
 
@@ -193,12 +194,27 @@ def train(steps, seed, alpha):
                 )
                 indices = np.where(valid, indices, last[:, None])
 
+                readings = torch.from_numpy(states[indices])
+                actions_before = torch.from_numpy(previous_actions[indices])
+                mask = torch.from_numpy(valid)
+
                 with torch.random.fork_rng(devices=[]):
                     torch.manual_seed(seed + step)
+                    with torch.no_grad():
+                        state = model.initial(readings[:, 0])
+                        for time in range(64):
+                            state, _ = model.observe(
+                                readings[:, time], actions_before[:, time], state,
+                                deterministic=True,
+                            )
+                            keep = mask[:, time, None]
+                            state = tuple(torch.where(keep, value, 0.0) for value in state)
+
                     _, model_loss = model.unroll(
-                        torch.from_numpy(states[indices]),
-                        torch.from_numpy(previous_actions[indices]),
-                        torch.from_numpy(valid),
+                        readings[:, 64:],
+                        actions_before[:, 64:],
+                        mask[:, 64:],
+                        state=state,
                     )
 
                 model_optimizer.zero_grad()
