@@ -1,21 +1,18 @@
-# CartPole with a learned encoder
+# CartPole SAC and SAC+AE
 
-Seed 42 finished at **500 over the last 50 episodes**, after dips during
-training. A fresh actor and critic read the latent directly. The encoder
-learns from critic error and reconstruction. The actor loss and critic
-target both include entropy.
-
-With the dependencies in `requirements.txt` installed, run from the repo root:
+Run raw and encoded control with the same interaction budget and seed:
 
 ```sh
-python python_rtl/main.py --seed 42 --episodes 15000 \
-  --encoder-checkpoint cartpole_autoencoder.pt --autoencoder \
-  --out-csv runs/cartpole_entropy_actor_critic.csv
+.venv/bin/python python_rtl/main.py --steps 50000 --seed 42
+.venv/bin/python python_rtl/main.py --autoencoder --steps 50000 --seed 42
 ```
 
-Keep `cartpole_autoencoder.pt` as the starting checkpoint. The run writes
-`cartpole_autoencoder_adapted.pt` with the encoder and decoder only.
+Both start with 1,000 random transitions, then train twin critics on replay
+batches of 128. The actor, entropy temperature, and target networks update
+every two steps. In the encoded run, critic error and reconstruction train
+the encoder. The actor reads the latent with its gradient detached.
 
-This is the Millidge-style CartPole runner with SAC+AE-style encoder
-training. CartPole supplies the next observation. The learned transition
-model and Millidge's transition KL are still missing.
+The encoded run starts with fresh weights. Pass
+`--encoder-checkpoint cartpole_autoencoder.pt` to initialize it from the
+historical autoencoder. The two commands write per-episode training returns
+to separate CSVs under `runs/`.
