@@ -43,7 +43,7 @@ class ObservationAutoencoder(nn.Module):
         self.decoder = MLP(STATE_SIZE, 128, STATE_SIZE)
 
 
-def train_sac(steps, seed, autoencoder, encoder_checkpoint, out_csv):
+def train_sac(steps, seed, autoencoder, encoder_checkpoint, out_csv, transition_weight=0.0):
     torch.set_num_threads(1)
     set_seed(seed)
     rng = np.random.default_rng(seed)
@@ -55,6 +55,7 @@ def train_sac(steps, seed, autoencoder, encoder_checkpoint, out_csv):
     target_critics = deepcopy(critics).requires_grad_(False)
     encoder = nn.Identity()
     decoder = None
+    transition = None
 
     if autoencoder:
         with torch.random.fork_rng(devices=[]):
@@ -69,6 +70,11 @@ def train_sac(steps, seed, autoencoder, encoder_checkpoint, out_csv):
             {"params": encoder.parameters()},
             {"params": decoder.parameters(), "weight_decay": 1e-7},
         ], lr=1e-3)
+        if transition_weight > 0:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(seed + 900_000)
+                transition = MLP(STATE_SIZE + ACTION_SIZE, 128, STATE_SIZE)
+            reconstruction_optimizer.add_param_group({"params": transition.parameters()})
     target_encoder = deepcopy(encoder).requires_grad_(False)
 
     actor_optimizer = torch.optim.Adam(actor.parameters(), lr=1e-3)
@@ -172,6 +178,23 @@ def train_sac(steps, seed, autoencoder, encoder_checkpoint, out_csv):
                         reconstruction = F.mse_loss(decoder(latent), x)
                         latent_penalty = 0.5 * latent.square().sum(1).mean()
                         loss = reconstruction + 1e-6 * latent_penalty
+
+                        if transition is not None:
+                            action_features = F.one_hot(
+                                taken.squeeze(1), num_classes=ACTION_SIZE,
+                            ).to(latent.dtype)
+                            predicted_next = transition(
+                                torch.cat((latent, action_features), dim=1)
+                            )
+                            with torch.no_grad():
+                                encoded_next = encoder(x_next)
+
+                            # KL between Gaussians with equal unit variance.
+                            transition_kl = (
+                                0.5 * (encoded_next - predicted_next).square().sum(dim=1)
+                            ).mean()
+                            loss = loss + transition_weight * transition_kl
+                            transition_loss = transition_kl.detach().item()
                         reconstruction_optimizer.zero_grad()
                         loss.backward()
                         reconstruction_optimizer.step()
@@ -199,7 +222,13 @@ def parse_args():
     parser.add_argument("--out-csv")
     parser.add_argument("--autoencoder", action="store_true", help="Train and use an observation autoencoder")
     parser.add_argument("--encoder-checkpoint")
+    parser.add_argument("--transition-weight", type=float, default=0.0)
     args = parser.parse_args()
+
+    if not np.isfinite(args.transition_weight) or args.transition_weight < 0:
+        parser.error("--transition-weight must be finite and nonnegative")
+    if args.transition_weight > 0 and not args.autoencoder:
+        parser.error("--transition-weight requires --autoencoder")
     if args.encoder_checkpoint is not None and not args.autoencoder:
         parser.error("--encoder-checkpoint requires --autoencoder")
     if args.out_csv is None:
@@ -209,7 +238,10 @@ def parse_args():
 
 if __name__ == "__main__":
     args = parse_args()
-    rewards = train_sac(args.steps, args.seed, args.autoencoder, args.encoder_checkpoint, args.out_csv)
+    rewards = train_sac(
+        args.steps, args.seed, args.autoencoder, args.encoder_checkpoint,
+        args.out_csv, transition_weight=args.transition_weight,
+    )
     print({
         "final_avg50": float(np.mean(rewards[-50:])) if rewards else None,
         "best": int(max(rewards)) if rewards else 0,
