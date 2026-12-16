@@ -16,4 +16,3 @@ permission to modify these files. Provide explanations or proposed snippets in
 chat instead. This restriction persists unless the user explicitly revokes it.
 
 
-When I ask how to fix CartPole performance dips, focus on preventing drops in the live training policy while all five networks continue learning. Skip checkpointing, rollback, and freezing advice unless I ask for it. Tie each proposed change to the evidence from our runs and say how we’ll measure whether it reduces dips.
