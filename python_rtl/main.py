@@ -30,6 +30,21 @@ class MLP(nn.Module):
     def forward(self, x):
         return self.fc2(F.relu(self.fc1(x)))
 
+class GaussianLatent(nn.Module):
+    def __init__(self, input_size):
+        super().__init__()
+        self.mean = MLP(input_size, 128, STATE_SIZE)
+        self.log_var = MLP(input_size, 128, STATE_SIZE)
+        nn.init.zeros_(self.log_var.fc2.weight)
+        nn.init.constant_(self.log_var.fc2.bias, -4.0)
+
+    def forward(self, x):
+        return self.mean(x)
+
+    def distribution(self, x):
+        mean = self(x)
+        log_var = self.log_var(x).clamp(-8.0, 2.0)
+        return torch.distributions.Normal(mean, (0.5 * log_var).exp())
 
 def set_seed(seed):
     np.random.seed(seed)
@@ -39,7 +54,7 @@ def set_seed(seed):
 class ObservationAutoencoder(nn.Module):
     def __init__(self):
         super().__init__()
-        self.encoder = MLP(STATE_SIZE, 128, STATE_SIZE)
+        self.encoder = GaussianLatent(STATE_SIZE)
         self.decoder = MLP(STATE_SIZE, 128, STATE_SIZE)
 
 
@@ -73,7 +88,7 @@ def train_sac(steps, seed, autoencoder, encoder_checkpoint, out_csv, transition_
         if transition_weight > 0:
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(seed + 900_000)
-                transition = MLP(STATE_SIZE + ACTION_SIZE, 128, STATE_SIZE)
+                transition = GaussianLatent(STATE_SIZE + ACTION_SIZE)
             reconstruction_optimizer.add_param_group({"params": transition.parameters()})
     target_encoder = deepcopy(encoder).requires_grad_(False)
 
@@ -174,27 +189,26 @@ def train_sac(steps, seed, autoencoder, encoder_checkpoint, out_csv, transition_
                                 target_weight.lerp_(weight, 0.05)
 
                     if decoder is not None:
-                        latent = encoder(x)
+                        posterior = encoder.distribution(x)
+                        latent = posterior.rsample()
                         reconstruction = F.mse_loss(decoder(latent), x)
-                        latent_penalty = 0.5 * latent.square().sum(1).mean()
+                        latent_penalty = 0.5 * posterior.loc.square().sum(1).mean()
                         loss = reconstruction + 1e-6 * latent_penalty
 
                         if transition is not None:
                             action_features = F.one_hot(
                                 taken.squeeze(1), num_classes=ACTION_SIZE,
                             ).to(latent.dtype)
-                            predicted_next = transition(
-                                torch.cat((latent, action_features), dim=1)
+                            prior_next = transition.distribution(
+                                torch.cat((posterior.loc, action_features), dim=1)
                             )
-                            with torch.no_grad():
-                                encoded_next = encoder(x_next)
-
-                            # KL between Gaussians with equal unit variance.
-                            transition_kl = (
-                                0.5 * (encoded_next - predicted_next).square().sum(dim=1)
-                            ).mean()
+                            posterior_next = encoder.distribution(x_next)
+                            transition_kl = torch.distributions.kl_divergence(
+                                posterior_next, prior_next,
+                            ).sum(1).mean()
                             loss = loss + transition_weight * transition_kl
                             transition_loss = transition_kl.detach().item()
+
                         reconstruction_optimizer.zero_grad()
                         loss.backward()
                         reconstruction_optimizer.step()
