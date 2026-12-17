@@ -1,0 +1,6 @@
+{"episode": 0.0, "episode_reward": 0.9940168208011169, "step": 0}
+{"episode": 40.0, "episode_reward": 173.87433403680137, "step": 5000}
+{"episode": 80.0, "episode_reward": 185.44935308967837, "step": 10000}
+{"episode": 120.0, "episode_reward": 229.62304962235658, "step": 15000}
+{"episode": 160.0, "episode_reward": 217.71263717786513, "step": 20000}
+{"episode": 200.0, "episode_reward": 203.66353834802172, "step": 25000}

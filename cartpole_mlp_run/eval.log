@@ -1,0 +1,16 @@
+{"episode": 0.0, "episode_reward": 0.4539231982482179, "step": 0}
+{"episode": 80.0, "episode_reward": 847.6999511857153, "step": 10000}
+{"episode": 160.0, "episode_reward": 859.7914790126437, "step": 20000}
+{"episode": 240.0, "episode_reward": 857.4099915348967, "step": 30000}
+{"episode": 320.0, "episode_reward": 150.61852889275607, "step": 40000}
+{"episode": 400.0, "episode_reward": 166.98487142304765, "step": 50000}
+{"episode": 480.0, "episode_reward": 840.305331528283, "step": 60000}
+{"episode": 560.0, "episode_reward": 859.2418166085494, "step": 70000}
+{"episode": 640.0, "episode_reward": 859.2954561147408, "step": 80000}
+{"episode": 720.0, "episode_reward": 855.2089263823957, "step": 90000}
+{"episode": 800.0, "episode_reward": 847.6112033061163, "step": 100000}
+{"episode": 880.0, "episode_reward": 862.0870878618623, "step": 110000}
+{"episode": 960.0, "episode_reward": 859.3181042778009, "step": 120000}
+{"episode": 1040.0, "episode_reward": 865.0952236430982, "step": 130000}
+{"episode": 1120.0, "episode_reward": 863.9052103654809, "step": 140000}
+{"episode": 1200.0, "episode_reward": 865.1129972684024, "step": 150000}
