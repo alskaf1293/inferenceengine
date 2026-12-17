@@ -6,7 +6,7 @@ import copy
 import math
 
 import utils
-from encoder import make_encoder
+from encoder import GaussianMLP, make_encoder
 from decoder import make_decoder
 
 LOG_FREQ = 10000
@@ -32,7 +32,11 @@ def squash(mu, pi, log_pi):
 
 def weight_init(m):
     """Custom weight init for Conv2D and Linear layers."""
-    if isinstance(m, nn.Linear):
+    if isinstance(m, GaussianMLP):
+        # Start both distributions at unit variance, matching the fixed-KL run.
+        nn.init.zeros_(m.log_var.weight)
+        nn.init.zeros_(m.log_var.bias)
+    elif isinstance(m, nn.Linear):
         nn.init.orthogonal_(m.weight.data)
         m.bias.data.fill_(0.0)
     elif isinstance(m, nn.Conv2d) or isinstance(m, nn.ConvTranspose2d):
@@ -214,7 +218,9 @@ class SacAeAgent(object):
         decoder_latent_lambda=0.0,
         decoder_weight_lambda=0.0,
         num_layers=4,
-        num_filters=32
+        num_filters=32,
+        transition_weight=0.0,
+        epistemic_weight=0.0
     ):
         self.device = device
         self.discount = discount
@@ -272,6 +278,30 @@ class SacAeAgent(object):
                 weight_decay=decoder_weight_lambda
             )
 
+        self.transition = None
+        self.gaussian = encoder_type == 'gaussian'
+        if self.gaussian and (decoder_type != 'mlp' or transition_weight <= 0):
+            raise ValueError("Gaussian encoder requires MLP decoder and positive transition weight")
+        self.transition_weight = transition_weight
+        self.epistemic_weight = epistemic_weight
+        if epistemic_weight > 0 and transition_weight <= 0:
+            raise ValueError("Epistemic bonus requires a positive transition weight")
+        if transition_weight > 0:
+            if encoder_type not in ('mlp', 'gaussian') or decoder_type != 'mlp':
+                raise ValueError("Transition requires MLP encoder and decoder")
+            with torch.random.fork_rng(devices=[]):
+                inputs = encoder_feature_dim + action_shape[0]
+                if self.gaussian:
+                    self.transition = GaussianMLP(inputs, hidden_dim, encoder_feature_dim)
+                    self.transition.apply(weight_init)
+                else:
+                    self.transition = nn.Sequential(
+                        nn.Linear(inputs, hidden_dim),
+                        nn.ReLU(), nn.Linear(hidden_dim, encoder_feature_dim)
+                    )
+                self.transition.to(device)
+            self.encoder_optimizer.add_param_group({'params': self.transition.parameters()})
+
         # optimizers
         self.actor_optimizer = torch.optim.Adam(
             self.actor.parameters(), lr=actor_lr, betas=(actor_beta, 0.999)
@@ -315,6 +345,15 @@ class SacAeAgent(object):
             mu, pi, _, _ = self.actor(obs, compute_log_pi=False)
             return pi.cpu().data.numpy().flatten()
 
+    def transition_kl(self, h, action, next_obs):
+        prior = self.transition(torch.cat((h, action), dim=-1))
+        if self.gaussian:
+            posterior = self.critic.encoder.distribution(next_obs)
+            kl = torch.distributions.kl_divergence(posterior, prior)
+            return kl.sum(dim=-1, keepdim=True)
+        error = self.critic.encoder(next_obs, detach=True) - prior
+        return 0.5 * error.square().sum(dim=-1, keepdim=True)
+
     def update_critic(self, obs, action, reward, next_obs, not_done, L, step):
         with torch.no_grad():
             _, policy_action, log_pi, _ = self.actor(next_obs)
@@ -322,6 +361,12 @@ class SacAeAgent(object):
             target_V = torch.min(target_Q1,
                                  target_Q2) - self.alpha.detach() * log_pi
             target_Q = reward + (not_done * self.discount * target_V)
+            if self.epistemic_weight > 0:
+                h = self.critic.encoder(obs)
+                kl = self.transition_kl(h, action, next_obs)
+                bonus = self.epistemic_weight * kl
+                target_Q = target_Q + bonus
+                L.log('train_model/epistemic_bonus', bonus.mean(), step)
 
         # get current Q estimates
         current_Q1, current_Q2 = self.critic(obs, action)
@@ -366,13 +411,15 @@ class SacAeAgent(object):
         alpha_loss.backward()
         self.log_alpha_optimizer.step()
 
-    def update_decoder(self, obs, target_obs, L, step):
-        h = self.critic.encoder(obs)
+    def update_decoder(self, obs, action, next_obs, L, step):
+        target_obs = obs
+        posterior = self.critic.encoder.distribution(obs) if self.gaussian else None
+        h = posterior.mean if self.gaussian else self.critic.encoder(obs)
 
         if target_obs.dim() == 4:
             # preprocess images to be in [-0.5, 0.5] range
             target_obs = utils.preprocess_obs(target_obs)
-        rec_obs = self.decoder(h)
+        rec_obs = self.decoder(posterior.rsample() if self.gaussian else h)
         rec_loss = F.mse_loss(target_obs, rec_obs)
 
         # add L2 penalty on latent representation
@@ -380,6 +427,15 @@ class SacAeAgent(object):
         latent_loss = (0.5 * h.pow(2).sum(1)).mean()
 
         loss = rec_loss + self.decoder_latent_lambda * latent_loss
+        if self.transition is not None:
+            kl = self.transition_kl(h, action, next_obs)
+            if self.gaussian:
+                dynamics = kl.mean()
+                L.log('train_model/transition_kl', dynamics, step)
+            else:
+                dynamics = 2 * kl.mean() / h.size(-1)
+                L.log('train_model/transition_mse', dynamics, step)
+            loss = loss + self.transition_weight * dynamics
         self.encoder_optimizer.zero_grad()
         self.decoder_optimizer.zero_grad()
         loss.backward()
@@ -413,7 +469,7 @@ class SacAeAgent(object):
             )
 
         if self.decoder is not None and step % self.decoder_update_freq == 0:
-            self.update_decoder(obs, obs, L, step)
+            self.update_decoder(obs, action, next_obs, L, step)
 
     def save(self, model_dir, step):
         torch.save(
@@ -428,6 +484,9 @@ class SacAeAgent(object):
                 '%s/decoder_%s.pt' % (model_dir, step)
             )
 
+        if self.transition is not None:
+            torch.save(self.transition.state_dict(), f'{model_dir}/transition_{step}.pt')
+
     def load(self, model_dir, step):
         self.actor.load_state_dict(
             torch.load('%s/actor_%s.pt' % (model_dir, step))
@@ -439,3 +498,5 @@ class SacAeAgent(object):
             self.decoder.load_state_dict(
                 torch.load('%s/decoder_%s.pt' % (model_dir, step))
             )
+        if self.transition is not None:
+            self.transition.load_state_dict(torch.load(f'{model_dir}/transition_{step}.pt'))

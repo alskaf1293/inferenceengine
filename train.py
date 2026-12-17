@@ -58,6 +58,8 @@ def parse_args():
     parser.add_argument('--decoder_update_freq', default=1, type=int)
     parser.add_argument('--decoder_latent_lambda', default=1e-6, type=float)
     parser.add_argument('--decoder_weight_lambda', default=1e-7, type=float)
+    parser.add_argument('--transition_weight', type=float, default=0.0)
+    parser.add_argument('--epistemic_weight', type=float, default=0.0)
     parser.add_argument('--num_layers', default=4, type=int)
     parser.add_argument('--num_filters', default=32, type=int)
     # sac
@@ -74,6 +76,12 @@ def parse_args():
     parser.add_argument('--save_video', default=False, action='store_true')
 
     args = parser.parse_args()
+    if not math.isfinite(args.transition_weight) or args.transition_weight < 0:
+        parser.error('--transition_weight must be finite and nonnegative')
+    if not math.isfinite(args.epistemic_weight) or args.epistemic_weight < 0:
+        parser.error('--epistemic_weight must be finite and nonnegative')
+    if args.epistemic_weight > 0 and args.transition_weight == 0:
+        parser.error('--epistemic_weight requires a positive --transition_weight')
     return args
 
 
@@ -119,6 +127,8 @@ def make_agent(obs_shape, action_shape, args, device):
             encoder_feature_dim=args.encoder_feature_dim,
             encoder_lr=args.encoder_lr,
             encoder_tau=args.encoder_tau,
+            transition_weight=args.transition_weight,
+            epistemic_weight=args.epistemic_weight,
             decoder_type=args.decoder_type,
             decoder_lr=args.decoder_lr,
             decoder_update_freq=args.decoder_update_freq,

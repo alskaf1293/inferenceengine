@@ -126,10 +126,38 @@ class MLPEncoder(nn.Module):
         pass
 
 
+class GaussianMLP(nn.Module):
+    def __init__(self, inputs, hidden, features):
+        super().__init__()
+        self.trunk = nn.Sequential(nn.Linear(inputs, hidden), nn.ReLU())
+        self.mean = nn.Linear(hidden, features)
+        self.log_var = nn.Linear(hidden, features)
+
+    def forward(self, x):
+        h = self.trunk(x)
+        log_var = self.log_var(h).clamp(-8, 2)
+        return torch.distributions.Normal(self.mean(h), (0.5 * log_var).exp())
+
+
+class GaussianEncoder(MLPEncoder):
+    def __init__(self, obs_shape, feature_dim, num_layers, num_filters):
+        nn.Module.__init__(self)
+        self.feature_dim = feature_dim
+        self.net = GaussianMLP(obs_shape[0], 128, feature_dim)
+
+    def distribution(self, obs):
+        return self.net(obs)
+
+    def forward(self, obs, detach=False):
+        z = self.net.mean(self.net.trunk(obs))
+        return z.detach() if detach else z
+
+
 _AVAILABLE_ENCODERS = {
     'pixel': PixelEncoder, 
     'identity': IdentityEncoder,
     'mlp': MLPEncoder,
+    'gaussian': GaussianEncoder,
 }
 
 
