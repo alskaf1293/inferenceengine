@@ -143,10 +143,10 @@ class QFunction(nn.Module):
 
 
 class Critic(nn.Module):
-    """Critic network, employes two q-functions."""
+    """Shared encoder with one or two Q-functions."""
     def __init__(
         self, obs_shape, action_shape, hidden_dim, encoder_type,
-        encoder_feature_dim, num_layers, num_filters
+        encoder_feature_dim, num_layers, num_filters, single_critic=False
     ):
         super().__init__()
 
@@ -159,24 +159,27 @@ class Critic(nn.Module):
         self.Q1 = QFunction(
             self.encoder.feature_dim, action_shape[0], hidden_dim
         )
-        self.Q2 = QFunction(
-            self.encoder.feature_dim, action_shape[0], hidden_dim
-        )
+        if not single_critic:
+            self.Q2 = QFunction(
+                self.encoder.feature_dim, action_shape[0], hidden_dim
+            )
 
         self.outputs = dict()
         self.apply(weight_init)
 
+    @property
+    def heads(self):
+        return (self.Q1, self.Q2) if hasattr(self, 'Q2') else (self.Q1,)
+
     def forward(self, obs, action, detach_encoder=False):
-        # detach_encoder allows to stop gradient propogation to encoder
         obs = self.encoder(obs, detach=detach_encoder)
+        values = tuple(head(obs, action) for head in self.heads)
+        self.outputs = {f'q{i}': q for i, q in enumerate(values, 1)}
+        return values
 
-        q1 = self.Q1(obs, action)
-        q2 = self.Q2(obs, action)
-
-        self.outputs['q1'] = q1
-        self.outputs['q2'] = q2
-
-        return q1, q2
+    def value(self, obs, action, detach_encoder=False):
+        values = self(obs, action, detach_encoder=detach_encoder)
+        return values[0] if len(values) == 1 else torch.min(*values)
 
     def log(self, L, step, log_freq=LOG_FREQ):
         if step % log_freq != 0:
@@ -187,9 +190,9 @@ class Critic(nn.Module):
         for k, v in self.outputs.items():
             L.log_histogram('train_critic/%s_hist' % k, v, step)
 
-        for i in range(3):
-            L.log_param('train_critic/q1_fc%d' % i, self.Q1.trunk[i * 2], step)
-            L.log_param('train_critic/q2_fc%d' % i, self.Q2.trunk[i * 2], step)
+        for n, head in enumerate(self.heads, 1):
+            for i in range(3):
+                L.log_param(f'train_critic/q{n}_fc{i}', head.trunk[i * 2], step)
 
 
 class SacAeAgent(object):
@@ -229,7 +232,8 @@ class SacAeAgent(object):
         obs_norm=False,
         pnorm=None,
         td_scale=False,
-        no_target=False
+        no_target=False,
+        single_critic=False
     ):
         self.device = device
         self.td_scaler = utils.TDErrorScaler() if td_scale else None
@@ -254,14 +258,14 @@ class SacAeAgent(object):
 
         self.critic = Critic(
             obs_shape, action_shape, hidden_dim, encoder_type,
-            encoder_feature_dim, num_layers, num_filters
+            encoder_feature_dim, num_layers, num_filters, single_critic
         ).to(device)
 
         self.critic_target = None
         if not no_target:
             self.critic_target = Critic(
                 obs_shape, action_shape, hidden_dim, encoder_type,
-                encoder_feature_dim, num_layers, num_filters
+                encoder_feature_dim, num_layers, num_filters, single_critic
             ).to(device)
 
             self.critic_target.load_state_dict(self.critic.state_dict())
@@ -272,7 +276,7 @@ class SacAeAgent(object):
             for critic in (self.critic, self.critic_target):
                 if critic is None:
                     continue
-                for net in (critic.Q1, critic.Q2):
+                for net in critic.heads:
                     net.trunk[-2] = nn.Sequential(net.trunk[-2], UnitNorm())
 
         # tie encoders between actor and critic
@@ -411,9 +415,7 @@ class SacAeAgent(object):
         with torch.no_grad():
             _, policy_action, log_pi, _ = self.actor(next_obs)
             bootstrap = self.critic if self.critic_target is None else self.critic_target
-            target_Q1, target_Q2 = bootstrap(next_obs, policy_action)
-            target_V = torch.min(target_Q1,
-                                 target_Q2) - self.alpha.detach() * log_pi
+            target_V = bootstrap.value(next_obs, policy_action) - self.alpha.detach() * log_pi
             target_Q = reward + (not_done * self.discount * target_V)
             if self.epistemic_weight > 0:
                 h = self.critic.encoder(obs)
@@ -423,9 +425,7 @@ class SacAeAgent(object):
                 L.log('train_model/epistemic_bonus', bonus.mean(), step)
 
         # get current Q estimates
-        current_Q1, current_Q2 = self.critic(obs, action)
-        critic_loss = F.mse_loss(current_Q1,
-                                 target_Q) + F.mse_loss(current_Q2, target_Q)
+        critic_loss = sum(F.mse_loss(q, target_Q) for q in self.critic(obs, action))
         if self.td_scaler is not None:
             # AVG squares the scaled residual, so divide MSE by sigma squared.
             variance = self.td_scaler.variance
@@ -444,9 +444,7 @@ class SacAeAgent(object):
     def update_actor_and_alpha(self, obs, L, step):
         # detach encoder, so we don't update it with the actor loss
         _, pi, log_pi, log_std = self.actor(obs, detach_encoder=True)
-        actor_Q1, actor_Q2 = self.critic(obs, pi, detach_encoder=True)
-
-        actor_Q = torch.min(actor_Q1, actor_Q2)
+        actor_Q = self.critic.value(obs, pi, detach_encoder=True)
         actor_loss = (self.alpha.detach() * log_pi - actor_Q).mean()
 
         L.log('train_actor/loss', actor_loss, step)
@@ -517,12 +515,8 @@ class SacAeAgent(object):
             self.update_actor_and_alpha(obs, L, step)
 
         if self.critic_target is not None and step % self.critic_target_update_freq == 0:
-            utils.soft_update_params(
-                self.critic.Q1, self.critic_target.Q1, self.critic_tau
-            )
-            utils.soft_update_params(
-                self.critic.Q2, self.critic_target.Q2, self.critic_tau
-            )
+            for head, target in zip(self.critic.heads, self.critic_target.heads):
+                utils.soft_update_params(head, target, self.critic_tau)
             utils.soft_update_params(
                 self.critic.encoder, self.critic_target.encoder,
                 self.encoder_tau
