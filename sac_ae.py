@@ -228,7 +228,8 @@ class SacAeAgent(object):
         epistemic_weight=0.0,
         obs_norm=False,
         pnorm=None,
-        td_scale=False
+        td_scale=False,
+        no_target=False
     ):
         self.device = device
         self.td_scaler = utils.TDErrorScaler() if td_scale else None
@@ -256,17 +257,21 @@ class SacAeAgent(object):
             encoder_feature_dim, num_layers, num_filters
         ).to(device)
 
-        self.critic_target = Critic(
-            obs_shape, action_shape, hidden_dim, encoder_type,
-            encoder_feature_dim, num_layers, num_filters
-        ).to(device)
+        self.critic_target = None
+        if not no_target:
+            self.critic_target = Critic(
+                obs_shape, action_shape, hidden_dim, encoder_type,
+                encoder_feature_dim, num_layers, num_filters
+            ).to(device)
 
-        self.critic_target.load_state_dict(self.critic.state_dict())
+            self.critic_target.load_state_dict(self.critic.state_dict())
         # Keep the linear layers at the same indices for logging and checkpoints.
         if pnorm in ('actor', 'both'):
             self.actor.trunk[-2] = nn.Sequential(self.actor.trunk[-2], UnitNorm())
         if pnorm in ('critic', 'both'):
             for critic in (self.critic, self.critic_target):
+                if critic is None:
+                    continue
                 for net in (critic.Q1, critic.Q2):
                     net.trunk[-2] = nn.Sequential(net.trunk[-2], UnitNorm())
 
@@ -337,7 +342,8 @@ class SacAeAgent(object):
         )
 
         self.train()
-        self.critic_target.train()
+        if self.critic_target is not None:
+            self.critic_target.train()
 
     def train(self, training=True):
         self.training = training
@@ -404,7 +410,8 @@ class SacAeAgent(object):
     def update_critic(self, obs, action, reward, next_obs, not_done, L, step):
         with torch.no_grad():
             _, policy_action, log_pi, _ = self.actor(next_obs)
-            target_Q1, target_Q2 = self.critic_target(next_obs, policy_action)
+            bootstrap = self.critic if self.critic_target is None else self.critic_target
+            target_Q1, target_Q2 = bootstrap(next_obs, policy_action)
             target_V = torch.min(target_Q1,
                                  target_Q2) - self.alpha.detach() * log_pi
             target_Q = reward + (not_done * self.discount * target_V)
@@ -509,7 +516,7 @@ class SacAeAgent(object):
         if step % self.actor_update_freq == 0:
             self.update_actor_and_alpha(obs, L, step)
 
-        if step % self.critic_target_update_freq == 0:
+        if self.critic_target is not None and step % self.critic_target_update_freq == 0:
             utils.soft_update_params(
                 self.critic.Q1, self.critic_target.Q1, self.critic_tau
             )

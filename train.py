@@ -27,6 +27,7 @@ def parse_args():
     parser.add_argument('--action_repeat', default=1, type=int)
     parser.add_argument('--frame_stack', default=3, type=int)
     # replay buffer
+    parser.add_argument('--no_target', action='store_true', help='Bootstrap with the current critic and encoder')
     parser.add_argument('--online', action='store_true',
                         help='Update once per fresh transition, without replay or warmup')
     parser.add_argument('--replay_buffer_capacity', default=1000000, type=int)
@@ -133,6 +134,7 @@ def make_agent(obs_shape, action_shape, args, device):
             critic_lr=args.critic_lr,
             critic_beta=args.critic_beta,
             critic_tau=args.critic_tau,
+            no_target=args.no_target,
             critic_target_update_freq=args.critic_target_update_freq,
             encoder_type=args.encoder_type,
             encoder_feature_dim=args.encoder_feature_dim,
