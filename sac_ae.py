@@ -49,6 +49,11 @@ def weight_init(m):
         nn.init.orthogonal_(m.weight.data[:, :, mid, mid], gain)
 
 
+class UnitNorm(nn.Module):
+    def forward(self, features):
+        return F.normalize(features, dim=-1)
+
+
 class Actor(nn.Module):
     """MLP actor network."""
     def __init__(
@@ -220,9 +225,18 @@ class SacAeAgent(object):
         num_layers=4,
         num_filters=32,
         transition_weight=0.0,
-        epistemic_weight=0.0
+        epistemic_weight=0.0,
+        obs_norm=False,
+        pnorm=None,
+        td_scale=False
     ):
         self.device = device
+        self.td_scaler = utils.TDErrorScaler() if td_scale else None
+        self.obs_stats = None
+        if obs_norm:
+            if len(obs_shape) != 1:
+                raise ValueError("Observation normalization requires vector observations")
+            self.obs_stats = utils.RunningMeanStd(shape=obs_shape)
         self.discount = discount
         self.critic_tau = critic_tau
         self.encoder_tau = encoder_tau
@@ -248,6 +262,13 @@ class SacAeAgent(object):
         ).to(device)
 
         self.critic_target.load_state_dict(self.critic.state_dict())
+        # Keep the linear layers at the same indices for logging and checkpoints.
+        if pnorm in ('actor', 'both'):
+            self.actor.trunk[-2] = nn.Sequential(self.actor.trunk[-2], UnitNorm())
+        if pnorm in ('critic', 'both'):
+            for critic in (self.critic, self.critic_target):
+                for net in (critic.Q1, critic.Q2):
+                    net.trunk[-2] = nn.Sequential(net.trunk[-2], UnitNorm())
 
         # tie encoders between actor and critic
         self.actor.encoder.copy_conv_weights_from(self.critic.encoder)
@@ -329,12 +350,25 @@ class SacAeAgent(object):
     def alpha(self):
         return self.log_alpha.exp()
 
+    def observe(self, obs):
+        # Update only on fresh training observations, never replay or evaluation.
+        if self.obs_stats is not None:
+            self.obs_stats.update(np.asarray(obs, dtype=np.float64)[None])
+
+    def normalize(self, obs):
+        stats = self.obs_stats
+        if stats is None:
+            return obs
+        mean = obs.new_tensor(stats.mean)
+        std = obs.new_tensor(np.sqrt(stats.var + 1e-8))
+        return (obs - mean) / std
+
     def select_action(self, obs):
         with torch.no_grad():
             obs = torch.FloatTensor(obs).to(self.device)
             obs = obs.unsqueeze(0)
             mu, _, _, _ = self.actor(
-                obs, compute_pi=False, compute_log_pi=False
+                self.normalize(obs), compute_pi=False, compute_log_pi=False
             )
             return mu.cpu().data.numpy().flatten()
 
@@ -342,8 +376,21 @@ class SacAeAgent(object):
         with torch.no_grad():
             obs = torch.FloatTensor(obs).to(self.device)
             obs = obs.unsqueeze(0)
-            mu, pi, _, _ = self.actor(obs, compute_log_pi=False)
+            _, pi, log_pi, _ = self.actor(self.normalize(obs), compute_log_pi=self.td_scaler is not None)
+            if self.td_scaler is not None:
+                self.sample_entropy_reward = -(self.alpha * log_pi).item()
             return pi.cpu().data.numpy().flatten()
+
+    @torch.no_grad()
+    def update_td_scale(self, obs, action, reward, next_obs, terminal, done):
+        reward += self.sample_entropy_reward
+        if self.epistemic_weight:
+            x, u, y = (torch.as_tensor(v, device=self.device, dtype=torch.float32)[None]
+                       for v in (obs, action, next_obs))
+            h = self.critic.encoder(self.normalize(x))
+            reward += self.epistemic_weight * self.transition_kl(h, u, self.normalize(y)).item()
+        # At a time limit reset the return but keep bootstrapping.
+        self.td_scaler.update(reward, 0. if terminal else self.discount, done)
 
     def transition_kl(self, h, action, next_obs):
         prior = self.transition(torch.cat((h, action), dim=-1))
@@ -372,6 +419,11 @@ class SacAeAgent(object):
         current_Q1, current_Q2 = self.critic(obs, action)
         critic_loss = F.mse_loss(current_Q1,
                                  target_Q) + F.mse_loss(current_Q2, target_Q)
+        if self.td_scaler is not None:
+            # AVG squares the scaled residual, so divide MSE by sigma squared.
+            variance = self.td_scaler.variance
+            critic_loss = critic_loss / variance
+            L.log('train_critic/td_scale', math.sqrt(variance), step)
         L.log('train_critic/loss', critic_loss, step)
 
 
@@ -446,8 +498,9 @@ class SacAeAgent(object):
 
         self.decoder.log(L, step, log_freq=LOG_FREQ)
 
-    def update(self, replay_buffer, L, step):
-        obs, action, reward, next_obs, not_done = replay_buffer.sample()
+    def update(self, batch, L, step):
+        obs, action, reward, next_obs, not_done = batch
+        obs, next_obs = self.normalize(obs), self.normalize(next_obs)
 
         L.log('train/batch_reward', reward.mean(), step)
 
@@ -472,6 +525,8 @@ class SacAeAgent(object):
             self.update_decoder(obs, action, next_obs, L, step)
 
     def save(self, model_dir, step):
+        if self.obs_stats is not None:
+            np.savez(f'{model_dir}/obs_stats_{step}.npz', **vars(self.obs_stats))
         torch.save(
             self.actor.state_dict(), '%s/actor_%s.pt' % (model_dir, step)
         )
@@ -488,6 +543,11 @@ class SacAeAgent(object):
             torch.save(self.transition.state_dict(), f'{model_dir}/transition_{step}.pt')
 
     def load(self, model_dir, step):
+        if self.obs_stats is not None:
+            with np.load(f'{model_dir}/obs_stats_{step}.npz') as stats:
+                self.obs_stats.mean = stats['mean']
+                self.obs_stats.var = stats['var']
+                self.obs_stats.count = float(stats['count'])
         self.actor.load_state_dict(
             torch.load('%s/actor_%s.pt' % (model_dir, step))
         )

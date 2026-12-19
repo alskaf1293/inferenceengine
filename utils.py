@@ -4,7 +4,34 @@ import torch.nn as nn
 import gym
 import os
 from collections import deque
+from gym.wrappers.normalize import RunningMeanStd
 import random
+
+
+class TDErrorScaler:
+    """AVG return-based scaling, updated once per collected transition."""
+    def __init__(self):
+        self.rewards = RunningMeanStd(epsilon=0)
+        self.discounts = RunningMeanStd(epsilon=0)
+        self.episode_return = 0.
+        self.mean_square_return = 0.
+        self.episodes = 0
+
+    def update(self, reward, discount, done):
+        self.rewards.update(np.array([reward]))
+        self.discounts.update(np.array([discount]))
+        self.episode_return += reward
+        if done:
+            self.episodes += 1
+            self.mean_square_return += (self.episode_return**2 - self.mean_square_return) / self.episodes
+            self.episode_return = 0.
+
+    @property
+    def variance(self):
+        var = self.rewards.var + self.discounts.var * self.mean_square_return
+        if not self.episodes and var <= 0.01:
+            return 1.
+        return max(float(var), 1e-4)
 
 
 class eval_mode(object):

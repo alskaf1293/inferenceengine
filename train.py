@@ -27,6 +27,8 @@ def parse_args():
     parser.add_argument('--action_repeat', default=1, type=int)
     parser.add_argument('--frame_stack', default=3, type=int)
     # replay buffer
+    parser.add_argument('--online', action='store_true',
+                        help='Update once per fresh transition, without replay or warmup')
     parser.add_argument('--replay_buffer_capacity', default=1000000, type=int)
     # train
     parser.add_argument('--agent', default='sac_ae', type=str)
@@ -60,6 +62,10 @@ def parse_args():
     parser.add_argument('--decoder_weight_lambda', default=1e-7, type=float)
     parser.add_argument('--transition_weight', type=float, default=0.0)
     parser.add_argument('--epistemic_weight', type=float, default=0.0)
+    parser.add_argument('--obs_norm', action='store_true', help='Normalize state observations online')
+    parser.add_argument('--pnorm', nargs='?', const='both', choices=('actor', 'critic', 'both'),
+                        help='L2 normalize penultimate features (default with flag: both)')
+    parser.add_argument('--td_scale', action='store_true', help='Scale critic TD errors using online reward statistics')
     parser.add_argument('--num_layers', default=4, type=int)
     parser.add_argument('--num_filters', default=32, type=int)
     # sac
@@ -76,6 +82,11 @@ def parse_args():
     parser.add_argument('--save_video', default=False, action='store_true')
 
     args = parser.parse_args()
+    if args.online:
+        if args.save_buffer:
+            parser.error('--online has no buffer to save')
+        args.batch_size = 1
+        args.init_steps = args.replay_buffer_capacity = 0
     if not math.isfinite(args.transition_weight) or args.transition_weight < 0:
         parser.error('--transition_weight must be finite and nonnegative')
     if not math.isfinite(args.epistemic_weight) or args.epistemic_weight < 0:
@@ -129,6 +140,9 @@ def make_agent(obs_shape, action_shape, args, device):
             encoder_tau=args.encoder_tau,
             transition_weight=args.transition_weight,
             epistemic_weight=args.epistemic_weight,
+            obs_norm=args.obs_norm,
+            pnorm=args.pnorm,
+            td_scale=args.td_scale,
             decoder_type=args.decoder_type,
             decoder_lr=args.decoder_lr,
             decoder_update_freq=args.decoder_update_freq,
@@ -161,12 +175,12 @@ def main():
     if args.encoder_type == 'pixel':
         env = utils.FrameStack(env, k=args.frame_stack)
 
-    utils.make_dir(args.work_dir)
-    video_dir = utils.make_dir(os.path.join(args.work_dir, 'video'))
-    model_dir = utils.make_dir(os.path.join(args.work_dir, 'model'))
-    buffer_dir = utils.make_dir(os.path.join(args.work_dir, 'buffer'))
-
-    video = VideoRecorder(video_dir if args.save_video else None)
+    os.makedirs(args.work_dir, exist_ok=True)
+    video = VideoRecorder(utils.make_dir(os.path.join(args.work_dir, 'video')) if args.save_video else None)
+    if args.save_model:
+        model_dir = utils.make_dir(os.path.join(args.work_dir, 'model'))
+    if args.save_buffer:
+        buffer_dir = utils.make_dir(os.path.join(args.work_dir, 'buffer'))
 
     with open(os.path.join(args.work_dir, 'args.json'), 'w') as f:
         json.dump(vars(args), f, sort_keys=True, indent=4)
@@ -177,13 +191,14 @@ def main():
     assert env.action_space.low.min() >= -1
     assert env.action_space.high.max() <= 1
 
-    replay_buffer = utils.ReplayBuffer(
-        obs_shape=env.observation_space.shape,
-        action_shape=env.action_space.shape,
-        capacity=args.replay_buffer_capacity,
-        batch_size=args.batch_size,
-        device=device
-    )
+    if not args.online:
+        replay_buffer = utils.ReplayBuffer(
+            obs_shape=env.observation_space.shape,
+            action_shape=env.action_space.shape,
+            capacity=args.replay_buffer_capacity,
+            batch_size=args.batch_size,
+            device=device
+        )
 
     agent = make_agent(
         obs_shape=env.observation_space.shape,
@@ -215,6 +230,7 @@ def main():
             L.log('train/episode_reward', episode_reward, step)
 
             obs = env.reset()
+            agent.observe(obs)
             done = False
             episode_reward = 0
             episode_step = 0
@@ -230,12 +246,13 @@ def main():
                 action = agent.sample_action(obs)
 
         # run training update
-        if step >= args.init_steps:
+        if not args.online and step >= args.init_steps:
             num_updates = args.init_steps if step == args.init_steps else 1
             for _ in range(num_updates):
-                agent.update(replay_buffer, L, step)
+                agent.update(replay_buffer.sample(), L, step)
 
         next_obs, reward, done, _ = env.step(action)
+        agent.observe(next_obs)
 
         # allow infinit bootstrap
         done_bool = 0 if episode_step + 1 == env._max_episode_steps else float(
@@ -243,7 +260,15 @@ def main():
         )
         episode_reward += reward
 
-        replay_buffer.add(obs, action, reward, next_obs, done_bool)
+        if args.td_scale and step >= args.init_steps:
+            agent.update_td_scale(obs, action, reward, next_obs, done_bool, done)
+        if args.online:
+            transition = (obs, action, [reward], next_obs, [1.0 - done_bool])
+            batch = tuple(torch.as_tensor(x, dtype=torch.float32, device=device).unsqueeze(0)
+                          for x in transition)
+            agent.update(batch, L, step)
+        else:
+            replay_buffer.add(obs, action, reward, next_obs, done_bool)
 
         obs = next_obs
         episode_step += 1
